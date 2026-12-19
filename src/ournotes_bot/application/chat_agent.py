@@ -3288,9 +3288,9 @@ class ChatAgent:
                         next_limit = work.model_snapshot.profile.max_input_tokens - 2048
                         next_bound = runtime.input_bound(work,projected,next_tools)
                         schedule_name = _ACTIVITY_SCHEDULE_TOOL.name
-                        if next_bound>next_limit and not next_lookup and not (
+                        if next_bound>next_limit and not staged and not next_lookup and not (
                                 call.name=='knowledge_search' and output['status']=='knowledge_context'):
-                            # Progressively drop optional/legacy tools before cutting an ongoing research loop short.
+                            # Explicit research can trim tools; staged proactive chat must close on its original budget.
                             for drop_name in (schedule_name,'field_query','event_cutoff','chart_get',
                                               'song_search','member_card_search','support_card_search','song_metrics'):
                                 if next_bound<=next_limit:

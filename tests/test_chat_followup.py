@@ -582,4 +582,3 @@ class ProactiveFollowupHistoryTests(unittest.TestCase):
         self.assertEqual(t2.discovered_entities, {})
         self.assertEqual([item['tool'] for item in t2.read_items], ['knowledge_read'])
         self.assertEqual(t2.catalog_version, 'cat-v2')
-

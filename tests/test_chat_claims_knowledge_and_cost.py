@@ -1409,5 +1409,3 @@ class GachaSimulatorTests(unittest.TestCase):
 
         tiny = run_calculation('result = int(Decimal("1e-1000000"))', timeout_seconds=0.5)
         self.assertEqual((tiny.status, tiny.result), ("ok", 0))
-
-

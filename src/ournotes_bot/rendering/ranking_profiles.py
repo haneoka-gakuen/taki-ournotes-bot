@@ -157,7 +157,7 @@ def _drain():
             transfer.future.set_result(data)
 
 
-def _submit(key, load, server, url, compact, budget):
+def _submit(key, load, server, url, compact, budget, reserved=0):
     global _workers
     with _lock:
         now = monotonic()
@@ -170,7 +170,7 @@ def _submit(key, load, server, url, compact, budget):
         if key in _pending:
             _pending[key].waiters.add(budget)
             return _pending[key]
-        if not budget.left or len(_pending) + len(_retiring) >= 32:
+        if budget.left <= reserved or len(_pending) + len(_retiring) >= 32:
             return None
         budget.left -= 1
         if _workers < _CONCURRENCY:
@@ -191,6 +191,8 @@ class _Roster:
         self.groups = {}
         self.ready = {}
         self.active = {}
+        self.unresolved = set()
+        self.paused = OrderedDict()
         self.done = Condition(_lock)
 
     def submit(self, group, index):
@@ -200,10 +202,13 @@ class _Roster:
         if all(stamps):
             identity = (self.server, owner, urls, sorted(stamps), self.compact, index)
             key = sha256(repr(identity).encode()).digest()
-        task = _submit(key, self.load, self.server, urls[index], self.compact, self.budget)
+        reserved = len(self.unresolved) if index > 1 else 0
+        task = _submit(key, self.load, self.server, urls[index], self.compact, self.budget, reserved)
         if isinstance(task, bytes):
             self.ready[group] = task
         elif task is not None:
+            if index == 0 and len(urls) > 1:
+                self.unresolved.add(group)
             self.active[group] = task
             task.future.add_done_callback(partial(self.finished, group, index))
         return task is not None
@@ -211,7 +216,15 @@ class _Roster:
     def advance(self, group, start):
         for index in range(start, len(group[1])):
             if not self.budget.remaining() or self.submit(group, index):
-                break
+                return
+        # A later cached or shared page can still win without spending a slot.
+        if start > 1 and start < len(group[1]) and 0 < self.budget.left <= len(self.unresolved):
+            self.paused[group] = start
+
+    def resume(self):
+        while self.paused and self.budget.left > len(self.unresolved) and self.budget.remaining():
+            group, index = self.paused.popitem(last=False)
+            self.advance(group, index)
 
     def finished(self, group, index, future):
         with self.done:
@@ -219,6 +232,7 @@ class _Roster:
             if transfer is None or transfer.future is not future:
                 return
             del self.active[group]
+            self.unresolved.discard(group)
             error = future.exception()
             if error is not None:
                 _log.debug("Profile loader failed: %s", type(error).__name__)
@@ -226,6 +240,7 @@ class _Roster:
                 self.ready[group] = future.result()
             else:
                 self.advance(group, index + 1)
+            self.resume()
             if not self.active:
                 self.done.notify()
 

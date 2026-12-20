@@ -655,6 +655,79 @@ class RankingProfileTests(unittest.TestCase):
         self.assertEqual(sum(c.args[1].startswith('first-') for c in self.load.call_args_list), 22)
         self.assertFalse(self.api._recent)
 
+    def test_fast_failures_leave_one_fallback_for_each_unresolved_first_page(self):
+        from threading import Event
+
+        for stamp, reverse, outcome in ((30, False, 'miss'), (31, True, 'miss'),
+                                        (32, False, 'hit'), (33, True, 'cached')):
+            with self.subTest(reverse=reverse, outcome=outcome):
+                release, stalled = Event(), Event()
+                a = ('a', stamp, tuple(f'a{i}' for i in range(9)))
+                b = ('b', stamp, ('slow', 'backup'))
+                rows = [a, b] + [(str(i), stamp, (str(i),)) for i in range(14)]
+                if outcome == 'cached':
+                    self.load.side_effect = lambda _, url, t: self.raw if url == 'backup' else None
+                    self.assertTrue(self.render([b]))
+
+                finished = self.api._Roster.finished
+
+                def signal(roster, group, index, future):
+                    finished(roster, group, index, future)
+                    if group[0] == 'a' and index == 7:
+                        release.set()
+
+                def fetch(server, url, timeout):
+                    if url.startswith('a'):
+                        return None
+                    if url == 'slow':
+                        if not release.wait(2):
+                            stalled.set()
+                        return self.raw if outcome == 'hit' else None
+                    return self.raw
+
+                self.load.reset_mock()
+                self.load.side_effect = fetch
+                with patch.object(self.api._Roster, 'finished', signal):
+                    result = self.render(rows[::-1] if reverse else rows)
+                urls = [call.args[1] for call in self.load.call_args_list]
+                self.assertFalse(stalled.is_set())
+                self.assertIn(('b', b[2]), result)
+                self.assertEqual(len(result), 15)
+                self.assertEqual(len(urls), 24)
+                self.assertEqual(urls.count('backup'), int(outcome == 'miss'))
+                self.assertEqual(urls.count('a8'), int(outcome != 'miss'))
+
+
+    def test_reserved_slot_does_not_block_a_cached_third_page(self):
+        from threading import Event
+
+        a = ('a', 34, ('first', 'second', 'cached'))
+        b = ('b', 34, ('slow', 'backup'))
+        self.load.side_effect = lambda _, url, t: self.raw if url == 'cached' else None
+        self.assertTrue(self.render([a]))
+        self.load.reset_mock()
+        release, stalled = Event(), Event()
+        submit = self.api._submit
+
+        def observe(*args):
+            task = submit(*args)
+            if args[3] == 'cached' and isinstance(task, bytes):
+                release.set()
+            return task
+
+        def fetch(server, url, timeout):
+            if url == 'slow' and not release.wait(2):
+                stalled.set()
+            return self.raw if url == 'backup' else None
+
+        self.load.side_effect = fetch
+        with self.api.profile_scope(), patch.object(self.api, '_submit', side_effect=observe):
+            self.api.profile_budget().left = 4
+            self.assertEqual(len(self.render([a, b])), 2)
+        self.assertFalse(stalled.is_set())
+        self.assertCountEqual([c.args[1] for c in self.load.call_args_list],
+                              ['first', 'slow', 'second', 'backup'])
+
     def test_failed_page_advances_during_art_without_overtaking_queued_first_pages(self):
         from threading import Event
 

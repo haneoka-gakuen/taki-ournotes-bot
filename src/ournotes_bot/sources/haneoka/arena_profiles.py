@@ -4,15 +4,21 @@
 # Pos: Sources / Haneoka Arena ranking artwork.
 # Effects: Anonymous thumbnail reads only when explicitly called. No player or image storage.
 import asyncio
+from hashlib import sha256
+import logging
+from threading import Lock
+from time import monotonic
 import json
 import re
 from dataclasses import replace
 
 from ...domain.arena_history import ArenaPlayer
+from ...domain.query_cancellation import register_profile_read
 from ...domain.player_watch import Entry, player_detail
 from ..errors import ChartDataError
+from .catalog_records import visibility
 from .catalog_assets import asset_url, attribute_url
-from .transport import ORIGIN, public_get, public_proxy_options
+from .transport import ORIGIN, public_proxy_options, public_response, response_failure
 
 _HOSTS = {
     'tw': 'l14-prod-hk-patch-sirius.gamerfusiontech.com',
@@ -99,7 +105,8 @@ def arena_players(page, positions, saved, include_card):
         card = catalog.get('cards', {}).get(str(favorite)) if favorite else None
         avatar = attribute = ''
         rarity = None
-        if card and card.get('cardId') == favorite and release:
+        if (card and card.get('cardId') == favorite and release
+                and visibility(card, 'cards') == 'formal'):
             path = card.get('images', {}).get('thumbnail')
             if isinstance(path, str) and path.startswith(f'/assets/{server}/'):
                 avatar = asset_url(path, release)
@@ -112,33 +119,77 @@ def arena_players(page, positions, saved, include_card):
                                           avatar, rarity, attribute, images, slots, detail)
 
 
-def profile_thumbnail(region, url, timeout):
-    """JP uses the saved Haneoka image, other regions use their public game CDN."""
-    if not _allowed(region, url):
-        return None
-    if region == 'jp':
-        try:
-            raw, headers = public_get(ORIGIN + url, _LIMIT, timeout)
-        except (ChartDataError, OSError):
-            return None
-        return raw if headers.get('content-type', '').lower().startswith('image/') else None
+# Retry state contains only a one-way resource key and a monotonic deadline.
+_retry_at = {}
+_retry_lock = Lock()
+_log = logging.getLogger(__name__)
 
+
+def _defer(region, key, seconds):
+    with _retry_lock:
+        now = monotonic()
+        if len(_retry_at) >= 1024 and key not in _retry_at:
+            expired = [k for k, until in _retry_at.items() if until <= now]
+            for k in expired:
+                del _retry_at[k]
+            if len(_retry_at) >= 1024:
+                # At saturation, defer this region instead of retrying an evicted URL early.
+                key = region
+        _retry_at[key] = max(now + seconds, _retry_at.get(key, 0))
+
+
+def _cdn_response(url, timeout):
     import aiohttp
 
     async def get():
+        register_profile_read()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False,
                                          cookie_jar=aiohttp.DummyCookieJar()) as client:
             async with client.get(url, allow_redirects=False, **public_proxy_options()) as res:
-                if res.status != 200 or not res.content_type.startswith('image/'):
-                    return None
+                headers = {k.lower(): v for k, v in res.headers.items()}
+                if res.status == 200 and not res.content_type.startswith('image/'):
+                    return res.status, b'', headers
+                limit = _LIMIT if res.status == 200 else 65536
                 data = bytearray()
                 async for chunk in res.content.iter_chunked(65536):
+                    if len(data) + len(chunk) > limit:
+                        return res.status, b'', headers
                     data.extend(chunk)
-                    if len(data) > _LIMIT:
-                        return None
-                return bytes(data)
+                return res.status, bytes(data), headers
 
     try:
-        return asyncio.run(get())
-    except (aiohttp.ClientError, OSError, ChartDataError, asyncio.TimeoutError):
+        # aiohttp rounds long deadlines up to whole seconds.
+        return asyncio.run(asyncio.wait_for(get(), timeout))
+    except aiohttp.ClientError as exc:
+        raise ChartDataError('Profile request failed') from exc
+
+
+def profile_thumbnail(region, url, timeout):
+    """One bounded anonymous attempt. Never wait for a pending card to become ready."""
+    if not _allowed(region, url) or timeout <= 0:
         return None
+    key = sha256((region + ':' + url).encode()).digest()
+    with _retry_lock:
+        now = monotonic()
+        if max(_retry_at.get(key, 0), _retry_at.get(region, 0)) > now:
+            return None
+    try:
+        if region == 'jp':
+            status, raw, headers = public_response(ORIGIN + url, _LIMIT, timeout,
+                                                   header_retry=False, error_body=True)
+        else:
+            status, raw, headers = _cdn_response(url, timeout)
+    except (ChartDataError, OSError, asyncio.TimeoutError) as exc:
+        timed_out = any(isinstance(e, (TimeoutError, asyncio.TimeoutError)) for e in (exc, exc.__cause__))
+        _log.debug('Profile unavailable: %s', 'timeout' if timed_out else 'transport')
+        return None
+    if status != 200:
+        code, retry = response_failure(status, raw, headers)
+        if code in ('pending', 'rate_limited') or retry:
+            _defer(region, region if code == 'rate_limited' else key, retry if retry is not None else 30)
+        _log.debug('Profile unavailable: HTTP %s %s', status, code)
+        return None
+    if not raw or len(raw) > _LIMIT or not headers.get('content-type', '').lower().startswith('image/'):
+        _log.debug('Profile unavailable: invalid image response')
+        return None
+    return raw

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .sources.haneoka.song_traits import SongTraits, SongTraitsRepository
+from .domain.regions import REGIONS
 from .domain.query_policy import CURRENT_POLICY
 from .domain.info_catalog import ActivityInfo, CharacterInfo, GachaInfo
 
@@ -251,6 +252,25 @@ class CatalogView:
     activity_calendars: dict = field(default_factory=dict)
     records_version: str | None = None
     source_snapshot: dict | None = None
+    attempted_at: float | None = None
+    last_public_at: float | None = None
+
+    def server_health(self):
+        snapshot = self.source_snapshot
+        servers = {}
+        for code, region in REGIONS.items():
+            server = region.catalog
+            status = "unavailable"
+            version = None
+            missing = []
+            if snapshot:
+                status = "stale" if self.cache_state == "stale" else "ok"
+                version = snapshot["identities"][server]["releaseId"]
+                if not snapshot["documents"][server].get("ui-marks"):
+                    missing.append("ui-marks")
+            servers[code] = dict(status=status, version=version, missing=missing,
+                                 last_success_at=self.last_public_at)
+        return dict(attempted_at=self.attempted_at, servers=servers)
 
     def release_days(self, resource, records, region, difficulty):
         from .sources.haneoka.catalog_dates import release_days
@@ -337,6 +357,7 @@ class SongRepository:
             raise ValueError("unsupported main data source")
         self.data_source = data_source
         self.haneoka_token_file = haneoka_token_file
+        self._attempted_at = self._last_public_at = None
         self._catalog_repository = None
         self._records_publication = None
         self._source_publication = None
@@ -504,6 +525,7 @@ class SongRepository:
 
     def _clear_catalog(self):
         with self._song_lock:
+            self._attempted_at = self._catalog_repository.attempted_at
             self.songs, self.cards, self.support_cards = [], [], []
             self.characters, self.gachas, self.activities = (), (), ()
             self.activity_calendars = {}
@@ -518,11 +540,18 @@ class SongRepository:
         self.songs, self.cards, self.support_cards = records
         self._records_publication = records
         self._source_publication = publication
+        if publication is not None and not publication.authorized:
+            self._attempted_at = self._catalog_repository.attempted_at
+            self._last_public_at = publication.snapshot["fetched_at"]
         self.characters, self.gachas, self.activities = info.characters, info.gachas, info.activities
         self.activity_calendars = info.activity_calendars
         self.metadata, self.cache_state = metadata, state
         self.last_successful_sync_at = metadata["last_successful_sync_at"]
         self._detail_cards, self._detail_support_cards = {}, {}
+
+    def _record_health(self, source):
+        if self._query_owner is None:
+            source.write_health(dict(recorded_at=source.clock(), **self.capture_catalog().server_health()))
 
     def _load_haneoka(self, refresh=False, *, prefer_public_cache=False, scheduled=False):
         with self._catalog_refresh_lock:
@@ -531,11 +560,13 @@ class SongRepository:
                 records, metadata, info = source.load_with_info(
                     refresh, prefer_public_cache=prefer_public_cache, scheduled=scheduled)
             except DataError:
-                if self.haneoka_token_file is not None:
+                if source.saved is None or self.haneoka_token_file is not None:
                     self._clear_catalog()
+                self._record_health(source)
                 raise
             with self._song_lock:
                 self._set_publication(source.saved_publication, records, metadata, info, source.state)
+            self._record_health(source)
             if refresh and self._query_owner is None and self.haneoka_token_file is not None:
                 if scheduled and source.state == "cached":
                     source.refresh_authorized(current=source.saved["identities"], renew=True)
@@ -559,6 +590,8 @@ class SongRepository:
         if self._captured_catalog is not None:
             return self._captured_catalog
         with self._song_lock:
+            if getattr(self._source_publication, "withdrawn", False):
+                self._clear_catalog()
             publication = self._records_publication
             state = self.cache_state
             source = self._source_publication.snapshot if self._source_publication is not None else None
@@ -579,7 +612,7 @@ class SongRepository:
             return CatalogView(self.songs, self.cards, self.support_cards, self.metadata,
                                state, self.last_successful_sync_at,
                                self.characters, self.gachas, self.activities, self.activity_calendars, version,
-                               source)
+                               source, self._attempted_at, self._last_public_at)
 
     def capture_query_view(self):
         """Borrow one published Haneoka catalog for a complete local query.
@@ -643,7 +676,15 @@ class SongRepository:
             source = self._haneoka_catalog()
             allowed = (self._allow_unpublished and source.token_file == self.haneoka_token_file
                        and getattr(CURRENT_POLICY.get(), 'haneoka_unpublished', False) is True)
-            publication, result = source.current_query_publication(allow_unpublished=allowed)
+            owner = self._query_owner or self
+            previous = owner._source_publication
+            try:
+                publication, result = source.current_query_publication(allow_unpublished=allowed)
+            finally:
+                # A status reader may already have cleared the withdrawn reference.
+                if getattr(previous, "withdrawn", False):
+                    owner._clear_catalog()
+                    owner._record_health(source)
             view = copy(self)
             view._allow_unpublished = allowed
             view._set_publication(publication, *result, result.info, 'fresh')
@@ -680,8 +721,9 @@ class SongRepository:
                 if self._query_owner is None and self.haneoka_token_file is not None:
                     current = source.saved["identities"] if report["code"] == "upstream_unchanged" else None
                     source.refresh_authorized(current=current)
-            elif self.haneoka_token_file is not None:
+            else:
                 self._clear_catalog()
+            self._record_health(source)
             return report
 
     def card_with_detail(self, card: Card) -> Card:

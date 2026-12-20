@@ -1717,6 +1717,26 @@ class PublicQueryContractTests(unittest.TestCase):
         self.assertIn('/查激奏榜线', execute_arena('MyGO 人数', repo, command='查激奏舞台').text)
         self.assertIn('/查激奏舞台', execute_arena('MyGO 排期', repo, command='查激奏榜线').text)
 
+    def test_arena_favorite_preview_never_requests_art_or_loses_the_player(self):
+        import json
+        from ournotes_bot.sources.haneoka.arena_profiles import arena_players
+
+        url = '/api/v1/game/records/jp/cards/123_demo.png'
+        page = SimpleNamespace(game_region='jp', body=json.dumps({'rows': [
+            {'position': 1, 'profileId': '123', 'favoriteMemberCardId': 51,
+             'profileCard': {'thumbnailUrls': [url]}, 'totalPower': 876},
+        ]}))
+        row = {'cardId': 51, '__contentPreview': True}
+        saved = {'documents': {'jp': {'cards': {'51': row}}},
+                 'identities': {'jp': {'releaseId': 'r-' + 'a' * 20}}}
+        for extra in ({}, {'images': {'thumbnail': '/assets/jp/preview.png'}},
+                      {'rarity': 4, 'cardType': 1},
+                      {'raw': {'_id': 51, '_assetID': 77}, 'assetId': 77}):
+            row.update(extra)
+            player = dict(arena_players(page, {1}, saved, True))[1]
+            self.assertEqual((player.profile_id, player.power, player.thumbnails), ('123', 876, (url,)))
+            self.assertEqual((player.avatar, player.rarity, player.attribute), ('', None, ''))
+
     def _arena_source(self, clock, fail=()):
         import json
         import re
@@ -2235,6 +2255,81 @@ class PublicQueryContractTests(unittest.TestCase):
         self.assertIn('档位1',info_text((InfoView('活动',rows=rows),)))
         from ournotes_bot.query.activity_query import detail_rows
         self.assertIn('档位1：+10%', '\n'.join(v for r in detail_rows(record,'加成') for v in r.body))
+
+
+class ProfileDownloadTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        from ournotes_bot.sources.haneoka import arena_profiles
+        self.url = '/api/v1/game/records/jp/cards/123_synthetic.png'
+        self.other = self.url.replace('123', '124')
+        self.ok = (200, b'payload', {'content-type': 'image/png'})
+        self.api = arena_profiles
+        for key, value in (('_retry_at', {}), ('monotonic', None), ('public_response', None)):
+            target = patch.object(self.api, key, value) if value is not None else patch.object(self.api, key)
+            setattr(self, key, target.start())
+            self.addCleanup(target.stop)
+        self.monotonic.return_value = 100
+
+    def test_pending_waits_for_retry_and_recovers(self):
+        self.public_response.side_effect = [
+            (404, b'{"error":{"kind":"pending","retryAfter":60}}', {}), self.ok, self.ok]
+        get = self.api.profile_thumbnail
+        self.assertIsNone(get('jp', self.url, 7))
+        self.public_response.assert_called_once_with(self.api.ORIGIN + self.url, 4_000_000, 7,
+                                                    header_retry=False, error_body=True)
+        self.assertNotIn('synthetic', repr(self._retry_at))
+        self.monotonic.return_value = 159.9
+        self.assertIsNone(get('jp', self.url, 7))
+        self.assertEqual(get('jp', self.other, 7), b'payload')
+        self.monotonic.return_value = 160
+        self.assertEqual(get('jp', self.url, 7), b'payload')
+        self.assertEqual(self.public_response.call_count, 3)
+
+    def test_throttle_blocks_new_cards_but_not_other_regions(self):
+        from unittest.mock import patch
+        get = self.api.profile_thumbnail
+        self.public_response.side_effect = [
+            (429, b'{"error":{"retryAfter":1}}', {'retry-after': '12'}), self.ok]
+        self.assertIsNone(get('jp', self.url, 3))
+        self.monotonic.return_value = 111
+        self.assertIsNone(get('jp', self.other, 3))
+        with patch.object(self.api, '_cdn_response', return_value=self.ok) as cdn:
+            url = 'https://' + self.api._HOSTS['kr'] + '/cards/123.png'
+            self.assertEqual(get('kr', url, 3), b'payload')
+            self.assertIsNone(get('jp', url, 3))
+            self.assertIsNone(get('kr', self.url, 3))
+            cdn.assert_called_once_with(url, 3)
+        self.monotonic.return_value = 112
+        self.assertEqual(get('jp', self.other, 3), b'payload')
+
+    def test_pending_state_stays_bounded_without_early_retry(self):
+        self.public_response.return_value = (202, b'', {'retry-after': '30'})
+        get = self.api.profile_thumbnail
+        for i in range(1, 1050):
+            self.assertIsNone(get('jp', self.url.replace('123', str(i)), 4))
+        self.assertEqual(len(self._retry_at), 1025)
+        self.assertEqual(self.public_response.call_count, 1025)
+        self.monotonic.return_value += 30
+        self.assertIsNone(get('jp', self.url.replace('123', '9999'), 4))
+        self.assertEqual(len(self._retry_at), 1)
+
+    def test_ordinary_failures_do_not_create_pending_state(self):
+        self.public_response.side_effect = [
+            (404, b'not found', {}), TimeoutError(), (200, b'not an image', {'content-type':'text/plain'}),
+            self.ok]
+        get = self.api.profile_thumbnail
+        self.assertIsNone(get('jp', self.url, 0))
+        self.assertIsNone(get('jp', self.url + '?x', 3))
+        with self.assertLogs(self.api._log, level='DEBUG') as logs:
+            for _ in range(3):
+                self.assertIsNone(get('jp', self.url, 3))
+        self.assertIn('HTTP 404', logs.output[0])
+        self.assertIn('timeout', logs.output[1])
+        self.assertIn('invalid image', logs.output[2])
+        self.assertNotIn(self.url, str(logs.output))
+        self.assertEqual(get('jp', self.url, 3), b'payload')
+        self.assertFalse(self._retry_at)
 
 
 if __name__ == '__main__':

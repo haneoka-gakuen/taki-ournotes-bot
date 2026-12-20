@@ -159,11 +159,47 @@ class CatalogTests(unittest.TestCase):
                         source.validate(self.saved, self.now)
                     del baseline["raw"]
                     del baseline["images"]["thumbnail"]
-                    with self.assertRaisesRegex(ValueError, "card raw identity mismatch"):
-                        source.validate(self.saved, self.now)
+                    for images in (baseline["images"], {}):
+                        baseline["images"] = images
+                        records, _ = source.validate(self.saved, self.now)
+                        self.assertNotIn(int(key), [card.id for card in records[index]])
+                        self.assertNotIn(int(key), cards_for(self.saved, "jp")[index - 1])
                 finally:
                     baseline.clear()
                     baseline.update(original)
+
+    def test_conflicting_previews_never_supply_details_artwork_or_cached_text(self):
+        from ournotes_bot.sources.haneoka.authorized_assets import _resources
+        from ournotes_bot.sources.haneoka.prepare_catalog_assets import catalog_urls
+        from ournotes_bot.sources.haneoka.ranking_art import cards_for
+
+        guest = copy.deepcopy(self.saved)
+        doc = self.saved["documents"]["jp"]
+        for kind in ("cards", "support-cards"):
+            doc[kind]["51"].update(__contentPreview=True, prefix=["restricted-preview"])
+            del guest["documents"]["jp"][kind]["51"]
+        with self.assertLogs(source.logger, "WARNING"):
+            publication, result = self.repo._new_publication(self.saved)
+        self.assertNotIn("restricted-preview", json.dumps(publication.snapshot))
+        for cards in result[0][1:]:
+            self.assertNotIn(51, [card.id for card in cards])
+        for art in cards_for(self.saved, "jp"):
+            self.assertNotIn(51, art)
+        self.assertFalse(list(_resources(self.saved, guest)))
+        urls = catalog_urls(self.saved, self.now)
+        for kind in ("cards", "support-cards"):
+            for path in doc[kind]["51"]["images"].values():
+                self.assertFalse(any(path in url for url in urls))
+        bot = self.main_repo()
+        bot.refresh()
+        calls = len(self.calls)
+        self.assertIn("砂寸奏", handle_command("/查曲 jp 100014", bot))
+        for command in ("/查卡 jp 51", "/查留影卡 jp 51"):
+            self.assertIn("未找到", handle_command(command, bot))
+        self.assertEqual(calls, len(self.calls))
+        doc["cards"]["51"]["raw"]["_id"] = 999
+        with self.assertRaises(ValueError):
+            source.validate(self.saved, self.now)
 
     def test_public_preview_retains_levels_without_a_playable_chart(self):
         from ournotes_bot.sources.errors import ChartDataError
@@ -180,9 +216,10 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(c.notes is None and not c.chart_file for c in song.charts))
         with patch("socket.socket.connect", side_effect=AssertionError("unexpected request")), self.assertRaises(ChartDataError):
             load_chart(song, song.charts[-1], Path(self.temp.name))
-        row["difficulty"][0]["file"] = "/invalid"
-        with self.assertRaises(ChartDataError):
-            source.validate(self.saved, self.now)
+        for path in (None, "/invalid", "/assets/jp/Assets/AddressableResources/Live/MusicScore/123.bytes"):
+            row["difficulty"][0]["file"] = path
+            with self.assertRaises(ChartDataError):
+                source.validate(self.saved, self.now)
         del row["difficulty"][0]["file"]
         del row["__contentPreview"]
         with self.assertRaises(ChartDataError):
@@ -798,6 +835,72 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),disk)
         self.assertEqual(self.repo.state,state)
 
+    def test_bad_intl_card_preserves_both_editions_until_same_release_repairs(self):
+        bot = self.main_repo()
+        bot.load(refresh=True)
+        disk = self.path.read_bytes()
+        good = self.repo.saved
+        self.saved["identities"]["intl"]["releaseId"] = "r-" + "c" * 20
+        card = self.saved["documents"]["intl"]["cards"]["1"]
+        raw = card.pop("raw")
+        self.calls.clear()
+        self.now += 50
+        bot.load(refresh=True)
+        self.assertEqual(self.repo.state, "stale")
+        self.assertIs(self.repo.saved, good)
+        self.assertEqual(self.path.read_bytes(), disk)
+        self.assertEqual(len(self.calls), 32)
+        for region in REGIONS.values():
+            view = bot.for_query_region(region)
+            self.assertIn(1, {c.id for c in view.cards})
+            self.assertIn(100014, {s.id for s in view.songs})
+            self.assertEqual(view.metadata["data_version"], good["identities"][region.catalog]["releaseId"])
+        *_, report = self.repo.synchronize_with_info(force=True)
+        self.assertEqual(report["code"], "refresh_failed_cached")
+        self.assertFalse(report["published"])
+        self.assertEqual(self.path.read_bytes(), disk)
+        with patch.object(self.repo, "probe_identities", return_value=self.saved["identities"]):
+            with self.assertRaises((ValueError, KeyError)):
+                self.repo.current_with_info()
+        card["raw"] = raw
+        self.calls.clear()
+        bot.load(refresh=True)
+        self.assertEqual(len(self.calls), 32)
+        self.assertEqual(self.repo.state, "fresh")
+        self.assertEqual(self.repo._read()["identities"], self.saved["identities"])
+
+    def test_bad_intl_card_rejected_on_cold_start_and_checksummed_disk(self):
+        raw = self.saved["documents"]["intl"]["cards"]["1"].pop("raw")
+        with self.assertRaises(DataError):
+            self.repo.load()
+        self.assertFalse(self.path.exists())
+        self.repo._write(self.saved)
+        self.assertIsNone(self.repo._read_public_snapshot())
+        with self.assertRaises(DataError):
+            self.repo.load(prefer_public_cache=True)
+        *_, report = self.repo.synchronize_with_info(force=True)
+        self.assertEqual(report["code"], "no_available_data")
+        self.assertIsNone(self.repo.saved)
+        self.saved["documents"]["intl"]["cards"]["1"]["raw"] = raw
+        self.repo.load(prefer_public_cache=True)
+        self.assertEqual(self.repo.state, "fresh")
+
+    def test_authorized_intl_failure_discards_previous_private_view(self):
+        self.repo.load(refresh=True)
+        disk = self.path.read_bytes()
+        self.repo.token_file = self.path.with_name("resource-token")
+        access = Mock(key=(1, "admin", b"fixture"))
+        with patch.object(self.repo, "_access", return_value=access), \
+             patch.object(self.repo, "_collect", side_effect=lambda fetch: copy.deepcopy(self.repo.saved)):
+            self.assertIsNotNone(self.repo.refresh_authorized())
+        bad = copy.deepcopy(self.repo.saved)
+        del bad["documents"]["intl"]["cards"]["1"]["raw"]
+        with patch.object(self.repo, "_access", return_value=access), \
+             patch.object(self.repo, "_collect", return_value=bad):
+            self.assertIsNone(self.repo.refresh_authorized())
+        self.assertIsNone(self.repo.authorized_catalog())
+        self.assertEqual(self.path.read_bytes(), disk)
+
     def test_admin_sync_unchanged_checks_both_versions_without_full_download(self):
         self.repo.load(refresh=True)
         self.repo.fetch=Mock(side_effect=self.probe_responses())
@@ -1133,6 +1236,66 @@ class CatalogTests(unittest.TestCase):
         repo = SongRepository("", self.path.with_name("old.json"), data_source="haneoka")
         repo._catalog_repository = self.repo
         return repo
+
+    def test_public_health_tracks_marks_rejection_and_repair_without_query_fetch(self):
+        from ournotes_bot.application.replies import prepare_reply
+        from ournotes_bot.sources.haneoka.ranking_art import cards_for
+
+        bot = self.main_repo()
+        health = self.path.with_name("taki-catalog-health.json")
+        marks = {"CardType-Red.png": "runtime/red.png"}
+        self.saved["documents"]["jp"]["ui-marks"] = marks
+        self.saved["documents"]["intl"]["ui-marks"] = {}
+
+        def fetch(url, *args):
+            raw, headers = self.respond(url, *args)
+            if "/intl/ui-marks?" in url:
+                if mode == "timeout":
+                    raise source.TemporaryFetchError("offline")
+                if mode == "foreign":
+                    headers["x-haneoka-release-id"] = "wrong"
+            return raw, headers
+
+        self.fetch.side_effect = fetch
+        for mode in ("empty", "timeout", "foreign", "repair"):
+            self.now += 10
+            if mode == "repair":
+                self.saved["documents"]["intl"]["ui-marks"] = marks
+            calls = len(self.calls)
+            bot.refresh()
+            self.assertEqual(len(self.calls) - calls, 27 if mode == "foreign" else 32)
+            calls = len(self.calls)
+            status = prepare_reply("/数据状态", bot, None, log_content=False).text
+            report = json.loads(health.read_bytes())
+            self.assertEqual(report["attempted_at"], self.now)
+            self.assertEqual(status.count("缺图标"), 0 if mode == "repair" else 3)
+            for code, row in report["servers"].items():
+                self.assertIn(row["version"], status)
+                self.assertEqual(row["status"], "stale" if mode == "foreign" else "ok")
+                self.assertEqual(row["last_success_at"], self.now - (10 if mode == "foreign" else 0))
+                self.assertEqual(bool(row["missing"]), mode != "repair" and code != "jp")
+            if mode in ("empty", "timeout"):
+                response = [handle_command(cmd, bot) for cmd in ("/查曲 tw 100014", "/查卡 tw 1")]
+                ranking = cards_for(self.repo.saved, "tw")
+                if mode == "empty":
+                    baseline = response, ranking
+                else:
+                    self.assertEqual((response, ranking), baseline)
+                    self.assertTrue(self.repo.saved["documents"]["intl"]["retry_ui_marks"])
+                    bot.load()
+            self.assertEqual(len(self.calls), calls)
+
+    def test_status_without_public_cache_does_not_claim_validity(self):
+        bot = self.main_repo()
+        self.fetch.side_effect = TimeoutError()
+        with self.assertRaises(DataError):
+            bot.refresh()
+        self.fetch.reset_mock()
+        status = handle_command("/数据状态", bot)
+        self.assertGreaterEqual(status.count("不可用"), 4)
+        self.assertNotIn("有效缓存", status)
+        self.fetch.assert_not_called()
+
 
     def test_calendar_unions_ranges_and_ambiguous_numbers(self):
         from datetime import date

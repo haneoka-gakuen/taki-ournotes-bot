@@ -152,13 +152,29 @@ def summary_skill(skill):
     return {**skill, "effects": effects}
 
 
-def thumbnail_preview(row):
-    """Keep public card previews out of full-card queries and ranking artwork."""
-    images = row.get("images")
-    # The public preview may advertise several image views before publishing either identity field.
-    return (row.get("__contentPreview") is True and "raw" not in row and "assetId" not in row
-            and isinstance(images, dict) and isinstance(images.get("thumbnail"), str)
-            and bool(images["thumbnail"].strip()))
+def visibility(row, resource):
+    """Only validated formal rows may supply card details, artwork or playable files."""
+    if row is None:
+        return "hidden"
+    marker = row.get("__contentPreview", False)
+    if type(marker) is not bool:
+        raise ValueError("unknown Catalog visibility")
+    if not marker:
+        return "formal"
+    if resource in ("cards", "support-cards"):
+        if ("raw" in row) != ("assetId" in row):
+            raise ValueError("card raw identity mismatch")
+        if "raw" in row:
+            raw = row["raw"]
+            key = "cardId" if resource == "cards" else "supportCardId"
+            if (not isinstance(raw, dict) or integer(raw.get("_id"), 1) != row[key]
+                    or integer(raw.get("_assetID"), 1) != integer(row["assetId"], 1)):
+                raise ValueError("card raw identity mismatch")
+            return "conflict"
+    elif resource == "songs" and any("file" in entry for entry in row["difficulty"]):
+        from ..errors import ChartDataError
+        raise ChartDataError("Conflicting preview chart file")
+    return "preview"
 
 
 def convert(documents, source_identity, fetched_at, *, stale=False, activities=(), zone=None):
@@ -185,6 +201,7 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
     for key, row in document["songs"].items():
         song_id = integer(int(key), 1)
         identity(row, "musicId", song_id)
+        preview = visibility(row, "songs") == "preview"
         peer = other["songs"].get(key)
         matched = matching(row, peer, "musicId", ("bandIds",)) and original(row["musicTitle"]) == original((peer or {}).get("musicTitle"))
         title = field(row, peer, "musicTitle", matched)
@@ -207,7 +224,7 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
             if note_count is not None:
                 integer(note_count, 0, 1_000_000)
             # Public previews expose levels before any playable score exists.
-            if row.get("__contentPreview") is True and "file" not in entry:
+            if preview:
                 chart_file = ""
             else:
                 chart_file = chart_asset_url(entry.get("file"), release, server)
@@ -249,7 +266,7 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
         for key, row in document[resource].items():
             card_id = integer(int(key), 1)
             identity(row, id_field, card_id)
-            if thumbnail_preview(row):
+            if visibility(row, resource) != "formal":
                 continue
             raw = row.get("raw", {})
             if raw.get("_id") != card_id or raw.get("_assetID") != row.get("assetId"):
@@ -261,7 +278,8 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
                 if row["images"][size] != expected:
                     raise ValueError("card image identity mismatch")
             peer = other[resource].get(key)
-            linked = matching(row, peer, id_field, ("assetId", "characterIds" if support else "characterId"))
+            linked = (visibility(peer, resource) == "formal" and
+                      matching(row, peer, id_field, ("assetId", "characterIds" if support else "characterId")))
             title = field(row, peer, "prefix", linked)
             char_ids = row.get("characterIds") if support else [row.get("characterId")]
             if not isinstance(char_ids, list) or not char_ids or len(char_ids) != len(set(char_ids)):

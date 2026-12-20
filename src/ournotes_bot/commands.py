@@ -639,6 +639,10 @@ def resolve_command(content: str, repository: SongRepository, *,
             answer = execute_activity(query, repository)
         return CommandResult(("activity", text, None), activity=answer)
     kind = ALIASES.get(head)
+    if (kind in {"songs", "cards", "support_cards"} and getattr(repository, "data_source", None) == "haneoka"
+            and repository.cache_state == "unknown" and not repository.songs and not repository.cards):
+        return CommandResult((kind, "", None), hint=f"{CURRENT_REGION.get().label}暂无资料",
+                             status="data_unavailable")
     if kind and len(parts) > 1 and date_region is None:
         from .domain.regions import catalog_arguments
         try:
@@ -752,7 +756,32 @@ def _chart_command(text: str, repository: SongRepository, locale: str, date_regi
     return CommandResult(parsed, songs=matches, chart_mirror=options.mirror, chart_coverage=options.coverage)
 
 
-def _safe_sync_time(value: object, locale: str) -> str:
+def _public_status(catalog, locale):
+    from .domain.regions import REGIONS
+
+    def stamp(value):
+        if value is None:
+            return "—"
+        return datetime.fromtimestamp(value, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+    attempt, success, ok, stale, down, icons = {
+        "zh": ("最近尝试", "最后成功", "可查", "沿用旧资料", "不可用", "缺图标"),
+        "ja": ("最終試行", "最終成功", "利用可能", "旧データ", "利用不可", "アイコンなし"),
+        "en": ("Last attempt", "Last success", "Available", "Stale", "Unavailable", "Icons missing"),
+    }[locale]
+    health = catalog.server_health()
+    lines = [f"{attempt} {stamp(health['attempted_at'])} UTC+8"]
+    for code, row in health["servers"].items():
+        name = REGIONS[code].label if locale == "zh" else code.upper()
+        state = {"ok": ok, "stale": stale, "unavailable": down}[row["status"]]
+        extra = f" · {icons}" if row["missing"] else ""
+        lines.append(f"{name} {state}{extra} {row['version'] or '—'}")
+    # Both resources are checked and published as one unit.
+    lines.append(f"{success} (JP/TW/KR/EN) {stamp(catalog.last_public_at)} UTC+8")
+    return "\n".join(lines)
+
+
+def safe_sync_time(value: object, locale: str) -> str:
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
@@ -810,7 +839,7 @@ def _catalog_change_text(catalog: CatalogView, locale: str) -> str:
             examples.append(f"{ident} {title}".strip())
         rows.append(f"{label} {len(ids)}：{'、'.join(examples)}" + (f" 等" if len(ids) > 3 else ""))
     stamp = summary.get("at")
-    when = _safe_sync_time(datetime.fromtimestamp(stamp, timezone.utc).isoformat(), locale) if type(stamp) in (int, float) and 0 < stamp < 253402300800 else tr(locale, "unknown_time")
+    when = safe_sync_time(datetime.fromtimestamp(stamp, timezone.utc).isoformat(), locale) if type(stamp) in (int, float) and 0 < stamp < 253402300800 else tr(locale, "unknown_time")
     heading = "changes_unsaved" if catalog.metadata.get("change_summary_saved") is False else "changes_header"
     return tr(locale, heading, time=when) + "\n" + ("\n".join(rows) if rows else tr(locale, "changes_none"))
 
@@ -840,6 +869,7 @@ def handle_command(content: str, repository: SongRepository,
             f"产生实际检索内容的 AI 查询：{snapshot.useful_ai_queries} 次"
         )
     if text.casefold() in {"数据状态", "状态", "版本", "status", "状態"}:
+        repository = getattr(repository, "_query_owner", None) or repository
         catalog = repository.capture_catalog()
         state = catalog.cache_state
         if state not in {"fresh", "cached", "stale", "unsaved"}:
@@ -848,7 +878,7 @@ def handle_command(content: str, repository: SongRepository,
             locale, "version", songs=len(catalog.songs), cards=len(catalog.cards),
             support_cards=len(catalog.support_cards),
             skill_index=f"{sum(bool(card.skills) for card in catalog.cards)}/{len(catalog.cards)}",
-            time=_safe_sync_time(catalog.last_successful_sync_at, locale),
+            time=safe_sync_time(catalog.last_successful_sync_at, locale),
             cache=tr(locale, "cache_" + state),
         )
         traits = repository.song_traits
@@ -856,8 +886,9 @@ def handle_command(content: str, repository: SongRepository,
         main_catalog = getattr(repository, "data_source", "yume") == "haneoka"
         if main_catalog:
             status = status.replace("Project Yume", "Haneoka JP + INTL")
+            status += "\n" + _public_status(catalog, locale)
             saved = {"release": catalog.metadata.get("data_version", "未知"),
-                     "fetched_at": catalog.metadata.get("cached_at")}
+                     "fetched_at": catalog.metadata.get("cached_at")} if catalog.source_snapshot else None
         count = sum(bool(s.traits and s.traits.color and s.traits.missions) for s in catalog.songs)
         history = repository.event_cutoffs.history
         history_text = "\n" + history.status_text() if history else "\n榜线历史：未配置"
@@ -876,7 +907,7 @@ def handle_command(content: str, repository: SongRepository,
             catalog_text += "\n" + _catalog_change_text(catalog, locale)
         return (status + "\n" + tr(locale, "aliases_" + alias_status()) + tr(locale, "aliases_unverified", count=unverified_alias_count(repository)) + f"\n歌曲颜色／激奏：{count}/{len(catalog.songs)} · Haneoka · "
                 + ("旧缓存" if (catalog.cache_state == "stale" if main_catalog else traits.stale) else "有效缓存" if saved else "等待后台获取")
-                + (f"\n属性版本：{saved['release']}\n本机获取：{_safe_sync_time(saved['fetched_at'], locale)}" if saved else "") + catalog_text + history_text)
+                + (f"\n属性版本：{saved['release']}\n本机获取：{safe_sync_time(saved['fetched_at'], locale)}" if saved else "") + catalog_text + history_text)
 
     selection = resolved if resolved is not None else resolve_command(content, repository)
     parsed = selection.parsed if selection else None

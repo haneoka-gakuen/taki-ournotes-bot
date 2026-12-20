@@ -15,6 +15,7 @@ from ..chart_data import MAX_CHART_BYTES
 from .chart_data import validate_score
 from ..errors import ChartDataError
 from .catalog_access import read_token
+from .catalog_records import visibility
 from .catalog_assets import asset_url
 from .chart_paths import chart_asset_url
 from .identity import check_headers
@@ -31,17 +32,24 @@ def _resources(snapshot, public):
         release = identity["releaseId"]
         guest = public["documents"][server]
         for key, song in doc["songs"].items():
-            visible = {e.get("file") for e in guest["songs"].get(key, {}).get("difficulty", [])}
+            if visibility(song, "songs") != "formal":
+                continue
+            peer = guest["songs"].get(key)
+            visible = ({e.get("file") for e in peer["difficulty"]}
+                       if visibility(peer, "songs") == "formal" else set())
             for entry in song["difficulty"]:
                 path = entry.get("file")
                 if path and path not in visible:
                     yield chart_asset_url(path, release, server), identity, True
         for kind in ("cards", "support-cards"):
             for key, card in doc[kind].items():
-                visible = guest[kind].get(key, {}).get("images", {})
+                if visibility(card, kind) != "formal":
+                    continue
+                peer = guest[kind].get(key)
+                visible = peer.get("images", {}) if visibility(peer, kind) == "formal" else {}
                 for size in ("full", "thumbnail"):
                     path = card.get("images", {}).get(size)
-                    if not path or (path == visible.get(size) and "full" in visible):
+                    if not path or path == visible.get(size):
                         continue
                     directory, prefix = (("MemberCard", "member") if kind == "cards"
                                          else ("SupportCard", "snap"))

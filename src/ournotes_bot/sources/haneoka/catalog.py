@@ -27,13 +27,14 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from urllib.parse import urlencode
 
 from ...data import DataError, SongNameIndex
+from ...domain.regions import REGIONS
 from .catalog_access import check_access
-from .catalog_records import convert, integer, song_reference_metrics
+from .catalog_records import convert, integer, song_reference_metrics, visibility
 from .gacha_details import compact_pool
 from .info_catalog import character_flags, convert_characters, convert_info
 from .song_release import availability
 from ..json_validation import decode_json
-from .transport import ORIGIN, public_get, public_http_scope
+from .transport import ORIGIN, TemporaryFetchError, public_get, public_http_scope
 from .identity import resource_identity as identity, check_headers
 
 logger = logging.getLogger(__name__)
@@ -163,9 +164,60 @@ def _restore_metrics(snapshot):
         doc["song-meta"] = meta
 
 
+def _rollback_cards(snapshot):
+    """Old readers cannot represent a preview without a real thumbnail.
+
+    Keep matching IDs out of BOTH legacy indexes, otherwise the shared guide
+    imports a formal card from the peer. The checked extension preserves the
+    per-edition public projection for current readers, never a private row.
+    """
+    documents = dict(snapshot["documents"])
+    extra = {}
+    for name in ("cards", "support-cards"):
+        # Even ordinary thumbnail previews lack the old arena's required
+        # rarity/attribute fields, so exclude them from the legacy view too.
+        hidden = {key for doc in documents.values() for key, row in doc.get(name, {}).items()
+                  if visibility(row, name) != "formal"}
+        if not hidden:
+            continue
+        for server, doc in documents.items():
+            rows = doc[name]
+            moved = {key: _public_card(row, name) for key, row in rows.items() if key in hidden}
+            if not moved:
+                continue
+            visible = {key: row for key, row in rows.items() if key not in hidden}
+            manifest = doc["catalog"]
+            resources = dict(manifest["resources"])
+            spec = resources[name]
+            if integer(spec["count"], 1, 5000) != len(rows):
+                raise ValueError("incomplete Catalog card index")
+            resources[name] = {**spec, "count": len(visible)}
+            documents[server] = {**doc, name: visible, "catalog": {**manifest, "resources": resources}}
+            extra.setdefault(server, {})[name] = moved
+    if not extra:
+        return snapshot
+    return {**snapshot, "documents": documents, "public-card-rows": extra}
+
+
+def _restore_cards(snapshot):
+    # Restore only after checksum verification and before the ordinary full
+    # validation of IDs, relationships and card identities in each edition.
+    for server, groups in snapshot.pop("public-card-rows", {}).items():
+        doc = snapshot["documents"][server]
+        for name, moved in groups.items():
+            if name not in ("cards", "support-cards") or not isinstance(moved, dict):
+                raise ValueError("Invalid Catalog card extension")
+            rows = doc[name]
+            spec = doc["catalog"]["resources"][name]
+            if integer(spec["count"], 0, 5000) != len(rows) or rows.keys() & moved.keys():
+                raise ValueError("Invalid Catalog card index")
+            rows.update(moved)
+            spec["count"] += len(moved)
+
+
 def _cache_body(saved):
     """Keep all static metrics while retaining the old readers' query fields."""
-    snapshot = persistent_snapshot(saved)
+    snapshot = _rollback_cards(persistent_snapshot(saved))
     documents = {server: _pack_metrics(doc, snapshot["identities"][server])
                  for server, doc in snapshot["documents"].items()}
     snapshot = {**snapshot, "documents": documents}
@@ -254,6 +306,7 @@ class CatalogPublication:
     # In-memory proof only. A restart must establish the guest view again.
     guest_version: int | None = None
     disk_digest: bytes | None = None
+    withdrawn: bool = False
 
 
 @dataclass(frozen=True)
@@ -324,15 +377,32 @@ def _check_visible_index(rows, total, ident, id_field, fetch_page):
     raise ValueError("incomplete Catalog public index")
 
 
+def _public_card(row, name):
+    state = visibility(row, name)
+    if state == "formal":
+        return row
+    if state == "conflict":
+        logger.warning("Quarantined conflicting Catalog card preview")
+    images = row.get("images")
+    thumb = images.get("thumbnail") if isinstance(images, dict) else None
+    preview = {ENTITIES[name]: row[ENTITIES[name]], "__contentPreview": True}
+    if state == "preview" and isinstance(thumb, str) and thumb.strip():
+        preview["images"] = {"thumbnail": thumb}
+    return preview
+
+
 def _visible_relations(documents):
     """Related IDs, embedded names and art must belong to the same server's visible index."""
+    def visible(resource, key):
+        return visibility(documents.get(resource, {}).get(str(key)), resource) == "formal"
+
     def visible_card(row):
         kind = row.get("resourceType")
         if kind not in (2, 3):
             return kind not in ("2", "3")
         key = row.get("resourceId")
         resource = "cards" if kind == 2 else "support-cards"
-        return type(kind) is int and type(key) is int and key > 0 and str(key) in documents[resource]
+        return type(kind) is int and type(key) is int and key > 0 and visible(resource, key)
 
     def visible_effect(row):
         targets = row.get("targets", {})
@@ -341,7 +411,7 @@ def _visible_relations(documents):
         raw = row.get("raw")
         if not isinstance(raw, dict):
             return True
-        return all(not raw.get(key) or str(raw[key]) in documents[resource]
+        return all(not raw.get(key) or visible(resource, raw[key])
                    for key, resource in (("_memberCardId", "cards"), ("_supportCardId", "support-cards"),
                                          ("_characterId", "characters"), ("_bandId", "bands")))
 
@@ -360,7 +430,7 @@ def _visible_relations(documents):
         return filtered(row, "rewards", visible_card)
 
     def event(row):
-        if row.get("musicId") is not None and str(integer(row["musicId"])) not in documents["songs"]:
+        if row.get("musicId") is not None and str(integer(row["musicId"])) not in documents.get("songs", {}):
             row = {**row, "musicId": None}
         row = filtered(row, "effects", visible_effect)
         row = filtered(row, "rewards", visible_card)
@@ -369,14 +439,48 @@ def _visible_relations(documents):
         return filtered(row, "recruitments", lambda item: str(item.get("id")) in documents.get("gacha", {}), pool)
 
     result = dict(documents)
+    # Preserve the local ID to block cross-edition supplementation, never the
+    # conflicting text or artwork (including for readers after rollback).
+    for name in ("cards", "support-cards"):
+        if name not in documents:
+            continue  # Partial art inputs. Full snapshots still require both indexes in validate().
+        result[name] = {}
+        for key, row in documents[name].items():
+            result[name][key] = _public_card(row, name)
     for name, project in (("gacha", pool), ("events", event)):
         if name in documents:
             result[name] = {key: project(row) for key, row in documents[name].items()}
     return result
 
 
-def _visible_snapshot(snapshot):
+def visible_snapshot(snapshot):
+    """Filter catalog relations for publication and artwork. Callers still validate the result."""
     return {**snapshot, "documents": {key: _visible_relations(doc) for key, doc in snapshot["documents"].items()}}
+
+
+def _retime_songs(snapshot, region, sibling):
+    # TW, KR and EN share the international catalog. Only song publication
+    # dates are preformatted. Keep all other record graphs shared.
+    records, _ = sibling
+    doc = snapshot['documents'][region.catalog]
+    songs = []
+    for song in records[0]:
+        if str(song.id) not in doc['songs']:
+            songs.append(song)
+            continue
+        dates = availability(doc['songs'][str(song.id)], song.charts, doc.get('events', {}),
+                             sibling.info.activities, zone=region.tz, server=region.catalog)
+        songs.append(replace(song, catalog={**song.catalog, **dates}))
+    return songs
+
+
+def _validate_international(saved, fetched, *, stale, public_snapshot):
+    # Keep one temporary international graph. Only song dates vary between regions.
+    intl = _convert_publication(saved, fetched, stale=stale, region=REGIONS["tw"],
+                                public_snapshot=public_snapshot)
+    for region in REGIONS.values():
+        if region.catalog == "intl" and region.code != "tw":
+            _retime_songs(saved, region, intl)
 
 
 def validate(saved, now, *, stale=False, public_snapshot=None, region=None):
@@ -396,6 +500,10 @@ def validate(saved, now, *, stale=False, public_snapshot=None, region=None):
             for k, row in rows.items():
                 if k != str(integer(row[key], 1)):
                     raise ValueError("Catalog row identity mismatch")
+    # An explicit region requests a single projection for artwork preparation.
+    # Whole snapshots must also cover same-ID rows hidden by the JP guide.
+    if region is None:
+        _validate_international(saved, fetched, stale=stale, public_snapshot=public_snapshot)
     return _convert_publication(saved, fetched, stale=stale, public_snapshot=public_snapshot, region=region)
 
 
@@ -665,13 +773,18 @@ def _sp_offers(shops, ident, get, data):
 class CatalogRepository:
     def __init__(self, path, ttl_hours=6, *, fetch=partial(public_get, retry_http_500=True), clock=time.time,
                  derived_cache_bytes=DERIVED_CACHE_BYTES, token_file=None):
+        self.attempted_at = None
         self.path, self.ttl = path, ttl_hours * 3600
         self.fetch, self.clock = fetch, clock
+        self._stale_path = path.with_name(path.name + ".stale")
+        self._revoked_path = path.with_name(path.name + ".revoked")
+        self._disk_withdrawn = False
         self.token_file = token_file
         self._authorized: AuthorizedCatalog | None = None
         self.saved = None
         self.saved_publication = None
         self._query_publication = None
+        self._rejected_identities = None
         if type(derived_cache_bytes) is not int or derived_cache_bytes < 0:
             raise ValueError("invalid Catalog derived cache budget")
         self.derived_cache_bytes = derived_cache_bytes
@@ -682,6 +795,21 @@ class CatalogRepository:
         self._durable_initialized = False
         self._durable_summary = None
         self._durable_fetched_at = None
+
+    def write_health(self, health):
+        """Publish only public facts. Monitoring cannot veto a catalog update."""
+        path = self.path.with_name("taki-catalog-health.json")
+        tmp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(encoded(health))
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("Catalog health unavailable")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _publication(self, result):
         """Attach persistence facts independently of the latest refresh attempt."""
@@ -712,7 +840,7 @@ class CatalogRepository:
             self._derived_bytes = retained_size(*(p.variants for p in publications if p.variants))
 
     def _new_publication(self, snapshot, *, stale=False, authorized=False):
-        snapshot = _visible_snapshot(snapshot)
+        snapshot = visible_snapshot(snapshot)
         result = validate(snapshot, self.clock(), stale=stale,
                           public_snapshot=(self.saved or {}) if authorized else None)
         self._derived_builds += 1
@@ -723,31 +851,15 @@ class CatalogRepository:
     def _derived(self, publication, *, stale=False):
         # Currentness still requires the caller's identity probe; the timestamp
         # check also remains live when a previously validated snapshot is reused.
-        validate_timestamp(publication.snapshot, self.clock())
+        fetched = validate_timestamp(publication.snapshot, self.clock())
         if stale in publication.variants:
             self._derived_hits += 1
             return publication.variants[stale]
-        result = validate(publication.snapshot, self.clock(), stale=stale)
+        result = _convert_publication(publication.snapshot, fetched, stale=stale)
         self._derived_builds += 1
         publication.variants[stale] = result
         self._limit_derived(publication)
         return result
-
-    @staticmethod
-    def _retime_songs(snapshot, region, sibling):
-        # TW, KR and EN share the international catalog. Only song publication
-        # dates are preformatted. Keep all other record graphs shared.
-        records, metadata = sibling
-        doc = snapshot['documents'][region.catalog]
-        songs = []
-        for song in records[0]:
-            if str(song.id) not in doc['songs']:
-                songs.append(song)
-                continue
-            dates = availability(doc['songs'][str(song.id)], song.charts, doc.get('events', {}),
-                                 sibling.info.activities, zone=region.tz, server=region.catalog)
-            songs.append(replace(song, catalog={**song.catalog, **dates}))
-        return CatalogResult(CatalogRecords((songs, *records[1:])), metadata, sibling.info)
 
     def regional_result(self, publication, region, *, stale):
         """The publication is captured by the caller before leaving the access scope."""
@@ -762,7 +874,8 @@ class CatalogRepository:
                 result = _convert_publication(snapshot, snapshot["fetched_at"], stale=stale, region=region,
                                               public_snapshot=(self.saved or {}) if publication.authorized else None)
             else:
-                result = self._retime_songs(snapshot, region, sibling)
+                songs = _retime_songs(snapshot, region, sibling)
+                result = CatalogResult(CatalogRecords((songs, *sibling[0][1:])), sibling[1], sibling.info)
         except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise DataError("Regional catalog unavailable") from exc
         # A background refresh can hold this lock across network I/O. Do not queue
@@ -795,25 +908,62 @@ class CatalogRepository:
                     "hits": self._derived_hits, "builds": self._derived_builds,
                     "bypasses": self._derived_bypasses}
 
-    def _read_envelope(self):
+    def _withdraw_public(self):
+        for publication in self._publications():
+            publication.withdrawn = True
+        self.saved = self.saved_publication = self._query_publication = self._authorized = None
+        self._durable_summary = self._durable_fetched_at = None
+        self.state = "unknown"
+        self._disk_withdrawn = True
+        # Rollback readers know only the original path and ignore sidecar flags.
+        try:
+            os.replace(self.path, self.path.with_name(self.path.name + ".withdrawn"))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # An older reader ignores markers. Remove the active name even
+            # when the filesystem rejects the quarantine destination.
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                try:
+                    self._revoked_path.touch()
+                except OSError:
+                    logger.critical("Cannot persist catalog withdrawal; isolate cache before any restart")
+                else:
+                    logger.error("Withdrawn cache blocked; isolate active file before rollback")
+
+    def _read_envelope(self, *, require_rollback=False):
+        if self._disk_withdrawn or self._revoked_path.exists():
+            raise ValueError("Public catalog visibility changed")
         if self.path.stat().st_size > MAX_BYTES:
             raise ValueError("Catalog cache size limit")
         envelope = decode_json(self.path.read_bytes())
         saved = envelope["snapshot"]
         if hashlib.sha256(encoded(saved)).hexdigest() != envelope["sha256"]:
             raise ValueError("Catalog cache checksum mismatch")
+        if require_rollback and any(row.get("__contentPreview") is True
+                                    for doc in saved["documents"].values()
+                                    for name in ("cards", "support-cards") for row in doc[name].values()):
+            # A legacy file can project to the same in-memory records while
+            # retaining incompatible or conflicting rows. Rewrite it on sync.
+            raise ValueError("Catalog rollback projection needs upgrade")
+        _restore_cards(saved)
         _restore_gacha(saved)
         _restore_metrics(saved)
         return saved
 
-    def _read(self):
-        saved = _visible_snapshot(self._read_envelope())
+    def _read(self, *, require_rollback=False):
+        saved = visible_snapshot(self._read_envelope(require_rollback=require_rollback))
         validate(saved, self.clock())
         return saved
 
     def _restore_publication(self):
         try:
             saved = self._read_envelope()
+            if self._stale_path.exists():
+                self._rejected_identities = saved["identities"]
+                self.state = "stale"
             stale = self.state == "stale" or not 0 <= self.clock() - saved["fetched_at"] < self.ttl
             publication, _ = self._new_publication(saved, stale=stale)
         except ERRORS:
@@ -833,7 +983,7 @@ class CatalogRepository:
 
     def public_snapshot_for(self, publication, *, ensure_current=False):
         """Use only anonymous artwork sources matching this query's JP and intl identities."""
-        if publication is None:
+        if publication is None or publication.withdrawn:
             return None
         if not publication.authorized:
             return publication.snapshot
@@ -844,7 +994,7 @@ class CatalogRepository:
         if ensure_current:
             try:
                 with self.lock:
-                    candidate = _visible_snapshot(self._collect())
+                    candidate = visible_snapshot(self._collect())
                 if candidate["identities"] == identities:
                     validate(candidate, self.clock())
                     return candidate
@@ -866,6 +1016,9 @@ class CatalogRepository:
                 stream.write(body)
                 stream.write(b"}")
             os.replace(temporary, self.path)
+            self._revoked_path.unlink(missing_ok=True)
+            self._disk_withdrawn = False
+            self._stale_path.unlink(missing_ok=True)
             digest = hashlib.sha256(prefix)
             digest.update(body)
             digest.update(b"}")
@@ -1008,7 +1161,7 @@ class CatalogRepository:
             check_headers(headers, ident or identity(value, server))
             return value
 
-        def fetch_entities(server, resource, ident, ids, batch_size):
+        def fetch_entities(server, resource, ident, ids, batch_size, *, index=None):
             entities = {}
             for offset in range(0, len(ids), batch_size):
                 requested = ids[offset:offset + batch_size]
@@ -1017,6 +1170,8 @@ class CatalogRepository:
                 if (batch.get("missing") != [] or not isinstance(items, dict)
                         or set(items) != set(requested)):
                     raise ValueError("incomplete Catalog batch")
+                if index is not None:
+                    observe(resource, items, index=index)
                 entities.update(items)
             return entities
 
@@ -1026,6 +1181,36 @@ class CatalogRepository:
             if catalog.get("server") != server or catalog.get("sourceId") != ident["sourceId"]:
                 raise ValueError("Catalog identity mismatch")
             song_counts[server] = integer(catalog["resources"]["songs"]["count"], 1, 5000)
+
+            published = self.saved["documents"] if self.saved and authorized_fetch is None else {}
+            previous = published.get(server, {})
+            peer = published.get("intl" if server == "jp" else "jp", {})
+            withdrawn = threading.Event()
+
+            def observe(resource, rows, *, index=None):
+                # Headers and the requested key set are already verified. A bad
+                # sibling rejects the batch, but cannot mask a valid withdrawal.
+                local = previous.get(resource, {})
+                other = peer.get(resource, {})
+                problem = None
+                for key, row in rows.items():
+                    value = row.get(ENTITIES[resource]) if isinstance(row, dict) else None
+                    if type(value) is not int or str(value) != key:
+                        problem = "Catalog batch identity mismatch"
+                        continue
+                    marker = row.get("__contentPreview", False)
+                    if marker is not False:
+                        # Match _shared_guide only for this observed key. Peer
+                        # membership is never evidence of a local deletion.
+                        prior = local[key] if key in local else other.get(key)
+                        if visibility(prior, resource) == "formal":
+                            withdrawn.set()
+                    if type(marker) is not bool:
+                        problem = "unknown Catalog visibility"
+                    elif index is not None and index[key].get("__contentPreview") is True and not marker:
+                        problem = "Catalog index and entity visibility disagree"
+                if problem:
+                    raise ValueError(problem)
 
             @public_http_scope()
             def collection(resource):
@@ -1050,17 +1235,35 @@ class CatalogRepository:
                     )
                     # The shared snapshot's count describes its validated rows.
                     spec["count"] = len(rows)
-                if resource in {"songs", "cards", "support-cards"}:
-                    rows = fetch_entities(server, resource, ident, sorted(rows), 100)
+                prior = previous.get(resource, {}) if resource in _GUIDE_RESOURCES else {}
+                if prior.keys() - rows.keys():
+                    withdrawn.set()
+                # Only trust a complete, identity-checked index. Record the
+                # signal before starting the next fallible request.
+                if resource in _GUIDE_RESOURCES:
+                    observe(resource, rows)
+                if resource in _RECORD_RESOURCES:
+                    rows = fetch_entities(server, resource, ident, sorted(rows), 100, index=rows)
                 return resource, rows
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                docs = dict(pool.map(collection, ENTITIES))
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    docs = dict(pool.map(collection, ENTITIES))
+            finally:
+                if withdrawn.is_set():
+                    self._withdraw_public()
             docs["catalog"] = catalog
             if server == "jp" and "song-meta" in catalog["resources"]:
                 _song_metadata(docs, song_counts[server], get(server, "song-meta", ident))
             docs["skill-reference"] = get(server, "skill-reference", ident)
-            docs["ui-marks"] = get(server, "ui-marks", ident)
+            try:
+                docs["ui-marks"] = get(server, "ui-marks", ident)
+            except (OSError, TemporaryFetchError):
+                if authorized_fetch is not None:
+                    raise
+                logger.warning("Optional ui-marks unavailable for %s", server)
+                docs["ui-marks"] = {}
+                docs["retry_ui_marks"] = True
             progression = get(server, "progression", ident)
             docs["progression"] = {k: progression[k] for k in ("memberCardLevels", "memberCardRanks", "supportCardLevels", "supportCardRanks")}
             docs["progression"].update({k: progression.get(k,[]) for k in ("memberCardLevelLimits","playerRanks")})
@@ -1113,6 +1316,8 @@ class CatalogRepository:
         if not 0 <= self.clock() - self.saved["fetched_at"] <= min(self.ttl, 1800):
             return False
         docs = self.saved["documents"]
+        if any(doc.get("retry_ui_marks") for doc in docs.values()):
+            return False
         if (_needs_awake_upgrade(docs["jp"]) or _needs_gacha_upgrade(docs["jp"])
                 or _needs_intl_upgrade(docs["intl"])):
             return False
@@ -1129,6 +1334,8 @@ class CatalogRepository:
             if (isinstance(view, dict) and view.get("group") == "guest"
                     and type(view.get("version")) is int):
                 guest_version = view["version"]
+            else:
+                self._withdraw_public()
             reusable = self._can_reuse_scheduled(guest_version)
         except ERRORS as exc:
             reusable = False
@@ -1138,7 +1345,7 @@ class CatalogRepository:
             result[1]["identity_checked_at"] = self.clock()
             self.state = "cached"
             return result
-        result = self.load(refresh=True)
+        result = self.load(refresh=True, guest_version=guest_version)
         if self.state == "fresh":
             self.saved_publication.guest_version = guest_version
         return result
@@ -1147,6 +1354,7 @@ class CatalogRepository:
         """Capture converted facts from the same committed source snapshot as cards."""
         with self.lock:
             if scheduled:
+                self.attempted_at = self.clock()
                 result = self._scheduled_load()
             else:
                 result = self.load(prefer_public_cache=True) if prefer_public_cache and not refresh else self.load(refresh)
@@ -1198,14 +1406,13 @@ class CatalogRepository:
                     metadata = deepcopy(result[1])
                     metadata['identity_checked_at'] = self.clock()
                     return catalog.publication, CatalogResult(result[0], metadata, result.info)
-            # A query-only refresh never updates the on-disk catalog. An incomplete
-            # projection must not preempt a repaired result at the same release.
+            # A query can retire withdrawn data, but never persists its temporary result.
             def reusable(snapshot):
                 return (snapshot is not None and snapshot["identities"] == current
                         and not _needs_awake_upgrade(snapshot["documents"]["jp"])
                         and not _needs_intl_upgrade(snapshot["documents"]["intl"]))
 
-            if reusable(self.saved):
+            if current != self._rejected_identities and reusable(self.saved):
                 result = self._saved_result()
                 publication = self.saved_publication
             elif self._query_publication is not None and reusable(self._query_publication.snapshot):
@@ -1224,10 +1431,10 @@ class CatalogRepository:
         """Explicit administration refresh; separates publication from durable success."""
         with self.lock:
             if self.saved is None:
-                try:
-                    self.saved = self._read()
-                except ERRORS:
-                    pass
+                restored = self._restore_publication()
+                if restored is not None:
+                    self._limit_derived(restored)
+            self.attempted_at = self.clock()
             before = self.saved
             prior_ids = {name: _catalog_ids(before, name) for name in CHANGE_RESOURCES} if before else None
             previous_version = {s: v['releaseId'] for s,v in before['identities'].items()} if before else None
@@ -1241,12 +1448,14 @@ class CatalogRepository:
                     # Older projections discarded awakening data. Refresh once, even if the
                     # upstream identity did not move, and keep the prior publication on error.
                     jp = before["documents"]["jp"] if before else {}
-                    if (same and not _needs_awake_upgrade(jp) and not _needs_gacha_upgrade(jp)
+                    if (same and not any(doc.get("retry_ui_marks") for doc in before["documents"].values())
+                            and current != self._rejected_identities
+                            and not _needs_awake_upgrade(jp) and not _needs_gacha_upgrade(jp)
                             and not _needs_intl_upgrade(before["documents"]["intl"])):
                         self._saved_result()
                         try:
                             disk_valid = (self._disk_matches(self.saved_publication.disk_digest)
-                                          or self._read() == persistent_snapshot(before))
+                                          or self._read(require_rollback=True) == persistent_snapshot(before))
                         except ERRORS:
                             disk_valid = False
                         if not disk_valid:
@@ -1279,7 +1488,7 @@ class CatalogRepository:
                 summary['added_counts'] = {name: len(_catalog_ids(self.saved, name) - prior_ids[name]) for name in CHANGE_RESOURCES}
             return records, metadata, info, summary
 
-    def load(self, refresh=False, *, prefer_public_cache=False):
+    def load(self, refresh=False, *, prefer_public_cache=False, guest_version=None):
         with self.lock:
             restored = self._restore_publication() if self.saved is None else None
             if not self._durable_initialized:
@@ -1303,8 +1512,18 @@ class CatalogRepository:
                 return self._publication(result)
             if restored is not None:
                 self._limit_derived(restored)
+            # A stored scope can disqualify an old snapshot, never prove it current.
+            self.attempted_at = now
+            last_scope = self.saved.get("guest_version") if self.saved else None
+            if last_scope is not None and guest_version is not None and last_scope != guest_version:
+                self._withdraw_public()
+            candidate = None
             try:
                 candidate = self._collect()
+                if guest_version is not None:
+                    candidate["guest_version"] = guest_version
+                elif last_scope is not None:
+                    candidate["guest_version"] = last_scope
                 candidate["change_summary"] = added_since(self.saved, candidate)
                 jp = candidate["documents"]["jp"]
                 if _needs_awake_upgrade(jp):
@@ -1312,6 +1531,7 @@ class CatalogRepository:
                 _fit_cache(candidate)
                 publication, result = self._new_publication(candidate)
                 candidate = publication.snapshot
+                self._rejected_identities = None
                 self._invalidate_other_release(candidate["identities"])
                 # A query may have borrowed the outgoing graph or fetched this
                 # release first. Active readers already own their references.
@@ -1324,6 +1544,14 @@ class CatalogRepository:
             except ERRORS as exc:
                 self._authorized = None
                 logger.warning("Haneoka 公开目录刷新失败；reason=%s", _failure_reason(exc))
+                if candidate is not None:
+                    self._rejected_identities = candidate.get("identities")
+                    self._query_publication = None
+                    if self.saved:
+                        try:
+                            self._stale_path.touch()
+                        except OSError:
+                            logger.warning("Cannot persist rejected catalog status")
                 if self.saved is None:
                     self.state = "unknown"
                     raise DataError("Haneoka 主资料同步失败，且无已验证缓存") from exc

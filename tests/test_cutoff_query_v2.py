@@ -614,6 +614,318 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertIn('T1 / T2 / T3 / T10 / T100', rendered)
 
 
+class RankingProfileTests(unittest.TestCase):
+    def setUp(self):
+        from ournotes_bot.rendering import ranking_profiles
+        self.api = ranking_profiles
+        self.addCleanup(self.api._recent.clear)
+        out = io.BytesIO()
+        Image.new('RGB', (80, 45), 'red').save(out, 'PNG')
+        self.raw = out.getvalue()
+        self.load = Mock(return_value=self.raw)
+
+    def render(self, rows, server='jp', prepare=lambda: {}):
+        files = {}
+        _, result = self.api.roster_profiles(files, server, rows, self.load, False, prepare)
+        self.assertEqual(set(files), set(result.values()))
+        return result
+
+    def test_missing_or_reassigned_rows_cannot_borrow_a_thumbnail(self):
+        row = ('123', 10, ('one',))
+        self.assertTrue(self.render([row, row]))
+        self.assertTrue(self.render([row]))
+        self.assertFalse(self.render([('123', 10, ()), (None, 10, ('one',))]))
+        self.load.assert_called_once()
+        self.load.return_value = None
+        for changed in [('456', 10, ('one',)), ('123', 11, ('one',)), ('123', 10, ('two',))]:
+            self.assertFalse(self.render([changed]))
+        self.assertFalse(self.render([row], 'tw'))
+        self.assertEqual(self.load.call_count, 5)
+        with patch.object(self.api, 'monotonic', return_value=self.api.monotonic() + 31):
+            self.assertFalse(self.render([row]))
+        self.assertEqual(self.load.call_count, 6)
+
+    def test_first_pages_share_one_cap_with_fallback_pages_and_sheets(self):
+        self.load.return_value = b'not an image'
+        rows = [(str(i), 11, (f'first-{i}', f'other-{i}')) for i in range(22)]
+        with self.api.profile_scope():
+            self.assertFalse(self.render(rows))
+            self.assertFalse(self.render(rows))
+        self.assertEqual(self.load.call_count, 24)
+        self.assertEqual(sum(c.args[1].startswith('first-') for c in self.load.call_args_list), 22)
+        self.assertFalse(self.api._recent)
+
+    def test_last_download_can_still_join_or_reuse_a_fallback_page(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        first = ('1', 10, ('bad', 'fallback'))
+        others = [(str(i), 10, (str(i),)) for i in range(2, 25)]
+        for n, warm, expected in ((23, False, 23), (24, False, 23), (23, True, 23), (24, True, 24)):
+            with self.subTest(n=n, warm=warm):
+                self.api._recent.clear()
+                self.load.side_effect = lambda server, url, timeout: None if url == 'bad' else self.raw
+                if warm:
+                    self.assertTrue(self.render([first]))
+                self.load.reset_mock()
+                self.assertEqual(len(self.render([first, *others[:n - 1]])), expected)
+                self.assertEqual(self.load.call_count, n if warm else 24)
+
+        self.api._recent.clear()
+        started, release = Event(), Event()
+
+        def delayed(server, url, timeout):
+            if url == 'fallback':
+                started.set()
+                release.wait(3)
+            return None if url == 'bad' else self.raw
+
+        self.load.side_effect = delayed
+        self.load.reset_mock()
+        with ThreadPoolExecutor(1) as pool:
+            warmup = pool.submit(self.render, [first])
+            try:
+                self.assertTrue(started.wait(2))
+                with self.api._lock:
+                    transfer = next(iter(self.api._pending.values()))
+                    joined = Event()
+                    original = self.api._submit
+
+                def submit(*args):
+                    task = original(*args)
+                    if task is transfer:
+                        joined.set()
+                        release.set()
+                    return task
+
+                with patch.object(self.api, '_submit', side_effect=submit):
+                    self.assertEqual(len(self.render([first, *others])), 24)
+                self.assertTrue(joined.is_set())
+            finally:
+                release.set()
+            self.assertTrue(warmup.result(timeout=2))
+        self.assertEqual(self.load.call_count, 2 + 24)
+
+    def test_slow_first_page_starts_during_roster_and_two_callers_share_it(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        started, release = Event(), Event()
+
+        def slow(server, url, timeout):
+            started.set()
+            release.wait(3)
+            return self.raw
+
+        def art():
+            self.assertTrue(started.wait(2))
+            release.set()
+            return {}
+
+        self.load.side_effect = slow
+        rows = [('321', 44, ('image',))]
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.render, rows)
+            self.assertTrue(started.wait(2))
+            second = self.render(rows, prepare=art)
+            self.assertTrue(second)
+            self.assertEqual(first.result(), second)
+        self.load.assert_called_once()
+
+    def test_first_waiter_cannot_shorten_or_cancel_another_reply(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), ThreadPoolExecutor(2) as pool:
+                started, joined, release = Event(), Event(), Event()
+                first = self.api.ProfileBudget()
+                first.stop = Event()
+                first.deadline = self.api.monotonic() + 1
+                rows = [('321', 44 + cancel, ('image',))]
+
+                def slow(server, url, timeout):
+                    started.set()
+                    release.wait(3)
+                    return self.raw if timeout >= 2.554 else None
+
+                self.load.reset_mock()
+                self.load.side_effect = slow
+                a = pool.submit(self.api.roster_profiles, {}, 'jp', rows, self.load, False, dict, first)
+                self.assertTrue(started.wait(2))
+                b = pool.submit(self.render, rows, 'jp', joined.set)
+                self.assertTrue(joined.wait(2))
+                if cancel:
+                    first.stop.set()
+                self.assertFalse(a.result(timeout=2)[1])
+                release.set()
+                self.assertTrue(b.result(timeout=2))
+                self.load.assert_called_once()
+
+    def test_finished_waiter_cannot_remove_a_queued_retry_of_the_same_key(self):
+        api = self.api
+        key = b'retry'
+        self.load.side_effect = [None, self.raw]
+        first, second = api.ProfileBudget(), api.ProfileBudget()
+        old = api._submit(key, self.load, 'jp', 'url', False, first)
+        self.assertIsNone(old.future.result(timeout=2))
+        # Hold the dispatch lock to keep the replacement queued during cleanup.
+        with api._lock:
+            retry = api._submit(key, self.load, 'jp', 'url', False, second)
+            old.leave(first)
+            self.assertIs(api._pending.get(key), retry)
+            self.assertIn(key, api._queued)
+        self.assertTrue(retry.future.result(timeout=2))
+        retry.leave(second)
+        self.assertEqual(self.load.call_count, 2)
+
+    def test_last_waiter_aborts_http_without_cancelling_same_key_retry(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from threading import Event
+        from ournotes_bot.sources.haneoka import arena_profiles as profiles
+
+        entered, cancelled, finish = Event(), Event(), Event()
+        key = b'http-retry'
+        url = '/api/v1/game/records/jp/cards/123_demo.png'
+
+        @asynccontextmanager
+        async def delayed(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.sleep(5)
+                yield None
+            except asyncio.CancelledError:
+                cancelled.set()
+                while not finish.is_set():
+                    await asyncio.sleep(.01)
+                raise
+
+        api = self.api
+        first, second = api.ProfileBudget(), api.ProfileBudget()
+        with patch('aiohttp.ClientSession.get', delayed):
+            old = api._submit(key, profiles.profile_thumbnail, 'jp', url, False, first)
+            try:
+                self.assertTrue(entered.wait(2))
+                old.leave(first)
+                self.assertTrue(cancelled.wait(1))
+                retry = api._submit(key, self.load, 'jp', url, False, second)
+                self.assertIsNot(old, retry)
+                self.assertTrue(retry.future.result(timeout=2))
+            finally:
+                finish.set()
+            self.assertIsNone(old.future.result(timeout=2))
+            self.assertEqual(api._recent[key][1], retry.future.result())
+            retry.leave(second)
+
+    def test_retired_before_http_registration_cannot_start_or_drop_new_request(self):
+        from threading import Event
+        from ournotes_bot.sources.haneoka import arena_profiles as profiles
+
+        entered, proceed, retrying, release = Event(), Event(), Event(), Event()
+        api = self.api
+        key = b'late-register'
+        url = '/api/v1/game/records/jp/cards/123_late.png'
+
+        def delayed(*args):
+            entered.set()
+            proceed.wait(3)
+            return profiles.profile_thumbnail(*args)
+
+        def replacement(*args):
+            retrying.set()
+            release.wait(3)
+            return self.raw
+
+        first, second = api.ProfileBudget(), api.ProfileBudget()
+        with patch('aiohttp.ClientSession.get') as get:
+            old = api._submit(key, delayed, 'jp', url, False, first)
+            try:
+                self.assertTrue(entered.wait(2))
+                old.leave(first)
+                retry = api._submit(key, replacement, 'jp', url, False, second)
+                self.assertTrue(retrying.wait(2))
+                proceed.set()
+                self.assertIsNone(old.future.result(timeout=2))
+                get.assert_not_called()
+                self.assertIs(api._pending.get(key), retry)
+                self.assertNotIn(key, api._recent)
+            finally:
+                proceed.set()
+                release.set()
+            self.assertTrue(retry.future.result(timeout=2))
+            retry.leave(second)
+
+    def test_abandoned_queue_neither_fetches_more_nor_populates_cache(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Barrier
+        from time import sleep, monotonic
+
+        gate, release, queued = Barrier(9), Event(), Event()
+        budget = self.api.ProfileBudget()
+        budget.stop = Event()
+
+        def slow(*args):
+            gate.wait(timeout=3)
+            release.wait(3)
+            return self.raw
+
+        self.load.side_effect = slow
+        rows = [(str(i), 22, (str(i),)) for i in range(24)]
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(self.api.roster_profiles, {}, 'jp', rows, self.load, False, queued.set, budget)
+            gate.wait(timeout=3)
+            self.assertTrue(queued.wait(2))
+            budget.stop.set()
+            try:
+                self.assertFalse(job.result(timeout=2)[1])
+                self.assertFalse(self.api._pending)
+                self.assertEqual(len(self.api._retiring), 8)
+            finally:
+                release.set()
+        end = monotonic() + 2
+        while self.api._retiring and monotonic() < end:
+            sleep(.01)
+        self.assertFalse(self.api._pending)
+        self.assertFalse(self.api._retiring)
+        self.assertFalse(self.api._recent)
+        self.assertEqual(self.load.call_count, 8)
+
+    def test_small_budget_and_cancellation_still_prepare_the_roster(self):
+        from threading import Event
+        from time import monotonic
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+        from ournotes_bot.domain.query_cancellation import thread_cancel_event
+        stop = Event()
+        stop.set()
+        art = Mock(return_value={})
+        for var, value in [(CURRENT_CONTENT_DEADLINE, monotonic() + 3), (thread_cancel_event, stop)]:
+            token = var.set(value)
+            try:
+                self.assertFalse(self.render([('123', 12, ('one',))], prepare=art))
+            finally:
+                var.reset(token)
+        self.assertEqual(art.call_count, 2)
+        self.load.assert_not_called()
+
+    def test_generated_card_retries_only_after_pending_expires(self):
+        from ournotes_bot.sources.haneoka import arena_profiles
+        url = '/api/v1/game/records/jp/cards/123_synthetic.png'
+        row = ('123', 123, (url,))
+        self.load = arena_profiles.profile_thumbnail
+        with patch.object(arena_profiles, '_retry_at', {}), \
+             patch.object(arena_profiles, 'monotonic', return_value=100) as clock, \
+             patch.object(arena_profiles, 'public_response', side_effect=[
+                 (404, b'{"error":{"kind":"pending","retryAfter":60}}', {}),
+                 (200, self.raw, {'content-type':'image/png'})]) as fetch:
+            self.assertFalse(self.render([row]))
+            clock.return_value = 159
+            self.assertFalse(self.render([row]))
+            clock.return_value = 160
+            self.assertTrue(self.render([row]))
+            self.assertTrue(self.render([row]))
+            self.assertEqual(fetch.call_count, 2)
+
+
 class TotalRankingOfflineTests(unittest.TestCase):
     """Normalized adapter fixtures only; no claim about an upstream HTTP schema."""
     def setUp(self):

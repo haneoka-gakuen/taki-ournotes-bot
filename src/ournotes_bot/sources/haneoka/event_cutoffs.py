@@ -159,7 +159,10 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
     @staticmethod
     def _transport(url, timeout):
         try:
-            status, body, headers = public_response(url, MAX_BYTES, timeout, error_body=True)
+            # For a 4s JP ranking, allow 2.5s for slow headers and leave 1.5s for a retry.
+            jp_ranking = url.startswith(f"{API}/jp/events/") and url.endswith(("/ranking", "/total/latest"))
+            status, body, headers = public_response(
+                url, MAX_BYTES, timeout, error_body=True, first_header_share=0.625 if jp_ranking else 0.5)
             if status != 200:
                 code, retry = response_failure(status, body, headers)
                 raise SourceError(code, retry if retry is not None else 30)

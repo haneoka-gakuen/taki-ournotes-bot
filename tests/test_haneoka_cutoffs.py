@@ -67,6 +67,25 @@ class Fixture:
 
 
 class HaneokaCutoffTests(unittest.TestCase):
+    def test_jp_rankings_give_slow_headers_more_time_within_one_deadline(self):
+        import asyncio
+
+        for path, share in (("jp/events/1/total/latest", .625),
+                            ("jp/events/1/challenges/11/ranking", .625),
+                            ("jp/events/current", .5),
+                            ("tw/events/1/total/latest", .5),
+                            ("en/events/1/challenges/11/ranking", .5)):
+            with self.subTest(path=path), patch("aiohttp.ClientSession.get") as get, \
+                    patch("asyncio.wait_for", wraps=asyncio.wait_for) as wait:
+                get.return_value.__aenter__.side_effect = asyncio.TimeoutError
+                timeout = 3.0
+                with self.assertRaises(SourceError):
+                    self.source._transport("https://haneoka.org/api/v1/game/records/" + path, timeout)
+                self.assertEqual(get.call_count, 2)
+                # Outer deadline, first headers, then retry under the remaining outer deadline.
+                self.assertEqual([call.args[1] for call in wait.await_args_list],
+                                 [timeout, timeout * share, None])
+
     def test_official_total_keeps_exact_scores_and_rejects_foreign_snapshots(self):
         from ournotes_bot.sources.total_rankings import TotalRankingHistory, TotalRankingRepository, fetch_haneoka_total
         event = replace(self.source.event("jp", self.source.deadline()), total_ranking_enabled=True)

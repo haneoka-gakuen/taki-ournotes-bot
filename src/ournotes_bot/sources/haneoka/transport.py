@@ -90,10 +90,11 @@ def public_get(url, limit, timeout, *, retry_http_500=False):
 
 
 def public_response(url, limit, timeout, *, header_retry=True, error_body=False, retry_http_500=False,
-                    if_none_match=None):
+                    if_none_match=None, first_header_share=0.5):
     """Bounded anonymous response, including pending and rate-limit status."""
     return _response(url, limit, timeout, header_retry=header_retry, error_body=error_body,
-                     retry_http_500=retry_http_500, if_none_match=if_none_match)
+                     retry_http_500=retry_http_500, if_none_match=if_none_match,
+                     first_header_share=first_header_share)
 
 
 def authorized_get(url, limit, timeout, token, *, header_retry=False, retry_http_500=False):
@@ -108,7 +109,7 @@ def authorized_get(url, limit, timeout, token, *, header_retry=False, retry_http
 
 
 def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, token=None,
-              if_none_match=None):
+              if_none_match=None, first_header_share=0.5):
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "haneoka.org" or parts.fragment:
         raise ChartDataError("Invalid Haneoka URL")
@@ -150,7 +151,7 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
                             first_url if primary else url, allow_redirects=False, timeout=budget,
                             headers=request_headers,
                             **proxy,
-                        )), timeout / 2 if can_retry else None)
+                        )), timeout * first_header_share if can_retry else None)
                         can_retry = primary and response.status == 200
                         if retry_http_500 and attempt == 0 and response.status == 500:
                             # Give a transient upstream failure one retry under the same deadline.

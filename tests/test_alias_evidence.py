@@ -115,6 +115,24 @@ class AliasEvidenceTests(unittest.TestCase):
             self.assertEqual({s.id for s in answer.result.songs},
                              {s.id for s in self.repo.songs if s.band == 'millsage'})
 
+    def test_version_filter_matches_direct_song_query(self):
+        for i, song in enumerate(self.repo.songs):
+            if song.id in (100007, 100091):
+                level = 20 if song.id == 100007 else 22
+                chart = Chart('EXPERT', level, level, 500, 'fixture')
+                self.repo.songs[i] = replace(song, charts=(chart,))
+        for level, expected in ((20, [100007]), (22, [100091]), (26, [])):
+            direct = resolve_command(f'/查曲 春日影 EX{level}', self.repo)
+            self.assertEqual([s.id for s in direct.songs], expected)
+            for q in (f'春日影 EX {level}级 的歌曲', f'春日影EX{level}级的歌曲'):
+                with self.subTest(q=q):
+                    a = self.parser.prepare_native_local('/问 ' + q, self.repo)
+                    self.assertEqual(a.code.value, 'success' if expected else 'empty')
+                    self.assertEqual([s.id for s in a.result.songs], expected)
+        for level, expected in ((20, [100007, 100091]), (22, [100091]), (26, [])):
+            a = self.parser.prepare_native_local(f'/问 春日影 EX {level}级以上的歌', self.repo)
+            self.assertEqual([s.id for s in a.result.songs], expected)
+
     def test_chat_song_choices_and_band_boundaries(self):
         from ournotes_bot.application.chat_tasks import explicit_entities
         from ournotes_bot.query.song_metrics import parse_chat_ranking_question
@@ -128,6 +146,15 @@ class AliasEvidenceTests(unittest.TestCase):
         self.assertEqual(explicit_entities(self.repo, '为什么要演奏春日影'), {})
         self.assertEqual(explicit_entities(self.repo, '为什么要演奏春日影动画版'), {})
         for term, expected in [('春日影时长', {100007, 100091}), ('春日影 BPM', {100007, 100091}),
+                               ('春日影两版中100007的EX音符更多吗', {100007, 100091}),
+                               ('春日影两版中只看100007的EX音符', {100007}),
+                               ('春日影两版中，100007的EX音符更多吗，只看EX', {100007, 100091}),
+                               ('春日影（ID 100091）和夏露露这两首歌的时长', {100091, 100019}),
+                               ('春日影100091和卖狗的迷星叫这两首歌 EX 几键', {100091, 100001}),
+                               ('春日影和MyGO的迷星叫', {100001, 100007, 100091}),
+                               ('春日影和卖狗的迷星叫 EX 几键', {100001, 100007, 100091}),
+                               ('MyGO!!!!!的迷星叫和春日影 EX 几键', {100001, 100007, 100091}),
+                               ('CRYCHIC版春日影和卖狗的迷星叫 EX 几键', {100001, 100091}),
                                ('春日影（ID 100091）EX几键', {100091}), ('春日影（ID 100007）EX几键', {100007}),
                                ('春日影 100007 和 100091 EX 几键', {100007, 100091}),
                                ('夏露露和春日影 EX 几键', {100019, 100007, 100091})]:

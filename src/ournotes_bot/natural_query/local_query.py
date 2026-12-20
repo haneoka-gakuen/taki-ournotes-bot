@@ -76,7 +76,7 @@ def local_song_filter(query: str, repository: SongRepository) -> QuerySpec | str
     if term:
         anchor = find_anchor("song", term, repository)
         if anchor.song_choices:
-            return song_choice_problem(anchor.song_choices, difficulty)
+            return QuerySpec("song", page=page, song_query=f"{term} {difficulty or ''} lv{operator}{level:g}")
         if resolve_entity("song", term, repository) is None:
             return None
         if anchor.entity is None:

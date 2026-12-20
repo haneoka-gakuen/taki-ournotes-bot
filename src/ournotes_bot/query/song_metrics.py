@@ -252,7 +252,15 @@ def parse_chat_ranking_question(question):
 def _resolve_metric(spec, snapshot):
     def lookup(term):
         quoted = re.fullmatch(r'《([^《》]+)》', term)
-        return scoped_song_matches(quoted[1] if quoted else term, snapshot.songs)
+        ids = scoped_song_matches(quoted[1] if quoted else term, snapshot.songs)
+        if ids or quoted:
+            return ids
+        # Keep literal titles intact before interpreting a surrounding noun.
+        name = re.sub(r'^歌曲\s*|\s*(?:的\s*)?歌曲$', '', term)
+        if not name or name == term:
+            return ()
+        quoted = re.fullmatch(r'《([^《》]+)》', name)
+        return scoped_song_matches(quoted[1] if quoted else name, snapshot.songs)
 
     ids = lookup(spec.subject)
     difficulty = None

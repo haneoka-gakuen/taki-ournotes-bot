@@ -273,6 +273,7 @@ def parse_on_query(question, repository, *, include_legacy=False):
         return QuerySpec("support_card" if support else "card", page=req.page, card_request=req)
     if not re.search(r"歌曲|乐曲|曲目|歌|谱面", text):
         return None
+    text = re.sub(r'(ZZENTITY\d+ZZ)(?=(?:EX|HD|NM|EZ)\s*\d)', r'\1 ', text, flags=re.I)
     evidence = extract_song_conditions(text, include_explicit_lv=True)
     if (evidence.decimal_level(text)
             or re.search(r"lv\.?\s*=?\s*\d+\.\d+|\d+\.\d+\s*级", text, re.I)
@@ -322,6 +323,8 @@ def parse_on_query(question, repository, *, include_legacy=False):
         return QueryProblem(str(exc))
     anchor = find_anchor("song", req.term, repository) if req.term else None
     if anchor and anchor.song_choices:
+        if req.levels:
+            return QuerySpec("song", page=page, song_query=req.query)
         return song_choice_problem(anchor.song_choices)
     if anchor and anchor.ambiguous:
         return QueryProblem("匹配多个歌曲，请使用完整名称或 ID。", "ambiguous")

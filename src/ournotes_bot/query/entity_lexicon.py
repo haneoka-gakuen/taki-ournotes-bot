@@ -605,15 +605,18 @@ def mentions_alias(text, alias):
     return bool(re.search(pattern, text, re.I))
 
 
-def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(), include_choices=False):
+def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(), include_choices=False,
+                        song_clauses=()):
     """Match a title pair before applying a more specific band qualifier."""
-    plural = re.search(r'(?:两|兩|二|2)首|同名|(?:两|兩|2)(?:个|個|种|種)?版|不同版本', text)
+    both_versions = re.search(r'(?:两|兩|二|2)(?:个|個|种|種)?版|不同版本', text)
+    plural = both_versions or re.search(r'(?:两|兩|二|2)首|同名', text)
     chart = re.search(r'物量|音符|(?:[几幾]|多少)[个個]?[键鍵]|谱面|譜面|等级|等級|难度|難度|(?<![a-z])(?:notes?|ex(?:pert)?|hard|normal|easy)(?![a-z])', text, re.I)
     conflict = chart and re.search(r'\d+(?:\.\d+)?\s*(?:个|個|级|級|notes?)?\s*(?:还是|還是|或是?|vs\.?|/)\s*\d+', text, re.I)
     if chart and re.search(r'哪[个個]|分[别別]是|[对對][应應]哪', text):
         plural = plural or re.search(r'\d+(?:\.\d+)?\s*(?:和|跟|与|與|、)\s*\d+(?:\.\d+)?', text)
     details = include_choices and re.search(r'时长|時長|多少[级級]|[几幾][级級]|(?<![a-z])(?:bpm|nps|id)(?![a-z])', text, re.I)
-    if not (plural or chart or details or (include_choices and '版' in text)):
+    multi = include_choices and bool(anchored_ids) and len(song_clauses) > 1
+    if not (plural or chart or details or multi or (include_choices and '版' in text)):
         return ()
     question = normalize(text)
     groups = {}
@@ -633,7 +636,14 @@ def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(
     pair = tuple(rows[ident] for ident in ids)
     explicit = tuple(song for song in pair if _mentioned(text, str(song.id)))
     if explicit:
-        return explicit
+        only = re.search(r'只(?:看|查|问)\s*(?:ID\s*[:：]?\s*)?(\d+)', text, re.I)
+        if not both_versions or (only and only[1] in {str(s.id) for s in explicit}):
+            return explicit
+    if multi and set(anchored_ids).difference(ids):
+        # A band attached to another song cannot qualify this pair.
+        clauses = [normalize(part) for part, ident in song_clauses if ident is None or ident in ids]
+        question = '|'.join(clauses)
+        details = details or any(part in groups and len(groups[part]) == 2 for part in clauses)
     bands = [normalize(song.band) for song in pair]
     terms = [[band] if band else [] for band in bands]
     for alias, target in band_aliases():

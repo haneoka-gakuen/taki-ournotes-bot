@@ -322,7 +322,9 @@ class VisualTests(unittest.TestCase):
         song = replace(self.song, title="长标题" * 20, traits=SongTraits(1, ("COMBO",) * 16, True))
         calls = self.capture(lambda: visuals.render_song_list([song], "激奏测试"))
         identity = next(box for text, box in calls if text.startswith("ID "))
-        mission = [(text, box) for text, box in calls if "COMBO" in text or "旧缓存" in text]
+        mission = [(text, box) for text, box in calls if "COMBO" in text]
+        chart = self.capture(lambda: visuals.render_chart(song, song.charts))
+        self.assertFalse(any("旧缓存" in text for text, _ in (*calls, *chart)))
         self.assertEqual("".join(text for text, _ in calls).count("COMBO"), 16)
         self.assertTrue(all(box[3] < identity[1] for _, box in mission))
 

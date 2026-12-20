@@ -571,7 +571,7 @@ def _current(server, repository, now):
     if event_command:
         rows[0] = replace(rows[0], command=event_command)
     notes = list(event.notes)
-    visual_notes = list(event.notes)
+    visual_notes = []
     hero = event.banner
     match = None
     if hasattr(repository, 'capture_catalog'):
@@ -615,9 +615,7 @@ def _current(server, repository, now):
                     notes.append(note)
                     visual_notes.append(note)
                     if catalog.cache_state == 'stale':
-                        note = 'intl 明细暂用旧缓存。'
-                        notes.append(note)
-                        visual_notes.append(note)
+                        notes.append('intl 明细暂用旧缓存。')
                 gacha_ids = _gacha_ids(catalog) if same_catalog else ()
                 rows = (rows[0], *overview_rows(match, rows[1:], gacha_ids=gacha_ids, total_command=total_command))
     if not event.songs and (not match or (match.event_type_id != TRIAL_EVENT and not match.challenge_songs)):

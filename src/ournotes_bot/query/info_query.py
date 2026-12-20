@@ -52,10 +52,12 @@ def schedule(record, now, kind):
 
 def footer(catalog, *, diagnostics=True, shared=False):
     notes = ['资料来源：Haneoka' if shared else f'资料来源：Haneoka {CURRENT_REGION.get().label}']
-    if diagnostics and not shared:
+    if not diagnostics:
+        return tuple(notes)
+    if not shared:
         notes.append(f"资料版本：{catalog.metadata.get('data_version', '未确认')}")
     fetched = catalog.metadata.get('cached_at') or catalog.last_successful_sync_at
-    if fetched and diagnostics:
+    if fetched:
         notes.append(f'本机获取：{fetched}')
     if catalog.cache_state == 'stale':
         notes.append('当前使用旧缓存；开放状态仅按该缓存中的时间判断。')

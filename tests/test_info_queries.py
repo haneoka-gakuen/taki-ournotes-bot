@@ -771,6 +771,18 @@ class InformationQueryTests(unittest.TestCase):
             self.assertIn('旧缓存', execute_character(term, repo).text)
         self.assertIn('旧缓存', execute_gacha('', repo, now=NOW).text)
 
+    def test_visual_footers_omit_sync_diagnostics(self):
+        for state in ('stale', 'unsaved'):
+            repo = Repository(catalog(activities=(activity(1, '活动'),), gachas=(gacha(1, '卡池'),),
+                                      cache_state=state))
+            for query in (execute_activity, execute_gacha):
+                with self.subTest(query=query.__name__, state=state):
+                    answer = query('1', repo, now=NOW)
+                    self.assertEqual(answer.status, 'success')
+                    self.assertIn('缓存', answer.text)
+                    self.assertNotIn('缓存', ''.join(answer.views[0].visual_footer))
+                    self.assertIn('资料来源', ''.join(answer.views[0].visual_footer))
+
     def test_gacha_current_uses_closed_open_interval_and_excludes_unknown_dates(self):
         records = (gacha(1, '刚开始', start=NOW), gacha(2, '刚结束', end=NOW),
                    gacha(3, '未来', start=NOW + 1), gacha(4, '未知', start=None, end=None))

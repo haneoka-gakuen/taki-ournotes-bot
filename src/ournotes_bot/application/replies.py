@@ -15,7 +15,7 @@ from importlib.resources import files
 from ..natural_query.parser import LocalQueryParser
 from ..natural_query.query_agent import is_ai_request, query_text
 from ..sources.chart_data import ChartDataError, load_chart_data, load_chart_score
-from ..commands import (HELP_HEADS, CommandResult, safe_sync_time, command_help, handle_command, locale_for, page_notice,
+from ..commands import (HELP_HEADS, CommandResult, command_help, handle_command, locale_for, page_notice,
                        page_slice, resolve_command, split_commands, split_joined_info_head)
 from ..config import QQ_PASSIVE_REPLY_LIMIT, REPLY_ORDER_TIMEOUT_SECONDS
 from ..data import DataError, SongRepository
@@ -793,12 +793,6 @@ def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, cata
             short = activity_time_reply(result.activity, field)
     prepared = (PreparedReply(short, complete_text=True) if short is not None else
                 render_prepared(reply, result, repository, locale_for(content), candidate))
-    if (isinstance(result, CommandResult) and result.parsed[0] in {"songs", "cards", "support_cards"}
-            and getattr(repository, "data_source", None) == "haneoka" and repository.cache_state == "stale"):
-        locale = locale_for(content)
-        stamp = safe_sync_time(repository.metadata.get("cached_at"), locale)
-        label = {"en": "Cached data", "ja": "旧キャッシュ"}.get(locale, "旧资料")
-        prepared = _with_cache_time(prepared, f"{label} · {stamp}")
     prepared = bind_info_expiry(prepared, result)
     prepared = replace(prepared, business_status=prepared.business_status or getattr(result, 'status', None),
                        parse_origin=origin, processing_route=route)
@@ -806,13 +800,6 @@ def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, cata
                 describe(content) if log_content else '[redacted]', len(reply),
                 f"{len(prepared.image):,}B" if prepared.image else "无", elapsed())
     return prepared
-
-
-def _with_cache_time(reply, notice):
-    return replace(reply, text=f"{notice}\n{reply.text}",
-                   image_commands=(notice, *reply.image_commands) if reply.image else reply.image_commands,
-                   fallback_texts=tuple(f"{notice}\n{text}" for text in reply.fallback_texts),
-                   pages=tuple(_with_cache_time(page, notice) for page in reply.pages))
 
 
 def activity_time_reply(answer, field):

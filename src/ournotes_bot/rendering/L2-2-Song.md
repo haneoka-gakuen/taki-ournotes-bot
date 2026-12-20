@@ -6,7 +6,7 @@
 
 用歌曲身份区域保留标题/颜色/激奏信息 → 按列表、谱面时间线或榜线视图布局 → Core 统一编码。
 [cutoff_html.py](cutoff_html.py) 组装普通歌榜与单团激奏榜，HTML 和 [ranking_pillow.py](ranking_pillow.py) 共用快照。对应行的头像、名片和各卡位都取自同一玩家。[ranking_profiles.py](ranking_profiles.py) 与阵容图并行准备名片。在当前行仍有同一链接、来源、区服、玩家及观测时，最多复用 30 秒内的内存缩略图，不写盘。每次回复最多 24 次尝试，跨查询共用 8 个下载线程，生成中按来源建议稍后再试。五团、竞速及跨季对比使用 [arena_panels.py](arena_panels.py)。[player_watch.py](player_watch.py) 组装查岗的个人成绩、记录和战绩。页面超限时按榜或玩家切分。旧 [cutoff_trends.py](cutoff_trends.py) 仍供离线脚本使用。
-完整谱面由 `qq._chart_image` 按独立来源配置准备；默认 `load_chart_score`，Haneoka 经 `load_chart_data` 返回相同 score 及来源状态。Haneoka 来源／旧缓存状态追加在原页脚，布局和图片预算保持；取不到时可绘制不含完整音符的资料图。
+完整谱面由 `qq._chart_image` 按独立来源配置准备。默认使用 `load_chart_score`，Haneoka 经 `load_chart_data` 返回相同 score 及来源状态。图中保留曲目信息和激奏标记，缓存状态不追加到图或配文。取不到时可绘制不含完整音符的资料图。
 
 ## Dependencies
 

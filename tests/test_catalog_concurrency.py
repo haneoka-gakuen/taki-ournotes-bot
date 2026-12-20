@@ -101,12 +101,34 @@ class CatalogConcurrencyTests(unittest.TestCase):
             self.assertEqual(view.metadata["data_version"], versions[region.catalog]["releaseId"])
             song = next(s for s in view.songs if s.id == 100014)
             self.assertEqual(song.catalog["available_at"], f"2026/01/01 {hour:02}:00")
-            for command in (f"/查曲 {code} 100014", f"/查卡 {code} 1"):
+            for command in (f"/查曲 {code} 100014", f"/查卡 {code} 1", f"/查留影卡 {code} 1"):
                 with patch.object(replies, "render_prepared", side_effect=lambda text, *_: replies.PreparedReply(text)):
                     answer = replies.prepare_reply(command, self.repo, None, log_content=False)
                 self.assertEqual(answer.business_status, "success")
-                self.assertIn("1970-01-01 08:18 UTC+08:00", answer.text)
+                self.assertNotIn("1970-01-01 08:18 UTC+08:00", answer.text)
         self.assertEqual(len(self.catalog_calls), calls)
+        self.assertIn("沿用旧资料", handle_command("/数据状态", self.repo))
+
+    def test_stale_catalog_preserves_captions_pages_and_fallbacks(self):
+        self.repo.refresh()
+        self.now += 10
+        with patch.object(self.source, "fetch", side_effect=TimeoutError):
+            self.repo.refresh()
+        self.assertEqual(self.repo.cache_state, "stale")
+        first = replies.PreparedReply("正文", b"image", image_commands=("/查谱面 100014",),
+                                      fallback_texts=("备用正文",))
+        second = replies.PreparedReply("第二页", b"image2")
+        paged = replies.PreparedReply("列表", pages=(first, second))
+        for command in ("/查曲 jp 100014", "/查卡 jp 1", "/查留影卡 jp 1"):
+            for rendered in (first, paged):
+                with self.subTest(command=command, pages=len(rendered.pages)), \
+                        patch.object(replies, "render_prepared", return_value=rendered):
+                    answer = replies.prepare_reply(command, self.repo, None, log_content=False)
+                    self.assertEqual(answer.business_status, "success")
+                    self.assertEqual(answer.text, rendered.text)
+                    self.assertEqual(answer.image_caption, rendered.image_caption)
+                    self.assertEqual(answer.fallback_texts, rendered.fallback_texts)
+                    self.assertEqual(answer.pages, rendered.pages)
 
     def test_manual_refresh_cannot_reuse_withdrawn_cards_after_candidate_failure(self):
         self.repo.refresh()

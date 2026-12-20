@@ -611,8 +611,6 @@ def _mission_chip(image, draw, traits, x, y, width, size=21, *,
             add("mission", arrow + mission, item_width)
     else:
         add("text", "未获取", math.ceil(draw.textlength("未获取", font=font)))
-    if traits and traits.stale:
-        add("text", " · 旧缓存", math.ceil(draw.textlength(" · 旧缓存", font=font)))
     chip_width = min(width, max(row_widths) + 26)
     height = len(rows) * (size + 6) + 10
     if not measure_only:

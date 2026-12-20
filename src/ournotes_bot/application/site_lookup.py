@@ -13,7 +13,7 @@ from ..domain.attributes import ATTRIBUTE_NAMES
 from ..domain.info_catalog import CardRef, character_options
 from ..domain.model_calls import ModelError, require
 from ..domain.regions import REGIONS
-from ..query.entity_lexicon import (BANDS, band_aliases, band_name_variants,
+from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_name_variants, mentions_alias,
                                     character_name_variants, information_character_aliases)
 from ..sources.errors import ChartDataError
 from ..sources.haneoka.notices import Notices, verify_catalog
@@ -714,6 +714,11 @@ class SiteLookup:
         elif query.isdecimal():
             found = [row for row in rows if str(row['id'] if isinstance(row, dict) else row.id) == query]
             match_mode = 'id_exact'
+        elif base_resource == 'songs' and (choices := exact_song_selection(view, query)) is not None:
+            if not self.allow_rewrite and len(needle) == 1 and any(normalize(a) == needle for a, _ in band_aliases()):
+                require(mentions_alias(self.question, query), 'query_entity_mismatch')
+            found = list(choices)
+            match_mode = 'entity_exact'
         elif base_resource in ('gachas', 'events') and stripped_temporal in _ACTIVE_QUERIES:
             active_rows = [row for row in rows if _is_active(row, now) is True]
             if active_rows:

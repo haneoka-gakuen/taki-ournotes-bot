@@ -308,7 +308,7 @@ def grounded_meta(question,args,repository):
     questions=meta_questions(question)
     require(len(args['queries'])==len(questions),'invalid_argument')
     try:
-        expected=tuple(parse_meta_question(q,repository) for q in questions)
+        expected=tuple(parse_meta_question(q,repository,named_songs=False) for q in questions)
         specs=tuple(MetaQuerySpec.from_dict(value) for value in args['queries'])
     except MetaError as exc: raise ModelError(exc.status) from None
     require(all(expected) and specs==expected,'invalid_argument')

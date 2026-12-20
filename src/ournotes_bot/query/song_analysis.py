@@ -288,11 +288,10 @@ def _describe(charts, request, songs):
 def _select(snapshot, request, rates):
     songs = snapshot.songs
     if request.titles:
-        catalog = tuple((s.song_id, s.titles or (s.title,)) for s in songs)
         by_id = {s.song_id: s for s in songs}
         chosen = []
         for name in request.titles:
-            ids = scoped_song_matches(name, catalog)
+            ids = scoped_song_matches(name, songs)
             if not ids:
                 raise MetaError('empty', '当前区服的公开曲库里没查到这首歌，请给出歌名或歌曲 ID。')
             if len(ids) > 1:

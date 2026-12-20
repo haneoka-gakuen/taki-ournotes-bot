@@ -284,16 +284,24 @@ class SongNames:
     primary_band: str = ""
     phonetic: str = ""
 
-    @classmethod
-    def from_song(cls, song, *, include_bands=True):
-        names = (song.title, *song.titles, *song.localized.get("title", {}).values())
+    @staticmethod
+    def title_variants(names, bands):
         aliases = []
-        bands = {normalize(b) for b in (song.band, *song.localized.get("band", {}).values())}
+        bands = {normalize(b) for b in bands}
         for title in names:
             match = re.fullmatch(r"(.+?)\s*\((.+?)\s+ver\.?\)", unicodedata.normalize("NFKC", title), re.I)
             if match and normalize(match[2]) in bands:
                 aliases.append(match[1])
-        titles = tuple(dict.fromkeys(normalize(value) for value in (*names, *aliases) if value))
+        return (*names, *aliases)
+
+    @classmethod
+    def spellings(cls, song):
+        return cls.title_variants((song.title, *song.titles, *song.localized.get("title", {}).values()),
+                                  (song.band, *song.localized.get("band", {}).values()))
+
+    @classmethod
+    def from_song(cls, song, *, include_bands=True):
+        titles = tuple(dict.fromkeys(normalize(value) for value in cls.spellings(song) if value))
         if not include_bands:
             return cls(song, titles)
         primary = normalize(song.band)
@@ -840,6 +848,11 @@ class SongRepository:
             exact = [song for song in self.songs if song.id == int(needle)]
             if exact:
                 return exact
+
+        from .query.entity_lexicon import exact_song_selection
+        selection = exact_song_selection(self, query)
+        if selection is not None:
+            return list(selection[:limit])
 
         ranked: list[tuple[float, Song]] = []
         for song in self.songs:

@@ -2301,7 +2301,7 @@ class ChatAgent:
             if named:
                 note = '宿主从当前用户原文核对的对象身份，可直接用于read_entity_fields。这里只提供身份，尚未读取字段。'
                 if sum('band' in item for item in named.values()) == 2:
-                    note += ('同名曲按乐队和版本区分。数字冲突时按同一难度读取两条，列出各自对应的数值，站点版本来源由程序附上。'
+                    note += ('同名曲按乐队和版本区分。未指定版本且未要求比较时，列出乐队、歌名和歌曲 ID 供选择，不默认选第一首。数字冲突时按同一难度读取两条，列出各自对应的数值，站点版本来源由程序附上。'
                              'second_minus_first 是后一条减前一条。'
                              '音符数只说明物量，手感和游戏等级须另看。')
                 messages.append({'role':'user','content':json.dumps(

@@ -127,14 +127,6 @@ _split_page = split_page
 def _song_name_matches(repository: SongRepository, term: str) -> list[Song]:
     if not term:
         return list(repository.songs)
-    match = resolve_exact_alias("song", term, repository)
-    if match.ambiguous:
-        return []
-    if match.entity:
-        if match.entity.kind == "song":
-            return [song for song in repository.songs if song.id == match.entity.value]
-        return [song for song in repository.songs
-                if normalize(song.band) == normalize(str(match.entity.value))]
     return repository.search(term, limit=len(repository.songs))
 
 
@@ -738,7 +730,8 @@ def _chart_command(text: str, repository: SongRepository, locale: str, date_regi
     parsed = ("chart", query, difficulty)
     matches, limit = direct_song_names(repository, options.query)
     if options.bands:
-        matches = tuple(song for song in matches if song.band in options.bands)
+        bands = {name.casefold() for name in options.bands}
+        matches = tuple(song for song in matches if song.band.casefold() in bands)
     if release:
         days = release.matching(repository.capture_catalog(), "songs", matches, difficulty)
         matches = sorted((s for s in matches if s.id in days), key=lambda s: (-days[s.id].toordinal(), song_order(s)))

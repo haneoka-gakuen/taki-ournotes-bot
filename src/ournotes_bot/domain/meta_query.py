@@ -226,6 +226,10 @@ class MetaResult:
         if self.spec.difficulty:
             heading += ' · ' + self.spec.difficulty.upper()
         output = [heading]
+        by_name = any(f.field == 'song_id' and f.op == 'in' for f in self.spec.filters)
+        choices = len(self.rows) > 1 and by_name
+        if choices:
+            output.append(f'按序号查看详情，例如发送 /问 选 {start + 1}。')
         for index, row in enumerate(self.rows[start:stop], start + 1):
             metrics = []
             for field in self.fields:
@@ -236,11 +240,13 @@ class MetaResult:
                                             if dict(chart).get('level') == value)
                     label += ' ' + difficulties
                 metrics.append(f'{label} {format_value(field, value)}')
-            output.append(f'{index}. {row.song.title} · ID {row.song.song_id}\n' + ' · '.join(metrics))
+            band = f' · {row.song.band}' if choices else ''
+            output.append(f'{index}. {row.song.title}{band} · ID {row.song.song_id}\n' + ' · '.join(metrics))
         if not self.rows:
             output.append('没有符合全部条件的歌曲。' if self.status == 'empty' else '资料存在缺口，暂不能确定结果。')
         c = self.coverage
-        output.append(f'覆盖：符合条件 {c.eligible} 首，指标完整 {c.complete} 首，待确认 {c.unknown} 首。')
+        scope = '原候选覆盖' if by_name and c.eligible > len(self.rows) else '覆盖'
+        output.append(f'{scope}：符合条件 {c.eligible} 首，指标完整 {c.complete} 首，待确认 {c.unknown} 首。')
         if c.missing_fields:
             output.append('缺失：' + '、'.join(f'{FIELDS[f].label} {n}' for f, n in c.missing_fields))
         output.extend(self.warnings)

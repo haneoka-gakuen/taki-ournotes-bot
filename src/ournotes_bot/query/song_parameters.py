@@ -121,19 +121,20 @@ def serialize_filter(request):
 
 
 def band_names(repository):
-    names = {}
+    candidates = {}
     for song in getattr(repository, "songs", ()):
         for name in (song.band, *song.localized.get("band", {}).values()):
             if name:
-                names[normalize(name)] = song.band
+                candidates.setdefault(normalize(name), {}).setdefault(song.band.casefold(), song.band)
+    names = {key: next(iter(rows.values())) for key, rows in candidates.items() if len(rows) == 1}
     song_aliases = {normalize(value) for value in song_alias_spellings()} if repository is not None else set()
     for alias, target in band_aliases():
         if normalize(alias) in song_aliases and resolve_exact_alias("song", alias, repository).ambiguous:
             continue
-        for spelling in band_name_variants(target):
-            if spelling in names:
-                names[normalize(alias)] = names[spelling]
-                break
+        matches = {key: band for spelling in band_name_variants(target)
+                   for key, band in candidates.get(spelling, {}).items()}
+        if len(matches) == 1:
+            names[normalize(alias)] = next(iter(matches.values()))
     return names
 
 

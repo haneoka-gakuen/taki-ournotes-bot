@@ -10,7 +10,7 @@ from unittest.mock import patch
 from ournotes_bot.ai_query import AIQueryParser, AMBIGUOUS_ENTITY, UNKNOWN_ENTITY
 from ournotes_bot.commands import card_matches, handle_command, resolve_command, song_matches
 from ournotes_bot.config import Settings
-from ournotes_bot.data import Card, Chart, Song, SongRepository
+from ournotes_bot.data import Card, Chart, Song, SongRepository, SupportCard
 from ournotes_bot.query.entity_lexicon import EntityRef, find_anchor, resolve_entity
 from ournotes_bot.application.replies import prepare_reply
 from ournotes_bot.structured_query import QuerySpec, cards_for
@@ -92,6 +92,42 @@ class AIEntityLexiconTests(unittest.TestCase):
                 self.assertIn(expected, detail)
                 with patch.object(self.parser, "_request", side_effect=AssertionError("model called")):
                     self.assertIn(expected, self.parser.answer(f"/问 {nickname}的歌有哪些", self.repo))
+
+    def test_band_case_across_songs_members_and_snap(self):
+        for ident, band, name in ((2, "millsage", "滨崎茉幌"), (3, "Millsage", "伊泽枣")):
+            title = "迷星叫" if ident == 2 else "另一首"
+            self.repo.songs.append(replace(self.repo.songs[0], id=100000 + ident, title=title,
+                                           titles=(title,), band=band, localized={}))
+            self.repo.cards.append(replace(self.repo.cards[0], id=ident, title=f"卡{ident}",
+                                           character=name, band=band.upper(), rarity=4, localized={}))
+            self.repo.support_cards.append(SupportCard(
+                ident, f"留影{ident}", name, (name,), 4, 0, 0, 0, 0, "", "", "",
+                catalog={"bands": [band], "character_links_complete": True},
+            ))
+        for term in ("茉", "茉团", "millsage", "MILLSAGE", "m团"):
+            with self.subTest(term=term):
+                for head in ("/查曲", "/查谱面"):
+                    self.assertCountEqual([s.id for s in resolve_command(f"{head} {term}", self.repo).songs],
+                                          [100002, 100003])
+                chart = resolve_command(f"/查谱面 {term} 迷星叫 EX", self.repo)
+                self.assertEqual([s.id for s in chart.songs], [100002])
+                cards = resolve_command(f"/查卡 {term} SSR", self.repo)
+                snaps = resolve_command(f"/查留影卡 乐队={term}", self.repo)
+                self.assertCountEqual([c.id for c in cards.cards], [2, 3])
+                self.assertCountEqual([c.id for c in snaps.support_cards], [2, 3])
+                self.assertEqual(find_anchor("song", f"{term} 另一首", self.repo).entity,
+                                 EntityRef("song", 100003))
+        self.assertTrue(find_anchor("song", "茉团和 MyGO 的歌曲", self.repo).ambiguous)
+
+    def test_shared_localized_band_name_cannot_choose_a_band_by_row_order(self):
+        song = self.repo.songs[0]
+        other = replace(song, id=100002, band="millsage", localized={})
+        shared = replace(song, localized={"band": {"en": "millsage"}})
+        for songs in ([other, shared], [shared, other]):
+            self.repo.songs = songs
+            self.assertIsNone(resolve_entity("song", "茉团", self.repo))
+            self.assertEqual(resolve_command("/查曲 乐队=茉团", self.repo).songs, ())
+            self.assertEqual(resolve_command("/查谱面 茉团", self.repo).songs, ())
 
     def test_stage_and_civilian_names_are_one_character(self):
         for index, name in enumerate(("Doloris", "Doloris / 三角初华", "三角初华"), start=2):

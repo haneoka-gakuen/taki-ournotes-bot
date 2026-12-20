@@ -14,6 +14,7 @@ from dataclasses import replace
 
 from ..commands import CARD_RARITY_HELP, _split_page, split_card_rarity
 from ..data import SongRepository
+from ..query.song_identity import song_choice_problem
 from ..query.entity_lexicon import find_anchor, resolve_entity, resolve_character_fragment, CharacterAmbiguity
 from .query_terms import SKILL_CLARIFICATION, is_skill_placeholder
 from .query_validation import AMBIGUOUS_ENTITY, UNKNOWN_ENTITY
@@ -73,9 +74,11 @@ def local_song_filter(query: str, repository: SongRepository) -> QuerySpec | str
     term = _SONG_FILLERS.sub("", remainder).strip(" \t，,。？?！!、·・")
     subject = None
     if term:
+        anchor = find_anchor("song", term, repository)
+        if anchor.song_choices:
+            return QuerySpec("song", page=page, song_query=f"{term} {difficulty or ''} lv{operator}{level:g}")
         if resolve_entity("song", term, repository) is None:
             return None
-        anchor = find_anchor("song", term, repository)
         if anchor.entity is None:
             return None
         subject = anchor.entity
@@ -103,9 +106,11 @@ def local_entity_question(query: str, repository: SongRepository) -> QuerySpec |
                         resolve_character_fragment(term, repository)
                 except CharacterAmbiguity as exc:
                     return str(exc)
+            anchor = find_anchor(intent, term, repository)
+            if anchor.song_choices:
+                return song_choice_problem(anchor.song_choices)
             if resolve_entity(intent, term, repository) is None:
                 continue
-            anchor = find_anchor(intent, term, repository)
             if anchor.entity and not anchor.ambiguous:
                 return QuerySpec(intent, anchor.entity, page=page,
                                  display_name=str(anchor.entity.value))

@@ -14,7 +14,7 @@ class ShortNameTests(unittest.TestCase):
 
     def test_user_band_aliases_complete_song_sets(self):
         expected = {'梦':'夢限大みゅーたいぷ', '孟宪达':'夢限大みゅーたいぷ', '狗':'MyGO!!!!!',
-                    '鸡':'Ave Mujica', 'm':'millsage', 'm团':'millsage', '家':'一家Dumb Rock!', '家石笨':'一家Dumb Rock!'}
+                    '鸡':'Ave Mujica', '茉':'millsage', '茉团':'millsage', 'm':'millsage', 'm团':'millsage', '家':'一家Dumb Rock!', '家石笨':'一家Dumb Rock!'}
         with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
             for term, band in expected.items():
                 with self.subTest(term=term):
@@ -24,6 +24,14 @@ class ShortNameTests(unittest.TestCase):
                     result = self.parser.answer_with_outcome('/问 '+term+'的歌曲有哪些',self.repo)
                     self.assertEqual(result.code.value,'success',result.text)
                     self.assertEqual({s.id for s in result.result.songs},ids)
+
+    def test_band_and_character_do_not_shadow_each_other(self):
+        ids = {c.id for c in self.repo.cards if c.band == 'millsage'}
+        self.assertEqual(len(ids), 5)
+        for term in ('茉', '茉团', 'millsage'):
+            self.assertEqual({c.id for c in resolve_command('/查卡 ' + term, self.repo).cards}, ids)
+        self.assertEqual([c.id for c in resolve_command('/查卡 茉幌', self.repo).cards], [10019])
+        self.assertFalse(find_anchor('card', '茉幌的卡', self.repo).ambiguous)
 
     def test_character_fragment_unique_and_ambiguous_no_model(self):
         with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):

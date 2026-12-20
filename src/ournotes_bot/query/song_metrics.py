@@ -11,7 +11,7 @@ from ..domain.regions import CURRENT_REGION
 from ..domain.meta_query import (MetaError, MetaFilter, MetaOrder, MetaQuerySpec, MetaResult,
                                MetaRow, MetaCoverage, DIFFICULTIES)
 from .contracts.info import InfoAnswer
-from .entity_lexicon import BANDS, band_aliases, band_name_variants
+from .entity_lexicon import BANDS, band_aliases, band_name_variants, scoped_song_matches
 from .song_conditions import DIFFICULTY_NAMES, INTEGER_LEVEL_HINT
 from .song_analysis import execute_analysis
 from .song_analysis_intent import SongAnalysis
@@ -23,6 +23,17 @@ HIGHEST_LEVEL_RANKING = (rf'哪一?首.*{HIGHEST_LEVEL}'
                          rf'|{HIGHEST_LEVEL}\s*的?\s*(?:是\s*)?(?:哪一?首|歌|谱面|前\s*(?:\d+|[一二两三四五六七八九十]+)首)')
 GAME_PREFIX = (r'^(?:我们\s*(?:的\s*)?)?(?:(?:bang\s+dream\s*!?\s*)?our\s*notes?|on)(?![a-z0-9_])'
                r'\s*(?:里面|里|中)?[\s,:]*')
+_DETAIL = re.compile(r'(.+?)\s*(?:的\s*)?(谱面时长|时长|谱面指标|nps|密度|bpm)'
+                     r'\s*(?:(?:是|有)?\s*多少(秒)?)?[?!。\s]*')
+_DIFFICULTY = re.compile(r'(?<![a-z])(?:expert|normal|easy|hard|ex|ez|nm|hd)(?![a-z])|简单|普通|困难|专家')
+_NEED_DIFFICULTY = '请指定难度：EASY / NORMAL / HARD / EXPERT（EZ / NM / HD / EX）。'
+
+
+@dataclass(frozen=True, kw_only=True)
+class _NamedMetric(MetaQuerySpec):
+    """Local request awaiting the selected server's public snapshot."""
+    subject: str
+    chart_metric: bool
 
 
 def _filter_value(field, raw):
@@ -43,7 +54,11 @@ def meta_question_text(question):
     return text
 
 
-def parse_meta_question(question, repository):
+def parse_meta_question(question, repository, *, named_songs=True):
+    # A quoted title can itself contain a server, band, or difficulty.
+    quoted = re.search(r'《[^《》]+》', question) if named_songs else None
+    if quoted:
+        question = question[:quoted.start()] + '《》' + question[quoted.end():]
     text = meta_question_text(question)
     if text is None:
         return None
@@ -65,15 +80,19 @@ def parse_meta_question(question, repository):
     if servers and not game_prefix:
         text = re.sub(GAME_PREFIX, '', text.lstrip())
     text = re.sub(r'^(?:请问|请|帮我|查一下|查询|找出|找一下|看看|\s)+', '', text)
+    server = servers[0] if servers else CURRENT_REGION.get().catalog
+    detail = _DETAIL.fullmatch(text) if named_songs else None
+    if detail and detail[3] and not detail[2].endswith('时长'):
+        detail = None
+    if detail:
+        text = text[:detail.end(2)]
     difficulty = None
-    aliases = {'ez':'easy', 'easy':'easy', 'nm':'normal', 'normal':'normal', 'hd':'hard', 'hard':'hard', 'ex':'expert', 'expert':'expert',
-               '简单':'easy', '普通':'normal', '困难':'hard', '专家':'expert'}
-    diffs = re.findall(r'(?<![a-z])(?:expert|normal|easy|hard|ex|ez|nm|hd)(?![a-z])|简单|普通|困难|专家', text)
-    if len(set(aliases[d] for d in diffs)) > 1:
+    diffs = {DIFFICULTY_NAMES[d.upper()].lower() for d in _DIFFICULTY.findall(text)}
+    if len(diffs) > 1:
         raise MetaError('invalid_argument', '请一次指定一个难度。')
     if diffs:
-        difficulty = aliases[diffs[0]]
-        text = re.sub(r'(?<![a-z])(?:expert|normal|easy|hard|ex|ez|nm|hd)(?![a-z])|简单|普通|困难|专家', ' ', text)
+        difficulty = diffs.pop()
+        text = _DIFFICULTY.sub(' ', text)
     names = {name.casefold(): key for key, name in BANDS.items()}
     names.update({'mygo':1, '夢限大みゅーたいぷ':3, 'mugendai myu-type':3, 'ikka dumb rock!':5})
     for name, target in band_aliases():
@@ -149,12 +168,17 @@ def parse_meta_question(question, repository):
     # A metric-only detail still requires an explicit difficulty for chart metrics.
     mentioned = {field for pattern, field in labels.items() if re.search(pattern, text)}
     if mentioned - {'duration_seconds'} and not difficulty:
-        raise MetaError('invalid_argument', '请指定难度：EASY / NORMAL / HARD / EXPERT（EZ / NM / HD / EX）。')
+        raise MetaError('invalid_argument', _NEED_DIFFICULTY)
     text = re.sub('|'.join(labels), ' ', text)
     text = re.sub(r'请问|帮我|查一下|查询|找出|显示|告诉我|有哪些|是哪一首|是哪首|哪一?首|哪些|歌曲|谱面指标|谱面|乐队|难度|排序|全部|所有|的|歌|是|多少|和|、|[,，?？。!！\s]', '', text)
+    band_ids = tuple(sorted(set(bands)))
+    if detail and (text or bands) and not filters and not order and limit is None:
+        subject = detail[1].replace('《》', quoted[0], 1) if quoted else detail[1]
+        return _NamedMetric(resource_server=server, subject=subject, difficulty=difficulty,
+                            chart_metric=detail[2] in ('nps', '密度', 'bpm'), band_ids=() if text else band_ids)
     if text:
         raise MetaError('invalid_argument', f'尚不能确认条件“{text[:40]}”。例：家团 EX 27级以上最短的前3首。')
-    return MetaQuerySpec(resource_server=servers[0] if servers else CURRENT_REGION.get().catalog, band_ids=tuple(sorted(set(bands))),
+    return MetaQuerySpec(resource_server=server, band_ids=band_ids,
         difficulty=difficulty, filters=tuple(filters), order_by=tuple(order), limit=limit if limit is not None else (1 if order else 10))
 
 
@@ -225,7 +249,47 @@ def parse_chat_ranking_question(question):
     return None
 
 
+def _resolve_metric(spec, snapshot):
+    def lookup(term):
+        quoted = re.fullmatch(r'《([^《》]+)》', term)
+        ids = scoped_song_matches(quoted[1] if quoted else term, snapshot.songs)
+        if ids or quoted:
+            return ids
+        # Keep literal titles intact before interpreting a surrounding noun.
+        name = re.sub(r'^歌曲\s*|\s*(?:的\s*)?歌曲$', '', term)
+        if not name or name == term:
+            return ()
+        quoted = re.fullmatch(r'《([^《》]+)》', name)
+        return scoped_song_matches(quoted[1] if quoted else name, snapshot.songs)
+
+    ids = lookup(spec.subject)
+    difficulty = None
+    if not ids and spec.difficulty:
+        for match in _DIFFICULTY.finditer(spec.subject):
+            if spec.subject[match.end():].strip() in ('', '难度'):
+                ids = lookup(spec.subject[:match.start()].rstrip().removesuffix('的').rstrip())
+            elif match.start() == 0:
+                ids = lookup(spec.subject[match.end():].lstrip())
+            if ids:
+                difficulty = spec.difficulty
+                break
+    if not ids:
+        if spec.band_ids:
+            return MetaQuerySpec(resource_server=spec.resource_server, difficulty=spec.difficulty, band_ids=spec.band_ids)
+        return MetaResult(spec, 'empty', warnings=('当前区服的公开曲库里没查到这首歌，请给出歌名或歌曲 ID。',))
+    if len(ids) > 50:
+        return MetaResult(spec, 'invalid_argument', warnings=('匹配到超过 50 首歌曲，请用完整歌名或歌曲 ID 查询。',))
+    if spec.chart_metric and not difficulty:
+        return MetaResult(spec, 'invalid_argument', warnings=(_NEED_DIFFICULTY,))
+    return MetaQuerySpec(resource_server=spec.resource_server, difficulty=difficulty,
+                         filters=(MetaFilter('song_id', 'in', ids),), limit=len(ids))
+
+
 def select_meta(spec, snapshot):
+    if isinstance(spec, _NamedMetric):
+        spec = _resolve_metric(spec, snapshot)
+        if isinstance(spec, MetaResult):
+            return spec
     candidates, missing = [], Counter()
     eligible = complete = unknown = 0
     ranked_fields = {order.field for order in spec.order_by if order.field != 'song_id'}

@@ -494,6 +494,85 @@ class QueryRefactorTests(unittest.TestCase):
             self.assertEqual(result.code, OutcomeCode.DATA_UNAVAILABLE)
             self.assertFalse(result.result.meta.rows)
 
+    def test_meta_song_names_use_the_requested_public_snapshot(self):
+        from ournotes_bot.domain.meta_query import MetaSource, MetaSnapshot, MetaSong
+        from ournotes_bot.query.continuation import capture_context, execute_followup, parse_operation
+
+        chart = (('level', 26), ('notes', 911), ('nps', 8), ('bpm_min', 120),
+                 ('bpm_first', 120), ('bpm_max', 150))
+        song = MetaSong('100019', 'シャルル', (1,), 'MyGO!!!!!', '', 101.132, ((), (), (), chart))
+        songs = (song, replace(song, song_id='100105', title='ホワイトノイズ'),
+                 replace(song, song_id='100091', title='春日影', band='CRYCHIC'),
+                 replace(song, song_id='100007', title='春日影 (MyGO!!!!! ver.)'),
+                 replace(song, song_id='100005', title='家人的歌'),
+                 replace(song, song_id='100006', title='唱'),
+                 replace(song, song_id='100008', title='Simple HARD'),
+                 replace(song, song_id='100026', title='Ave Mujica', band_ids=(2,), band='Ave Mujica'),
+                 replace(song, song_id='100028', title='另一首', band_ids=(2,), band='Ave Mujica', duration_seconds=95))
+        parser = AIQueryParser(self.settings)
+
+        def snapshot(server):
+            return MetaSnapshot(MetaSource(server, 'r', 's', 1), songs if server == 'jp' else songs[1:3])
+
+        with patch.object(self.repo.song_metrics, 'current', side_effect=snapshot) as source, \
+             patch.object(parser, '_request', side_effect=AssertionError('must stay local')):
+            for question, expected in (
+                ('夏露露时长', '100019'), ('シャルル的谱面时长是多少？', '100019'),
+                ('ID100019 EX 谱面时长', '100019'), ('白噪音的时长', '100105'),
+                ('夏露露时长多少秒', '100019'), ('100019时长多少秒', '100019'),
+                ('歌曲 夏露露 时长', '100019'), ('歌曲 シャルル 时长', '100019'),
+                ('歌曲《夏露露》时长', '100019'),
+                ('夏露露的歌曲时长', '100019'), ('歌曲白噪音时长', '100105'),
+                ('国际服《春日影》时长', '100091'), ('《春日影 (MyGO!!!!! ver.)》时长', '100007'),
+                ('家人的歌时长', '100005'), ('唱时长', '100006'), ('Ave Mujica时长', '100026'),
+                ('Simple HARD 时长', '100008'), ('夏露露 EX 的 NPS 是多少？', '100019'),
+                ('日服 夏露露 EX 难度 NPS', '100019'), ('日服 シャルル EX 难度 NPS', '100019'),
+            ):
+                with self.subTest(question=question):
+                    source.reset_mock()
+                    result = parser.answer_with_outcome('/问 ' + question, self.repo)
+                    self.assertEqual(result.code, OutcomeCode.SUCCESS, result.text)
+                    source.assert_called_once_with('intl' if question.startswith('国际服') else 'jp')
+                    self.assertEqual([row.song.song_id for row in result.result.meta.rows], [expected])
+                    self.assertIn('101.132 秒', result.text)
+                    if question.startswith('Simple'):
+                        self.assertIsNone(result.result.meta.spec.difficulty)
+                    if 'NPS' in question:
+                        self.assertIn('NPS 8', result.text)
+            source.reset_mock()
+            result = parser.answer_with_outcome('/问 春日影时长', self.repo)
+            self.assertEqual(result.code, OutcomeCode.SUCCESS)
+            self.assertEqual([row.song.song_id for row in result.result.meta.rows], ['100007', '100091'])
+            for choice in ('MyGO!!!!!', 'CRYCHIC', '100007', '100091', '/问 选'):
+                self.assertIn(choice, result.text)
+            context = capture_context(result.result, self.repo)
+            selected, _ = execute_followup(context, parse_operation('/问 选 2'), self.repo)
+            self.assertEqual([row.song.song_id for row in selected.meta.rows], ['100091'])
+            self.assertNotIn('/问 选', selected.meta.text())
+            self.assertIn('原候选覆盖', selected.meta.text())
+            source.assert_called_once_with('jp')
+            for question in ('国际服 夏露露时长', '国际服 春日影 (MyGO!!!!! ver.) 时长',
+                             '国际服 《日服夏露露》时长', '唱歌时长', '迷星叫时长', '茉莉花时长'):
+                result = parser.answer_with_outcome('/问 ' + question, self.repo)
+                self.assertEqual(result.code, OutcomeCode.EMPTY, question)
+                self.assertIn('当前区服', result.text)
+                self.assertNotIn('100019', result.text)
+            self.assertEqual(parser.answer_with_outcome('/问 夏露露 NPS', self.repo).code,
+                             OutcomeCode.INVALID_ARGUMENTS)
+            for question, expected in (('Ave Mujica最短的歌', ['100028']), ('鸡团时长', ['100026', '100028'])):
+                result = parser.answer_with_outcome('/问 ' + question, self.repo)
+                self.assertEqual([row.song.song_id for row in result.result.meta.rows], expected)
+
+    def test_meta_native_band_filter_still_checks_the_original_arguments(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.natural_query.native_tools import grounded_meta
+
+        args = {'queries': [{'resource_server': 'jp', 'band_ids': [2]}]}
+        self.assertEqual(grounded_meta('鸡团时长', args, self.repo)[0].band_ids, (2,))
+        for question in ('夏露露时长', '茉团时长'):
+            with self.assertRaises(ModelError):
+                grounded_meta(question, args, self.repo)
+
     def test_chat_level_comparisons_keep_difficulty_and_scope(self):
         from ournotes_bot.domain.regions import CURRENT_REGION, REGIONS
         from ournotes_bot.query.song_conditions import extract_song_conditions

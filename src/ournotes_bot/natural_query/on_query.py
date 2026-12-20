@@ -10,9 +10,10 @@ import re
 import unicodedata
 
 from ..commands import split_page
+from ..data import SongNames
 from ..domain.regions import REGION_ALIASES, strip_query_prefix
 from ..query.entity_lexicon import known_alias_names, resolve_entity, find_anchor
-from ..query.song_identity import QueryProblem
+from ..query.song_identity import QueryProblem, song_choice_problem
 from ..query.song_query import parse_filter
 from ..query.song_conditions import DIFFICULTY_PATTERN, INTEGER_LEVEL_HINT, extract_song_conditions, remove_song_conditions
 from ..query.card_catalog import LIVE, parse_card_request
@@ -20,12 +21,16 @@ from ..query.ranking_positions import RANK_PART
 from ..structured_query import QuerySpec
 
 LIVE_LABELS = "|".join(map(re.escape, LIVE.values()))
+_CHART = re.compile(r"(?:查一下|查询|查看|看看)?\s*(ZZENTITY\d+ZZ|\d{1,6})\s*的?\s*"
+                    r"(EXPERT|EASY|NORMAL|HARD|EX|HD|EZ|NM)?\s*的?谱面", re.I)
 REGION_PREFIX = r"(?:(" + "|".join(map(re.escape, sorted(REGION_ALIASES, key=len, reverse=True))) + r")\s*)?"
 
 
 def protected_text(question, repository):
     text = unicodedata.normalize("NFKC", question).strip()
-    names = set(known_alias_names(repository))
+    names = set(known_alias_names(repository, text))
+    for song in repository.songs:
+        names.update(SongNames.spellings(song))
     for row in (*repository.songs, *repository.cards, *repository.support_cards):
         names.update((row.title, getattr(row, "band", ""), getattr(row, "character", "")))
         names.update(n for values in row.localized.values() for n in values.values())
@@ -130,6 +135,11 @@ def information_command(question, repository):
     if re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色|属性", color_conditions(text)):
         return None  # Colored members refer to cards, not character profiles.
     text = strip_query_prefix(text).strip(" ？?。！!")
+    if chart := _CHART.fullmatch(text):
+        term = restore(chart[1], saved)
+        anchor = find_anchor("song", term, repository)
+        if anchor.entity and anchor.entity.kind == "band":
+            return f"/查谱面 {term} {chart[2] or 'EX'}"
     calendar = re.fullmatch(
         REGION_PREFIX +
         r"(现在|当前|最近|这期|本期|这次|下期|下一期|下次|下一次|下一个)(?:的)?\s*活动\s*"
@@ -263,6 +273,7 @@ def parse_on_query(question, repository, *, include_legacy=False):
         return QuerySpec("support_card" if support else "card", page=req.page, card_request=req)
     if not re.search(r"歌曲|乐曲|曲目|歌|谱面", text):
         return None
+    text = re.sub(r'(ZZENTITY\d+ZZ)(?=(?:EX|HD|NM|EZ)\s*\d)', r'\1 ', text, flags=re.I)
     evidence = extract_song_conditions(text, include_explicit_lv=True)
     if (evidence.decimal_level(text)
             or re.search(r"lv\.?\s*=?\s*\d+\.\d+|\d+\.\d+\s*级", text, re.I)
@@ -271,14 +282,18 @@ def parse_on_query(question, repository, *, include_legacy=False):
         return QueryProblem(INTEGER_LEVEL_HINT)
     advanced = re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色|属性|激奏|击奏|纯(?:JUST|COMBO|LUCK)|\d+(?:\.\d+)?级|lv", text, re.I)
     if not advanced:
-        chart = re.fullmatch(r"(?:查一下|查询|查看|看看)?\s*(ZZENTITY\d+ZZ|\d{1,6})\s*(EXPERT|EASY|NORMAL|HARD|EX|HD|EZ|NM)?\s*的?谱面", text, re.I)
+        chart = _CHART.fullmatch(text)
         if chart:
             from ..query.song_query import DIFFS
-            subject = find_anchor("chart", restore(chart[1], saved), repository)
+            term = restore(chart[1], saved)
+            difficulty = DIFFS[(chart[2] or "EX").upper()]
+            subject = find_anchor("chart", term, repository)
+            if subject.song_choices:
+                return song_choice_problem(subject.song_choices, difficulty)
             if subject.ambiguous:
                 return QueryProblem("匹配多个歌曲，请用 ID 选择。", "ambiguous")
             if subject.entity and subject.entity.kind == "song":
-                return QuerySpec("chart", subject.entity, DIFFS[(chart[2] or "EX").upper()], display_name=restore(chart[1], saved))
+                return QuerySpec("chart", subject.entity, difficulty, display_name=term)
         return None
     if not re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色|属性|激奏|击奏|纯|全难度", text) and extract_song_conditions(text).has_level:
         return None
@@ -306,7 +321,12 @@ def parse_on_query(question, repository, *, include_legacy=False):
         req = parse_filter(text, repository, force=True)
     except ValueError as exc:
         return QueryProblem(str(exc))
-    if req.term and find_anchor("song", req.term, repository).ambiguous:
+    anchor = find_anchor("song", req.term, repository) if req.term else None
+    if anchor and anchor.song_choices:
+        if req.levels:
+            return QuerySpec("song", page=page, song_query=req.query)
+        return song_choice_problem(anchor.song_choices)
+    if anchor and anchor.ambiguous:
         return QueryProblem("匹配多个歌曲，请使用完整名称或 ID。", "ambiguous")
     if req.term and resolve_entity("song", req.term, repository) is None:
         return QueryProblem("当前数据中无法确认这个查询对象，请用完整名称或 ID。", "unknown_entity")

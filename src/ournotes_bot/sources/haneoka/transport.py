@@ -13,6 +13,7 @@ import re
 from threading import local
 from urllib.parse import urlsplit
 
+from ...domain.query_cancellation import register_profile_read
 from ..errors import ChartDataError
 
 ORIGIN = "https://haneoka.org"
@@ -75,8 +76,14 @@ def public_proxy_options():
     return {'proxy': value}
 
 
+class TemporaryFetchError(ChartDataError):
+    """Connection failure or transient HTTP response, never a validation failure."""
+
+
 def public_get(url, limit, timeout, *, retry_http_500=False):
     status, body, headers = public_response(url, limit, timeout, retry_http_500=retry_http_500)
+    if status in (408, 429, 500, 502, 503, 504):
+        raise TemporaryFetchError(f"Haneoka HTTP {status}")
     if status != 200:
         raise ChartDataError(f"Haneoka HTTP {status}")
     return body, headers
@@ -123,6 +130,7 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
     async def read():
         import aiohttp
         async def request():
+            register_profile_read()
             state = _connections.scope
             if state['session'] is None:
                 state['session'] = await state['stack'].enter_async_context(aiohttp.ClientSession(
@@ -174,7 +182,7 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
             # Both attempts, response bodies and cleanup share the caller's deadline.
             return await asyncio.wait_for(request(), timeout)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-            raise ChartDataError("Haneoka request failed") from exc
+            raise TemporaryFetchError("Haneoka request failed") from exc
 
     with public_http_scope():
         state = _connections.scope

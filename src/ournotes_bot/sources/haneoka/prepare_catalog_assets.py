@@ -17,7 +17,7 @@ from threading import Lock
 from ...domain.regions import REGIONS
 
 from PIL import Image
-from .catalog import validate
+from .catalog import validate, visible_snapshot
 from .catalog_assets import is_catalog_asset, download_asset, publish, asset_url
 from .ranking_art import cards_for
 from ..errors import ChartDataError
@@ -27,6 +27,7 @@ from .transport import ORIGIN, public_get
 
 
 def catalog_urls(saved, now):
+    saved = visible_snapshot(saved)
     urls = set()
     def visit(value):
         if isinstance(value,str):

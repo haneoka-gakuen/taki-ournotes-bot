@@ -223,10 +223,11 @@ def _event_details(server, document, identity, row, start, end, *, jp_notices=No
             and isinstance(shops, dict) and shops.get('identity') == identity):
         matches = [shop for shop in shops.get('entries', ())
                    if shop['start'] == round(start * 1000) and shop['currency'] == badge.get('resourceId')]
+    from .catalog_records import visibility
     exchange = ()
     if len(matches) == 1:
         exchange = tuple(CardRef(3, _integer(key, 1)) for key in matches[0]['cards']
-                         if str(key) in document.get('support-cards', {}))
+                         if visibility(document.get('support-cards', {}).get(str(key)), 'support-cards') == 'formal')
     if server == 'intl' and exchange:
         extras = []
         for ref in exchange:

@@ -4,16 +4,15 @@
 # Pos: Rendering / Regular leaderboards.
 # Effects: Bounded optional artwork reads. No ranking or player history reads.
 """A board owns its observations, positions, profiles and scale."""
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from time import monotonic
 
 from PIL import Image
 
 from ..domain.regions import REGIONS
 from .catalog_layout import card_level
 from .html_sheet import HtmlSheet
-from .ranking_html_assets import RARITY, artwork_time, attach, region_hours, resolve
+from .ranking_profiles import profile_budget, roster_profiles
+from .ranking_html_assets import RARITY, attach, region_hours, resolve
 
 _MARK = {1: "Red", 2: "Blue", 3: "Green", 4: "Yellow", 5: "Purple"}
 
@@ -84,37 +83,6 @@ def _roster_art(files, requests, load, compact):
     return resolve(files, requests, small)
 
 
-def _profiles(files, server, groups, load_profile, compact):
-    """Choose one valid page per profile. Never put the original URL in the template."""
-    groups = dict.fromkeys(g for g in groups if g)
-    if not groups or not load_profile:
-        return {}
-    deadline = monotonic() + artwork_time(5)
-
-    def first(urls):
-        for url in urls:
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                break
-            data = load_profile(server, url, min(remaining, 2))
-            if not data or len(data) > 6_000_000:
-                continue
-            try:
-                with Image.open(BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
-                    if image.width * image.height > 6_000_000 or getattr(image, "is_animated", False):
-                        continue
-                    image.thumbnail((306, 172) if compact else (612, 344), Image.Resampling.LANCZOS)
-                    buffer = BytesIO()
-                    image.save(buffer, "WEBP", quality=88, method=2)
-                    return buffer.getvalue()
-            except (OSError, ValueError, Image.DecompressionBombError):
-                continue
-        return None
-
-    with ThreadPoolExecutor(max_workers=min(5, len(groups))) as pool:
-        return {g: attach(files, data) for g, data in zip(groups, pool.map(first, groups)) if data}
-
-
 def _thumbnails(detail):
     return tuple((detail.get("profileCard") or {}).get("thumbnailUrls", ()))
 
@@ -165,15 +133,24 @@ def _sheet(model, files):
 
 
 def _event_page(answer, boards, *, assets, load, server_label, catalogs,
-                song_bands, load_profile, pages):
+                song_bands, load_profile, pages, budget):
     event = answer.event
     ranks = answer.ranks
     files = {}
     details = [[b.player_detail(p) or {} for p in ranks] for b in boards]
     compact = len(ranks) * len(boards) >= 96
-    art = _roster_art(files, _requests((d for group in details for d in group), catalogs), load, compact)
-    profiles = _profiles(files, event.server, (_thumbnails(d) for group in details for d in group),
-                         load_profile, compact)
+
+    def observation(board):
+        stamp = getattr(board, "observed_ms", None) or board.fetched_ms
+        if stamp:
+            return (board.source, getattr(board, "provider", None) or "", event.event_id, stamp)
+        return None
+
+    references = ((b.player_id(p), observation(b), _thumbnails(d))
+                  for b, group in zip(boards, details) for p, d in zip(ranks, group))
+    requests = _requests((d for group in details for d in group), catalogs)
+    art, profiles = roster_profiles(files, event.server, references, load_profile, compact,
+                                    lambda: _roster_art(files, requests, load, compact), budget)
     region = REGIONS[event.server]
     model = {
         "event": {"id": event.event_id, "title": event.title, "start": event.start_ms,
@@ -201,7 +178,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
             rows.append(dict(position=p, rank=rank, profileId=board.player_id(p), name=board.player_name(p) or "",
                              score=_exact(score), abnormal=bool(not total and score is not None
                                                                 and score > answer.score_display_limit),
-                             gap=_exact(answer.gap(board, p)), thumbnail=profiles.get(_thumbnails(detail)),
+                             gap=_exact(answer.gap(board, p)), thumbnail=profiles.get((board.player_id(p), _thumbnails(detail))),
                              **_changes(stats, p), **_identity(detail, catalogs, art)))
         model["boards"].append(dict(title=song["title"] if song else "总榜", song=song, rows=rows,
                                     status="", **_clock(stats, observed)))
@@ -216,9 +193,10 @@ def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, time
     # Standard challenges fit on one sheet, including four full top-100 tables.
     per_page = 4 if len(answer.ranks) > 40 else max(4, 204 // len(answer.ranks))
     count = (len(visible) + per_page - 1) // per_page
+    budget = profile_budget()
     for i in range(count):
         yield _event_page(answer, visible[i * per_page:(i + 1) * per_page], assets=assets, load=load, catalogs=catalogs,
-                          song_bands=song_bands, server_label=server_label, load_profile=load_profile,
+                          song_bands=song_bands, server_label=server_label, load_profile=load_profile, budget=budget,
                           pages=f"{i + 1}/{count}" if count > 1 else "")
 
 
@@ -250,8 +228,11 @@ def build_arena_roster(view, load, load_profile):
     if logo is not None:
         logo.close()
     compact = len(result.rows) >= 96
-    art = _roster_art(files, requests, load, compact)
-    profiles = _profiles(files, sheet.region, (a.thumbnails for a in players.values()), load_profile, compact)
+    references = ((players[r.position].profile_id, ("arena", result.season_id, r.observed_ms)
+                   if r.observed_ms else None, players[r.position].thumbnails)
+                  for r in result.rows if r.position in players)
+    art, profiles = roster_profiles(files, sheet.region, references, load_profile, compact,
+                                    lambda: _roster_art(files, requests, load, compact))
     heading, changes = solo_summary(sheet)
     rows = []
     for row in result.rows:
@@ -266,7 +247,7 @@ def build_arena_roster(view, load, load_profile):
         gap, gains = changes[p]
         rows.append(dict(position=p, rank=row.rank, profileId=player.profile_id if player else None,
                          name=row.name or "", score=_exact(row.ap), gap=_exact(gap), abnormal=False,
-                         thumbnail=profiles.get(player.thumbnails) if player else None,
+                         thumbnail=profiles.get((player.profile_id, player.thumbnails)) if player else None,
                          previous=None, best=None, entry="", gains=[_exact(v) for v in gains], **extra))
     stamps = sorted({r.observed_ms for r in result.rows if r.observed_ms})
     observed = stamps[-1] if stamps else None

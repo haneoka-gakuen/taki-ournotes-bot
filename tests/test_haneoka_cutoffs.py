@@ -70,14 +70,14 @@ class HaneokaCutoffTests(unittest.TestCase):
     def test_jp_rankings_give_slow_headers_more_time_within_one_deadline(self):
         import asyncio
 
-        for path, share in (("jp/events/1/total/latest", .75),
-                            ("jp/events/1/challenges/11/ranking", .75),
+        for path, share in (("jp/events/1/total/latest", .625),
+                            ("jp/events/1/challenges/11/ranking", .625),
                             ("jp/events/current", .5),
                             ("tw/events/1/total/latest", .5),
                             ("en/events/1/challenges/11/ranking", .5)):
             with self.subTest(path=path), patch("aiohttp.ClientSession.get") as get, \
                     patch("asyncio.wait_for", wraps=asyncio.wait_for) as wait:
-                get.return_value.__aenter__.side_effect = TimeoutError
+                get.return_value.__aenter__.side_effect = asyncio.TimeoutError
                 timeout = 3.0
                 with self.assertRaises(SourceError):
                     self.source._transport("https://haneoka.org/api/v1/game/records/" + path, timeout)

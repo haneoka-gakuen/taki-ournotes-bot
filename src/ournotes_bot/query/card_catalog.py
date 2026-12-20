@@ -18,7 +18,8 @@ from ..domain.skill_facts import skill_ids
 from ..data import SupportCard, localized_text, normalize, character_identity
 from .card_titles import related_titles, title_matches
 from .release_query import release_query
-from .entity_lexicon import card_alias_spellings, resolve_exact_alias, resolve_character_fragment, CharacterAmbiguity
+from .entity_lexicon import (card_alias_spellings, distinct_band_names, resolve_exact_alias,
+                              resolve_character_fragment, CharacterAmbiguity)
 from .skill_filters import looks_like_skill, match_skill_terms, parse_skill_term, validate_skill_terms
 
 RARITIES = {"R": 2, "SR": 3, "SSR": 4, "EX": 10, "BD": 20}
@@ -244,16 +245,21 @@ class CardAnswer:
 
 def _entity(value, dimension, repository):
     found = set()
+    bands = []
     for c in repository.cards:
         for kind, field_name in (("character", "character"), ("band", "band")):
             names = [getattr(c, field_name), *c.localized.get(field_name, {}).values()]
             if (dimension is None or kind == dimension) and normalize(value) in {normalize(n) for n in names}:
-                found.add((kind, character_identity(c.character) if kind == "character" else c.band))
+                if kind == "character":
+                    found.add((kind, character_identity(c.character)))
+                else:
+                    bands.append(c.band)
     for c in repository.support_cards:
         if dimension in {None, "character"}:
             found.update(("character", character_identity(n)) for n in c.characters if normalize(n) == normalize(value))
         if dimension in {None, "band"}:
-            found.update(("band", n) for n in c.catalog.get("bands", []) if normalize(n) == normalize(value))
+            bands.extend(n for n in c.catalog.get("bands", []) if normalize(n) == normalize(value))
+    found.update(("band", name) for name in distinct_band_names(bands))
     if len(found) == 1:
         return next(iter(found))
     if len(found) > 1:

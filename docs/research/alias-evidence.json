@@ -83,6 +83,19 @@
     },
     {
       "kind": "band",
+      "alias": "茉",
+      "target": "millsage",
+      "status": "maintainer_requested",
+      "language": "zh",
+      "evidence_kind": "maintainer_request",
+      "sources": [
+        "docs/ALIAS_SOURCES.md"
+      ],
+      "accessed": "2026-12-20",
+      "reason": "维护者指定的 millsage 单字简称。"
+    },
+    {
+      "kind": "band",
       "alias": "茉团",
       "target": "millsage",
       "status": "legacy_pending",

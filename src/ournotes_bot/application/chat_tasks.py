@@ -415,10 +415,9 @@ def explicit_entities(repository, text):
                 ref = entity_ref(kind, ident)
                 identities[ref] = dict(ref=ref, kind=kind, id=ident, name=row.title)
     song_ids = {row['id'] for row in identities.values() if row['kind']=='song'}
-    versions = named_song_versions(text, repository, anchored_ids=song_ids)
+    versions = named_song_versions(text, repository, anchored_ids=song_ids, include_choices=True)
     if versions:
-        # A literal title may have selected just the unqualified version first.
-        identities = {ref:row for ref,row in identities.items() if row['kind']!='song'}
+        # A separate clause may have identified a different song. Keep it.
         for song in versions:
             ref = entity_ref('song', song.id)
             identities[ref] = dict(ref=ref, kind='song', id=song.id, name=song.title, band=song.band)

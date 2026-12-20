@@ -23,6 +23,7 @@ from ..commands import PAGE_SIZE, CommandResult, handle_command, is_watch_comman
 from ..data import SongRepository
 from ..domain.regions import CURRENT_REGION, RANKING_HEADS, natural_arguments
 from ..query.entity_lexicon import alias_version, find_anchor, mentions_outside_catalog
+from ..query.song_identity import exact_songs
 from .local_query import is_explicit_empty_subject_query, parse_local_query
 from .query_capabilities import CAPABILITIES, Capability, capability_for_spec, local_route, route_prompt
 from .query_debug import QUERY_DEBUG_COUNTERS
@@ -425,6 +426,11 @@ class QueryAgent:
             )
         from .on_query import information_command
         command = question if _DIRECT_COMMAND.match(question) else information_command(question, repository)
+        if command is None and tracked and exact_songs(repository, question):
+            # A bare ID could also refer to a card. Keep that question on the existing route.
+            if not question.isdecimal() or not any(
+                    c.id == int(question) for c in (*repository.cards, *repository.support_cards)):
+                command = "/查曲 " + question
         if command is not None:
             selected = resolve_command(command, repository, direct_song_keywords=False,
                                        calendar_lookup=not _DIRECT_COMMAND.match(question))

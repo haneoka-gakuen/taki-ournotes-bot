@@ -313,7 +313,7 @@ def validate_legacy_plan(data: dict[str, Any], question: str,
                     return ValidationResult(None, OutcomeCode.AMBIGUOUS)
                 if song_anchor.entity is not None and song_anchor.entity.kind == 'band':
                     song = next(row for row in repository.songs if row.id == read_anchor.entity.value)
-                    if song.band != song_anchor.entity.value:
+                    if song.band.casefold() != song_anchor.entity.value.casefold():
                         return ValidationResult(None, OutcomeCode.UNKNOWN_ENTITY)
             anchor, source_grounded = read_anchor, True
     if anchor.entity is None and not allow_empty_subject:

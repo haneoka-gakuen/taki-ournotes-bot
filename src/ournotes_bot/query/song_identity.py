@@ -12,7 +12,7 @@ from unicodedata import name as character_name
 
 from ..data import SongNames, localized_text, normalize
 from ..i18n import tr
-from .entity_lexicon import scoped_song_matches, resolve_exact_alias, song_alias_targets, song_aliases_by_target, song_alias_spellings
+from .entity_lexicon import exact_song_selection, exact_songs, resolve_exact_alias, song_aliases_by_target, song_alias_spellings
 
 
 class QueryProblem(str):
@@ -21,30 +21,6 @@ class QueryProblem(str):
         instance = super().__new__(cls, message)
         instance.status = status
         return instance
-
-
-def exact_songs(repository, term: str):
-    needle = normalize(term)
-    index = getattr(repository, "song_name_index", None)
-    if index is not None:
-        direct = index.exact.get(needle)
-        if direct:
-            return direct
-        if not needle or resolve_exact_alias("song", term, repository).ambiguous:
-            return ()
-        targets = song_alias_targets(needle)
-        ids = {song.id for target in targets for song in index.exact.get(target, ())}
-        return tuple(row.song for row in index.rows if row.song.id in ids) if ids else ()
-
-    songs = tuple(repository.songs)
-    catalog = tuple((str(song.id), SongNames.from_song(song, include_bands=False).titles) for song in songs)
-    direct = tuple(song for song, (key, names) in zip(songs, catalog) if needle == key or needle in names)
-    if direct:
-        return direct
-    if resolve_exact_alias("song", term, repository).ambiguous:
-        return ()
-    ids = set(scoped_song_matches(term, catalog))
-    return tuple(s for s in songs if str(s.id) in ids)
 
 
 SONG_SUGGESTION_LIMIT = 10
@@ -56,21 +32,15 @@ def direct_song_names(repository, term: str):
     index = getattr(repository, "song_name_index", None)
     if not term:
         return tuple({song.id: song for song in repository.songs}.values()), 0
-    exact = exact_songs(repository, term)
-    if exact:
-        return tuple({song.id: song for song in exact}.values()), 0
+    exact = exact_song_selection(repository, term)
+    if exact is not None:
+        return exact, 0
     needle = normalize(term)
     if not needle or needle.isdecimal():
         return (), 0
 
-    alias = resolve_exact_alias("song", term, repository)
-    if alias.ambiguous:
-        return (), 0
     rows = (index.rows if index is not None else
             tuple(map(SongNames.from_song, {song.id: song for song in repository.songs}.values())))
-    if alias.entity and alias.entity.kind == "band":
-        band = normalize(alias.entity.value)
-        return tuple(row.song for row in rows if row.primary_band == band), 0
 
     exact_band = tuple(sorted((row.song for row in rows if needle in row.bands), key=lambda song: song.id))
     if exact_band:
@@ -163,7 +133,12 @@ def is_three_han_title(value: str) -> bool:
     )
 
 
-def candidate_text(songs, difficulty: str | None = None, *, mirror: bool = False,
+def song_choice_problem(songs, difficulty=None):
+    command = "/查谱面" if difficulty else "/查曲"
+    return QueryProblem(candidate_text(songs, difficulty, command=command), "ambiguous")
+
+
+def candidate_text(songs, difficulty: str | None = None, *, mirror: bool = False, command="/查谱面",
                    coverage: tuple[float, ...] = (), short_typo: bool = False, locale: str = "zh") -> str:
     suffix = (f" {difficulty}" if difficulty else "") + (" 镜像" if mirror else "")
     if coverage:
@@ -178,7 +153,7 @@ def candidate_text(songs, difficulty: str | None = None, *, mirror: bool = False
             rows.append(f"{title} · {band} · ID {song.id} → /查谱面 {song.id}{suffix}")
         return "\n".join(rows)
     rows = ["匹配到多首歌曲，请用 ID 选择：" if len(songs) > 1 else "未确认完整歌曲名称，请核对候选并用 ID 选择："]
-    rows.extend(f"{s.title}（ID {s.id}）→ /查谱面 {s.id}{suffix}" for s in songs[:10])
+    rows.extend(f"{s.band} · {s.title}（ID {s.id}）→ {command} {s.id}{suffix}" for s in songs[:10])
     if len(songs) > 10:
         rows.append(f"共 {len(songs)} 个候选，请补充完整名称缩小范围。")
     return "\n".join(rows)

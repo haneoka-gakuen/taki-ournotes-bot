@@ -6,6 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
+from ..data import SongNames
 from ..domain.regions import CURRENT_REGION
 from .entity_lexicon import song_alias_spellings
 from .song_conditions import DIFFICULTY_NAMES
@@ -99,7 +100,7 @@ def _titles(text, repository):
     singles = set()
     if repository is not None:
         for song in repository.songs:
-            spellings = (song.title, *song.titles, *song.localized.get('title', {}).values())
+            spellings = SongNames.spellings(song)
             names.extend(spellings)
             singles.update(_clean(n) for n in spellings if isinstance(n, str) and len(_clean(n)) == 1
                            and not n.isascii())

@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
-from ournotes_bot.data import Song, SongRepository, normalize
+from unittest.mock import PropertyMock, patch
+from ournotes_bot.data import Chart, Song, SongNameIndex, SongRepository, normalize
 from ournotes_bot.query.entity_lexicon import resolve_entity, known_alias_names, _validate_aliases, _resolve_alias_target
 from ournotes_bot.commands import resolve_command
 from ournotes_bot.ai_query import AIQueryParser
@@ -29,8 +29,10 @@ class AliasEvidenceTests(unittest.TestCase):
         # SNAP roster with differently formatted display names.
         self.repo.support_cards = []
         template = self.repo.cards[0]
+        bands = saved['documents']['jp']['bands']
         self.repo.cards = [replace(template, id=10000+int(k), title='身份夹具'+k,
             character=r['characterName'][0].replace(' ', ''),
+            band=bands[str(r['bandId'])]['bandName'][0],
             localized={'character': {'ja':r['characterName'][0], 'en':r['englishName'][0]}})
             for k,r in saved['documents']['jp']['characters'].items()]
         songs = json.loads((ROOT / 'tests/fixtures/alias_song_catalog.json').read_bytes())['songs']
@@ -57,15 +59,103 @@ class AliasEvidenceTests(unittest.TestCase):
 
     def test_each_added_alias_direct_and_local(self):
         with patch.object(self.parser,'_request',side_effect=AssertionError('model called')), patch.object(self.parser._quota,'reserve',side_effect=AssertionError('quota used')):
+            known = known_alias_names(self.repo)
             for e in self.entries:
                 if e['status'] not in ('accepted','maintainer_import','maintainer_requested'): continue
                 a=e['alias']; song=e['kind'] in ('song','band')
                 with self.subTest(alias=a):
-                    self.assertIn(a,known_alias_names(self.repo))
+                    self.assertIn(a,known)
                     direct=resolve_command(('/查曲 ' if song else '/查卡 ')+a,self.repo)
                     answer=self.parser.answer_with_outcome('/问 '+a+('的歌曲有哪些' if song else '的成员卡有哪些'),self.repo)
                     self.assertEqual(answer.code.value,'success',answer.text)
                     self.assertEqual({x.id for x in (direct.songs if song else direct.cards)}, {x.id for x in (answer.result.songs if song else answer.result.cards)})
+
+    def test_song_identity_across_commands_and_questions(self):
+        chart = Chart('EXPERT', 25, 25, 500, 'fixture')
+        self.repo.songs = [replace(s, charts=(chart,)) for s in self.repo.songs]
+        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')):
+            for term, ids in [('夏露露', [100019]), ('白噪音', [100105]),
+                              ('春日影', [100007, 100091]), ('シャルル', [100019]),
+                              ('春日影 (MyGO!!!!! ver.)', [100007]), ('100091', [100091])]:
+                for prefix in ('/查曲 ', '/查谱面 '):
+                    with self.subTest(prefix=prefix, term=term):
+                        self.assertEqual([s.id for s in resolve_command(prefix + term, self.repo).songs], ids)
+                bare = self.parser.prepare_native_local('/问 ' + term, self.repo)
+                self.assertEqual([song.id for song in bare.result.songs], ids)
+                for suffix in ('的歌曲有哪些', '的谱面', '的EX谱面'):
+                    with self.subTest(term=term, suffix=suffix):
+                        answer = self.parser.answer_with_outcome('/问 ' + term + suffix, self.repo)
+                        if len(ids) > 1:
+                            self.assertEqual(answer.code.value, 'ambiguous', answer.text)
+                            for ident in ids:
+                                command = '/查谱面' if suffix.endswith('谱面') else '/查曲'
+                                self.assertIn(f'{command} {ident}', answer.text)
+                        elif suffix.endswith('谱面'):
+                            song, charts = answer.result.chart
+                            self.assertEqual([song.id], ids)
+                            self.assertEqual(charts, (chart,))
+                        else:
+                            self.assertEqual([s.id for s in answer.result.songs], ids)
+
+    def test_qualified_title_in_sentence_and_band_chart_choices(self):
+        from ournotes_bot.query.entity_lexicon import find_anchor
+
+        for index in (None, SongNameIndex(self.repo.songs)):
+            with patch.object(SongRepository, 'song_name_index', new_callable=PropertyMock, return_value=index):
+                title = '春日影 (MyGO!!!!! ver.)'
+                self.assertEqual(find_anchor('chart', title + '的谱面', self.repo).entity.value, 100007)
+                self.assertTrue(find_anchor('chart', title + '和春日影的谱面', self.repo).ambiguous)
+                self.assertEqual([s.id for s in self.repo.search('春日影')], [100007, 100091])
+                self.assertEqual([s.id for s in self.repo.search('0100019')], [100019])
+        for name in ('茉', '茉团', 'millsage'):
+            answer = self.parser.prepare_native_local('/问 ' + name + ' HD谱面', self.repo)
+            direct = resolve_command('/查谱面 millsage HD', self.repo)
+            self.assertEqual(answer.result.songs, direct.songs)
+            self.assertEqual(answer.result.query_spec.difficulty, 'HARD')
+            self.assertEqual({s.id for s in answer.result.songs},
+                             {s.id for s in self.repo.songs if s.band == 'millsage'})
+
+    def test_chat_song_choices_and_band_boundaries(self):
+        from ournotes_bot.application.chat_tasks import explicit_entities
+        from ournotes_bot.query.song_metrics import parse_chat_ranking_question
+        for name, ids in [('夏露露', [100019]), ('白噪音', [100105]),
+                          ('春日影', [100007, 100091]), ('CRYCHIC版春日影', [100091])]:
+            rows = explicit_entities(self.repo, name + ' EX 几键？')
+            self.assertEqual([row['id'] for row in rows.values()], ids)
+        for name in ('茉', '茉团', 'millsage'):
+            self.assertEqual(parse_chat_ranking_question(name + '哪首歌最短').band_ids, (4,))
+        self.assertIsNone(parse_chat_ranking_question('茉幌哪首歌最短'))
+        self.assertEqual(explicit_entities(self.repo, '为什么要演奏春日影'), {})
+        self.assertEqual(explicit_entities(self.repo, '为什么要演奏春日影动画版'), {})
+        for term, expected in [('春日影时长', {100007, 100091}), ('春日影 BPM', {100007, 100091}),
+                               ('春日影（ID 100091）EX几键', {100091}), ('春日影（ID 100007）EX几键', {100007}),
+                               ('春日影 100007 和 100091 EX 几键', {100007, 100091}),
+                               ('夏露露和春日影 EX 几键', {100019, 100007, 100091})]:
+            self.assertEqual({r['id'] for r in explicit_entities(self.repo, term).values()}, expected, term)
+
+    def test_site_and_scoped_song_choices(self):
+        from ournotes_bot.application.site_lookup import SiteLookup
+        from ournotes_bot.query.entity_lexicon import find_anchor, scoped_song_matches
+        self.repo.metadata.update(data_source='haneoka', data_version='fixture', text_version='fixture')
+        lookup = SiteLookup(self.repo, '歌曲', verify=lambda *_: None, allow_rewrite=True)
+        from ournotes_bot.domain.model_calls import ModelError
+        for text in ('茉幌是哪支乐队', '茉莉花茶有哪些'):
+            strict = SiteLookup(self.repo, text, verify=lambda *_: None)
+            with self.assertRaisesRegex(ModelError, 'query_entity_mismatch'):
+                strict.search(dict(resource='songs', query='茉', server='jp'), None)
+        for term, ids in [('夏露露', [100019]), ('白噪音', [100105]), ('春日影', [100007, 100091])]:
+            self.assertEqual([s.id for s in self.repo.search(term)], ids)
+            result = lookup.search(dict(resource='songs', query=term, server='jp'), None)
+            self.assertEqual([item['id'] for item in result['items']], ids)
+        with patch('ournotes_bot.query.entity_lexicon._aliases',
+                   return_value={'song': {'测试曲': [100019, '100105', 999999]}}):
+            self.assertEqual([s.id for s in self.repo.search('测试曲')], [100019, 100105])
+            self.assertTrue(find_anchor('chart', '测试曲', self.repo).ambiguous)
+            from ournotes_bot.domain.meta_query import MetaSong
+            visible = MetaSong('100019', 'シャルル', None, '', '', None, ())
+            self.assertEqual(scoped_song_matches('测试曲', (visible,)), ('100019',))
+            self.repo.songs = [s for s in self.repo.songs if s.id != 100105]
+            self.assertEqual(resolve_entity('song', '测试曲', self.repo), '100019')
 
     def test_song_versions_and_missing_targets(self):
         self.assertNotIn('春日影',self.words['song'])

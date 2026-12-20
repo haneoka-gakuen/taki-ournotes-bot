@@ -4,7 +4,7 @@
 # Pos: Query / Deterministic 的共享实体定位与别名解析；见 L2-2.md。
 # Effects/Dependencies: 读取别名 JSON；内容版本与最后有效快照按路径保存在进程内，失败保留旧值并记录日志，无网络。
 
-"""Resolve model-proposed names against the current Project Yume cache."""
+"""Resolve query terms and model suggestions against the visible catalog."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 
-from ..data import CHARACTER_GROUPS, CHARACTER_ALIASES, SongRepository, character_identity, normalize, resolve_character_alias
+from ..data import CHARACTER_GROUPS, CHARACTER_ALIASES, SongNames, SongRepository, character_identity, normalize, resolve_character_alias
 
 def _default_alias_file() -> Path:
     source_root = Path(__file__).resolve().parents[3]
@@ -55,6 +55,7 @@ class EntityRef:
 class AnchorResult:
     entity: EntityRef | None
     ambiguous: bool = False
+    song_choices: tuple = ()
 
 
 _lock = RLock()
@@ -224,20 +225,51 @@ def song_alias_targets(needle: str) -> set[str]:
     return {normalize(str(t)) for t in targets if isinstance(t, (str, int))}
 
 
-def scoped_song_matches(term: str, catalog: tuple, *, partial: bool = False) -> tuple[str, ...]:
-    """Resolve names/aliases only against the requested server's Master catalog."""
+def source_songs(repository, needle):
+    """Lookup a normalized ID or title, including band-qualified versions."""
+    index = getattr(repository, "song_name_index", None)
+    if index is not None:
+        return index.exact.get(needle, ())
+    return tuple(song for song in repository.songs
+                 if str(song.id) == needle or needle in SongNames.from_song(song, include_bands=False).titles)
+
+
+def exact_song_selection(repository, term: str, *, include_bands=True):
+    """Return None for a keyword miss, () for conflicting alias categories."""
+    needle = normalize(term)
+    if not needle:
+        return None
+    direct = source_songs(repository, needle)
+    if direct:
+        return tuple({song.id: song for song in direct}.values())
+    match = resolve_exact_alias("song", term, repository)
+    if match.ambiguous:
+        return match.song_choices
+    if match.entity:
+        if match.entity.kind == "song":
+            return tuple(s for s in repository.songs if s.id == match.entity.value)
+        if include_bands:
+            band = normalize(str(match.entity.value))
+            return tuple(s for s in repository.songs if normalize(s.band) == band)
+    return None
+
+
+def exact_songs(repository, term: str):
+    return exact_song_selection(repository, term, include_bands=False) or ()
+
+
+def scoped_song_matches(term, songs) -> tuple[str, ...]:
+    """Look up a name in the selected server's published metric rows only."""
     needle = normalize(term)
     if not needle:
         return ()
-    exact = tuple(key for key, names in catalog if needle == key or needle in {normalize(n) for n in names})
-    if exact:
-        return exact
+    names = {song.song_id: {song.song_id, *map(normalize, SongNames.title_variants(
+        (song.title, *song.titles), (song.band,)))} for song in songs}
+    direct = tuple(key for key, titles in names.items() if needle in titles)
+    if direct:
+        return direct
     targets = song_alias_targets(needle)
-    found = (tuple(key for key, names in catalog if targets.intersection({key, *(normalize(n) for n in names)}))
-             if targets else ())
-    if found or not partial:
-        return found
-    return tuple(key for key, names in catalog if any(needle in normalize(n) for n in names))
+    return tuple(key for key, titles in names.items() if targets.intersection(titles))
 
 
 def mentions_outside_catalog(query: str) -> bool:
@@ -266,6 +298,14 @@ def _support_character_names(card, index: int) -> set[str]:
     return names
 
 
+def distinct_band_names(names):
+    """Keep one original spelling per band, ignoring case only."""
+    bands = {}
+    for name in names:
+        bands.setdefault(name.casefold(), name)
+    return tuple(bands.values())
+
+
 def _resolve_source_entity(intent: str, term: str, repository: SongRepository) -> str | None:
     """Return a safe canonical query, or None when a name is absent or ambiguous.
 
@@ -290,9 +330,9 @@ def _resolve_source_entity(intent: str, term: str, repository: SongRepository) -
         return None
 
     if intent in {"song", "chart"}:
-        title_ids = {song.id for song in repository.songs if needle in _names(song, "title")}
-        bands = {song.band for song in repository.songs
-                 if intent == "song" and needle in _names(song, "band")}
+        title_ids = {song.id for song in source_songs(repository, needle)}
+        bands = distinct_band_names(song.band for song in repository.songs
+                                    if intent == "song" and needle in _names(song, "band"))
         if len(title_ids) + len(bands) != 1:
             return None
         return str(next(iter(title_ids))) if title_ids else next(iter(bands))
@@ -307,7 +347,7 @@ def _resolve_source_entity(intent: str, term: str, repository: SongRepository) -
             if needle in _names(card, "character")
             or any(needle == normalize(part.strip()) for part in card.character.split("/"))
         }
-        bands = {card.band for card in repository.cards if needle in _names(card, "band")}
+        bands = distinct_band_names(card.band for card in repository.cards if needle in _names(card, "band"))
         if len(card_ids) + len(characters) + len(bands) != 1:
             return None
         if card_ids:
@@ -325,11 +365,11 @@ def _resolve_source_entity(intent: str, term: str, repository: SongRepository) -
             for index, name in enumerate(card.characters)
             if any(needle == normalize(value) for value in _support_character_names(card, index))
         }
-        bands = {
+        bands = distinct_band_names(
             band for card in repository.support_cards
             for band in card.catalog.get("bands", ())
             if band and needle in band_name_variants(band)
-        }
+        )
         if len(card_ids) + len(characters) + len(bands) != 1:
             return None
         if card_ids:
@@ -396,9 +436,11 @@ def resolve_character_fragment(term: str, repository: SongRepository) -> str | N
 def _resolve_alias_target(kind: str, target: str, repository: SongRepository) -> str | None:
     """Keep each manually edited alias in its declared entity category."""
     needle = normalize(target)
-    if kind in {"song", "card", "support_card"}:
-        items = (repository.songs if kind == "song" else
-                 repository.cards if kind == "card" else repository.support_cards)
+    if kind == "song":
+        matches = {song.id for song in source_songs(repository, needle)}
+        return str(next(iter(matches))) if len(matches) == 1 else None
+    if kind in {"card", "support_card"}:
+        items = repository.cards if kind == "card" else repository.support_cards
         matches = {item.id for item in items if
                    (needle.isdecimal() and item.id == int(needle)) or needle in _names(item, "title")}
         return str(next(iter(matches))) if len(matches) == 1 else None
@@ -415,14 +457,16 @@ def _resolve_alias_target(kind: str, target: str, repository: SongRepository) ->
         )
         return next(iter(matches)) if len(matches) == 1 else None
     if kind == "band":
-        matches = {item.band for item in (*repository.songs, *repository.cards)
-                   if band_name_variants(target).intersection(_names(item, "band"))}
-        matches.update(
+        variants = band_name_variants(target)
+        names = [item.band for item in (*repository.songs, *repository.cards)
+                 if variants.intersection(_names(item, "band"))]
+        names.extend(
             band for card in repository.support_cards
             for band in card.catalog.get("bands", ())
-            if band and band_name_variants(target).intersection(band_name_variants(band))
+            if band and variants.intersection(band_name_variants(band))
         )
-        return next(iter(matches)) if len(matches) == 1 else None
+        matches = distinct_band_names(names)
+        return matches[0] if len(matches) == 1 else None
     return None
 
 
@@ -436,7 +480,7 @@ def _source_name_exists(intent: str, term: str, repository: SongRepository) -> b
         if index is not None:
             return needle in index.exact or (intent == "song" and needle in index.band_names)
         return any(
-            needle == str(song.id) or needle in _names(song, "title")
+            needle == str(song.id) or needle in SongNames.from_song(song, include_bands=False).titles
             or (intent == "song" and needle in _names(song, "band"))
             for song in repository.songs
         )
@@ -470,6 +514,10 @@ def resolve_exact_alias(intent: str, term: str, repository: SongRepository) -> A
     entries = _aliases()
     found: set[EntityRef] = set()
     for kind in kinds:
+        if kind == "song":
+            for target in song_alias_targets(needle):
+                found.update(EntityRef("song", song.id) for song in source_songs(repository, target))
+            continue
         aliases = entries.get(kind, {})
         if not isinstance(aliases, dict):
             continue
@@ -479,6 +527,9 @@ def resolve_exact_alias(intent: str, term: str, repository: SongRepository) -> A
             canonical = _resolve_alias_target(kind, target, repository)
             if canonical is not None:
                 found.add(EntityRef(kind, int(canonical) if kind in {"song", "card", "support_card"} else canonical))
+    if len(found) > 1 and all(ref.kind == "song" for ref in found):
+        ids = {ref.value for ref in found}
+        return AnchorResult(None, True, tuple(s for s in repository.songs if s.id in ids))
     return AnchorResult(next(iter(found)) if len(found) == 1 else None, len(found) > 1)
 
 
@@ -489,10 +540,12 @@ def card_alias_spellings(*, support=False) -> tuple[str, ...]:
                                  for alias in entries.get(kind, {})))
 
 
-def known_alias_names(repository: SongRepository) -> tuple[str, ...]:
+@alias_scope()
+def known_alias_names(repository: SongRepository, text: str | None = None) -> tuple[str, ...]:
     """Only list nicknames that ordinary song/card commands can actually use."""
     entries = _aliases()
-    names = [key for key, alias in CHARACTER_ALIASES.items()
+    needle = normalize(text) if text is not None else None
+    names = [key for key, alias in CHARACTER_ALIASES.items() if needle is None or normalize(key) in needle
              if any(normalize(character_identity(card.character)) == normalize(alias.display)
                     for card in repository.cards) or any(
                         normalize(character_identity(name)) == normalize(alias.display)
@@ -503,8 +556,11 @@ def known_alias_names(repository: SongRepository) -> tuple[str, ...]:
             continue
         intent = "song" if kind in {"song", "band"} else "support_card" if kind == "support_card" else "card"
         for alias in aliases:
-            if isinstance(alias, str) and (resolve_exact_alias(intent, alias, repository).entity
-                    or (kind == "character" and resolve_exact_alias("support_card", alias, repository).entity)):
+            if needle is not None and normalize(alias) not in needle:
+                continue
+            match = resolve_exact_alias(intent, alias, repository)
+            if match.entity or match.song_choices or (
+                    kind == "character" and resolve_exact_alias("support_card", alias, repository).entity):
                 names.append(alias)
     return tuple(dict.fromkeys(names))
 
@@ -537,20 +593,32 @@ def _mentioned(text: str, name: str) -> bool:
     return needle in normalize(text)
 
 
-def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=()):
+def mentions_alias(text, alias):
+    """Single Han selectors must stand alone, including in tool-extracted terms."""
+    if not _mentioned(text, alias):
+        return False
+    needle = normalize(alias)
+    if len(needle) != 1 or needle.isascii():
+        return True
+    pattern = (r'(?:^|[\s,，。！？?!=：:]|查询|查看|查一下|查|找)' + re.escape(alias)
+               + r'(?=$|[\s,，。！？?!=：:]|的|歌曲|曲目|歌|成员卡|角色卡|卡牌|卡|留影卡|支援卡|快照|乐队|团)')
+    return bool(re.search(pattern, text, re.I))
+
+
+def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(), include_choices=False):
     """Match a title pair before applying a more specific band qualifier."""
     plural = re.search(r'(?:两|兩|二|2)首|同名|(?:两|兩|2)(?:个|個|种|種)?版|不同版本', text)
     chart = re.search(r'物量|音符|(?:[几幾]|多少)[个個]?[键鍵]|谱面|譜面|等级|等級|难度|難度|(?<![a-z])(?:notes?|ex(?:pert)?|hard|normal|easy)(?![a-z])', text, re.I)
     conflict = chart and re.search(r'\d+(?:\.\d+)?\s*(?:个|個|级|級|notes?)?\s*(?:还是|還是|或是?|vs\.?|/)\s*\d+', text, re.I)
     if chart and re.search(r'哪[个個]|分[别別]是|[对對][应應]哪', text):
         plural = plural or re.search(r'\d+(?:\.\d+)?\s*(?:和|跟|与|與|、)\s*\d+(?:\.\d+)?', text)
-    if not (plural or chart):
+    details = include_choices and re.search(r'时长|時長|多少[级級]|[几幾][级級]|(?<![a-z])(?:bpm|nps|id)(?![a-z])', text, re.I)
+    if not (plural or chart or details or (include_choices and '版' in text)):
         return ()
     question = normalize(text)
     groups = {}
     for song in repository.songs:
-        for title in (song.title, *song.localized.get('title', {}).values()):
-            name = re.sub(r'\([^()]{1,64}(?:ver\.?|版)\)$', '', normalize(title))
+        for name in SongNames.from_song(song, include_bands=False).titles:
             if len(name) >= 2 and not name.isdecimal() and name in question:
                 groups.setdefault(name, {})[song.id] = song
     # Neither an ambiguous translation nor an incomplete pair can select versions.
@@ -560,9 +628,12 @@ def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(
     ids, rows = next(iter(pairs.items()))
     # A previous literal lookup can match the unqualified sibling.
     # Only refine that pair. Never discard an unrelated song in the turn.
-    if len(ids) != 2 or not set(anchored_ids).issubset(ids):
+    if len(ids) != 2 or (not include_choices and not set(anchored_ids).issubset(ids)):
         return ()
     pair = tuple(rows[ident] for ident in ids)
+    explicit = tuple(song for song in pair if _mentioned(text, str(song.id)))
+    if explicit:
+        return explicit
     bands = [normalize(song.band) for song in pair]
     terms = [[band] if band else [] for band in bands]
     for alias, target in band_aliases():
@@ -574,6 +645,8 @@ def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(
     positions = {i: min(question.index(term) for term in group if term in question)
                  for i, group in enumerate(terms) if any(term in question for term in group)}
     mentioned = sorted(positions, key=positions.get)
+    if not (plural or chart or details or mentioned):
+        return ()
     if not plural:
         # A band qualifier identifies the chart even when the literal title
         # happens to be the unqualified name of the other band's version.
@@ -585,7 +658,9 @@ def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(
             if len(selected) == 1:
                 return (pair[selected[0]],)
         if not conflict and len(mentioned) < 2:
-            return ()
+            # Unqualified chart questions can expose choices without asserting
+            # that the user requested a comparison or chose either version.
+            return pair if include_choices and not mentioned and not set(anchored_ids).intersection(ids) else ()
     if mentioned == [1, 0]:
         return pair[::-1]
     return pair
@@ -606,6 +681,12 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
                "card": {"card", "character", "band"},
                "support_card": {"support_card", "character", "band"}}.get(intent, set())
     found: set[EntityRef] = set()
+    if "song" in allowed:
+        songs = exact_songs(repository, text)
+        if len(songs) > 1:
+            return AnchorResult(None, True, songs)
+        if songs:
+            return AnchorResult(EntityRef("song", songs[0].id))
     exact = resolve_exact_alias(intent, text, repository)
     if exact.entity or exact.ambiguous:
         return exact
@@ -618,28 +699,40 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
             return AnchorResult(EntityRef('character', fragment))
 
     if "song" in allowed:
-        for song in repository.songs:
-            names = {str(song.id), *song.titles, *song.localized.get("title", {}).values()}
+        # In a sentence, a complete version title also contains the bare
+        # sibling name. Count the latter only when it occurs separately.
+        rows = getattr(repository, "song_name_index", None)
+        rows = rows.rows if rows else tuple(SongNames.from_song(s, include_bands=False) for s in repository.songs)
+        question = normalize(text)
+        qualified = {title for row in rows for title in row.titles
+                     if "(" in title and title in question and title.endswith(("ver.)", "ver)"))
+                     and title.rsplit("(", 1)[0] in row.titles}
+        for title in qualified:
+            question = question.replace(title, "|")
+        for row in rows:
+            song = row.song
+            names = {str(song.id), *row.titles}
             if intent == "chart" and 100000 < song.id < 200000:
                 names.add(str(song.id - 100000))
-            if any(_mentioned(text, name) for name in names):
+            if names & qualified or any(_mentioned(question if qualified else text, name) for name in names):
                 found.add(EntityRef("song", song.id))
+    bands = {}
     if "band" in allowed:
         if intent != "support_card":
             for song in repository.songs:
                 if any(_mentioned(text, name) for name in
                        {song.band, *song.localized.get("band", {}).values()}):
-                    found.add(EntityRef("band", song.band))
+                    bands.setdefault(song.band.casefold(), song.band)
         if intent == "card":
             for card in repository.cards:
                 if any(_mentioned(text, name) for name in
                        {card.band, *card.localized.get("band", {}).values()}):
-                    found.add(EntityRef("band", card.band))
+                    bands.setdefault(card.band.casefold(), card.band)
         if intent == "support_card":
             for card in repository.support_cards:
                 for band in card.catalog.get("bands", ()):
                     if band and any(_mentioned(text, name) for name in band_name_variants(band)):
-                        found.add(EntityRef("band", band))
+                        bands.setdefault(band.casefold(), band)
     if "card" in allowed:
         for card in repository.cards:
             names = {card.title, *card.localized.get("title", {}).values()}
@@ -683,28 +776,28 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
         if not isinstance(entries, dict):
             continue
         for alias_name, target in entries.items():
-            if not isinstance(alias_name, str) or not isinstance(target, str) or not _mentioned(text, alias_name):
+            if not mentions_alias(text, alias_name):
                 continue
-            if len(normalize(alias_name)) == 1 and not normalize(alias_name).isascii():
-                # Single-letter band names are selectors, not arbitrary substrings
-                # of a song title, a character name or another band's full name.
-                pattern = r'(?:^|[\s,，。！？?!=：:]|查询|查看|查一下|查|找)' + re.escape(alias_name) + r'(?=$|[\s,，。！？?!=：:]|的|歌曲|曲目|歌|成员卡|角色卡|卡牌|卡|留影卡|支援卡|快照|乐队|团)'
-                if not re.search(pattern, text, re.I):
-                    continue
+            if kind == "song":
+                found.update(EntityRef("song", s.id) for s in exact_songs(repository, alias_name))
+                continue
             canonical = _resolve_alias_target(kind, target, repository)
             if canonical is not None:
-                found.add(EntityRef(kind, int(canonical) if kind in {"song", "card", "support_card"} else canonical))
+                if kind == "band":
+                    bands.setdefault(canonical.casefold(), canonical)
+                else:
+                    found.add(EntityRef(kind, int(canonical) if kind in {"song", "card", "support_card"} else canonical))
 
     # A specific song/card accompanied by its own band or character is one subject.
     for item in tuple(found):
         if item.kind == "song":
             song = next((row for row in repository.songs if row.id == item.value), None)
             if song:
-                found.discard(EntityRef("band", song.band))
+                bands.pop(song.band.casefold(), None)
         if item.kind == "card":
             card = next((row for row in repository.cards if row.id == item.value), None)
             if card:
-                found.discard(EntityRef("band", card.band))
+                bands.pop(card.band.casefold(), None)
                 found.discard(EntityRef("character", character_identity(card.character)))
         if item.kind == "support_card":
             card = next((row for row in repository.support_cards if row.id == item.value), None)
@@ -712,10 +805,12 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
                 for name in card.characters:
                     found.discard(EntityRef("character", character_identity(name)))
                 for band in card.catalog.get("bands", ()):
-                    found.discard(EntityRef("band", band))
+                    if band:
+                        bands.pop(band.casefold(), None)
         if item.kind == "character":
             for card in repository.cards:
                 if character_identity(card.character) == item.value:
-                    found.discard(EntityRef("band", card.band))
+                    bands.pop(card.band.casefold(), None)
 
+    found.update(EntityRef("band", name) for name in bands.values())
     return AnchorResult(next(iter(found)) if len(found) == 1 else None, len(found) > 1)

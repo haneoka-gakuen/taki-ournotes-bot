@@ -191,24 +191,37 @@ class _Roster:
         self.groups = {}
         self.ready = {}
         self.active = {}
+        self.backups = {}
         self.unresolved = set()
         self.paused = OrderedDict()
         self.done = Condition(_lock)
 
-    def submit(self, group, index):
+    def key(self, group, index):
         owner, urls = group
         stamps = self.groups[group]
-        key = object()
-        if all(stamps):
-            identity = (self.server, owner, urls, sorted(stamps), self.compact, index)
-            key = sha256(repr(identity).encode()).digest()
+        if not all(stamps):
+            return object()
+        identity = (self.server, owner, urls, sorted(stamps), self.compact, index)
+        return sha256(repr(identity).encode()).digest()
+
+    def submit(self, group, index):
+        if index == 1 and group in self.backups:
+            self.ready[group] = self.backups.pop(group)
+            return True
+        urls = group[1]
+        key = self.key(group, index)
         reserved = len(self.unresolved) if index > 1 else 0
         task = _submit(key, self.load, self.server, urls[index], self.compact, self.budget, reserved)
         if isinstance(task, bytes):
             self.ready[group] = task
         elif task is not None:
             if index == 0 and len(urls) > 1:
-                self.unresolved.add(group)
+                backup = _recent.get(self.key(group, 1))
+                if backup and backup[0] > self.budget.deadline:
+                    # Keep the exact fallback even if the shared cache evicts it.
+                    self.backups[group] = backup[1]
+                else:
+                    self.unresolved.add(group)
             self.active[group] = task
             task.future.add_done_callback(partial(self.finished, group, index))
         return task is not None

@@ -697,6 +697,48 @@ class RankingProfileTests(unittest.TestCase):
                 self.assertEqual(urls.count('backup'), int(outcome == 'miss'))
                 self.assertEqual(urls.count('a8'), int(outcome != 'miss'))
 
+    def test_warm_backup_only_releases_a_slot_for_the_same_observation_through_deadline(self):
+        from threading import Event
+
+        for stamp, case in enumerate(('warm', 'changed', 'expiring'), 40):
+            with self.subTest(case=case):
+                a = ('a', stamp, ('first', 'second', 'third'))
+                b = ('b', stamp, ('slow', 'backup'))
+                self.load.side_effect = lambda _, url, t: self.raw if url == 'backup' else None
+                self.assertTrue(self.render([b]))
+                if case == 'changed':
+                    b = ('b', stamp + 100, b[2])
+                elif case == 'expiring':
+                    key, (_, data) = self.api._recent.popitem()
+                    self.api._recent[key] = (self.api.monotonic() + 3, data)
+
+                release, third = Event(), Event()
+
+                def fetch(server, url, timeout):
+                    if url == 'slow':
+                        release.wait(3)
+                    if url == 'third':
+                        third.set()
+                        return self.raw
+                    return self.raw if url == 'backup' else None
+
+                def prepare():
+                    try:
+                        self.assertEqual(third.wait(1 if case == 'warm' else .15), case == 'warm')
+                        if case == 'warm':
+                            self.api._recent.clear()
+                    finally:
+                        release.set()
+
+                self.load.reset_mock()
+                self.load.side_effect = fetch
+                with self.api.profile_scope():
+                    self.api.profile_budget().left = 4
+                    result = self.render([a, b], prepare=prepare)
+                self.assertIn(('b', b[2]), result)
+                self.assertEqual(self.load.call_count, 4)
+                self.assertEqual(len(result), 1 if case == 'changed' else 2)
+
 
     def test_reserved_slot_does_not_block_a_cached_third_page(self):
         from threading import Event

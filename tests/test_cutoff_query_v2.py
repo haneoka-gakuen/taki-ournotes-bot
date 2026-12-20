@@ -655,6 +655,90 @@ class RankingProfileTests(unittest.TestCase):
         self.assertEqual(sum(c.args[1].startswith('first-') for c in self.load.call_args_list), 22)
         self.assertFalse(self.api._recent)
 
+    def test_failed_page_advances_during_art_without_overtaking_queued_first_pages(self):
+        from threading import Event
+
+        backup, release = Event(), Event()
+        rows = [('target', 10, ('missing', 'ready'))]
+        rows.extend((str(i), 10, (f'peer-{i}',)) for i in range(9))
+
+        def fetch(server, url, timeout):
+            if url == 'missing':
+                return None
+            if url == 'ready':
+                backup.set()
+            elif url == 'peer-0':
+                release.wait(3)
+            return self.raw
+
+        def art():
+            try:
+                self.assertTrue(backup.wait(2))
+            finally:
+                release.set()
+            return {}
+
+        submitted = []
+        submit = self.api._submit
+
+        def record(*args):
+            submitted.append(args[3])
+            return submit(*args)
+
+        self.load.side_effect = fetch
+        with patch.object(self.api, '_submit', side_effect=record):
+            self.assertEqual(len(self.render(rows, prepare=art)), 10)
+        self.assertEqual(submitted, [row[2][0] for row in rows] + ['ready'])
+
+    def test_fallback_does_not_wait_for_a_slow_peer_or_cross_observations(self):
+        from threading import Event
+
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                release = Event()
+                stamp = 20 + reverse
+                rows = [('one', stamp, ('missing', 'ready')), ('two', stamp, ('slow',))]
+
+                def fetch(server, url, timeout):
+                    if url == 'missing':
+                        raise TimeoutError()
+                    if url == 'ready':
+                        release.set()
+                    elif not release.wait(1):
+                        return None
+                    return self.raw
+
+                self.load.side_effect = fetch
+                self.load.reset_mock()
+                self.assertEqual(len(self.render(rows[::-1] if reverse else rows)), 2)
+                self.assertEqual(self.load.call_count, 3)
+
+    def test_full_queue_can_recover_while_preparing_art(self):
+        from threading import Event
+
+        release = Event()
+        api = self.api
+        budgets = [api.ProfileBudget(), api.ProfileBudget()]
+
+        def hold(*args):
+            release.wait(3)
+
+        def art():
+            release.set()
+            for task in occupied:
+                task.future.result(timeout=2)
+            return {}
+
+        self.load.side_effect = lambda server, url, timeout: self.raw if url == 'ready' else None
+        try:
+            occupied = [api._submit(object(), hold, 'jp', str(i), False, budgets[i // 16])
+                        for i in range(32)]
+            self.assertEqual(len(api._pending), 32)
+            self.assertTrue(self.render([('1', 10, ('missing', 'ready'))], prepare=art))
+        finally:
+            release.set()
+        self.assertEqual([call.args[1] for call in self.load.call_args_list], ['missing', 'ready'])
+
     def test_last_download_can_still_join_or_reuse_a_fallback_page(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -906,6 +990,58 @@ class RankingProfileTests(unittest.TestCase):
                 var.reset(token)
         self.assertEqual(art.call_count, 2)
         self.load.assert_not_called()
+
+    def test_shared_fallback_survives_one_cancelled_waiter(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        started, joined, failed, backup, finish = (Event() for _ in range(5))
+        rows = [('123', 10, ('missing', 'ready'))]
+        first = self.api.ProfileBudget()
+        first.stop = Event()
+
+        def fetch(server, url, timeout):
+            if url == 'missing':
+                started.set()
+                failed.wait(3)
+                return None
+            backup.set()
+            finish.wait(3)
+            return self.raw
+
+        self.load.side_effect = fetch
+        with ThreadPoolExecutor(2) as pool:
+            a = pool.submit(self.api.roster_profiles, {}, 'jp', rows, self.load, False, dict, first)
+            try:
+                self.assertTrue(started.wait(2))
+                b = pool.submit(self.render, rows, 'jp', joined.set)
+                self.assertTrue(joined.wait(2))
+                failed.set()
+                self.assertTrue(backup.wait(2))
+                first.stop.set()
+                self.assertFalse(a.result(timeout=2)[1])
+            finally:
+                failed.set()
+                finish.set()
+            self.assertTrue(b.result(timeout=2))
+        self.assertEqual([call.args[1] for call in self.load.call_args_list], ['missing', 'ready'])
+        self.assertFalse(self.api._pending)
+
+    def test_all_pending_pages_stop_at_cap_and_respect_each_retry_deadline(self):
+        from ournotes_bot.sources.haneoka import arena_profiles
+
+        rows = [(str(i), 10, tuple(f'/api/v1/game/records/jp/cards/{i}_{j}.png' for j in range(3)))
+                for i in range(1, 9)]
+        self.load = arena_profiles.profile_thumbnail
+        pending = (404, b'{"error":{"kind":"pending","retryAfter":60}}', {})
+        with patch.object(arena_profiles, '_retry_at', {}), \
+             patch.object(arena_profiles, 'public_response', return_value=pending) as fetch:
+            self.assertFalse(self.render(rows))
+            self.assertEqual(len({call.args[0] for call in fetch.call_args_list}), 24)
+            self.assertFalse(self.render(rows))
+            self.assertEqual(fetch.call_count, 24)
+        self.assertFalse(self.api._pending)
+        self.assertFalse(self.api._recent)
 
     def test_generated_card_retries_only_after_pending_expires(self):
         from ournotes_bot.sources.haneoka import arena_profiles

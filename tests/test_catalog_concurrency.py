@@ -212,6 +212,81 @@ class CatalogConcurrencyTests(unittest.TestCase):
                     self.assertFalse(self.source.path.exists())
                     self.assertFalse(self.repo.capture_catalog().cards)
 
+    def test_new_local_preview_retires_detail_borrowed_from_peer(self):
+        for server, resource, group in (("jp", "cards", 1), ("intl", "support-cards", 2)):
+            doc = self.saved["documents"][server]
+            rows = doc[resource]
+            spec = doc["catalog"]["resources"][resource]
+            original = rows.pop("51")
+            region = catalog.REGIONS["jp" if server == "jp" else "tw"]
+
+            def fetch(url, *args):
+                path = urlsplit(url).path
+                if path.endswith(f"/{server}/{resource}"):
+                    if "id" in parse_qs(urlsplit(url).query):
+                        if case != "batch":
+                            raise TimeoutError()
+                    elif case != "index":
+                        _, headers = self.fetch_catalog(url, *args)
+                        return catalog.encoded({k: {catalog.ENTITIES[resource]: int(k)} for k in rows}), headers
+                if case == "batch" and path.endswith(f"/{server}/skill-reference"):
+                    raise TimeoutError()
+                return self.fetch_catalog(url, *args)
+
+            for case in ("timeout", "index", "batch"):
+                with self.subTest(server=server, case=case):
+                    rows.pop("51", None)
+                    spec["count"] = len(rows)
+                    self.source.fetch = self.fetch_catalog
+                    self.repo.refresh()
+                    result = self.source.regional_result(self.source.saved_publication, region, stale=False)
+                    self.assertIn(51, [card.id for card in result[0][group]])
+                    if case != "timeout":
+                        rows["51"] = {catalog.ENTITIES[resource]: 51, "__contentPreview": True}
+                        spec["count"] = len(rows)
+                    self.source.fetch = fetch
+                    if case == "timeout":
+                        self.repo.refresh()
+                        self.assertEqual(self.repo.cache_state, "stale")
+                        self.assertTrue(self.source.path.exists())
+                    else:
+                        with self.assertRaises(DataError):
+                            self.repo.refresh()
+                        self.assertIsNone(self.source.saved_publication)
+                        self.assertFalse(self.source.path.exists())
+            rows["51"] = original
+            spec["count"] = len(rows)
+
+    def test_bad_sibling_cannot_hide_an_identified_batch_preview(self):
+        def fetch(url, *args):
+            raw, headers = self.fetch_catalog(url, *args)
+            if urlsplit(url).path.endswith("/jp/cards") and "id" in parse_qs(urlsplit(url).query):
+                batch = json.loads(raw)
+                rows = batch["items"]
+                rows["26"] = {"cardId": 99, "__contentPreview": True}
+                if case != "bad_only":
+                    rows["1"] = {"cardId": 1, "__contentPreview": True}
+                if case == "wrong_source":
+                    headers["x-haneoka-source-id"] = "not-this-source"
+                first = "1" if case == "valid_first" else "26"
+                batch["items"] = {first: rows[first], **rows}
+                raw = json.dumps(batch).encode()
+            return raw, headers
+
+        for case in ("bad_only", "wrong_source", "valid_first", "valid_last"):
+            with self.subTest(case=case):
+                self.source.fetch = self.fetch_catalog
+                self.repo.refresh()
+                self.source.fetch = fetch
+                if case in ("bad_only", "wrong_source"):
+                    self.repo.refresh()
+                    self.assertEqual(self.repo.cache_state, "stale")
+                    self.assertTrue(self.source.path.exists())
+                else:
+                    with self.assertRaises(DataError):
+                        self.repo.refresh()
+                    self.assertFalse(self.source.path.exists())
+
     def test_quarantine_failure_denies_restart_until_public_resync(self):
         for block_unlink in (False, True):
             with self.subTest(block_unlink=block_unlink):

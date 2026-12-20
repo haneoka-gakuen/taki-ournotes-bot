@@ -1161,7 +1161,7 @@ class CatalogRepository:
             check_headers(headers, ident or identity(value, server))
             return value
 
-        def fetch_entities(server, resource, ident, ids, batch_size, *, index=None, prior=None):
+        def fetch_entities(server, resource, ident, ids, batch_size, *, index=None):
             entities = {}
             for offset in range(0, len(ids), batch_size):
                 requested = ids[offset:offset + batch_size]
@@ -1171,13 +1171,7 @@ class CatalogRepository:
                         or set(items) != set(requested)):
                     raise ValueError("incomplete Catalog batch")
                 if index is not None:
-                    for key, row in items.items():
-                        if key != str(integer(row[ENTITIES[resource]], 1)):
-                            raise ValueError("Catalog batch identity mismatch")
-                        observe(resource, key, row, prior)
-                        if (index[key].get("__contentPreview") is True
-                                and row.get("__contentPreview") is not True):
-                            raise ValueError("Catalog index and entity visibility disagree")
+                    observe(resource, items, index=index)
                 entities.update(items)
             return entities
 
@@ -1188,15 +1182,35 @@ class CatalogRepository:
                 raise ValueError("Catalog identity mismatch")
             song_counts[server] = integer(catalog["resources"]["songs"]["count"], 1, 5000)
 
-            previous = self.saved["documents"][server] if self.saved and authorized_fetch is None else {}
+            published = self.saved["documents"] if self.saved and authorized_fetch is None else {}
+            previous = published.get(server, {})
+            peer = published.get("intl" if server == "jp" else "jp", {})
             withdrawn = threading.Event()
 
-            def observe(resource, key, row, prior):
-                marker = row.get("__contentPreview", False)
-                if marker is not False and visibility(prior.get(key), resource) == "formal":
-                    withdrawn.set()
-                if type(marker) is not bool:
-                    raise ValueError("unknown Catalog visibility")
+            def observe(resource, rows, *, index=None):
+                # Headers and the requested key set are already verified. A bad
+                # sibling rejects the batch, but cannot mask a valid withdrawal.
+                local = previous.get(resource, {})
+                other = peer.get(resource, {})
+                problem = None
+                for key, row in rows.items():
+                    value = row.get(ENTITIES[resource]) if isinstance(row, dict) else None
+                    if type(value) is not int or str(value) != key:
+                        problem = "Catalog batch identity mismatch"
+                        continue
+                    marker = row.get("__contentPreview", False)
+                    if marker is not False:
+                        # Match _shared_guide only for this observed key. Peer
+                        # membership is never evidence of a local deletion.
+                        prior = local[key] if key in local else other.get(key)
+                        if visibility(prior, resource) == "formal":
+                            withdrawn.set()
+                    if type(marker) is not bool:
+                        problem = "unknown Catalog visibility"
+                    elif index is not None and index[key].get("__contentPreview") is True and not marker:
+                        problem = "Catalog index and entity visibility disagree"
+                if problem:
+                    raise ValueError(problem)
 
             @public_http_scope()
             def collection(resource):
@@ -1227,11 +1241,9 @@ class CatalogRepository:
                 # Only trust a complete, identity-checked index. Record the
                 # signal before starting the next fallible request.
                 if resource in _GUIDE_RESOURCES:
-                    for key, row in rows.items():
-                        observe(resource, key, row, prior)
+                    observe(resource, rows)
                 if resource in _RECORD_RESOURCES:
-                    rows = fetch_entities(server, resource, ident, sorted(rows), 100,
-                                          index=rows, prior=prior)
+                    rows = fetch_entities(server, resource, ident, sorted(rows), 100, index=rows)
                 return resource, rows
 
             try:

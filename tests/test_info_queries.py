@@ -1717,6 +1717,26 @@ class PublicQueryContractTests(unittest.TestCase):
         self.assertIn('/查激奏榜线', execute_arena('MyGO 人数', repo, command='查激奏舞台').text)
         self.assertIn('/查激奏舞台', execute_arena('MyGO 排期', repo, command='查激奏榜线').text)
 
+    def test_arena_favorite_preview_never_requests_art_or_loses_the_player(self):
+        import json
+        from ournotes_bot.sources.haneoka.arena_profiles import arena_players
+
+        url = '/api/v1/game/records/jp/cards/123_demo.png'
+        page = SimpleNamespace(game_region='jp', body=json.dumps({'rows': [
+            {'position': 1, 'profileId': '123', 'favoriteMemberCardId': 51,
+             'profileCard': {'thumbnailUrls': [url]}, 'totalPower': 876},
+        ]}))
+        row = {'cardId': 51, '__contentPreview': True}
+        saved = {'documents': {'jp': {'cards': {'51': row}}},
+                 'identities': {'jp': {'releaseId': 'r-' + 'a' * 20}}}
+        for extra in ({}, {'images': {'thumbnail': '/assets/jp/preview.png'}},
+                      {'rarity': 4, 'cardType': 1},
+                      {'raw': {'_id': 51, '_assetID': 77}, 'assetId': 77}):
+            row.update(extra)
+            player = dict(arena_players(page, {1}, saved, True))[1]
+            self.assertEqual((player.profile_id, player.power, player.thumbnails), ('123', 876, (url,)))
+            self.assertEqual((player.avatar, player.rarity, player.attribute), ('', None, ''))
+
     def _arena_source(self, clock, fail=()):
         import json
         import re

@@ -170,6 +170,123 @@ class CatalogConcurrencyTests(unittest.TestCase):
         cold.load(prefer_public_cache=True)
         self.assertEqual(cold.state, "cached")
 
+    def test_index_or_early_batch_withdrawal_survives_later_failure(self):
+        doc = self.saved["documents"]["jp"]
+        rows = doc["cards"]
+        for num in range(500, 500 + 101 - len(rows)):
+            row = copy.deepcopy(rows["1"])
+            old = row["assetId"]
+            row["cardId"] = row["raw"]["_id"] = num
+            row["assetId"] = row["raw"]["_assetID"] = num + 1000
+            row["images"] = {k: v.replace(f"/{old}/", f"/{num+1000}/") for k, v in row["images"].items()}
+            rows[str(num)] = row
+        doc["catalog"]["resources"]["cards"]["count"] = len(rows)
+
+        def fetch(url, *args):
+            raw, headers = self.fetch_catalog(url, *args)
+            if urlsplit(url).path.endswith("/jp/cards"):
+                ids = parse_qs(urlsplit(url).query).get("id", [])
+                if ids and (case == "index" or len(ids) == 1):
+                    raise TimeoutError()
+                if not ids and case in ("index", "disagree"):
+                    return catalog.encoded({**rows, "1": {"cardId": 1, "__contentPreview": True}}), headers
+                if ids and case in ("batch", "wrong_id"):
+                    page = json.loads(raw)
+                    page["items"]["1"] = {"cardId": 1 if case == "batch" else 2, "__contentPreview": True}
+                    return catalog.encoded(page), headers
+            return raw, headers
+
+        for case in ("offline", "wrong_id", "index", "batch", "disagree"):
+            with self.subTest(case=case):
+                self.source.fetch = self.fetch_catalog
+                self.repo.refresh()
+                self.assertTrue(self.source.path.exists())
+                self.source.fetch = fetch
+                if case in ("offline", "wrong_id"):
+                    self.repo.refresh()
+                    self.assertEqual(self.repo.cache_state, "stale")
+                    self.assertTrue(self.source.path.exists())
+                else:
+                    with self.assertRaises(DataError):
+                        self.repo.refresh()
+                    self.assertFalse(self.source.path.exists())
+                    self.assertFalse(self.repo.capture_catalog().cards)
+
+    def test_quarantine_failure_denies_restart_until_public_resync(self):
+        for block_unlink in (False, True):
+            with self.subTest(block_unlink=block_unlink):
+                self.source.fetch = self.fetch_catalog
+                self.repo.refresh(scheduled=True)
+                self.visibility["version"] += 1
+                def offline(url, *args):
+                    if url.endswith("content-visibility"):
+                        return self.fetch_catalog(url, *args)
+                    raise TimeoutError()
+
+                self.source.fetch = offline
+                unlink = Path.unlink
+                def remove(path, **kwargs):
+                    if block_unlink and path == self.source.path:
+                        raise PermissionError()
+                    return unlink(path, **kwargs)
+
+                with patch.object(os, "replace", side_effect=PermissionError()), patch.object(Path, "unlink", remove):
+                    with self.assertRaises(DataError):
+                        self.repo.refresh(scheduled=True)
+                self.assertFalse(self.repo.capture_catalog().cards)
+                self.assertEqual(self.source.path.exists(), block_unlink)
+                cold = catalog.CatalogRepository(self.source.path, fetch=offline, clock=lambda: self.now)
+                with self.assertRaises(DataError):
+                    cold.load(prefer_public_cache=True)
+                cold.fetch = self.fetch_catalog
+                cold.load(refresh=True, guest_version=self.visibility["version"])
+                self.assertTrue(cold._read_public_snapshot())
+                self.assertFalse(cold._revoked_path.exists())
+
+    def test_rollback_projection_blocks_peer_fallback_and_restores_visible_peer(self):
+        for resource in ("cards", "support-cards"):
+            row = self.saved["documents"]["jp"][resource]["51"]
+            row.update(__contentPreview=True, prefix=["must-not-persist"])
+            if resource == "cards":
+                for key in ("raw", "assetId", "images"):
+                    row.pop(key)
+        self.repo.refresh()
+        body = self.source.path.read_bytes()
+        self.assertNotIn(b"must-not-persist", body)
+        legacy = json.loads(body)["snapshot"]
+        legacy.pop("public-card-rows")
+        current = self.source._read()
+        for resource in ("cards", "support-cards"):
+            for doc in legacy["documents"].values():
+                self.assertNotIn("51", doc[resource])
+                self.assertEqual(doc["catalog"]["resources"][resource]["count"], len(doc[resource]))
+            self.assertNotIn("images", current["documents"]["jp"][resource]["51"])
+            self.assertIn("raw", current["documents"]["intl"][resource]["51"])
+        for snapshot, count in ((legacy, 6), (current, 7)):
+            for code in ("jp", "tw"):
+                records, _ = catalog.validate(snapshot, self.now, region=catalog.REGIONS[code])
+                for group in records[1:]:
+                    self.assertEqual(len(group), 6 if code == "jp" else count)
+
+        # An old envelope with the same visible records still needs migration.
+        old = catalog.encoded(current)
+        self.source.path.write_bytes(catalog.encoded({
+            "snapshot": current, "sha256": hashlib.sha256(old).hexdigest(),
+        }))
+        cold = catalog.CatalogRepository(self.source.path, fetch=self.fetch_catalog, clock=lambda: self.now)
+        cold.load(prefer_public_cache=True)
+        self.assertEqual(cold.synchronize_with_info()[-1]["code"], "upstream_unchanged")
+        migrated = json.loads(self.source.path.read_bytes())["snapshot"]
+        self.assertNotIn("51", migrated["documents"]["jp"]["cards"])
+        self.assertIn("51", migrated["public-card-rows"]["intl"]["cards"])
+        # Even with a valid checksum an extension cannot overwrite a visible row.
+        moved = migrated["public-card-rows"]["intl"]["cards"]
+        moved["1"] = migrated["documents"]["intl"]["cards"]["1"]
+        self.source.path.write_bytes(catalog.encoded({
+            "snapshot": migrated, "sha256": hashlib.sha256(catalog.encoded(migrated)).hexdigest(),
+        }))
+        self.assertIsNone(cold._read_public_snapshot())
+
     def test_public_withdrawal_precedes_later_collection_failure(self):
         self.repo.refresh()
         for doc in self.saved["documents"].values():

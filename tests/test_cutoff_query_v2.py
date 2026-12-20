@@ -655,6 +655,57 @@ class RankingProfileTests(unittest.TestCase):
         self.assertEqual(sum(c.args[1].startswith('first-') for c in self.load.call_args_list), 22)
         self.assertFalse(self.api._recent)
 
+    def test_last_download_can_still_join_or_reuse_a_fallback_page(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        first = ('1', 10, ('bad', 'fallback'))
+        others = [(str(i), 10, (str(i),)) for i in range(2, 25)]
+        for n, warm, expected in ((23, False, 23), (24, False, 23), (23, True, 23), (24, True, 24)):
+            with self.subTest(n=n, warm=warm):
+                self.api._recent.clear()
+                self.load.side_effect = lambda server, url, timeout: None if url == 'bad' else self.raw
+                if warm:
+                    self.assertTrue(self.render([first]))
+                self.load.reset_mock()
+                self.assertEqual(len(self.render([first, *others[:n - 1]])), expected)
+                self.assertEqual(self.load.call_count, n if warm else 24)
+
+        self.api._recent.clear()
+        started, release = Event(), Event()
+
+        def delayed(server, url, timeout):
+            if url == 'fallback':
+                started.set()
+                release.wait(3)
+            return None if url == 'bad' else self.raw
+
+        self.load.side_effect = delayed
+        self.load.reset_mock()
+        with ThreadPoolExecutor(1) as pool:
+            warmup = pool.submit(self.render, [first])
+            try:
+                self.assertTrue(started.wait(2))
+                with self.api._lock:
+                    transfer = next(iter(self.api._pending.values()))
+                    joined = Event()
+                    original = self.api._submit
+
+                def submit(*args):
+                    task = original(*args)
+                    if task is transfer:
+                        joined.set()
+                        release.set()
+                    return task
+
+                with patch.object(self.api, '_submit', side_effect=submit):
+                    self.assertEqual(len(self.render([first, *others])), 24)
+                self.assertTrue(joined.is_set())
+            finally:
+                release.set()
+            self.assertTrue(warmup.result(timeout=2))
+        self.assertEqual(self.load.call_count, 2 + 24)
+
     def test_slow_first_page_starts_during_roster_and_two_callers_share_it(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event

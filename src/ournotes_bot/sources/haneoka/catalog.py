@@ -164,9 +164,60 @@ def _restore_metrics(snapshot):
         doc["song-meta"] = meta
 
 
+def _rollback_cards(snapshot):
+    """Old readers cannot represent a preview without a real thumbnail.
+
+    Keep matching IDs out of BOTH legacy indexes, otherwise the shared guide
+    imports a formal card from the peer. The checked extension preserves the
+    per-edition public projection for current readers, never a private row.
+    """
+    documents = dict(snapshot["documents"])
+    extra = {}
+    for name in ("cards", "support-cards"):
+        # Even ordinary thumbnail previews lack the old arena's required
+        # rarity/attribute fields, so exclude them from the legacy view too.
+        hidden = {key for doc in documents.values() for key, row in doc.get(name, {}).items()
+                  if visibility(row, name) != "formal"}
+        if not hidden:
+            continue
+        for server, doc in documents.items():
+            rows = doc[name]
+            moved = {key: _public_card(row, name) for key, row in rows.items() if key in hidden}
+            if not moved:
+                continue
+            visible = {key: row for key, row in rows.items() if key not in hidden}
+            manifest = doc["catalog"]
+            resources = dict(manifest["resources"])
+            spec = resources[name]
+            if integer(spec["count"], 1, 5000) != len(rows):
+                raise ValueError("incomplete Catalog card index")
+            resources[name] = {**spec, "count": len(visible)}
+            documents[server] = {**doc, name: visible, "catalog": {**manifest, "resources": resources}}
+            extra.setdefault(server, {})[name] = moved
+    if not extra:
+        return snapshot
+    return {**snapshot, "documents": documents, "public-card-rows": extra}
+
+
+def _restore_cards(snapshot):
+    # Restore only after checksum verification and before the ordinary full
+    # validation of IDs, relationships and card identities in each edition.
+    for server, groups in snapshot.pop("public-card-rows", {}).items():
+        doc = snapshot["documents"][server]
+        for name, moved in groups.items():
+            if name not in ("cards", "support-cards") or not isinstance(moved, dict):
+                raise ValueError("Invalid Catalog card extension")
+            rows = doc[name]
+            spec = doc["catalog"]["resources"][name]
+            if integer(spec["count"], 0, 5000) != len(rows) or rows.keys() & moved.keys():
+                raise ValueError("Invalid Catalog card index")
+            rows.update(moved)
+            spec["count"] += len(moved)
+
+
 def _cache_body(saved):
     """Keep all static metrics while retaining the old readers' query fields."""
-    snapshot = persistent_snapshot(saved)
+    snapshot = _rollback_cards(persistent_snapshot(saved))
     documents = {server: _pack_metrics(doc, snapshot["identities"][server])
                  for server, doc in snapshot["documents"].items()}
     snapshot = {**snapshot, "documents": documents}
@@ -326,6 +377,20 @@ def _check_visible_index(rows, total, ident, id_field, fetch_page):
     raise ValueError("incomplete Catalog public index")
 
 
+def _public_card(row, name):
+    state = visibility(row, name)
+    if state == "formal":
+        return row
+    if state == "conflict":
+        logger.warning("Quarantined conflicting Catalog card preview")
+    images = row.get("images")
+    thumb = images.get("thumbnail") if isinstance(images, dict) else None
+    preview = {ENTITIES[name]: row[ENTITIES[name]], "__contentPreview": True}
+    if state == "preview" and isinstance(thumb, str) and thumb.strip():
+        preview["images"] = {"thumbnail": thumb}
+    return preview
+
+
 def _visible_relations(documents):
     """Related IDs, embedded names and art must belong to the same server's visible index."""
     def visible(resource, key):
@@ -381,17 +446,7 @@ def _visible_relations(documents):
             continue  # Partial art inputs. Full snapshots still require both indexes in validate().
         result[name] = {}
         for key, row in documents[name].items():
-            state = visibility(row, name)
-            if state == "conflict":
-                logger.warning("Quarantined conflicting Catalog card preview")
-            if state != "formal":
-                # Retain a public thumbnail when supplied for older cache readers.
-                images = row.get("images")
-                thumb = images.get("thumbnail") if isinstance(images, dict) else None
-                row = {ENTITIES[name]: row[ENTITIES[name]], "__contentPreview": True}
-                if state == "preview" and isinstance(thumb, str) and thumb.strip():
-                    row["images"] = {"thumbnail": thumb}
-            result[name][key] = row
+            result[name][key] = _public_card(row, name)
     for name, project in (("gacha", pool), ("events", event)):
         if name in documents:
             result[name] = {key: project(row) for key, row in documents[name].items()}
@@ -722,6 +777,7 @@ class CatalogRepository:
         self.path, self.ttl = path, ttl_hours * 3600
         self.fetch, self.clock = fetch, clock
         self._stale_path = path.with_name(path.name + ".stale")
+        self._revoked_path = path.with_name(path.name + ".revoked")
         self._disk_withdrawn = False
         self.token_file = token_file
         self._authorized: AuthorizedCatalog | None = None
@@ -865,10 +921,20 @@ class CatalogRepository:
         except FileNotFoundError:
             pass
         except OSError:
-            logger.error("Cannot quarantine withdrawn catalog; isolate cache before restart")
+            # An older reader ignores markers. Remove the active name even
+            # when the filesystem rejects the quarantine destination.
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                try:
+                    self._revoked_path.touch()
+                except OSError:
+                    logger.critical("Cannot persist catalog withdrawal; isolate cache before any restart")
+                else:
+                    logger.error("Withdrawn cache blocked; isolate active file before rollback")
 
-    def _read_envelope(self):
-        if self._disk_withdrawn:
+    def _read_envelope(self, *, require_rollback=False):
+        if self._disk_withdrawn or self._revoked_path.exists():
             raise ValueError("Public catalog visibility changed")
         if self.path.stat().st_size > MAX_BYTES:
             raise ValueError("Catalog cache size limit")
@@ -876,12 +942,19 @@ class CatalogRepository:
         saved = envelope["snapshot"]
         if hashlib.sha256(encoded(saved)).hexdigest() != envelope["sha256"]:
             raise ValueError("Catalog cache checksum mismatch")
+        if require_rollback and any(row.get("__contentPreview") is True
+                                    for doc in saved["documents"].values()
+                                    for name in ("cards", "support-cards") for row in doc[name].values()):
+            # A legacy file can project to the same in-memory records while
+            # retaining incompatible or conflicting rows. Rewrite it on sync.
+            raise ValueError("Catalog rollback projection needs upgrade")
+        _restore_cards(saved)
         _restore_gacha(saved)
         _restore_metrics(saved)
         return saved
 
-    def _read(self):
-        saved = visible_snapshot(self._read_envelope())
+    def _read(self, *, require_rollback=False):
+        saved = visible_snapshot(self._read_envelope(require_rollback=require_rollback))
         validate(saved, self.clock())
         return saved
 
@@ -943,6 +1016,7 @@ class CatalogRepository:
                 stream.write(body)
                 stream.write(b"}")
             os.replace(temporary, self.path)
+            self._revoked_path.unlink(missing_ok=True)
             self._disk_withdrawn = False
             self._stale_path.unlink(missing_ok=True)
             digest = hashlib.sha256(prefix)
@@ -1087,7 +1161,7 @@ class CatalogRepository:
             check_headers(headers, ident or identity(value, server))
             return value
 
-        def fetch_entities(server, resource, ident, ids, batch_size):
+        def fetch_entities(server, resource, ident, ids, batch_size, *, index=None, prior=None):
             entities = {}
             for offset in range(0, len(ids), batch_size):
                 requested = ids[offset:offset + batch_size]
@@ -1096,6 +1170,14 @@ class CatalogRepository:
                 if (batch.get("missing") != [] or not isinstance(items, dict)
                         or set(items) != set(requested)):
                     raise ValueError("incomplete Catalog batch")
+                if index is not None:
+                    for key, row in items.items():
+                        if key != str(integer(row[ENTITIES[resource]], 1)):
+                            raise ValueError("Catalog batch identity mismatch")
+                        observe(resource, key, row, prior)
+                        if (index[key].get("__contentPreview") is True
+                                and row.get("__contentPreview") is not True):
+                            raise ValueError("Catalog index and entity visibility disagree")
                 entities.update(items)
             return entities
 
@@ -1108,6 +1190,13 @@ class CatalogRepository:
 
             previous = self.saved["documents"][server] if self.saved and authorized_fetch is None else {}
             withdrawn = threading.Event()
+
+            def observe(resource, key, row, prior):
+                marker = row.get("__contentPreview", False)
+                if marker is not False and visibility(prior.get(key), resource) == "formal":
+                    withdrawn.set()
+                if type(marker) is not bool:
+                    raise ValueError("unknown Catalog visibility")
 
             @public_http_scope()
             def collection(resource):
@@ -1135,12 +1224,14 @@ class CatalogRepository:
                 prior = previous.get(resource, {}) if resource in _GUIDE_RESOURCES else {}
                 if prior.keys() - rows.keys():
                     withdrawn.set()
+                # Only trust a complete, identity-checked index. Record the
+                # signal before starting the next fallible request.
+                if resource in _GUIDE_RESOURCES:
+                    for key, row in rows.items():
+                        observe(resource, key, row, prior)
                 if resource in _RECORD_RESOURCES:
-                    rows = fetch_entities(server, resource, ident, sorted(rows), 100)
-                # Retire the old detail before a malformed preview can fail conversion.
-                if any(key in prior and row.get("__contentPreview", False) is not False
-                       and visibility(prior[key], resource) == "formal" for key, row in rows.items()):
-                    withdrawn.set()
+                    rows = fetch_entities(server, resource, ident, sorted(rows), 100,
+                                          index=rows, prior=prior)
                 return resource, rows
 
             try:
@@ -1352,7 +1443,7 @@ class CatalogRepository:
                         self._saved_result()
                         try:
                             disk_valid = (self._disk_matches(self.saved_publication.disk_digest)
-                                          or self._read() == persistent_snapshot(before))
+                                          or self._read(require_rollback=True) == persistent_snapshot(before))
                         except ERRORS:
                             disk_valid = False
                         if not disk_valid:

@@ -227,6 +227,6 @@ def roster_profiles(files, server, rows, load, compact, prepare_art, budget=None
         finally:
             for transfer in tasks.values():
                 transfer.leave(budget)
-        if not budget.left or not budget.remaining() or len(profiles) == len(groups):
+        if not budget.remaining() or len(profiles) == len(groups):
             break
     return art, profiles

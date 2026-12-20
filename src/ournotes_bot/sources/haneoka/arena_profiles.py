@@ -16,6 +16,7 @@ from ...domain.arena_history import ArenaPlayer
 from ...domain.query_cancellation import register_profile_read
 from ...domain.player_watch import Entry, player_detail
 from ..errors import ChartDataError
+from .catalog_records import visibility
 from .catalog_assets import asset_url, attribute_url
 from .transport import ORIGIN, public_proxy_options, public_response, response_failure
 
@@ -104,7 +105,8 @@ def arena_players(page, positions, saved, include_card):
         card = catalog.get('cards', {}).get(str(favorite)) if favorite else None
         avatar = attribute = ''
         rarity = None
-        if card and card.get('cardId') == favorite and release:
+        if (card and card.get('cardId') == favorite and release
+                and visibility(card, 'cards') == 'formal'):
             path = card.get('images', {}).get('thumbnail')
             if isinstance(path, str) and path.startswith(f'/assets/{server}/'):
                 avatar = asset_url(path, release)

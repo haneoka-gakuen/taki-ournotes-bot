@@ -614,7 +614,7 @@ class SongRepository:
                                state, self.last_successful_sync_at,
                                self.characters, self.gachas, self.activities, self.activity_calendars, version,
                                source, self._attempted_at, self._last_public_at,
-                               self._source_publication.delivery_revision if source is not None else None)
+                               getattr(self._source_publication, "delivery_revision", None))
 
     def capture_query_view(self):
         """Borrow one published Haneoka catalog for a complete local query.

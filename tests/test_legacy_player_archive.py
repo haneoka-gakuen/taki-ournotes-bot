@@ -9,6 +9,7 @@ import unittest
 from ournotes_bot.domain.player_watch import Entry, Frame
 from ournotes_bot.query.player_watch import execute_watch
 from ournotes_bot.sources.haneoka.total_history import TotalArchive
+from ournotes_bot.sources.moenotes_events import SourceError
 from ournotes_bot.sources.player_observations import PlayerObservations
 
 
@@ -149,6 +150,30 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
                          ['', '查询超时', '读取失败', '暂无数据'])
         self.assertIn('查询超时', answer.text)
         self.assertNotIn('未进前百', answer.text)
+
+    def test_local_read_error_only_surfaces_without_a_usable_public_observation(self):
+        event = self.obs.events('jp', 12)[0]
+        self.repo.event_cutoffs.history.writer.events = lambda region: (event,)
+
+        def unavailable(*args, **kwargs):
+            raise SourceError('history_unavailable')
+
+        self.obs._local = unavailable
+        self.obs.archive = None
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual(answer.status, 'data_unavailable')
+        self.assertIn('读取失败', answer.message)
+        self.obs.archive = self.archive
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        row = answer.histories[0].periods[0][1][0]
+        self.assertEqual((row.entry.rank, row.state), (11, ''))
+
+    def test_invalid_board_is_not_presented_as_an_empty_history(self):
+        self.ranking['eventId'] = '2'
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual(answer.status, 'data_unavailable')
+        self.assertIn('读取失败', answer.message)
+        self.assertIsNone(self.lookup(self.ranking))
 
     def test_unstarted_boards_after_deadline_are_marked_in_order(self):
         songs = self.catalog['events'][0]['challenges']

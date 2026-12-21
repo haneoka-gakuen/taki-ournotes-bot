@@ -258,14 +258,23 @@ class PlayerObservations:
                 s.challenge_id == song.challenge_id and s.music_id == song.music_id for s in event.songs)):
             return ()
         local = ()
+        local_error = None
         if not public_only:
             try:
                 local = self._local(event, song, players=players, details=details, latest=latest,
                                     stop=lambda: self._stop(deadline))
             except SourceError as exc:
                 _LOG.info('local player observations unavailable: %s', exc.code)
-        if self.archive is None or deadline is None or self._stop(deadline):
-            return local
+                local_error = exc.code
+        frames = local
+        if self.archive is not None and deadline is not None and not self._stop(deadline):
+            frames = self._supplement(local, event, song, players, deadline, details, latest, profile_stamp,
+                                      report_failure=report_failure)
+        if report_failure and local_error and not frames:
+            raise SourceError(local_error)
+        return frames
+
+    def _supplement(self, local, event, song, players, deadline, details, latest, profile_stamp, *, report_failure):
         # Legacy tracker events retain their own source and may lack times. Bind a separate
         # public event for a latest-only fallback; never merge its clock into a local series.
         separate_source = event.source != 'haneoka' or event.provider not in (None, 'official')
@@ -279,6 +288,8 @@ class PlayerObservations:
             try:
                 remote = self.archive.event(event.server, event.event_id, deadline)
             except SourceError:
+                if report_failure and not local:
+                    raise
                 return local
             if remote.status not in {'result', 'end'} or not matches_public_archive(event, remote):
                 return local
@@ -310,6 +321,8 @@ class PlayerObservations:
                         frames.clear()  # Score-only cache is not a player observation.
                 except SourceError as exc:
                     _LOG.info('skipped invalid player observation: %s', exc.code)
+                    if report_failure and not frames:
+                        raise
                     continue
                 last_public = current.stamp
                 if current.stamp in conflicts:

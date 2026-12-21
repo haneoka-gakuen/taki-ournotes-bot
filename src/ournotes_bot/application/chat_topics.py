@@ -193,6 +193,149 @@ def public_source_question(text):
                  or re.search(r'你觉得|最喜欢|如果|好看|同人|[剧劇]情|代[办辦]', text)))
 
 
+# The authority for a fact doesn't depend on the name being in our game catalogue.
+_PUBLISHER = re.compile(
+    r'主[办辦]方|[场場][馆館]|票[务務]|售票|[购購]票|[发發]行商|出版社|[电電][视視]台|'
+    r'交通局|[铁鐵]路局|航空公司|官[网網]|官方.{0,4}(?:原文|通知|通告|新[闻聞]|日程)')
+_PUBLIC_SUBJECT = re.compile(
+    r'演唱[会會]|巡演|公演|音[乐樂][节節]|演出|[开開]演|[开開]票|入[场場]|物[贩販]|参战攻略|'
+    r'展[会會览覽]|漫展|[见見]面[会會]|首映|首播|[发發]售|末班[车車]|通[关關]时间|航班|天气|[气氣]象|'
+    r'(?<![a-z])live(?![a-z])', re.I)
+_GAME_CONTEXT = re.compile(
+    r'日服|[国國][际際]服|遊戲|游戏|帮助|(?:自由|[协協]力|挑[战戰]|多人|激奏|排位)演出|'
+    r'演出(?:得分|[奖獎][励勵]|[记記][录錄]|[评評]价|次[数數]|跳[过過])|卡池|留影|招募|抽卡|'
+    r'判定|谱面|[组配]队|技能|[剧劇]情|台[词詞]|同人|[关關]卡|(?:[乐樂]曲|歌曲).{0,6}(?:等级|难度)')
+_VERIFY = re.compile(r'核[实實对對]|求[证證]|查[证證]|[确確][认認]|了解|[查搜](?:一?[下查搜]|[询詢])')
+_FACT = re.compile(r'日期|[时時][间間]|安排|[详詳]情|[资資]料|信息|[资資]訊|[几幾][点點号號]|哪[儿裡里天]|票价|有[没沒]有|攻略')
+_PUBLIC_SEARCH = re.compile(r'上[网網]|[联聯][网網]|[网網]搜|[网網]上[查搜找]|查[查下]?官[网網]')
+_SEARCH_DIRECTIVE = re.compile(r'(?:上[网網]|[联聯][网網]|[网網]上)(?:帮我|给我|去)?[查搜找]|[网網]搜|(?:从|去|到|按|查|看).{0,8}官[网網]')
+_REDIRECT = re.compile(r'(?:别|不用|不要|不是|不必).{0,8}(?:游戏(?:里|公告)?|日服公告|haneoka|羽丘|站内)[^，,。！？?]*[，,。！？?]', re.I)
+_TOPICLESS = re.compile(
+    r'^(?:那|这|所以|那么|再|还有|那场|这场|这次|上次|你|倒是|请|帮我|就|去|到|查|搜|看|问|一下|一看|，|,|\s)*'
+    r'(?:主办方|官网|售票平台|票务|场馆|几点开演|几点入场|什么时候开票|票价)')
+_WEB_ABILITY = re.compile(r'(?:那|所以)?你?(?:现在|目前|到底|这次)?(?:能不能|能|可以|会|支持|没法|不能)(?:上网|联网|网搜)(?:搜索|查资料|查网页)?[了么吗嘛呢啊?？!！。]*')
+_REFERENCE = re.compile(r'(?:这|那|這)(?:次|场|場|个|個|部|本|趟|班|届|屆|份|条|條|家)(?:的)?')
+_RECHECK = re.compile(
+    r'(?:那|所以|行|好|嗯)?[，, ]*(?:你|麻烦你|请|帮我)?(?:倒是|就|再|赶紧|直接|继续|快|先|认真|仔细)*'
+    r'(?:去|(?:上网|联网|去)?[查搜找看](?:一?[下查搜看]|[证證])?|去?核[实實对對])(?:一?下)?(?:吧|啊|呀|嘛|呢|了|呗)*[！!？?。]*')
+_SOURCE_CHALLENGE = re.compile(
+    r'(?:一定|只能|非得|为什么|为啥|怎么|又|老是).{0,12}(?:haneoka|羽丘|游戏公告|日服公告|站内)', re.I)
+_PRIVATE_OR_OPINION = re.compile(
+    r'朋友|同[学學]|私下|私聊|暗[号號]|我[们們]|咱[们們]|集合|碰头|一起去|我[的家](?:票|地址)|订单|'
+    r'你[觉覺]得|喜[欢歡]|你想|好看|好听|假[设設]|如果|玩笑|编一|[写寫]一|'
+    r'有意思|推荐|想不想|要不要|去不去|你(?:会|能|要|也)?去(?:看|[吗嗎])|你看过|想去[吗嗎]|怎么样|如何评价')
+
+
+def _local_context(text):
+    return _PRIVATE_OR_OPINION.search(text) or _GAME_CONTEXT.search(_REDIRECT.sub('',text))
+
+
+def requires_public_source(text):
+    """Additional evidence requirements for addressed turns, never a reason to initiate chat."""
+    if _local_context(text):
+        return False
+    if public_source_question(text):
+        return True
+    if private_context(text) or avoid_spoilers(text) or _WEB_ABILITY.fullmatch(text):
+        return False
+    text = _REDIRECT.sub('',text)
+    if _SITE.search(text) and not (_PUBLISHER.search(text) or _PUBLIC_SUBJECT.search(text)):
+        return False
+    if _SEARCH_DIRECTIVE.search(text):
+        return True
+    if _PUBLISHER.search(text) or _PUBLIC_SEARCH.search(text):
+        return bool(_QUESTION.search(text) or _VERIFY.search(text) or re.search(r'查|搜|看看|找一下',text))
+    if _PUBLIC_SUBJECT.search(text):
+        return bool(_QUESTION.search(text) or _FACT.search(text) or _VERIFY.search(text) or re.search(r'去[查搜]',text))
+    return bool(_VERIFY.search(text) and re.search(r'延期|改期|停运|停[飞航]|撤[档销]|临时调整|闭馆|重新开放',text))
+
+
+def _needs_subject(text):
+    if PUBLIC_IP_NAME.search(text) or re.search(r'《.+?》|「.+?」',text):
+        return False
+    text = _REDIRECT.sub('',text).strip()
+    topicless = _TOPICLESS.match(text)
+    if topicless and not _PUBLIC_SUBJECT.search(text,topicless.end()):
+        return True
+    for ref in _REFERENCE.finditer(text):
+        tail = text[ref.end():].lstrip()
+        if _PUBLIC_SUBJECT.match(tail) or _PUBLISHER.match(tail):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class PublicCheck:
+    kind: str = ''
+    blocked: bool = False
+    anchors: tuple = ()
+
+
+def addressed_public_check(text, rows, user_id, message_id, reference=None):
+    """Use adjacent delivered exchanges or a verified reply target. Never return history as a query."""
+    text = unicodedata.normalize('NFKC', text).strip()
+    if _WEB_ABILITY.fullmatch(text):
+        return PublicCheck('availability')
+    challenge = _SOURCE_CHALLENGE.search(text) and not _REDIRECT.search(text)
+    retry = _RECHECK.fullmatch(text)
+    external = requires_public_source(text)
+    needs_topic = external and _needs_subject(text)
+    if external and not (needs_topic or challenge or retry):
+        return PublicCheck('direct')
+    if (not (challenge or retry or needs_topic or _QUESTION.search(text))
+            or private_context(text) or avoid_spoilers(text) or _local_context(text) and not challenge):
+        return PublicCheck()
+
+    # QQ can timestamp several questions before their ACKs. Pair by reply_to,
+    # requiring both streams to agree; don't skip an intervening user.
+    rows = [row for row in rows if row.get('message_id')]
+    if not rows or rows[-1]['message_id']!=message_id:
+        return PublicCheck('clarify') if needs_topic else PublicCheck(blocked=bool(retry))
+    rows.pop()
+    if reference:
+        end = next((i+1 for i,row in enumerate(rows) if row['message_id']==reference),0)
+        rows = rows[:end]
+    users = [row for row in rows if row.get('role')=='user']
+    replies = [row for row in rows if row.get('role')=='assistant']
+    ids = []
+    blocked = False
+    suggested = False
+    resolving = needs_topic
+    for before, answer in zip(reversed(users[-3:]), reversed(replies[-3:])):
+        if (before.get('speaker_id')!=user_id or answer.get('reply_to')!=before['message_id']
+                or 'image_attachments' in before or reference and answer['message_id']!=reference):
+            break
+        prior = before['text']
+        correction = _SOURCE_CHALLENGE.search(prior)
+        if private_context(prior) or avoid_spoilers(prior) or _local_context(prior) and not correction:
+            break
+        ids.extend((before['message_id'], answer['message_id']))
+        blocked |= web_excluded(prior)
+        if len(ids)==2 and not before.get('reply_to') and public_event_followup(prior, text):
+            return PublicCheck('tour', blocked, tuple(ids))
+        if not (challenge or retry or needs_topic):
+            break
+        if not correction and not _needs_subject(prior) and (
+                requires_public_source(prior) or _PUBLIC_SUBJECT.search(prior)
+                or resolving and (PUBLIC_IP_NAME.search(prior) or re.search(r'攻略|行程|参战',prior))):
+            return PublicCheck('sources' if challenge else 'followup', blocked, tuple(ids))
+        # A delivered suggestion can identify a publisher after a correction.
+        # Never send the suggestion itself to the search provider.
+        hint = answer['text'].split('\n来源',1)[0]
+        if correction and retry and not private_context(hint) and not _needs_subject(hint):
+            suggested = len(set(_PUBLISHER.findall(hint))) >= 2 and not web_excluded(hint)
+        dependent = _needs_subject(prior)
+        if not (correction or _RECHECK.fullmatch(prior) or dependent):
+            break
+        resolving |= dependent
+        reference = before.get('reply_to')
+    if suggested:
+        return PublicCheck('followup', blocked, tuple(ids))
+    if resolving:
+        return PublicCheck('clarify')
+    return PublicCheck(blocked=bool(retry))
+
+
 def premiere_question(text):
     return bool(public_event_question(text) and re.search(
         r'首播|[开開]播|播出|初回|首集|第[一1][集话話]|放送|改[档檔]', text))
@@ -352,7 +495,7 @@ def independent_topics(question):
         return ()
     if any(t.route not in ('', 'story_fact', 'just_score', 'just_window', 'activity_time') for t in topics):
         return ()
-    if not any(t.route or public_event_question(t.text) for t in topics):
+    if not any(t.route or requires_public_source(t.text) for t in topics):
         return ()
     if len({t.route or ('site' if t.directions else 'chat') for t in topics}) == 1:
         return ()

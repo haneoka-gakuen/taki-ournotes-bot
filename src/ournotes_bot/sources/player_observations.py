@@ -155,7 +155,7 @@ class PlayerObservations:
         fields = dict(scores=tuple(scores), player_ids=tuple(ids), player_names=tuple(names),
                       player_details=tuple(details), display_ranks=tuple(ranks), fetched_ms=frame.stamp,
                       source='haneoka_archive',
-                      status='Haneoka 旧档观测（非终榜）' if frame.legacy_archive else 'Haneoka 历史观测')
+                      status='Haneoka 历史观测')
         if song is None:
             return TotalRankingSnapshot(event_key(event), server_ms=frame.stamp, **fields)
         states = tuple('source_zero' if score == 0 else 'value' if score is not None else 'missing'

@@ -58,17 +58,30 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
         event = self.obs.events('jp', 12)[0]
         return self.obs.latest(event, event.songs[0], deadline=12)
 
-    def test_history_reads_legacy_observation_with_label(self):
+    def test_history_reads_legacy_observation_without_extra_label(self):
         answer = execute_watch(f'jp {PROFILE} 历史 id1', self.repo)
         self.assertEqual(answer.status, 'success')
         standing = answer.histories[0].periods[0][1][0]
         self.assertEqual((standing.entry.rank, standing.entry.score, standing.observed), (11, 19_999_989, OBS))
-        self.assertIn('旧档观测（非终榜）', answer.text)
+        self.assertNotIn('旧档', answer.text)
         self.assertFalse(any('/history?' in url for url in self.calls))
         event = self.obs.events('jp', 12)[0]
         board = self.obs.latest_board(event, event.songs[0], 12)
         self.assertEqual(board.provider, 'legacy_archive')
-        self.assertIn('非终榜', board.status)
+        self.assertEqual(board.status, 'Haneoka 历史观测')
+
+    def test_legacy_watch_keeps_date_filter_empty_on_every_page(self):
+        from ournotes_bot.rendering.player_watch import build_watch, paginate
+
+        for mode in ('', '记录', '历史'):
+            with self.subTest(mode=mode):
+                answer = execute_watch(f'jp id1 {PROFILE} {mode}', self.repo)
+                self.assertEqual(answer.status, 'success', answer.message)
+                self.assertEqual(answer.filter_label, '')
+                for page in paginate(answer):
+                    sheet = build_watch(page, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
+                    self.assertEqual(sheet.model['filter'], '')
+                    self.assertNotIn('旧档', page.text)
 
     def test_official_snapshot_uses_original_path(self):
         snap = self.lookup(dict(self.ranking, provider='official', snapshotId='official-id'))
@@ -225,7 +238,7 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
         self.catalog['events'][0]['challenges'][0]['status'] = 'ongoing'
         self.assertIsNone(self.lookup(self.ranking))
 
-    def test_legacy_ranking_main_image_identifies_old_observation(self):
+    def test_legacy_ranking_main_image_without_extra_note(self):
         from ournotes_bot.commands import resolve_command
         from ournotes_bot.rendering.cutoff_html import cutoff_sheets
         self.repo.event_cutoffs.history.events = lambda region: ()
@@ -234,7 +247,7 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
         sheet,=cutoff_sheets(answer,assets={},load=lambda *_:None,server_label='日服')
         self.assertTrue(sheet.model['boards'][0]['rows'])
         self.assertFalse(sheet.model['boards'][0]['status'])
-        self.assertIn('旧档观测（非终榜）', answer.text)
+        self.assertNotIn('旧档', answer.text)
 
     def test_early_tracker_history_keeps_compatible_public_legacy_board_separate(self):
         from dataclasses import replace
@@ -247,7 +260,7 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
                 answer=execute_watch(f'jp {PROFILE} 历史 id1',self.repo)
                 self.assertEqual(answer.status,'success',answer.message)
                 self.assertEqual(answer.histories[0].periods[0][1][0].entry.rank,11)
-                self.assertIn('旧档观测（非终榜）',answer.text)
+                self.assertEqual(answer.filter_label, '')
                 self.assertEqual(self.obs.read(old,old.songs[0],deadline=12),())
                 projected = self.obs.events('jp',12)[0]
                 self.assertEqual(projected.source,'tracker')

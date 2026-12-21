@@ -568,7 +568,8 @@ class PersonalStandingTests(unittest.TestCase):
         self.assertEqual(answer.status, 'success')
         row = answer.sections[0]
         self.assertEqual((row.prior, row.gains), (9, ((NOW+day, 30),)))
-        self.assertIn('部分记录', answer.filter_label)
+        self.assertEqual(answer.filter_label, '')
+        self.assertNotIn('部分记录', answer.text)
 
     def test_partial_archive_does_not_bridge_newer_local_records(self):
         from types import SimpleNamespace

@@ -214,7 +214,6 @@ class _Reader:
         periods.sort(key=lambda p: (p[0].start or 0, p[0].identity), reverse=True)
         rows = {key: [] for key in subjects}
         profiles = dict(subjects)
-        legacy = False
         prepared = []
         for _, data in periods:
             data = self.decorated(data)
@@ -229,7 +228,6 @@ class _Reader:
                 current = []
                 for board, target in boards:
                     frame = self.latest(data, target, profile=key)
-                    legacy |= bool(frame and frame.legacy_archive)
                     row = placement(board, frame, key)
                     if self.failures and (state := self.failures.get(_board_key(period, target))):
                         row = replace(row, state=state)
@@ -244,8 +242,6 @@ class _Reader:
             if not r.arena:
                 self.check_history_failure()
             raise PublicQueryError('data_unavailable', '暂无可核对的历届战绩。')
-        if legacy:
-            answer = replace(answer, filter_label=(answer.filter_label + '  含旧档观测（非终榜）').strip())
         return replace(answer, histories=histories)
 
     def execute(self):
@@ -288,11 +284,9 @@ class _Reader:
                 raise PublicQueryError('not_found', '未能在指定名次确认玩家 ID。')
             return self.history(answer, players, origins)
         sections = []
-        incomplete = False
         for board, target, frame in latest:
             key = _identity(frame, r)
             series = self.series(data, target, key, frame)
-            incomplete |= any(f.truncated for f in series)
             if not key and series:
                 key = _identity(series[-1], r)
             window = period
@@ -305,10 +299,6 @@ class _Reader:
             if r.profile:
                 raise PublicQueryError('not_found', f'本期没有查到该玩家的上榜记录，可用 {r.command} {r.region} {r.profile} 历史。')
             raise PublicQueryError('data_unavailable', '暂无该名次可核对的玩家记录。')
-        if incomplete:
-            answer = replace(answer, filter_label=(answer.filter_label + '  部分记录').strip())
-        if any(frame and frame.legacy_archive for _, _, frame in latest):
-            answer = replace(answer, filter_label=(answer.filter_label + '  含旧档观测（非终榜）').strip())
         return replace(answer, period=period, sections=tuple(sections))
 
 

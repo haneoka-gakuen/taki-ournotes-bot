@@ -86,6 +86,19 @@ class HaneokaCutoffTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in wait.await_args_list],
                                  [timeout, timeout * share, None])
 
+    def test_jp_foreground_song_borrows_only_remaining_query_time(self):
+        for region, remaining, expected in (('jp', 8, 6), ('jp', 4.5, 4.5), ('tw', 8, 4)):
+            with self.subTest(region=region, remaining=remaining):
+                source = self.repository()
+                source.cache_dir = self.path / f'{region}-{remaining}'
+                event = source.event(region, source.deadline())
+                with patch.object(source, 'transport', wraps=self.fixture) as get, source.foreground():
+                    source.boards(event, event.songs, self.fixture.now + remaining)
+                    self.assertEqual(get.call_args.args[1], expected)
+                    # The sampler may be finishing a separate request at the same time.
+                    source._get(get.call_args.args[0], source.deadline())
+                    self.assertEqual(get.call_args.args[1], 4)
+
     def test_official_total_keeps_exact_scores_and_rejects_foreign_snapshots(self):
         from ournotes_bot.sources.total_rankings import TotalRankingHistory, TotalRankingRepository, fetch_haneoka_total
         event = replace(self.source.event("jp", self.source.deadline()), total_ranking_enabled=True)

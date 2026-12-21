@@ -591,6 +591,46 @@ class BackendContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for request in (c2c, {**private, 'trigger':'observation'}):
             self.assertFalse(Request.parse(request, 'fixture', 'app', self.now).policy.haneoka_unpublished)
 
+    async def test_cutoff_delivery_across_scheduled_public_refresh(self):
+        from test_catalog_concurrency import CatalogConcurrencyTests
+
+        fixture = CatalogConcurrencyTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        repo = fixture.repo
+        repo.refresh(scheduled=True)
+        self.backend.repository = repo
+        for seq, change in enumerate(('same', 'scope', 'content'), 1):
+            request = self.request('cutoff-' + change, seq)
+            request.update(body='/查榜线 50')
+            request['policy']['haneoka_unpublished'] = True
+            before = repo.capture_catalog()
+
+            async def draw(*args, **kwargs):
+                fixture.now += 3601
+                if change == 'scope':
+                    fixture.visibility['version'] += 1
+                if change == 'content':
+                    fixture.saved['documents']['jp']['songs']['100014']['musicTitle'][0] += 'X'
+                repo.refresh(scheduled=True)
+                return PreparedReply('score', image=b'\xff\xd8\xffimage', business_status='success')
+
+            self.backend.gate.prepare = draw
+            plan = await self.prepare(request)
+            self.assertIsNot(before.source_snapshot, repo.capture_catalog().source_snapshot)
+            self.assertEqual(plan['send_allowed'], change == 'same')
+            if change == 'same':
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+            else:
+                row = self.backend.ledger.request(request['request_id'])
+                self.assertEqual(row['status'], 'aborted')
+                part, = self.backend.ledger.parts(row['delivery'])
+                self.assertIsNone(part['attempt'])
+                trace = self.backend.diagnostics.read(request['request_id'])
+                self.assertEqual([s['outcome'] for s in trace['spans']
+                                  if s['kind'] == 'delivery_aborted'], ['catalog_changed'])
+
     async def test_group_revocation_stops_pending_images_and_previously_confirmed_pages(self):
         from ournotes_bot.application.backend_protocol import ProtocolError
         private = self.request('restricted', 1)

@@ -307,6 +307,17 @@ class CatalogPublication:
     guest_version: int | None = None
     disk_digest: bytes | None = None
     withdrawn: bool = False
+    # Only a continuous publication in the same visibility scope can reuse this marker.
+    delivery_revision: object = field(default_factory=object, repr=False, compare=False)
+
+    def inherit_delivery_revision(self, previous):
+        if previous is None or previous.withdrawn or previous.authorized != self.authorized:
+            return
+        # Ignore refresh bookkeeping, never release identity, visibility or source data.
+        def content(snapshot):
+            return {k: v for k, v in snapshot.items() if k not in ("fetched_at", "change_summary")}
+        if content(previous.snapshot) == content(self.snapshot):
+            self.delivery_revision = previous.delivery_revision
 
 
 @dataclass(frozen=True)
@@ -1093,6 +1104,9 @@ class CatalogRepository:
                 return None
             result[1].update(change_summary_saved=False, last_successful_sync_at=None,
                              authorized_snapshot=publication.fingerprint)
+            if prior is not None and prior is self.authorized_catalog():
+                # Access key changes clear prior above. Expired grants cannot be renewed here.
+                publication.inherit_delivery_revision(prior.publication)
             self._authorized = AuthorizedCatalog(self.token_file, access.key, publication, result)
             return self._authorized
 
@@ -1539,6 +1553,7 @@ class CatalogRepository:
                 if query is self.saved_publication or (
                         query is not None and query.snapshot["identities"] == candidate["identities"]):
                     self._query_publication = None
+                publication.inherit_delivery_revision(self.saved_publication)
                 self.saved, self.saved_publication = candidate, publication
                 self._limit_derived(publication)
             except ERRORS as exc:

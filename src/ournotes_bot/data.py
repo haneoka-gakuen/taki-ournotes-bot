@@ -254,6 +254,7 @@ class CatalogView:
     source_snapshot: dict | None = None
     attempted_at: float | None = None
     last_public_at: float | None = None
+    delivery_revision: object | None = field(default=None, repr=False, compare=False)
 
     def server_health(self):
         snapshot = self.source_snapshot
@@ -612,7 +613,8 @@ class SongRepository:
             return CatalogView(self.songs, self.cards, self.support_cards, self.metadata,
                                state, self.last_successful_sync_at,
                                self.characters, self.gachas, self.activities, self.activity_calendars, version,
-                               source, self._attempted_at, self._last_public_at)
+                               source, self._attempted_at, self._last_public_at,
+                               self._source_publication.delivery_revision if source is not None else None)
 
     def capture_query_view(self):
         """Borrow one published Haneoka catalog for a complete local query.

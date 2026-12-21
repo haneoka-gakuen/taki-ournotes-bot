@@ -172,6 +172,11 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
                     "cover": attach(files, assets.get(jacket)) if jacket else None}
         observed = getattr(board, "observed_ms", None) or board.fetched_ms
         rows = []
+        if reason := answer.unavailable_song(board):
+            label = "数据已过期" if reason == "stale" else "暂未获取"
+            model["boards"].append(dict(title=f"{label} · {song['title']}", song=song, rows=[],
+                                        status="", **_clock(None, None)))
+            continue
         for p, detail in zip(ranks, group):
             score = board.score(p)
             rank = board.display_ranks[p - 1] if p <= len(board.display_ranks) else None
@@ -189,7 +194,8 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
 def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, timezone_label=None,
                   catalogs=({}, {}), song_bands=None, load_profile=None):
     boards = ((answer.total,) if answer.total else ()) + answer.boards
-    visible = [b for b in boards if any(b.score(i) is not None for i in answer.ranks)]
+    visible = [b for b in boards if any(b.score(i) is not None for i in answer.ranks)
+               or answer.unavailable_song(b)]
     # Standard challenges fit on one sheet, including four full top-100 tables.
     per_page = 4 if len(answer.ranks) > 40 else max(4, 204 // len(answer.ranks))
     count = (len(visible) + per_page - 1) // per_page

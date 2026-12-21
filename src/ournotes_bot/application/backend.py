@@ -250,10 +250,14 @@ class Backend:
         if self.model_runtime is not None: self.model_runtime.usage.reconcile()
         for work in list(self.works.values()):
             context_deadline = self.contexts.deadline(work.key)
-            if work.active and (self.clock() >= work.request.timestamp_ms/1000+WINDOW or
-                                work.lease is not None and time.monotonic() >= context_deadline or
-                                work.anchor is not None and work.anchor.snapshot_id not in self.conversations.snapshots):
-                self.finish(work, 'expired')
+            if not work.active:
+                continue
+            if self.clock() >= work.request.timestamp_ms/1000+WINDOW:
+                self.finish(work, 'expired', reason='reply_window_expired')
+            elif work.lease is not None and time.monotonic() >= context_deadline:
+                self.finish(work, 'expired', reason='context_expired')
+            elif work.anchor is not None and work.anchor.snapshot_id not in self.conversations.snapshots:
+                self.finish(work, 'expired', reason='anchor_expired')
 
     def valid_evidence(self, leases):
         leases = tuple(leases)
@@ -276,6 +280,10 @@ class Backend:
         work.terminal_reason = reason or ('reason_unknown' if status == 'aborted' else status)
         work.terminal_pending = True
         work.active = False
+        if not work.chat and status in ('aborted', 'expired', 'failed', 'uncertain', 'failure'):
+            # Store only internal codes or protocol-validated abort reasons. No user payload.
+            self.diagnostics.span(uuid.uuid4().hex, work.request.request_id, 'delivery_' + status,
+                                  0, self.clock(), outcome=work.terminal_reason)
         if self.model_runtime and self.model_runtime.agent:self.model_runtime.agent.proactive.finish(work)
         if work.chat and self.model_runtime and self.model_runtime.agent:
             self.model_runtime.agent.audit(self.model_runtime.agent.store.finish,work.delivery,status)
@@ -529,6 +537,11 @@ class Backend:
     def catalog_version(self, repository=None):
         catalog = (self.query_repository() if repository is None else repository).capture_catalog()
         version = catalog.records_version
+        # Converted card fingerprints include the fetch timestamp. Only a verified
+        # publication with its original record collections can use content continuity.
+        if version is not None and catalog.delivery_revision is not None:
+            return (catalog.delivery_revision, catalog.metadata.get('data_version'),
+                    catalog.metadata.get('text_version'))
         if version is None:
             records = (catalog.songs, catalog.cards, catalog.support_cards, catalog.characters,
                        catalog.gachas, catalog.activities, catalog.activity_calendars)
@@ -698,7 +711,7 @@ class Backend:
             # nor turn an unavailable old operation into a fresh sendable topic.
             if not work.chat and (work.operation or work.request.reference is not None):
                 if work.anchor is None or self.contexts.lineage(work.key) != work.lineage:
-                    self.finish(work, 'aborted')
+                    self.finish(work, 'aborted', reason='context_replaced')
                     return
             if work.request.catalog_grant is not None:
                 work.catalog_version = self.catalog_version()
@@ -710,7 +723,7 @@ class Backend:
                     snapshot = self.conversations.snapshots.get(work.anchor.snapshot_id)
                     if snapshot is None or snapshot.catalog_version != work.catalog_version:
                         self.invalidate_topic(work)
-                        self.finish(work, 'aborted', reason='policy_changed')
+                        self.finish(work, 'aborted', reason='anchor_catalog_changed')
                         return
             if work.missing_anchor and not work.chat:
                 parts = [replies.PreparedReply(MISSING)]
@@ -816,7 +829,7 @@ class Backend:
             if work.hermes_send_deadline is not None and not work.lock_acquired:
                 self.diagnostics.chat_event(work.request.request_id,'control',self.clock(),
                     status='hermes_continuation_expired',stage='group_lock')
-            self.finish(work, 'expired')
+            self.finish(work, 'expired', reason='delivery_timeout' if work.prepared else 'preparation_timeout')
         except asyncio.CancelledError:
             self.finish(work, 'aborted',reason='preparation_cancelled')
             raise
@@ -897,7 +910,7 @@ class Backend:
             try:
                 if work.catalog_version != self.catalog_version():
                     self.invalidate_topic(work)
-                    self.finish(work, 'aborted', reason='policy_changed')
+                    self.finish(work, 'aborted', reason='catalog_changed')
                     return False
             finally:
                 CURRENT_POLICY.reset(token)

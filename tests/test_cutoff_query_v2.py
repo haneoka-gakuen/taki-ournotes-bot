@@ -131,6 +131,37 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual([parse_cutoff(r.command).event_id for r in choices.views[0].rows], ['4', '3'])
         self.assertTrue(all(parse_cutoff(r.command).target_rank == 10 for r in choices.views[0].rows))
 
+    def test_rank_50_keeps_missing_song_in_place_on_timeout(self):
+        from ournotes_bot.query.event_cutoff_query import CutoffAnswer, _with_movements
+        from ournotes_bot.rendering.cutoff_html import cutoff_sheets
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot
+
+        event = self.halloween_event()
+        boards = [BoardSnapshot(s, tuple(range(200, 100, -1)), fetched_ms=event.start_ms + 1)
+                  for s in event.songs[:3]]
+        boards[1] = BoardSnapshot(event.songs[1], error_code='timeout')
+        answer = _with_movements(CutoffAnswer(parse_cutoff('/查榜线 50'), event, tuple(boards)),
+                                 self.source, None)
+        self.assertEqual(answer.status, 'partial')
+        self.assertIn(event.songs[1].title, answer.text)
+        page, = cutoff_sheets(answer, assets={}, load=None, server_label='日服')
+        first, missing, last = page.model['boards']
+        self.assertEqual([len(b['rows']) for b in (first, missing, last)], [21, 0, 21])
+        self.assertEqual(missing['title'], '暂未获取 · ' + event.songs[1].title)
+        self.assertIsNone(missing['observed'])
+        self.assertEqual(first['rows'][10]['position'], 50)
+        self.assertEqual(last['rows'][10]['score'], 151)
+        self.assertEqual(page.model['notes'], [])
+        expired = replace(boards[1], source='haneoka', quality='stale', error_code=None,
+                          observed_scores=(123,) * 100, fetched_ms=event.start_ms)
+        old = _with_movements(replace(answer, boards=(boards[0], expired), status='success'),
+                              self.source, None)
+        self.assertEqual(old.status, 'partial')
+        page, = cutoff_sheets(old, assets={}, load=None, server_label='日服')
+        header = page.model['boards'][1]
+        self.assertEqual(header['title'], '数据已过期 · ' + event.songs[1].title)
+        self.assertEqual(header['rows'], [])
+
     def test_full_sheets_pack_columns_and_keep_partial_results(self):
         from ournotes_bot.query.event_cutoff_query import CutoffAnswer, _with_movements
         from ournotes_bot.rendering.cutoff_html import cutoff_sheets

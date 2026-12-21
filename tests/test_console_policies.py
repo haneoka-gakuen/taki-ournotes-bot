@@ -280,6 +280,48 @@ class WeightedUsageTests(unittest.TestCase):
         self.assertEqual(self.ledger.get('a')['state'],'settled')
         self.assertEqual(self.ledger.summary()['observation_error'],'usage_observation_unavailable')
 
+    def test_split_daily_budget_and_released_rate_slots(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.application.chat_jobs import service_request_id
+        ledger=self.ledger
+        ledger.proactive_percent=40
+        p=replace(self.profile,provider='openai',wire_profile='openai-responses-v1',
+            group_daily_limit=10**9,user_daily_limit=10**9,group_rate_requests=5,user_rate_requests=1)
+        job=service_request_id('proactive','fixture','app','g','one')
+        hold=p.reserve(100,p.max_output_tokens)*p.price.reference_rate/1000000
+        ledger.primary_daily_micro=hold*5/2
+        ledger.reserve(job,'auto','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'primary_budget_exceeded'):
+            ledger.reserve(job,'auto2','service','g',p,100)
+        ledger.reserve('named','n','u','g',p,100)
+        pools=ledger.costs()['pools']
+        self.assertEqual(pools['proactive']['remaining_micro'],'0')
+        self.assertEqual(pools['addressed']['used_micro'],str(hold))
+        ledger.release('n','cancelled')
+        ledger.reserve('replacement','n2','u','g',p,100)
+        ledger.start('n2',p)
+        with self.assertRaisesRegex(ModelError,'model_rate_limited'):
+            ledger.reserve('another','n3','u','g',p,100)
+
+    def test_group_weight_and_rate_are_independent_between_pools(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.application.chat_jobs import service_request_id
+        ledger=self.ledger
+        ledger.proactive_percent=40
+        job=lambda i:service_request_id('proactive','fixture','app','g',str(i))
+        hold=self.profile.reserve(100,self.profile.max_output_tokens)
+        p=replace(self.profile,group_daily_limit=int(hold*5/2),group_rate_requests=5)
+        ledger.reserve(job(1),'auto','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'quota_exceeded'):
+            ledger.reserve(job(2),'auto2','service','g',p,100)
+        p=replace(p,group_daily_limit=10**8)
+        ledger.reserve(job(2),'auto2','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'model_rate_limited'):
+            ledger.reserve(job(3),'auto3','other','g',p,100)
+        ledger.reserve('named','n','u','g',p,100)
+        ledger.release('auto2','cancelled')
+        ledger.reserve(job(3),'auto3','other','g',p,100)
+
     def test_configured_frequency_is_enforced_per_group_and_user(self):
         from ournotes_bot.domain.model_calls import ModelError
         profile=replace(self.profile,user_rate_requests=10,group_rate_requests=1,rate_window_seconds=20)
@@ -3590,6 +3632,30 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 if status=='ok':self.assertIn('合成短曲',str(output['data']))
                 self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_named_reconnect_keeps_last_permit_for_answer(self):
+        from ournotes_bot.domain.model_calls import AttemptResult,ToolCall
+        agent=self.backend.model_runtime.agent
+        agent.named_budget=replace(agent.named_budget,model_calls=2,web_rounds=0)
+        bodies=[]
+        async def provider(profile,body,*,transport,**kwargs):
+            bodies.append(dict(body))
+            if len(bodies)==1:
+                transport.update(stage='tls',name='timeout',elapsed_ms=5001,proxied=True,
+                    headers_received=False,tls_failed_before_send=True,tls_ms=5000)
+                return AttemptResult('error',error_code='provider_unavailable')
+            transport.update(stage='complete',name='none',elapsed_ms=30,proxied=True,headers_received=True)
+            if body.get('tools'):
+                return self.result(calls=(ToolCall('help','catalog_info','{"kind":"help","query":""}'),))
+            return self.result('我在听。')
+        self.client.request.side_effect=provider
+        plan,permits=await self.prepare_native('/聊 hello')
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertEqual(len(set(permits)),2)
+        self.assertTrue(bodies[0].get('tools'))
+        self.assertNotIn('tools',bodies[-1])
+        self.event(plan,'intent');self.event(plan,'ack')
+
+
     async def test_named_chat_reconnects_once_after_pre_send_tls_failure(self):
         from ournotes_bot.domain.model_calls import AttemptResult
         answer=self.client.request.return_value
@@ -4646,7 +4712,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.snapshot=replace(self.snapshot,profile=profile)
         runtime=self.backend.model_runtime
         if closing=='last_attempt':
-            runtime.agent.budget=replace(runtime.agent.budget,model_calls=1)
+            runtime.agent.named_budget=replace(runtime.agent.named_budget,model_calls=1)
         reserve,input_bound=runtime.reserve,runtime.input_bound
         bodies=[]
 
@@ -4705,7 +4771,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_agent import NAMED_REPLY_STYLE
 
         runtime=self.backend.model_runtime
-        runtime.agent.budget=replace(runtime.agent.budget,model_calls=1)
+        runtime.agent.named_budget=replace(runtime.agent.named_budget,model_calls=1)
         bodies=self.capture_native_bodies()
         self.client.request.return_value=self.result('接住了')
         plan,_=await self.prepare_native('/聊 今天好累')
@@ -4872,13 +4938,27 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
     # Exercise call permits with a stable tool payload. Repeating the growing
     # user help can legitimately exhaust the separate transcript input budget.
     @patch.dict('ournotes_bot.commands.HELP_TEXTS', {'zh':'Taki · 固定帮助测试夹具'})
+    async def test_named_eight_permits_twelve_tools_then_no_tools(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        bodies=self.capture_native_bodies()
+        self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,max_input_tokens=65536,
+            user_daily_limit=10**7,group_daily_limit=10**7))
+        self.client.request.side_effect=[self.result(calls=tuple(ToolCall(f'c{i}_{j}','catalog_info',
+            '{"kind":"help","query":""}') for j in range(2 if i<5 else 1))) for i in range(7)]+[self.result('收束。')]
+        plan,attempts=await self.prepare_native('/聊 帮我读帮助再总结')
+        self.assertEqual(len(set(attempts)),8)
+        self.assertNotIn('tools',bodies[-1])
+        self.assertEqual(sum(m['role']=='tool' for m in bodies[-1]['messages']),12)
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.event(plan,'intent');self.event(plan,'ack')
+
     async def test_six_permits_and_reserved_final_with_tool_budget_results(self):
         # Exercise permit/tool ceilings independently of prompt size and daily quota.
         self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,
             max_input_tokens=65536,user_daily_limit=10**9,group_daily_limit=10**9))
         from ournotes_bot.domain.model_calls import ToolCall
         bodies=self.capture_native_bodies()
-        self.backend.model_runtime.agent.budget=replace(self.backend.model_runtime.agent.budget,tool_calls=4)
+        self.backend.model_runtime.agent.named_budget=replace(self.backend.model_runtime.agent.named_budget,tool_calls=4)
         # Four rounds, then a response containing two calls with one slot left.
         self.client.request.side_effect=[self.result(calls=(ToolCall(str(i),'catalog_info','{"kind":"help","query":""}'),))
             for i in range(3)]+[self.result(calls=(ToolCall('x','catalog_info','{"kind":"help","query":""}'),
@@ -4891,7 +4971,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['parts'][0]['business_status'],'success')
         self.event(plan,'intent');self.event(plan,'ack')
         # A fresh request really reaches the sixth permit (old hard cap was four).
-        self.backend.model_runtime.agent.budget=replace(self.backend.model_runtime.agent.budget,tool_calls=8)
+        self.backend.model_runtime.agent.named_budget=replace(self.backend.model_runtime.agent.named_budget,tool_calls=8,model_calls=6)
         self.client.request.side_effect=[self.result(calls=(ToolCall('z'+str(i),'catalog_info','{"kind":"help","query":""}'),))
             for i in range(5)]+[self.result('收束。')]
         next_plan,attempts=await self.prepare_native('/聊 继续读帮助',seq=2)
@@ -4928,7 +5008,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def test_invalid_tool_calls_obey_budget_and_security_errors_propagate(self):
         from ournotes_bot.domain.model_calls import ToolCall,ModelError
         bodies=self.capture_native_bodies()
-        self.backend.model_runtime.agent.budget=replace(self.backend.model_runtime.agent.budget,tool_calls=2)
+        self.backend.model_runtime.agent.named_budget=replace(self.backend.model_runtime.agent.named_budget,tool_calls=2)
         self.client.request.side_effect=[self.result(calls=(ToolCall('a','unknown','{}'),)),
             self.result(calls=(ToolCall('b','unknown','{}'),)),self.result('暂时无法查询。')]
         plan,attempts=await self.prepare_native('/聊 查询资料')
@@ -5588,7 +5668,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.domain.model_calls import ToolCall
         self.backend.reference_profiles=frozenset({'fixture'})
         agent=self.backend.model_runtime.agent
-        agent.budget=replace(agent.budget,execution_seconds=60)
+        agent.named_budget=replace(agent.named_budget,execution_seconds=60)
         raw={**self.request('native1',1),'trigger':'quoted_reply',
              'reference':{'message_id':'expired-source','adapter_profile_version':'fixture'},
              'quoted_text':'合成任务材料'}
@@ -6516,7 +6596,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('其余缺资料', reply['parts'][0]['text'])
         self.event(reply,'intent');self.event(reply,'ack')
         agent = self.backend.model_runtime.agent
-        agent.budget = replace(agent.budget, model_calls=1)
+        agent.named_budget = replace(agent.named_budget, model_calls=1)
         wire = self.capture_native_bodies()
         self.client.request.side_effect = None
         self.client.request.return_value = self.result('按这次问题重新查。')
@@ -6592,7 +6672,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         manifest = NativeRuntimeTests.reviewed_fixture(self).with_name('approvals.json')
         service = self.backend.knowledge
         agent = self.backend.model_runtime.agent
-        agent.budget = replace(agent.budget, model_calls=3)
+        agent.named_budget = replace(agent.named_budget, model_calls=3)
         requirement = dict(label='彩排条件', fields=[], entity_refs=[], knowledge=True, difficulty='')
         def set_task(item):
             return self.call('research_task', action='set', goal='核对彩排条件', entity_refs=[], requirements=[item])
@@ -7344,7 +7424,7 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         service, _ = self.chapter_scope_fixture()
         agent = self.backend.model_runtime.agent
-        agent.budget = replace(agent.budget, tool_calls=4)
+        agent.named_budget = replace(agent.named_budget, tool_calls=4)
         question = '立希和爱音是什么关系？请比较第1章和第2章。'
         handle = service.search(question, facts_only=True)['items'][0]['handle']
         bodies = self.capture_native_bodies()
@@ -7526,7 +7606,7 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fixture.service.search(question, {'chapter':'第2章'}, facts_only=True)['items'], [])
         agent = self.backend.model_runtime.agent
         for seq, limits in enumerate(({'tool_calls':3}, {'model_calls':2}), 1):
-            with self.subTest(limits=limits), patch.object(agent, 'budget', replace(agent.budget, **limits)):
+            with self.subTest(limits=limits), patch.object(agent, 'named_budget', replace(agent.named_budget, **limits)):
                 bodies = self.capture_native_bodies()
                 self.client.request.side_effect = [self.result('第一章说两人同班，第二章缺资料。')]
                 reply, attempts = await self.prepare_native('/聊 '+question, seq=seq)
@@ -7599,7 +7679,7 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         fixture.publish(bundle)
         agent = self.backend.model_runtime.agent
         agent.story = fixture.service
-        agent.budget = replace(agent.budget, tool_calls=4)
+        agent.named_budget = replace(agent.named_budget, tool_calls=4)
         question = '海希是什么关系？'
         handle = fixture.service.search(question, facts_only=True)['items'][0]['handle']
         def window(call_id, after):
@@ -7617,7 +7697,7 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         fixture.service.withdraw('test-story','fixture withdrawal')
         self.assertFalse(self.backend.lookup(reply['request_id'],'e1')['send_allowed'])
         self.backend.finish(self.backend.works[reply['delivery_id']],'aborted')
-        agent.budget = replace(agent.budget, tool_calls=1)
+        agent.named_budget = replace(agent.named_budget, tool_calls=1)
         with patch.object(fixture.service,'search',wraps=fixture.service.search) as search:
             stopped, attempts = await self.prepare_native('/聊 '+question, seq=2)
         search.assert_not_called()
@@ -8706,7 +8786,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(origin,'intent');self.event(origin,'ack')
         self.attachments=[]
         agent=self.backend.model_runtime.agent
-        agent.budget=replace(agent.budget,model_calls=2)
+        agent.named_budget=replace(agent.named_budget,model_calls=2)
         self.snapshot=replace(self.snapshot,profile=replace(
             self.snapshot.profile,user_daily_limit=10**8,group_daily_limit=10**8))
         bodies=self.capture_native_bodies()
@@ -10789,13 +10869,19 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_proactive_final_budget_retains_skip_while_direct_chat_answers(self):
         bodies=ChatAgentTests.capture_native_bodies(self)
         self.agent.budget=replace(self.agent.budget,model_calls=1)
+        self.assertEqual(self.agent.named_budget.model_calls,8)
         value=self.observation('有人已经说出了大家的看法');self.tick+=1.6
         self.client.request.return_value=self.result('{"participation":"skip"}')
         skipped,_,_=await self.candidate(value)
         self.assertIn('reply/skip/defer',bodies[-1]['messages'][-1]['content'])
         self.assertEqual(skipped['parts'],[])
         self.client.request.return_value=self.result('我在听。')
-        direct,_=await self.prepare_native('/聊 在吗',seq=2)
+        normal,_=await self.prepare_native('/聊 在吗',seq=2)
+        self.assertNotIn('本轮检索预算结束',bodies[-1]['messages'][-1]['content'])
+        self.assertIn('tools',bodies[-1])
+        self.event(normal,'intent');self.event(normal,'ack')
+        self.agent.named_budget=replace(self.agent.named_budget,model_calls=1)
+        direct,_=await self.prepare_native('/聊 在吗',seq=3)
         self.assertNotIn('这是未点名的群聊观察',bodies[-1]['messages'][0]['content'])
         from ournotes_bot.application.chat_agent import CHAT_SEMANTICS
         self.assertIn(CHAT_SEMANTICS,bodies[-1]['messages'][0]['content'])
@@ -11565,6 +11651,14 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 service_request_id('proactive','fixture','app','g1','next'),1)
 
     def test_web_candidate_reserves_only_affordable_searches(self):
+        self.agent.budget=replace(self.agent.budget,web_rounds=3)
+        self.check_web_candidate_reservation(50000)
+
+    def test_web_candidate_reserves_only_two_searches_by_default(self):
+        self.assertEqual(self.agent.budget.web_rounds,2)
+        self.check_web_candidate_reservation(41965)
+
+    def check_web_candidate_reservation(self, expected):
         from ournotes_bot.application.backend_protocol import Request
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.application.chat_jobs import service_request_id
@@ -11582,7 +11676,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             return self.agent.proactive.candidate(Request.parse(value,'fixture','app',self.now))
         first=candidate(1)
         self.assertIsNotNone(first)
-        self.assertEqual(first[0].reserved_cost_micro,50000)
+        self.assertEqual(first[0].reserved_cost_micro,expected)
         self.agent.proactive.controller.decide(first[0],'skip',actual_cost_micro=0)
         for index in range(3):
             job=service_request_id('proactive','fixture','app','g1','paid-'+str(index))
@@ -14767,8 +14861,8 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.event(first,'intent');self.event(first,'ack')
             key=(agent.context.scope(self.backend.works[first['delivery_id']].request),self.current_user)
             original=agent.knowledge_scopes[key]
-            old_budget=agent.budget
-            if exhausted:agent.budget=replace(old_budget,tool_calls=1)
+            old_budget=agent.named_budget
+            if exhausted:agent.named_budget=replace(old_budget,tool_calls=1)
             self.client.request.side_effect=[self.result(calls=(ToolCall('candidate','knowledge_search',
                 '{"server":"jp","date":null,"version":null,"followup":true}'),)),self.result('日服也看同一天吗？')]
             clarify,_=await self.prepare_native('/聊 那日服呢',seq=seq+1)
@@ -14776,7 +14870,7 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
             pending=agent.knowledge_scopes[key]
             self.assertEqual(pending[:3],original[:3])
             self.assertEqual(pending[3][0],'jp')
-            agent.budget=old_budget
+            agent.named_budget=old_budget
             self.client.request.side_effect=[self.result(calls=(ToolCall('candidate2','knowledge_search',
                 '{"server":"jp","date":null,"version":null,"followup":true}'),)),
                 self.result(calls=(ToolCall('retrieve','knowledge_search',
@@ -15221,6 +15315,23 @@ class ChatBudgetRoutingTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.client.request.return_value=self.result('fixture reply')
         return runtime
 
+    async def test_named_short_first_body_fits_below_two_maximum_requests(self):
+        runtime=self.configure(False)
+        runtime.usage.proactive_percent=40
+        profile=self.snapshot.profile
+        maximum=profile.reserve(profile.max_input_tokens,profile.max_output_tokens)*profile.price.reference_rate/1000000
+        runtime.usage.primary_daily_micro=maximum*3
+        plan,attempts=await self.prepare_native('/聊 今天过得怎么样')
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertEqual(len(attempts),1)
+        self.assertEqual(runtime.usage.get(attempts[0])['provider'],'openai')
+        runtime.fallback.snapshot.assert_not_called()
+        pools=runtime.usage.costs()['pools']
+        self.assertEqual(pools['proactive']['used_micro'],'0')
+        self.assertEqual(pools['addressed']['pending_micro'],'0')
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
     async def test_exhausted_primary_uses_deepseek_once_with_original_identity(self):
         runtime=self.configure()
         from dataclasses import asdict
@@ -15547,7 +15658,22 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.event(plan, 'intent')
                 self.event(plan, 'ack')
 
+    async def test_web_disabled_for_named_turn_even_with_verified_capability(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        runtime=self.backend.model_runtime
+        runtime.capabilities.web=Mock(return_value=WebCapability(2,10000,'fixture'))
+        runtime.agent.named_budget=replace(runtime.agent.named_budget,web_rounds=0)
+        bodies=self.capture_native_bodies()
+        self.client.request.return_value=self.result('暂时没法核对。')
+        plan,attempts=await self.prepare_native('/聊 帮我查公开音乐节日程')
+        self.assertEqual(len(attempts),1)
+        self.assertNotIn('web_search',[tool.get('name') for tool in bodies[0].get('tools',[])])
+        self.assertNotIn('max_tool_calls',bodies[0])
+        self.event(plan,'intent');self.event(plan,'ack')
+
     async def test_native_search_consumes_fifth_model_slot_and_keeps_sixth_for_closing(self):
+        agent=self.backend.model_runtime.agent
+        agent.named_budget=replace(agent.named_budget,model_calls=6)
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.domain.model_calls import ToolCall
 
@@ -16006,7 +16132,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, finished_at),
             worker_delays=(6.2, 13.35, 13.3), revoke_on_timeout=revoke)
         self.assertEqual([tools for _, tools in requests], [True, True, False])
-        self.assertEqual([round(end, 2) for end, _ in requests], [65, 65, 94])
+        self.assertEqual([round(end, 2) for end, _ in requests], [75, 75, 124])
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         timings = [e['data'] for e in events if e['kind']=='attempt_timing']
         self.assertEqual([t['attempt_id'] for t in timings], attempts)
@@ -16017,7 +16143,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_named_pilot_fast_search_keeps_the_option_to_check_more_sources(self):
         plan, _, requests = await self.prepare_addressed_web_timing(
             '<@!123> 讲讲kon里面是怎么面对升学的', 1, (6, 25, 34), worker_delays=(1, 1, 1))
-        self.assertEqual([(round(end, 2), tools) for end, tools in requests], [(65, True)] * 3)
+        self.assertEqual([(round(end, 2), tools) for end, tools in requests], [(75, True)] * 3)
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
         self.event(plan, 'intent')
         self.event(plan, 'ack')
@@ -16037,7 +16163,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'ack')
 
     async def test_named_pilot_final_timeout_only_sends_verified_links(self):
-        plan, charge = await self.pilot_web_turn(100)
+        plan, charge = await self.pilot_web_turn(130)
         part = plan['parts'][0]
         self.assertEqual(part['business_status'], 'execution_timeout')
         self.assertIn('[来源1](https://example.org/news)', part['text'])
@@ -16048,7 +16174,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'ack')
 
     async def test_named_pilot_timeout_rechecks_web_capability(self):
-        plan, _ = await self.pilot_web_turn(100, revoke=True)
+        plan, _ = await self.pilot_web_turn(130, revoke=True)
         detail = self.backend.diagnostics.read(plan['request_id'])
         self.assertEqual(detail['commands'][0]['outcome'], 'chat_capability_revoked')
         self.assertFalse(plan['send_allowed'])
@@ -16060,9 +16186,9 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         uncited = replace(self.web_result(), citations=())
         with patch.object(self, 'web_result', return_value=uncited):
             plan, _, requests = await self.prepare_addressed_web_timing(
-                '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, 85),
-                worker_delays=(6.2, 13.35, 13.3))
-        self.assertAlmostEqual(requests[-1][0], 80, places=3)
+                '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, 81, 105),
+                worker_delays=(6.2, 13.35, 13.3, 1))
+        self.assertAlmostEqual(requests[-1][0], 100, places=3)
         self.assertEqual(plan['parts'][0]['business_status'], 'execution_timeout')
         self.assertNotIn('https://', plan['parts'][0]['text'])
         self.event(plan, 'intent')
@@ -16085,7 +16211,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         status, requests = await self.replay_addressed_web_timing(question, 1, completions, old_timing=old_timing)
         self.assertEqual(status, 'execution_timeout' if old_timing else 'success')
         self.assertEqual(len(requests), 3)
-        self.assertAlmostEqual(requests[1][0], 55 if old_timing else 65, places=3)
+        self.assertAlmostEqual(requests[1][0], 55 if old_timing else 75, places=3)
         if old_timing:
             self.assertAlmostEqual(requests[2][0], 60, places=3)
 
@@ -16104,17 +16230,17 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_named_cutoff_leaves_final_attempt_after_routing_or_search_timeout(self):
         self.allow_multiple_searches()
         question = 'taki，聊聊邦邦乐队'
-        for index, completions in enumerate(((70, 76), (10, 70, 76))):
+        for index, completions in enumerate(((81, 94), (10, 81, 94))):
             with self.subTest(completions=completions):
                 status, requests = await self.replay_addressed_web_timing(question, index + 1, completions)
                 self.assertEqual(status, 'success')
                 self.assertEqual(len(requests), len(completions))
                 for cutoff, has_tools in requests[:-1]:
                     self.assertTrue(has_tools)
-                    self.assertAlmostEqual(cutoff, 65, places=3)
+                    self.assertAlmostEqual(cutoff, 75, places=3)
                 final_cutoff, has_tools = requests[-1]
                 self.assertFalse(has_tools)
-                self.assertAlmostEqual(final_cutoff, 80, places=3)
+                self.assertAlmostEqual(final_cutoff, 100, places=3)
 
     def test_native_budget_counts_all_actions_and_private_queries_are_rejected(self):
         from ournotes_bot.sources.model_provider import decode_attempt

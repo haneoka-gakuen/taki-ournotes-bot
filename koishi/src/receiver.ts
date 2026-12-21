@@ -709,7 +709,8 @@ export class Receiver {
     const expires=performance.now()+challenge.remaining_ms
     if(job.permissionAttempts.has(challenge.attempt_id)) return
     job.permissionAttempts.add(challenge.attempt_id)
-    if(job.permissionAttempts.size>6) throw new BackendError('model_attempt_limit')
+    const maxAttempts = job.input.kind==='group' && !job.proactive ? 8 : 6
+    if(job.permissionAttempts.size>maxAttempts) throw new BackendError('model_attempt_limit')
     if(job.proactive?.continuation && job.proactive.reviewedSeq!==undefined)await this.admission
     // Re-evaluate current plugin scope/platform permission and current management state.
     // observeUser reuses the old Session's loaded fields. A new Session forces a

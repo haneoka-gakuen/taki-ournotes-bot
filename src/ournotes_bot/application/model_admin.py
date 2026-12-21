@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 import time
 
+from ..domain.chat import turn_defaults
 from ..domain.model_calls import ModelError, Usage, require
 from ..sources.model_provider import ENDPOINTS, request_body
 from ..sources.json_validation import decode_json
@@ -23,6 +24,7 @@ from .usage_ledger import encode
 class ModelAdmin:
     def __init__(self, runtime, path):
         self.runtime=runtime;self.backend=runtime.backend;self.config=runtime.config;self.task=None;self.db=None;self.error=None
+        self.turn_limits=turn_defaults()
         try: self.open(path)
         except (sqlite3.Error,ModelError,OSError):
             if self.db is not None: self.db.close();self.db=None
@@ -48,6 +50,30 @@ class ModelAdmin:
             self.db.execute("UPDATE actions SET state='interrupted' WHERE state='intent'")
         row=self.db.execute("SELECT value FROM budget WHERE key='primary_daily_usd'").fetchone()
         if row:self.runtime.usage.primary_daily_micro=self.budget_amount(row[0])
+        split=self.db.execute("SELECT value FROM budget WHERE key='proactive_percent'").fetchone()
+        if split and getattr(self.runtime.usage,'proactive_percent',None) is not None:
+            require(re.fullmatch(r'[0-9]{1,2}|100',split[0]),'primary_budget_configuration')
+            self.runtime.usage.proactive_percent=int(split[0])
+
+        row=self.db.execute("SELECT value FROM budget WHERE key='turn_limits'").fetchone()
+        if row:
+            try:self.turn_limits=self.validate_turn_limits(json.loads(row[0]))
+            except ValueError:raise ModelError('turn_limits_invalid') from None
+
+    @staticmethod
+    def validate_turn_limits(value):
+        defaults=turn_defaults()
+        require(type(value) is dict and value.keys()==defaults.keys(),'turn_limits_invalid')
+        for key,limits in value.items():
+            named=key=='named'
+            require(type(limits) is dict and limits.keys()==defaults[key].keys()
+                    and all(type(n) is int for n in limits.values()),'turn_limits_invalid')
+            require(2<=limits['model_calls']<=(8 if named else 6)
+                    and 1<=limits['tool_calls']<=(12 if named else 8)
+                    and 20<=limits['execution_seconds']<=(150 if named else 60)
+                    and 5<=limits['final_seconds']<=min(40,limits['execution_seconds']//2)
+                    and 0<=limits['web_rounds']<=limits['model_calls']-2,'turn_limits_invalid')
+        return {key:dict(limits) for key,limits in value.items()}
 
     @staticmethod
     def budget_amount(value):
@@ -57,19 +83,38 @@ class ModelAdmin:
     def budget_settings(self):
         row=self.db.execute("SELECT value,revision FROM budget WHERE key='primary_daily_usd'").fetchone()
         amount=self.runtime.usage.primary_daily_micro
-        return {'daily_usd':row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
+        return {'turn_limits':self.validate_turn_limits(self.turn_limits)
+                    if getattr(self.runtime.usage,'proactive_percent',None) is not None else None,
+                'proactive_percent':getattr(self.runtime.usage,'proactive_percent',None),
+                'daily_usd':row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
                 'guard':{'backend_epoch':self.backend.runtime,'revision':row[1] if row else 'environment'}}
 
     def save_budget(self,value):
-        require(isinstance(value,dict) and set(value)=={'operation_id','guard','daily_usd'},'model_admin_shape')
+        require(isinstance(value,dict) and set(value)-{'proactive_percent','turn_limits'}=={'operation_id','guard','daily_usd'},'model_admin_shape')
         if not self.begin(value,'save_budget','budget'):return self.settings()
         try:
             require(value['guard']==self.budget_settings()['guard'],'model_config_conflict')
             amount=self.budget_amount(value['daily_usd'])
+            percent=value.get('proactive_percent',getattr(self.runtime.usage,'proactive_percent',None))
+            limits=self.turn_limits
+            if 'turn_limits' in value:
+                require(getattr(self.runtime.usage,'proactive_percent',None) is not None,'turn_limits_invalid')
+                limits=self.validate_turn_limits(value['turn_limits'])
+            if 'proactive_percent' in value:
+                require(getattr(self.runtime.usage,'proactive_percent',None) is not None and
+                        type(percent) is int and 0<=percent<=100,'primary_budget_configuration')
             with self.db:
+                if 'turn_limits' in value:
+                    self.db.execute("INSERT OR REPLACE INTO budget VALUES('turn_limits',?,?)",(encode(limits),value['operation_id']))
+                if percent is not None:
+                    self.db.execute("INSERT OR REPLACE INTO budget VALUES('proactive_percent',?,?)",(str(percent),value['operation_id']))
                 self.db.execute("INSERT OR REPLACE INTO budget VALUES('primary_daily_usd',?,?)",(value['daily_usd'],value['operation_id']))
                 self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
             self.runtime.usage.primary_daily_micro=amount
+            self.runtime.usage.proactive_percent=percent
+            self.turn_limits=limits
+            if 'turn_limits' in value and self.runtime.agent is not None:
+                self.runtime.agent.configure_limits(limits)
         except (ModelError,sqlite3.Error) as exc:
             self.finish(value['operation_id'],'failed' if isinstance(exc,ModelError) else 'unknown',{'code':str(exc) if isinstance(exc,ModelError) else 'model_save_unconfirmed'})
             raise

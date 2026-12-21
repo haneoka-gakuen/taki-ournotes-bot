@@ -74,6 +74,8 @@ class Work:
     model_attempts: int = 0
     model_stage: str = 'preparation'
     model_attempt_limit: int = 2
+    turn_budget: object = None
+    web_rounds_used: int = 0
     content_deadline: float = field(default_factory=lambda: time.monotonic()+600)
     model_snapshot: object = None
     model_subject: str | None = None

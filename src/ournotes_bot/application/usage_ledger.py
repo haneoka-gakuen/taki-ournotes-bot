@@ -32,7 +32,8 @@ def encode(value):
 
 
 class UsageLedger:
-    def __init__(self,path,namespace,*,clock=time.time,primary_daily_usd='2.5',exempt_subjects=()):
+    def __init__(self,path,namespace,*,clock=time.time,primary_daily_usd='2.5',exempt_subjects=(),proactive_percent=None):
+        self.proactive_percent=proactive_percent
         require(isinstance(exempt_subjects,tuple) and len(exempt_subjects)<=100
                 and all(isinstance(s,str) and 1<=len(s)<=160 and not any(ord(c)<33 for c in s) for s in exempt_subjects),'quota_exemption_configuration')
         require(isinstance(primary_daily_usd,str) and re.fullmatch(r'\d{1,6}(?:\.\d{1,6})?',primary_daily_usd),'primary_budget_configuration')
@@ -128,38 +129,76 @@ class UsageLedger:
         require(row is not None,'unknown_attempt')
         return dict(row)
 
-    def spent(self,date,key,*,group=False,exclude=None):
-        column='group_key' if group else 'user_key'
-        rows=self.db.execute(f'SELECT id,user_key,charged,reserved FROM attempts WHERE day=? AND {column}=?',(date,key))
-        return sum((Fraction(r['charged'])+Fraction(r['reserved']) for r in rows
-                    if r['id']!=exclude and not (group and r['user_key'] in self.exempt_users)),Fraction())
+    @staticmethod
+    def background(request):
+        # Internal service jobs include proactive decisions, replies and summaries.
+        return request.startswith(('chat-service/proactive/', 'chat-service/summary/'))
 
-    def primary_spent(self,date,exclude=None,*,include_exempt=False):
-        total=Fraction()
-        for row in self.db.execute("SELECT id,user_key,price,cost,reserved FROM attempts WHERE day=? AND provider<>'deepseek' AND state<>'released'",(date,)):
-            if row['id']==exclude or (not include_exempt and row['user_key'] in self.exempt_users):continue
+    def share(self, total, background, *, rate=False):
+        if self.proactive_percent is None:
+            return total
+        proactive = total * self.proactive_percent // 100
+        if rate and 0 < self.proactive_percent < 100:
+            proactive = max(1, min(total - 1, proactive))
+            return proactive if background else max(1, total - proactive)
+        return proactive if background else total - proactive
+
+    def spent(self,date,key,*,group=False,exclude=None,background=None):
+        column='group_key' if group else 'user_key'
+        rows=self.db.execute(f'SELECT id,user_key,request_id,charged,reserved FROM attempts WHERE day=? AND {column}=?',(date,key))
+        return sum((Fraction(r['charged'])+Fraction(r['reserved']) for r in rows
+                    if (background is None or self.background(r['request_id'])==background)
+                    and r['id']!=exclude and not (group and r['user_key'] in self.exempt_users)),Fraction())
+
+    def primary_totals(self,date,exclude=None):
+        totals={key:dict(cost=Fraction(),pending=Fraction(),unknown=Fraction()) for key in (False,True)}
+        exempt=Fraction()
+        for row in self.db.execute("""SELECT id,user_key,request_id,price,cost,reserved,state
+                FROM attempts WHERE day=? AND provider<>'deepseek' AND state<>'released'""",(date,)):
+            if row['id']==exclude:continue
             price=Price(**json.loads(row['price']))
             require(price.currency=='USD','primary_budget_currency')
-            total+=Fraction(row['cost'])+Fraction(row['reserved'])*price.reference_rate/1_000_000
-        return total
+            hold=Fraction(row['reserved'])*price.reference_rate/1_000_000
+            if row['user_key'] in self.exempt_users:
+                exempt+=Fraction(row['cost'])+hold
+                continue
+            pool=totals[self.background(row['request_id'])]
+            pool['cost']+=Fraction(row['cost'])
+            pool['pending' if row['state'] in ('reserved','started') else 'unknown']+=hold
+        return totals,exempt
 
-    def check_primary(self,date,profile,amount,exclude=None,*,user=None):
+    def primary_spent(self,date,exclude=None,*,include_exempt=False):
+        totals,exempt=self.primary_totals(date,exclude)
+        return sum(sum(pool.values()) for pool in totals.values())+(exempt if include_exempt else 0)
+
+    def check_primary(self,date,profile,amount,exclude=None,*,user=None,background=False):
         if user in self.exempt_users:return
         if profile.provider=='deepseek':return
         require(profile.price.currency=='USD','primary_budget_currency')
         require(not any(r[0] not in self.exempt_users for r in self.db.execute('''SELECT a.user_key FROM attempts a JOIN unbounded_actions u ON u.attempt=a.id
             WHERE a.provider<>'deepseek' AND (u.count IS NULL OR u.count<>0)''')),'usage_unavailable')
         micro=amount*profile.price.reference_rate/1_000_000
-        require(self.primary_spent(date,exclude)+micro<=self.primary_daily_micro,'primary_budget_exceeded')
+        totals,_=self.primary_totals(date,exclude)
+        require(sum(sum(pool.values()) for pool in totals.values())+micro<=self.primary_daily_micro,'primary_budget_exceeded')
 
-    def check(self,date,user,group,amount,profile,exclude=None):
+        if self.proactive_percent is not None:
+            require(sum(totals[background].values())+micro
+                    <=self.share(self.primary_daily_micro,background),'primary_budget_exceeded')
+
+    def check(self,date,user,group,amount,profile,exclude=None,*,request):
+        background=self.background(request)
         require(not any(r[0]==user or (user not in self.exempt_users and r[0] not in self.exempt_users) for r in self.db.execute('''SELECT a.user_key FROM attempts a JOIN unbounded_actions u ON u.attempt=a.id
             WHERE (u.count IS NULL OR u.count<>0) AND (a.user_key=? OR (? IS NOT NULL AND a.group_key=?))''',(user,group,group))),'usage_unavailable')
-        self.check_primary(date,profile,amount,exclude,user=user)
+        self.check_primary(date,profile,amount,exclude,user=user,background=background)
         if user in self.exempt_users:return
         require(self.spent(date,user,exclude=exclude)+amount<=profile.user_daily_limit,'quota_exceeded')
         if group is not None:
-            require(self.spent(date,group,group=True,exclude=exclude)+amount<=profile.group_daily_limit,'quota_exceeded')
+            used=self.spent(date,group,group=True,exclude=exclude,
+                background=background if self.proactive_percent is not None else None)
+            require(used+amount<=self.share(profile.group_daily_limit,background),'quota_exceeded')
+            if self.proactive_percent is not None:
+                # Lowering a limit or changing the split never resets today's usage.
+                require(self.spent(date,group,group=True,exclude=exclude)+amount<=profile.group_daily_limit,'quota_exceeded')
 
     def reserve(self,request,attempt,user,group,profile,input_bound,*,action_budget=(),admit=None):
         self.reconcile()
@@ -179,14 +218,17 @@ class UsageLedger:
             require(unit is None or unit[0]==profile.price.reference_unit,'reference_unit_mismatch')
             self.db.execute('INSERT OR IGNORE INTO meta VALUES(?,?)',('reference_unit',profile.price.reference_unit))
             # Count business requests, so the allowed second generation is not a retry.
-            recent=self.db.execute('SELECT COUNT(DISTINCT request_id) FROM attempts WHERE user_key=? AND created>? AND request_id!=?',
+            recent=self.db.execute("SELECT COUNT(DISTINCT request_id) FROM attempts WHERE state!='released' AND user_key=? AND created>? AND request_id!=?",
                                    (user,now-profile.rate_window_seconds,request)).fetchone()[0]
             require(recent<profile.user_rate_requests,'model_rate_limited')
             if group is not None:
-                recent_group=self.db.execute('SELECT COUNT(DISTINCT request_id) FROM attempts WHERE group_key=? AND created>? AND request_id!=?',
-                    (group,now-profile.rate_window_seconds,request)).fetchone()[0]
-                require(recent_group<profile.group_rate_requests,'model_rate_limited')
-            self.check(date,user,group,amount,profile)
+                background=self.background(request)
+                recent_group=sum(1 for (rid,) in self.db.execute(
+                    "SELECT DISTINCT request_id FROM attempts WHERE state!='released' AND group_key=? AND created>? AND request_id!=?",
+                    (group,now-profile.rate_window_seconds,request))
+                    if self.proactive_percent is None or self.background(rid)==background)
+                require(recent_group<self.share(profile.group_rate_requests,background,rate=True),'model_rate_limited')
+            self.check(date,user,group,amount,profile,request=request)
             self.db.execute('INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (attempt,request,user,group,profile.provider,profile.model,profile.config_version,encode(asdict(profile.price)),
                  date,now,None,None,'reserved',str(amount),'0','0',encode({k:v for k,v in asdict(Usage()).items() if k!='input_written'}),None,0))
@@ -211,7 +253,7 @@ class UsageLedger:
                     {'day':row['day'],'created':created},{'day':date,'created':now})
                 created=now
             # A permit crossing midnight is charged to the actual start day.
-            self.check(date,row['user_key'],row['group_key'],amount,profile,exclude=attempt)
+            self.check(date,row['user_key'],row['group_key'],amount,profile,exclude=attempt,request=row['request_id'])
             self.db.execute("UPDATE attempts SET state='started',started=?,day=?,created=? WHERE id=?",(now,date,created,attempt))
 
     def release(self,attempt,code):
@@ -396,13 +438,21 @@ class UsageLedger:
             item['incomplete']+=row['billing_incomplete']
         items=[{k:str(v) if isinstance(v,Fraction) else v for k,v in item.items()} for item in groups.values()]
         try:
-            spent=self.primary_spent(date)
-            exempt_spent=self.primary_spent(date,include_exempt=True)-spent
+            totals,exempt_spent=self.primary_totals(date)
+            spent=sum(sum(pool.values()) for pool in totals.values())
             remaining=str(max(Fraction(),self.primary_daily_micro-spent))
             error=None
         except ModelError as exc:
             spent=None;exempt_spent=None;remaining=None;error=str(exc)
-        return dict(day=date,timezone='Asia/Shanghai',limit_micro=str(self.primary_daily_micro),
+        pools={}
+        if self.proactive_percent is not None and not error:
+            for background, name in ((False,'addressed'),(True,'proactive')):
+                limit=self.share(self.primary_daily_micro,background)
+                used=sum(totals[background].values())
+                pools[name]=dict(limit_micro=str(limit),used_micro=str(used),
+                    **{k+'_micro':str(v) for k,v in totals[background].items()},
+                    remaining_micro=str(max(0,min(limit-used,self.primary_daily_micro-spent))))
+        return dict(pools=pools,day=date,timezone='Asia/Shanghai',limit_micro=str(self.primary_daily_micro),
                     primary_spent_and_reserved_micro=str(spent) if spent is not None else None,
                     exempt_primary_spent_and_reserved_micro=str(exempt_spent) if exempt_spent is not None else None,
                     remaining_micro=remaining,error=error,items=items)
@@ -421,7 +471,7 @@ class UsageLedger:
     def request_view(self, request, *, group_key=None):
         rows=self.db.execute('''SELECT a.*,o.kind,o.duration_ms FROM attempts a
             LEFT JOIN attempt_observations o ON a.id=o.id WHERE request_id=?
-            AND (? IS NULL OR group_key=?) ORDER BY a.created,a.rowid LIMIT 8''',(request,group_key,group_key))
+            AND (? IS NULL OR group_key=?) ORDER BY a.created,a.rowid LIMIT 16''',(request,group_key,group_key))
         return [dict(attempt_id=r['id'],provider=r['provider'],model=r['model'],config_version=r['config_version'],
             day=r['day'],state=r['state'],started_at=r['started'],settled_at=r['settled'],
             tool_kind=r['kind'],duration_ms=r['duration_ms'],usage=json.loads(r['usage']),
@@ -431,7 +481,13 @@ class UsageLedger:
 
     def group_view(self, group, profile):
         key=self.key('group',group)
-        return {'day':day(self.clock()),'timezone':'Asia/Shanghai',
+        pools={}
+        if self.proactive_percent is not None:
+            for background, name in ((False,'addressed'),(True,'proactive')):
+                pools[name]=dict(spent_and_reserved=str(self.spent(day(self.clock()),key,group=True,background=background)),
+                    daily_limit=self.share(profile.group_daily_limit,background),
+                    rate_requests=self.share(profile.group_rate_requests,background,rate=True))
+        return {'pools':pools,'day':day(self.clock()),'timezone':'Asia/Shanghai',
                 'spent_and_reserved':str(self.spent(day(self.clock()),key,group=True)),
                 'daily_limit':profile.group_daily_limit,'rate_requests':profile.group_rate_requests,
                 'rate_window_seconds':profile.rate_window_seconds}

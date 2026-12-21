@@ -2315,10 +2315,10 @@ async function main() {
         assert.equal(decisions[1].allowed,false)
         if(revoked!=='channel-ignore')assert.ok(reads>oldReads,'fresh user database read')
         await receiver.authorizeModel(job,challenge);assert.equal(decisions.length,2)
-        for(const id of ['e','f','0','1']) await receiver.authorizeModel(job,{...challenge,attempt_id:id.repeat(32)})
-        assert.equal(decisions.length,6);assert.ok(decisions.slice(1).every(d=>!d.allowed))
+        for(const id of ['e','f','0','1','3','4']) await receiver.authorizeModel(job,{...challenge,attempt_id:id.repeat(32)})
+        assert.equal(decisions.length,8);assert.ok(decisions.slice(1).every(d=>!d.allowed))
         await assert.rejects(()=>receiver.authorizeModel(job,{...challenge,attempt_id:'2'.repeat(32)}),/model_attempt_limit/)
-        assert.equal(decisions.length,6)
+        assert.equal(decisions.length,8)
         await assert.rejects(()=>receiver.authorizeModel(job,{...challenge,request_id:'another'}),/model_permission_binding/)
         assert.equal(env.calls.length,0)
       }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}

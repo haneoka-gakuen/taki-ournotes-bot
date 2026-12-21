@@ -743,6 +743,13 @@ class ModelRuntime:
                     and result.error_code=='provider_unavailable' and transport.get('tls_failed_before_send')
                     and not work.named_tls_retried and time.monotonic()<deadline
                     and work.model_attempts < min(8,work.model_attempt_limit)):
+                if work.model_attempts+1 == min(8,work.model_attempt_limit):
+                    # Preserve the final answer slot without bypassing mandatory lookup.
+                    if require_tool or web is not None:
+                        return result
+                    if tools:
+                        for key in ('tools','tool_choice','parallel_tool_calls'):
+                            body.pop(key,None)
                 work.named_tls_retried=True
                 # The gateway consumes each permission nonce once. The failed
                 # handshake sent no provider request, so keep the usage reservation.

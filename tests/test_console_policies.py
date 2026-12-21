@@ -3632,6 +3632,30 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 if status=='ok':self.assertIn('合成短曲',str(output['data']))
                 self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_named_reconnect_keeps_last_permit_for_answer(self):
+        from ournotes_bot.domain.model_calls import AttemptResult,ToolCall
+        agent=self.backend.model_runtime.agent
+        agent.named_budget=replace(agent.named_budget,model_calls=2,web_rounds=0)
+        bodies=[]
+        async def provider(profile,body,*,transport,**kwargs):
+            bodies.append(dict(body))
+            if len(bodies)==1:
+                transport.update(stage='tls',name='timeout',elapsed_ms=5001,proxied=True,
+                    headers_received=False,tls_failed_before_send=True,tls_ms=5000)
+                return AttemptResult('error',error_code='provider_unavailable')
+            transport.update(stage='complete',name='none',elapsed_ms=30,proxied=True,headers_received=True)
+            if body.get('tools'):
+                return self.result(calls=(ToolCall('help','catalog_info','{"kind":"help","query":""}'),))
+            return self.result('我在听。')
+        self.client.request.side_effect=provider
+        plan,permits=await self.prepare_native('/聊 hello')
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertEqual(len(set(permits)),2)
+        self.assertTrue(bodies[0].get('tools'))
+        self.assertNotIn('tools',bodies[-1])
+        self.event(plan,'intent');self.event(plan,'ack')
+
+
     async def test_named_chat_reconnects_once_after_pre_send_tls_failure(self):
         from ournotes_bot.domain.model_calls import AttemptResult
         answer=self.client.request.return_value

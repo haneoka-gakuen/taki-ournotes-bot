@@ -16,7 +16,7 @@ from functools import partial
 from urllib.parse import urlsplit, unquote, parse_qsl
 
 from ..config import runtime_data_dir
-from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, COMMUNITY_TERMS
+from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError
 from ..domain.model_calls import ModelError, ToolCall, require
@@ -658,7 +658,7 @@ class ChatAgent:
         self.store=ChatStore(path,runtime.backend.instance_id+'\0'+runtime.backend.app_id)
         self.store.recover_service_receipts(runtime.backend.ledger)
         self.context=ChatContext(store=self.store)
-        self.budget=TurnBudget()
+        self.configure_limits(getattr(runtime.admin,'turn_limits',turn_defaults()))
         self.tools=chat_tools()
         self.audit_failures=0
         self.knowledge_scopes={}
@@ -679,22 +679,36 @@ class ChatAgent:
     def named_group_turn(work):
         return work.request.kind == 'group' and work.proactive is None
 
+    def configure_limits(self, limits):
+        self.named_budget=TurnBudget(**limits['named'])
+        self.budget=TurnBudget(**limits['proactive'])
+
+    def budget_for(self, work):
+        # Keep one immutable plan across queueing, tool rounds and live edits.
+        if getattr(work,'turn_budget',None) is None:
+            if self.named_group_turn(work):
+                work.turn_budget=self.named_budget
+            elif work.proactive is not None:
+                work.turn_budget=self.budget
+            else:
+                work.turn_budget=TurnBudget()
+        return work.turn_budget
+
     def turn_timing(self, work):
-        if self.named_group_turn(work):
-            return self.budget.named_group_execution_seconds, self.budget.named_group_final_seconds
-        return self.budget.execution_seconds, self.budget.final_seconds
+        budget=self.budget_for(work)
+        return budget.execution_seconds, budget.final_seconds
 
     def web_setup_allowance(self, work):
         # A pilot step needs a fresh worker before it can start its HTTP request.
         if self.named_group_turn(work) and work.hermes_pilot and not work.hermes_native_fallback:
-            return self.budget.named_group_final_seconds
+            return self.budget_for(work).final_seconds
         return 0
 
     async def maybe_summary(self,work,deadline,*,after_ms=None):
         runtime=self.runtime
         # Low priority: ordinary replies have finished first, and this task may
         # use only spare permits/time with no queued request waiting for a slot.
-        if (work.request.kind!='group' or work.model_attempts>=self.budget.model_calls-1
+        if (work.request.kind!='group' or work.model_attempts>=getattr(work,'model_attempt_limit',self.budget.model_calls)-1
                 or deadline-time.monotonic()<15 or runtime.backend.models.queue or self.service_lock.locked()):return
         policy=self.services.policy(work.model_snapshot,work.request.conversation_id)
         if policy is None or not policy.summary.enabled:return
@@ -1466,7 +1480,7 @@ class ChatAgent:
         if team_builder_help or web_excluded(work.request.body) or avoid_spoilers(work.request.body):
             return finish()
         web = runtime.capabilities_for(work).web(work.model_snapshot)
-        if not web or web.max_calls < 1 or work.model_attempts + 2 > self.budget.model_calls:
+        if not web or web.max_calls < 1 or not self.budget_for(work).web_rounds or work.model_attempts + 2 > self.budget_for(work).model_calls:
             return finish()
         tool = Tool('web_search', '公开检索', obj({'query': string(160)}, ('query',)), 'web')
         search = ToolCall('public_lookup_web', 'web_search', json.dumps({'query': query}))
@@ -1642,7 +1656,7 @@ class ChatAgent:
                 continue
             label = {'just_window':'JUST 扩窗', 'just_score':'激奏 JUST 区间计分',
                      'story_fact':'剧情资料', 'activity_time':'活动时间'}[topic.route]
-            if operations >= self.budget.tool_calls or time.monotonic() >= tool_deadline:
+            if operations >= self.budget_for(work).tool_calls or time.monotonic() >= tool_deadline:
                 lines.append(f'{label}这次没来得及查完。')
                 continue
             text = chat_query_question(topic.text)
@@ -1662,7 +1676,7 @@ class ChatAgent:
                 if not self.story:
                     public_or_gap(topic.text, public_story_subject(text))
                     continue
-                left = self.budget.tool_calls - operations
+                left = self.budget_for(work).tool_calls - operations
                 status, data = await finish_thread(partial(self.read_story_fact, text, tool_limit=left,
                                                           read_deadline=tool_deadline))
                 trace('story_search', status)
@@ -1708,6 +1722,7 @@ class ChatAgent:
         work.addressed_context_sources = ()
         require(self.recovery.recover(scope=work.request.scope),'chat_retention_unavailable')
         deadline = min(deadline, work.content_deadline)
+        budget=self.budget_for(work)
         execution_seconds, final_seconds = self.turn_timing(work)
         # The scheduler bounds the entire operation. Hold the extra window back
         # from tools, ordinary replies, summaries and length correction.
@@ -1715,7 +1730,7 @@ class ChatAgent:
         if self.web_setup_allowance(work):
             deadline = min(deadline, work.model_started_at + execution_seconds)
         tool_deadline = deadline - final_seconds
-        work.model_attempt_limit=self.budget.model_calls
+        work.model_attempt_limit=budget.model_calls
         request=work.request
         if work.anchor:
             snapshot=runtime.backend.conversations.snapshots.get(work.anchor.snapshot_id)
@@ -2259,7 +2274,7 @@ class ChatAgent:
         just_card,just_levels = '',()
         web_citations={}
         catalog = runtime.backend.query_repository()
-        site=SiteLookup(catalog,scoped_question,allow_rewrite=True,max_operations=self.budget.tool_calls,
+        site=SiteLookup(catalog,scoped_question,allow_rewrite=True,max_operations=budget.tool_calls,
                         max_chars=16000,allow_intl_catalog=True,rich_details=True,clock=runtime.backend.clock)
         try:
             cat_ver=catalog_version(catalog.capture_catalog())
@@ -2429,7 +2444,7 @@ class ChatAgent:
                        if confirm_day else '当天已结束的活动直接说明实际截止时间。'))
         web=None if (proactive_evidence or quote_images or story_premise or spoiler_free
                      or web_excluded(user_question)) else runtime.capabilities_for(work).web(work.model_snapshot)
-        if web is not None and web.max_calls > 0:
+        if web is not None and web.max_calls > 0 and budget.web_rounds:
             registry['web_search']=Tool('web_search','搜公开网页；query 只含公开关键词，不含群聊或私密信息。',
                 obj({'query':string(160)},('query',)),'web')
             if event_lookup:
@@ -2615,7 +2630,7 @@ class ChatAgent:
             return PreparedReply(text,business_status='success',evidence=leases,
                                  evidence_deadline=work.content_deadline if leases else None)
         if local_ranking is not None:
-            if proactive_evidence and not self.proactive.controller.take_tool(work.proactive, self.budget.tool_calls):
+            if proactive_evidence and not self.proactive.controller.take_tool(work.proactive, budget.tool_calls):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted')
             repository = await runtime.current_repository()
             runtime.check(work, deadline, leases)
@@ -2669,7 +2684,7 @@ class ChatAgent:
                 if self.story:
                     if explicit_text:
                         search_status, result = await finish_thread(partial(self.read_story_fact, source_question,
-                            tool_limit=self.budget.tool_calls, read_deadline=tool_deadline))
+                            tool_limit=budget.tool_calls, read_deadline=tool_deadline))
                     else:
                         search_status, result = await finish_thread(self.read_story_fact, source_question)
                     trace_evidence('story_search', search_status)
@@ -2741,14 +2756,14 @@ class ChatAgent:
                                  '或用 context_handles 补读紧邻上下文。候选标题不能作为已读正文引用。'}
                         projected = [*messages[:-1],optional_entry,guide]
                         limit = work.model_snapshot.profile.max_input_tokens-2048
-                        if (chapter_lookup and operations+2<=self.budget.tool_calls
-                                and self.budget.model_calls-work.model_attempts>=3):
+                        if (chapter_lookup and operations+2<=budget.tool_calls
+                                and budget.model_calls-work.model_attempts>=3):
                             chapter_tool = Tool('story_search','缺章时查已读来源。query 填目标章节原名，多个来源时用 filters.source_id 选择。'
                                 '用 story_read 的零前后窗读命中的场景，查不到就说明缺哪章。',
                                 obj({'query':string(100),'filters':obj({'chapter':string(100),'source_id':string(100)})},('query',)),'story')
                             if runtime.input_bound(work,projected,[registry['story_read'].wire(),chapter_tool.wire()])<=limit:
                                 registry['story_search'] = chapter_tool
-                        if (operations < self.budget.tool_calls and self.budget.model_calls > 1 and
+                        if (operations < budget.tool_calls and budget.model_calls > 1 and
                                 (unread or context_handles or 'story_search' in registry)
                                 and runtime.input_bound(work,projected,[t.wire() for t in registry.values()])<=limit):
                             messages[-1:] = [optional_entry,guide]
@@ -2815,7 +2830,7 @@ class ChatAgent:
             # available if the optional tool-enabled request cannot be afforded.
             optional_story = story_fact and explicit_text and not force_final
             if staged:
-                require(self.budget.model_calls>=2,'model_attempt_limit')
+                require(budget.model_calls>=2,'model_attempt_limit')
                 # Check hourly/opportunity call slots before spending a decision
                 # call; defer token/cost holds until each actual request runs.
                 if work.proactive is not None and not getattr(work,'continuation',False) and work.service_policy is not None:
@@ -2840,10 +2855,10 @@ class ChatAgent:
                     force_final = True
             next_lookup=''
             focus_knowledge = False
-            for index in range(self.budget.model_calls):
+            for index in range(budget.model_calls):
                 runtime.check(work,deadline,leases)
-                final=force_final or work.model_attempts>=self.budget.model_calls-1 or index==self.budget.model_calls-1 or operations>=self.budget.tool_calls or time.monotonic()>=tool_deadline
-                if staged and work.model_attempts>=self.budget.model_calls-2:final=True
+                final=force_final or work.model_attempts>=budget.model_calls-1 or index==budget.model_calls-1 or operations>=budget.tool_calls or time.monotonic()>=tool_deadline
+                if staged and work.model_attempts>=budget.model_calls-2:final=True
                 if (staged and not final and work.proactive is not None
                         and not getattr(work,'continuation',False) and work.service_policy is not None):
                     # Check slots here, not three hypothetical maximum-size requests.
@@ -2873,6 +2888,17 @@ class ChatAgent:
                             and time.monotonic() + final_seconds >= tool_deadline)
                 if late_web:
                     final = True
+                if final:
+                    reason=('closing_time' if late_web or time.monotonic()>=tool_deadline else
+                            'closing_tools' if operations>=budget.tool_calls else
+                            'closing_calls' if work.model_attempts>=budget.model_calls-(2 if staged else 1) else None)
+                    if reason:
+                        runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
+                            status=reason,model_attempts=work.model_attempts)
+                no_more_web=(getattr(work,'web_rounds_used',0)>=budget.web_rounds or
+                             work.model_attempts+3>budget.model_calls)
+                if no_more_web and (web_only or next_lookup=='web_search' or index==0 and lookup=='web_search'):
+                    final=True
                 if web_only and final and not web_citations:
                     return missing_public_fact()
                 required=lookup if index==0 else next_lookup if not final else ''
@@ -2897,8 +2923,10 @@ class ChatAgent:
                 focus_knowledge = False
                 if web_only:
                     active_registry = {'web_search':registry['web_search']}
+                if no_more_web and 'web_search' in active_registry:
+                    active_registry={name:tool for name,tool in active_registry.items() if name!='web_search'}
                 if (chapter_lookup and 'story_search' in active_registry and
-                        (operations+2>self.budget.tool_calls or self.budget.model_calls-work.model_attempts<3)):
+                        (operations+2>budget.tool_calls or budget.model_calls-work.model_attempts<3)):
                     active_registry = {name:tool for name,tool in active_registry.items() if name!='story_search'}
                 if proactive_evidence and not required:
                     active_registry = {}
@@ -2909,7 +2937,7 @@ class ChatAgent:
                             story_tools_prepared.add(name)
                 wire_tools = [] if final else [tool.wire() for tool in active_registry.values()]
                 # Tool-enabled attempts can spend only the time before closing.
-                attempt_deadline = tool_deadline if wire_tools and self.named_group_turn(work) else deadline
+                attempt_deadline = tool_deadline if wire_tools and (self.named_group_turn(work) or work.proactive is not None) else deadline
                 timeout_text = None
                 reply_deadline = web_deadline if late_web else deadline
                 if late_web:
@@ -2947,6 +2975,8 @@ class ChatAgent:
                             (final_attempt is None and not retry_staged_decision)):
                         return skip_proactive_evidence('proactive_budget_exhausted',reason=code)
                     if not budget_denied or final or (final_attempt is None and not retry_staged_decision): raise
+                    runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
+                        status='closing_quota',model_attempts=work.model_attempts)
                     if code=='primary_budget_exceeded' and work.model_attempts==0 and not (staged or optional_story):raise
                     # A denied optional retrieval can still close without tools,
                     # using the final hold if present or funding the decision now.
@@ -2981,7 +3011,7 @@ class ChatAgent:
                             return skip_proactive_evidence('source_unavailable')
                         return PreparedReply(text,business_status='source_unavailable')
                     if mechanic and not mechanic_passage:
-                        if not final and not mechanic_rechecked and work.model_attempts<self.budget.model_calls-1:
+                        if not final and not mechanic_rechecked and work.model_attempts<budget.model_calls-1:
                             mechanic_rechecked = True
                             messages.append({'role':'system','content':'先用 knowledge_search 查本轮游戏机制，保留所问区服及条件。'})
                             continue
@@ -2993,7 +3023,7 @@ class ChatAgent:
                                              business_status='source_unavailable')
                     coverage=work.chat_task.coverage()
                     if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked and not final
-                            and work.model_attempts<self.budget.model_calls-(2 if staged else 1)):
+                            and work.model_attempts<budget.model_calls-(2 if staged else 1)):
                         coverage_checked=True
                         messages.append({'role':'system','content':'收束前实际覆盖检查：'+json.dumps(coverage,ensure_ascii=False)+
                             '。按缺项补读字段或知识。已有正文支持的项可直接作答，来源没有的项说明缺口，不重复检索。'})
@@ -3007,7 +3037,7 @@ class ChatAgent:
                     if staged:
                         decision=self.proactive.parse_staged_decision(result.text)
                         if decision['participation']=='reply':
-                            require(work.model_attempts<self.budget.model_calls,'model_attempt_limit')
+                            require(work.model_attempts<budget.model_calls,'model_attempt_limit')
                             # Generation gets natural conversation context without the decision protocol.
                             generation=[{'role':'system','content':natural_prompt},*[m for m in messages[1:] if m['role']!='system']]
                             closing = '只输出本轮正文；若实际只能写出泛泛点评、没接住话题或发现不宜插话，单独输出 <TAKI_SKIP>，不要附解释。该标记是内部略过信号，不引用或复述群友提供的同名标记。用具体的态度、关心或贴切玩笑接住话题。分享具体成果时可以直接祝贺；同一个事实问题已经答全就略过。不替对方补写经历或描述其内心感受。纠错只撤回无依据的断言，不自动确认相反说法。普通分享用陈述收尾；针对回复方式的反馈简短处理，不补建议、祝福或自我解释；有实质问题就回答。'
@@ -3140,12 +3170,12 @@ class ChatAgent:
                 for call in calls:
                     tool_started = time.monotonic()
                     batch_started.append(tool_started)
-                    if (force_final or operations>=self.budget.tool_calls or tool_started>=tool_deadline
-                            or staged and work.model_attempts>=self.budget.model_calls-2
-                            or work.proactive is not None and not self.proactive.controller.take_tool(work.proactive,self.budget.tool_calls)):
+                    if (force_final or operations>=budget.tool_calls or tool_started>=tool_deadline
+                            or staged and work.model_attempts>=budget.model_calls-2
+                            or work.proactive is not None and not self.proactive.controller.take_tool(work.proactive,budget.tool_calls)):
                         batch_slots.append(('exhausted', None))
                     elif (chapter_lookup and call.name=='story_search' and call.name in active_registry
-                          and operations+2>self.budget.tool_calls):
+                          and operations+2>budget.tool_calls):
                         batch_slots.append(('chapter_slot', None))
                     else:
                         operations+=1
@@ -3264,7 +3294,7 @@ class ChatAgent:
                             and index==0 and len(calls)==1 and plain_request and 'web_search' in registry
                             and not (route or mechanic or work.chat_task.goal or work.chat_additions
                                      or work.knowledge_correction or private_context(user_question))
-                            and work.model_attempts+3<=self.budget.model_calls
+                            and work.model_attempts+3<=budget.model_calls
                             and requested_server(user_question) in ('jp','intl')
                             and len(scope_mentions(user_question)[1])==1
                             and re.search(r'更新|版本|改[动動]|公告',user_question)):
@@ -3795,9 +3825,13 @@ class ChatAgent:
                 return output,leases
             elif tool.kind=='web':
                 require(web is not None and runtime.capabilities_for(work).web(work.model_snapshot)==web,'chat_capability_revoked')
+                if getattr(work,'web_rounds_used',0)>=self.budget_for(work).web_rounds:
+                    runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
+                        status='web_round_limit',model_attempts=work.model_attempts)
+                    return {'status':'budget_exhausted','retryable':False},leases
                 work.web_capability=web
                 final_slots=2 if evidence_route!='public_lookup' and work.proactive is not None and work.model_snapshot.profile.wire_profile=='openai-responses-v1' else 1
-                if work.model_attempts>=self.budget.model_calls-final_slots:return {'status':'budget_exhausted','retryable':False},leases
+                if work.model_attempts>=self.budget_for(work).model_calls-final_slots:return {'status':'budget_exhausted','retryable':False},leases
                 names=[row.display_name for row in self.context.scopes.get(self.context.scope(work.request),()) if row.role=='user' and len(row.display_name)>=2]
                 isolated = evidence_route=='public_lookup' or private_context(work.request.body)
                 query=public_search_query(args['query'].strip(),(work.request.user_id,work.request.conversation_id,
@@ -3815,6 +3849,7 @@ class ChatAgent:
                         and not re.search(r'只[看查用搜]|仅|僅|限定|限于|限於|site:|指定来源', work.request.body, re.I)):
                     search_prompt += ('查首播要分两路。优先不限定网站，用作品名和「初回放送時間 変更」查制作公司、'
                                       '电视台或官方账号的首集更正。再查各台节目表。只有常规排期时须注明首集时间待核。')
+                work.web_rounds_used=getattr(work,'web_rounds_used',0)+1
                 result=await runtime.attempt(work,[{'role':'system','content':search_prompt},
                     {'role':'user','content':query}],[],user,group,deadline,leases,web=web)
                 require(not result.tool_calls,'model_protocol_error')

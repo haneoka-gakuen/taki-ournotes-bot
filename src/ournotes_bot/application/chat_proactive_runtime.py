@@ -636,7 +636,7 @@ class ProactiveChat:
             model_cost = maximum_cost_micro(profile) * self.agent.budget.model_calls
         if self.uses_public_lookup(request.conversation_id, evidence_route):
             web = self.owners()[1].web(snapshot)
-            if web and web.max_calls >= 1 and self.agent.budget.model_calls >= 3:
+            if web and self.agent.budget.web_rounds and web.max_calls >= 1 and self.agent.budget.model_calls >= 3:
                 model_cost = math.ceil(maximum_cost_micro(profile) * min(4,self.agent.budget.model_calls) + web.unit_cost_micro)
         remaining=self.controller.remaining_cost(scope,
             evidence_reserve_micro=minimum if evidence_route else 0)
@@ -647,7 +647,7 @@ class ProactiveChat:
         web = (None if lightweight or evidence_route
                else (self.agent.runtime.capabilities if continuation else self.owners()[1]).web(snapshot))
         if web:
-            cost+=self.agent.budget.model_calls*web.max_calls*web.unit_cost_micro
+            cost+=self.agent.budget.web_rounds*web.max_calls*web.unit_cost_micro
             # Reserve the model loop and only the search budget this group can fund.
             # Each actual HTTP still checks persistent costs before it can start.
         if not continuation:
@@ -1149,7 +1149,7 @@ class ProactiveChat:
     def opportunity_budget(self,work):
         candidates,cost=self.controller.opportunity_budget(work.proactive)
         return dict(opportunity_requests=self.opportunity_requests(work.request,candidates),
-            opportunity_calls=self.agent.budget.model_calls,opportunity_cost_micro=cost)
+            opportunity_calls=self.agent.budget_for(work).model_calls,opportunity_cost_micro=cost)
 
     def check_continuation_budget(self,work,amount):
         budget=self.opportunity_budget(work)

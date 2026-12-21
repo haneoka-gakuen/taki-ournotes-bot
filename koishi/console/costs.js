@@ -94,6 +94,44 @@ export function costsView(s){
  ]);
 }
 
+function turnEditor(s,edit,model){
+ const fields=(name,p)=>{
+   const named=name==='named',title=named?'群内点名':'主动接话',saved=model.primary_budget.turn_limits?.[name];
+   const field=(key,label,min,max)=>h('label',[
+     label+'（'+min+'–'+max+'）',h('input',{type:'number',min,max,step:1,required:true,
+       'aria-label':title+label,value:p[key],disabled:s.busy.value,
+       onInput:e=>{p[key]=e.target.valueAsNumber;edit.dirty=true;}})]);
+   const webMax=Math.max(0,p.model_calls-2),finalMax=Math.min(40,Math.floor(p.execution_seconds/2));
+   return h('div',{key:name},[
+     h('h3',title),
+     h('p',Number.isInteger(p.execution_seconds)&&Number.isInteger(p.final_seconds)&&p.execution_seconds>p.final_seconds?
+       `最多分析 ${p.execution_seconds-p.final_seconds} 秒，留 ${p.final_seconds} 秒回答。`:'请核对总时间和收尾时间。'),
+     h('div',{class:'form-grid'},[
+       field('model_calls','模型调用次数',2,named?8:6),field('tool_calls','工具操作次数',1,named?12:8),
+       field('execution_seconds','总时间（秒）',20,named?150:60),
+       field('final_seconds','收尾时间（秒）',5,Number.isFinite(finalMax)?finalMax:40),
+       field('web_rounds','联网轮数',0,Number.isFinite(webMax)?webMax:0),
+     ]),
+     p.web_rounds>webMax&&h('p',{role:'alert'},'请减少联网轮数，给发起检索和最终回答各留一次模型调用。'),
+     p.final_seconds>finalMax&&h('p',{role:'alert'},'收尾时间最多占总时间的一半，最长 40 秒。'),
+     saved&&h('p',`已保存 · 模型 ${saved.model_calls} 次 · 工具 ${saved.tool_calls} 次 · 联网 ${saved.web_rounds} 轮 · 总计 ${saved.execution_seconds} 秒，含收尾 ${saved.final_seconds} 秒`),
+
+   ]);
+ };
+ const p=model.profile,w=model.web_search;
+ return h('div',[
+   h('h2','每轮可用资源'),
+   h('p','简单问题可以直接回答。查资料也会用掉模型次数，最后一次留给回答。联网轮数设为 0 可关闭本模式的网页检索。'),
+   ...Object.entries(edit.limits).map(([name,p])=>fields(name,p)),
+   h('p','主动初判和生成共用次数。每小时请求、回复和冷却时间在群管理中调整，替换候选不会重置本次机会。点名设置不影响私聊和直接查询。'),
+   h('details',[h('summary','查看模型能力与其他限制'),
+     h('p',model.code==='ready'&&p?`主模型 ${p.model} · 输入上限 ${p.max_input_tokens} Token · 输出上限 ${p.max_output_tokens} Token · 推理强度 ${p.reasoning_effort||'模型默认'}`:'主模型配置尚未就绪。'),
+     h('p',w?.enabled?`主模型每轮联网最多调用搜索服务 ${w.max_calls} 次。`:'主模型联网未启用或未获批准。'),
+     h('p','在「模型配置」分别调整主模型和主动模型的输入、输出、推理与联网设置。推理可能占用输出额度。单轮设置不能授予联网权限。'),
+   ]),
+ ]);
+}
+
 export function budgetEditor(s){
  const model=s.budgetModel.value,budget=model?.primary_budget,edit=s.budgetEdit.value;
  const conflict=edit?.dirty&&budget&&JSON.stringify(edit.guard)!==JSON.stringify(budget.guard);
@@ -114,6 +152,7 @@ export function budgetEditor(s){
        h('small',`已保存的主动占比 ${budget.proactive_percent}%`),
      ]),
      h('small','最多六位小数。保存即时生效并持久保存。总额为 0 时点名可转备用，主动暂停使用主模型，服务器配置的额度豁免继续生效。'),
+     edit.limits&&turnEditor(s,edit,model),
      conflict&&h('p',{role:'alert'},'服务器预算版本已变化，请核对当前生效金额后继续。'),
      h('div',{class:'form-actions'},[
        h('small',{role:'status'},edit.dirty?'有未保存的每日预算':'当前显示已保存的预算'),
@@ -249,6 +288,8 @@ export function chatEventsView(events,{group=false}={}){
    group&&h('p',{class:'field-note'},'查看接话、跳过和资料补查的原因；只保留操作状态，不展示聊天正文。'),
    h('ol',visible.map(event=>{const data=event.data||{},parts=[];
      for(const key of ['name','action','decision','status','reason','source'])if(eventText(data[key]))parts.push(eventText(data[key]));
+     const closing={closing_time:'已到收尾时间，停止检索',closing_calls:'剩余模型次数留给回答',closing_tools:'工具次数已用完，开始总结',closing_quota:'额度不足，尝试用已有资料回答',web_round_limit:'已达到本轮联网次数上限'};
+     if(event.kind==='control'&&closing[data.status])parts.splice(0,parts.length,closing[data.status]);
      if(event.kind==='transport'){
        parts.push(transportStages[data.stage]||data.stage);
         if(transportReasons[data.name])parts.push(transportReasons[data.name]);

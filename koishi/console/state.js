@@ -1,6 +1,6 @@
 import { ref, send, toRaw } from './runtime.js';
 export function sessionState() {
-  const modelFailure=error=>({model_approval_rebind_unconfirmed:'模型设置已保存，但部分能力或群服务批准未确认；请核对能力状态和管理记录。',chat_capability_unverified:'当前模型尚无匹配的联网搜索验收记录。',chat_capability_configuration:'联网搜索批准文件需要核对。',model_config_permissions:'配置目录不可安全写入，请修复后端目录权限和可写路径。',model_config_conflict:'服务器配置已变化，请核对最新值后再保存。',primary_budget_configuration:'请输入非负美元金额，最多六位小数。',model_admin_busy:'另一个模型管理操作正在执行，请稍后重试。',model_not_configured:'请先保存模型配置。',chat_service_profile_mismatch:'主动参与模型版本已变化，请先重新核对本群批准。',chat_service_currency_mismatch:'服务预算币种与当前模型不一致，请核对批准。',chat_service_configuration:'限额配置需要核对；启用时请求、回复和费用上限都须为正数。',proactive_limits_unsupported:'每小时请求和回复上限均不能超过120。'})[String(error?.message||error)]||String(error?.message||error);
+  const modelFailure=error=>({turn_limits_invalid:'请检查单轮限制和收尾时间。',model_approval_rebind_unconfirmed:'模型设置已保存，但部分能力或群服务批准未确认；请核对能力状态和管理记录。',chat_capability_unverified:'当前模型尚无匹配的联网搜索验收记录。',chat_capability_configuration:'联网搜索批准文件需要核对。',model_config_permissions:'配置目录不可安全写入，请修复后端目录权限和可写路径。',model_config_conflict:'服务器配置已变化，请核对最新值后再保存。',primary_budget_configuration:'请输入非负美元金额，最多六位小数。',model_admin_busy:'另一个模型管理操作正在执行，请稍后重试。',model_not_configured:'请先保存模型配置。',chat_service_profile_mismatch:'主动参与模型版本已变化，请先重新核对本群批准。',chat_service_currency_mismatch:'服务预算币种与当前模型不一致，请核对批准。',chat_service_configuration:'限额配置需要核对；启用时请求、回复和费用上限都须为正数。',proactive_limits_unsupported:'每小时请求和回复上限均不能超过120。'})[String(error?.message||error)]||String(error?.message||error);
   const logged=ref(false), busy=ref(false), message=ref(''), pageMessages=ref({}), readMessage=ref(''), stale=ref(false), dirty=ref(false), conflict=ref(false);
   const overview=ref(null), requests=ref(null), detail=ref(null), sources=ref(null), metrics=ref(null), groups=ref(null), notices=ref(null), draft=ref(null), guard=ref(null);
   const groupId=ref(''),groupDraft=ref(null),groupRevision=ref(null),groupDirty=ref(false),groupConflict=ref(false);
@@ -300,7 +300,7 @@ export function sessionState() {
     }finally{busy.value=false;}
   }
   function acceptBudget(budget){
-    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,percent:budget.proactive_percent,guard:budget.guard,dirty:false};
+    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,percent:budget.proactive_percent,limits:budget.turn_limits?JSON.parse(JSON.stringify(budget.turn_limits)):null,guard:budget.guard,dirty:false};
   }
   function acceptModel(value){
     if(value.web_search){
@@ -379,16 +379,25 @@ export function sessionState() {
     if(busy.value||!edit?.dirty)return;
     if(!/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)){showMessage('costs','请输入非负美元金额，最多六位小数。');return;}
     const token=generation,daily=edit.daily,percent=edit.percent;
+    const limits=edit.limits;
+    for(const [key,p] of Object.entries(limits||{})){
+      const named=key==='named';
+      if(!Object.values(p).every(Number.isInteger)||p.model_calls<2||p.model_calls>(named?8:6)||
+         p.tool_calls<1||p.tool_calls>(named?12:8)||p.execution_seconds<20||p.execution_seconds>(named?150:60)||
+         p.final_seconds<5||p.final_seconds>Math.min(40,p.execution_seconds/2)||p.web_rounds<0||p.web_rounds>p.model_calls-2){
+        showMessage('costs',(named?'群内点名':'主动接话')+'的单轮设置超出范围。请检查收尾时间和联网轮数。');return;
+      }
+    }
     if(percent!=null&&(!Number.isInteger(percent)||percent<0||percent>100)){showMessage('costs','主动占比需为 0 到 100 的整数。');return;}
     busy.value=true;
     try{
-      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily,...(percent==null?{}:{proactive_percent:percent})});
+      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily,...(percent==null?{}:{proactive_percent:percent}),...(limits?{turn_limits:JSON.parse(JSON.stringify(limits))}:{})});
       if(token!==generation)return;
       edit.dirty=edit.daily!==daily||edit.percent!==percent;
       edit.guard=result.primary_budget.guard;
       budgetModel.value=result;
       acceptBudget(result.primary_budget);
-      showMessage('costs','每日主模型预算已保存，重启后仍有效。');
+      showMessage('costs','预算设置已保存，新的单轮限制从下一轮生效。');
       await Promise.all([refreshBudget(),load(overview,'overview')]);
     }catch(error){
       if(token!==generation||unauthorized(error))return;

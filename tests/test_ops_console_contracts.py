@@ -31,6 +31,32 @@ class ConsoleContractTests(unittest.TestCase):
         self.addCleanup(admin.db.close)
         return admin
 
+    def test_turn_limit_validation_persistence_and_inflight_snapshot(self):
+        from ournotes_bot.application.chat_agent import ChatAgent
+        admin=self.administration()
+        admin.runtime.usage.proactive_percent=40
+        agent=admin.runtime.agent=ChatAgent.__new__(ChatAgent)
+        agent.configure_limits(admin.turn_limits)
+        work=SimpleNamespace(request=SimpleNamespace(kind='group'),proactive=None)
+        self.assertEqual(agent.budget_for(work).model_calls,8)
+        previous=admin.budget_settings()
+        limits=previous['turn_limits']
+        limits['named'].update(model_calls=5,tool_calls=7,web_rounds=1)
+        limits['proactive'].update(model_calls=3,web_rounds=0)
+        for key,n in [('model_calls',9),('tool_calls',13),('execution_seconds',0),('final_seconds',51),
+                      ('web_rounds',4),('web_rounds',True)]:
+            with self.assertRaisesRegex(ModelError,'turn_limits_invalid'):
+                admin.validate_turn_limits(dict(limits,named={**limits['named'],key:n}))
+        with patch.object(admin,'settings',side_effect=admin.budget_settings):
+            saved=admin.save_budget(dict(operation_id='f'*32,guard=previous['guard'],daily_usd='2.5',turn_limits=limits))
+        self.assertEqual(saved['turn_limits'],limits)
+        self.assertEqual(agent.budget_for(work).model_calls,8)
+        self.assertEqual(agent.named_budget.model_calls,5)
+        self.assertEqual(agent.budget.model_calls,3)
+        reopened=ModelAdmin(admin.runtime,self.root/'admin.sqlite3')
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(reopened.turn_limits,limits)
+
     def test_budget_split_save_and_validation(self):
         admin=self.administration()
         admin.runtime.usage.proactive_percent=40

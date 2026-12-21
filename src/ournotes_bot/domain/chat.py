@@ -8,8 +8,14 @@ class TurnBudget:
     tool_calls: int = 8
     execution_seconds: float = 60
     final_seconds: float = 5
-    named_group_execution_seconds: float = 100
-    named_group_final_seconds: float = 25
+    web_rounds: int = 4
+
+
+def turn_defaults():
+    return {
+        'named': dict(model_calls=8, tool_calls=12, execution_seconds=100, final_seconds=25, web_rounds=4),
+        'proactive': dict(model_calls=6, tool_calls=8, execution_seconds=60, final_seconds=10, web_rounds=2),
+    }
 
 
 @dataclass(frozen=True)

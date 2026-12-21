@@ -51,6 +51,8 @@ class ChatRecovery:
             vision=asdict(work.vision_capability) if work.vision_capability else None,
             web=asdict(work.web_capability) if work.web_capability else None,
             just_clarification=work.just_clarification)
+        if getattr(work,'web_urls',()):
+            proof['web_urls'] = work.web_urls
         if work.addressed_context_sources:
             proof['addressed_context_grant'] = work.addressed_context_grant
         expires=min(self.store.clock()+86400,self.store.clock()+work.content_deadline-time.monotonic())

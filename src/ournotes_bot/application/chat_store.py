@@ -643,6 +643,23 @@ class ChatStore:
         row=self.db.execute('SELECT * FROM chat_projection_history WHERE delivery=? AND part=?',(delivery,part)).fetchone()
         return dict(row) if row else None
 
+    def delivered_web_reply(self, scope, reply_id, speaker, grant):
+        """Only a recent ACK of this speaker's answer can supply previously cited links."""
+        key=self._scope(scope)
+        if not self._visible(key,reply_id):return None
+        now=self.clock()
+        row=self.db.execute('''SELECT p.proof,m.text FROM chat_projection_history p
+            JOIN memory_messages m ON m.scope=p.scope AND m.message_id=p.message_id
+            JOIN memory_messages q ON q.scope=m.scope AND q.message_id=m.reply_to
+            WHERE p.scope=? AND p.message_id=? AND q.speaker_id=? AND q.role='user'
+            AND m.role='assistant' AND p.expires>? AND p.created>?''',
+            (key,reply_id,speaker,now,now-900)).fetchone()
+        if row is None:return None
+        proof=json.loads(row['proof'])
+        if proof.get('web')==grant and proof.get('web_urls'):
+            return row['text'],proof['web_urls']
+        return None
+
     def delivered_just_clarification(self, scope, reply_id):
         """Read host state only from an unexpired success projection."""
         if not self._visible(self._scope(scope),reply_id): return None

@@ -225,6 +225,11 @@ _RECHECK = re.compile(
     r'(?:那|所以|行|好|嗯)?[，, ]*(?:你(?:能不能|不能)?|麻烦你|请|帮我)?(?:倒是|就|再|赶紧|直接|继续|快|先|认真|仔细|自己)*'
     r'(?:去|(?:上网|联网|去)?(?:[查搜找看](?:一?[下查搜看]|[证證])?|核[实實对對])(?:一?下)?吗?)'
     r'(?:吧|啊|呀|嘛|呢|了|呗)*[！!？?。]*')
+_RECALL_WEB = re.compile(
+    r'(?:那|把|请|麻烦|你|帮我|给我|再|发一下|看看|说说|看下|发下|刚才|刚刚|上次|上一轮|之前)*'
+    r'(?:(?:查到?|搜到?|核实过)?的?(?:来源|出处|原文链接|链接|查证结果|搜索结果)|'
+    r'(?:查|搜)到了?(?:什么|哪些|的结果|的资料)|(?:查|搜)的结果)'
+    r'(?:是|在哪|是什么|再|发|给我|看|说|一遍|一下|呢|吗|呀|啊|吧|[?？!！。])*')
 _SOURCE_CHALLENGE = re.compile(
     r'(?:一定|只能|非得|为什么|为啥|怎么|又|老是).{0,12}(?:haneoka|羽丘|游戏公告|日服公告|站内)', re.I)
 _PRIVATE_OR_OPINION = re.compile(
@@ -284,12 +289,13 @@ def addressed_public_check(text, rows, user_id, message_id, reference=None):
     if _WEB_ABILITY.fullmatch(text):
         return PublicCheck('availability')
     challenge = _SOURCE_CHALLENGE.search(text) and not _REDIRECT.search(text)
+    recall = _RECALL_WEB.fullmatch(text)
     retry = _RECHECK.fullmatch(text)
     external = requires_public_source(text)
     needs_topic = external and _needs_subject(text)
-    if external and not (needs_topic or challenge or retry):
+    if external and not (needs_topic or challenge or retry or recall):
         return PublicCheck('direct')
-    if (not (challenge or retry or needs_topic or _QUESTION.search(text))
+    if (not (challenge or retry or recall or needs_topic or _QUESTION.search(text))
             or private_context(text) or avoid_spoilers(text) or _local_context(text) and not challenge):
         return PublicCheck()
 
@@ -313,19 +319,20 @@ def addressed_public_check(text, rows, user_id, message_id, reference=None):
                 or 'image_attachments' in before or reference and answer['message_id']!=reference):
             break
         prior = before['text']
-        correction = _SOURCE_CHALLENGE.search(prior)
+        correction = _SOURCE_CHALLENGE.search(prior) or _RECALL_WEB.fullmatch(prior)
         if private_context(prior) or avoid_spoilers(prior) or _local_context(prior) and not correction:
             break
         ids.extend((before['message_id'], answer['message_id']))
         blocked |= web_excluded(prior)
         if len(ids)==2 and not before.get('reply_to') and public_event_followup(prior, text):
             return PublicCheck('tour', blocked, tuple(ids))
-        if not (challenge or retry or needs_topic):
+        if not (challenge or retry or recall or needs_topic):
             break
         if not correction and not _needs_subject(prior) and (
                 requires_public_source(prior) or _PUBLIC_SUBJECT.search(prior)
                 or resolving and (PUBLIC_IP_NAME.search(prior) or re.search(r'攻略|行程|参战',prior))):
-            return PublicCheck('sources' if challenge else 'followup', blocked, tuple(ids))
+            kind = 'sources' if challenge else 'recall' if recall else 'followup'
+            return PublicCheck(kind, blocked, tuple(ids))
         # A delivered suggestion can identify a publisher after a correction.
         # Never send the suggestion itself to the search provider.
         hint = answer['text'].split('\n来源',1)[0]
@@ -342,6 +349,12 @@ def addressed_public_check(text, rows, user_id, message_id, reference=None):
     if resolving:
         return PublicCheck('clarify')
     return PublicCheck(blocked=bool(retry))
+
+
+def can_reuse_web_reply(check, text):
+    # No carry-over to a different stop, subject, date or added question.
+    return not check.blocked and (check.kind in ('sources','recall') or
+        check.kind=='followup' and bool(_RECHECK.fullmatch(unicodedata.normalize('NFKC',text).strip())))
 
 
 def premiere_question(text):

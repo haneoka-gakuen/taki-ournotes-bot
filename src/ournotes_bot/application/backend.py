@@ -140,6 +140,7 @@ class Work:
     entity_source_version: str = ''
     entity_owner_version: str = ''
     web_capability: object = None
+    web_urls: tuple = ()
     knowledge_scope: object = None
     knowledge_scope_ambiguous: bool = False
     knowledge_scope_leases: tuple = ()

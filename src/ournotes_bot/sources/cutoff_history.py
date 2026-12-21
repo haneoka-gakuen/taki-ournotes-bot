@@ -483,6 +483,44 @@ class CutoffHistory:
             self.last_error = 'storage_error'
             raise SourceError('history_unavailable') from None
 
+    def _player_rows(self, db, event, song, *, details, latest, stop):
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+        if 'observation_players' not in tables:
+            return
+        with_decks = details and 'observation_player_details' in tables
+        optional = 'd.details, d.digest' if with_decks else 'NULL, NULL'
+        join = ("LEFT JOIN observation_player_details d ON d.observation_id=o.id AND d.quality='valid'"
+                if with_decks else '')
+        source = ("FROM observations o JOIN observation_players p "
+                  "ON p.observation_id=o.id AND p.quality='valid' ")
+        where = (" WHERE o.server=? AND o.event=? AND o.challenge=? AND o.music=? "
+                 "AND o.quality='valid' AND o.source_ms>0 ")
+        params = (*self._key(event, song), song.music_id)
+        if getattr(self, 'provider', None) != 'official':
+            yield from db.execute(
+                f"SELECT o.id,o.source_ms,o.source_ms,o.scores,p.players,{optional} "
+                f"{source}{join}{where}ORDER BY o.source_ms DESC LIMIT 20000", params)
+            return
+
+        # Official observations use the original clock, not calibrated curve time.
+        # Sorting full rosters spills to disk even for a few hundred observations.
+        # Order only keys, then read the requested payloads in the same snapshot.
+        db.execute('BEGIN')
+        keys = db.execute(
+            "SELECT o.id, o.source_ms, CASE WHEN json_valid(v.payload) THEN "
+            "coalesce(json_extract(v.payload,'$.observed_ms'),o.source_ms) END AS player_ms "
+            f"{source}JOIN observation_provenance v ON v.observation_id=o.id"
+            f"{where}ORDER BY player_ms DESC LIMIT 20000", params)
+        size = 1 if latest else 64
+        while not stop() and (batch := keys.fetchmany(size)):
+            ids = [row[0] for row in batch]
+            payloads = {row[0]: row[1:] for row in db.execute(
+                f"SELECT o.id,o.scores,p.players,{optional} {source}{join} "
+                f"WHERE o.id IN ({','.join('?' for _ in ids)})", ids)}
+            for key in batch:
+                yield (*key, *payloads[key[0]])
+            size = 64
+
     def player_frames(self, event, song, *, players, details, latest, stop):
         """Read the same board and identity partition as latest(), without one query per timestamp."""
         from ..domain.player_watch import project
@@ -492,28 +530,8 @@ class CutoffHistory:
             return ()
         result = []
         try:
-            with closing(self._connect()) as db:
-                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
-                if 'observation_players' not in tables:
-                    return ()
-                with_decks = details and 'observation_player_details' in tables
-                optional = 'd.details, d.digest' if with_decks else 'NULL, NULL'
-                join = ("LEFT JOIN observation_player_details d ON d.observation_id=o.id AND d.quality='valid'"
-                        if with_decks else '')
-                # Curves use calibrated source_ms. Official player archives identify a frame by
-                # its original observation time, so latest must be selected on that same clock.
-                stamp_sql = 'o.source_ms'
-                if getattr(self, 'provider', None) == 'official':
-                    join += " JOIN observation_provenance v ON v.observation_id=o.id"
-                    stamp_sql = ("CASE WHEN json_valid(v.payload) THEN "
-                                 "coalesce(json_extract(v.payload, '$.observed_ms'), o.source_ms) END")
-                cursor = db.execute(
-                    f"SELECT o.id, o.source_ms, {stamp_sql} AS player_ms, o.scores, p.players, {optional} "
-                    "FROM observations o "
-                    f"JOIN observation_players p ON p.observation_id=o.id AND p.quality='valid' {join} "
-                    "WHERE o.server=? AND o.event=? AND o.challenge=? AND o.music=? "
-                    "AND o.quality='valid' AND o.source_ms>0 ORDER BY player_ms DESC LIMIT 20000",
-                    (*self._key(event, song), song.music_id))
+            with closing(self._connect()) as db, closing(self._player_rows(
+                    db, event, song, details=details, latest=latest, stop=stop)) as cursor:
                 for ident, source_ms, stamp, scores_raw, saved, encoded, digest in cursor:
                     if stop():
                         break
@@ -546,6 +564,9 @@ class CutoffHistory:
             return tuple(reversed(result))
         except (sqlite3.Error, OSError) as exc:
             self.last_error = 'storage_error'
+            _LOGGER.warning('player history read failed region=%s event=%s challenge=%s error=%s',
+                            event.server, event.event_id, song.challenge_id,
+                            getattr(exc, 'sqlite_errorname', None) or type(exc).__name__)
             raise SourceError('history_unavailable') from exc
 
     def latest(self, event, song, *, before_ms=None):

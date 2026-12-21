@@ -32,6 +32,7 @@ _MAX_PAGES = 12
 # The query deadline and cancellation apply to every page and observation.
 _MAX_PLAYER_PAGES = 256
 _REQUEST_TIMEOUT = 4
+_ARCHIVED_TTL = 15 * 60
 
 
 def _check_time(deadline, monotonic):
@@ -116,22 +117,23 @@ class TotalArchive:
         self.loading = set()
         self.retry_at = 0
 
-    def _read(self, path, deadline):
+    def _read(self, path, deadline, *, identity=None):
+        key = (path, identity) if identity else path
         with self.ready:
             # Only callers waiting for the same resource need to wait on its I/O.
-            while path in self.loading:
+            while key in self.loading:
                 self.ready.wait(min(_check_time(deadline, self.monotonic), 0.1))
             left = _check_time(deadline, self.monotonic)
             now = self.monotonic()
-            saved = self.cache.get(path)
+            saved = self.cache.get(key)
             if saved and now < saved[0]:
-                self.cache.move_to_end(path)
+                self.cache.move_to_end(key)
                 if isinstance(saved[1], SourceError):
                     raise SourceError(saved[1].code, saved[0] - now)
                 return saved[1]
             if now < self.retry_at:
                 raise SourceError('rate_limited', self.retry_at - now)
-            self.loading.add(path)
+            self.loading.add(key)
 
         try:
             try:
@@ -144,29 +146,32 @@ class TotalArchive:
                 _check_time(deadline, self.monotonic)
                 if left < _REQUEST_TIMEOUT and isinstance(exc.__cause__ or exc, (TimeoutError, asyncio.TimeoutError)):
                     raise SourceError('total_history_interrupted') from exc
+                code = ('player_board_timeout' if path.startswith('/api/v2/') and '/history?' not in path
+                        and isinstance(exc.__cause__ or exc, (TimeoutError, asyncio.TimeoutError))
+                        else 'total_archive_unavailable')
                 with self.ready:
-                    self._remember(path, 30, SourceError('total_archive_unavailable'))
-                raise SourceError('total_archive_unavailable') from exc
+                    self._remember(key, 2 if code == 'player_board_timeout' else 30, SourceError(code))
+                raise SourceError(code) from exc
             if status != 200:
                 code, retry = response_failure(status, raw, headers)
                 with self.ready:
                     if code == 'rate_limited':
                         self.retry_at = max(self.retry_at, self.monotonic() + (retry or 30))
-                    self._remember(path, retry or 30, SourceError(code))
+                    self._remember(key, retry or 30, SourceError(code))
                 raise SourceError(code, retry or 30)
             _check_time(deadline, self.monotonic)
             # Cache bounded bytes, not a tree of player details or connection headers.
             result = raw, {'date': headers.get('date', '')}, int(self.clock() * 1000)
             with self.ready:
-                self._remember(path, 30, result)
+                self._remember(key, 30, result)
             return result
         finally:
             with self.ready:
-                self.loading.remove(path)
+                self.loading.remove(key)
                 self.ready.notify_all()
 
-    def _get(self, path, deadline):
-        raw, headers, received = self._read(path, deadline)
+    def _get(self, path, deadline, *, identity=None):
+        raw, headers, received = self._read(path, deadline, identity=identity)
         try:
             data = decode_json(raw)
         except (ValueError, RecursionError) as exc:
@@ -175,13 +180,29 @@ class TotalArchive:
             raise SourceError('invalid_total_history')
         return data, headers, received
 
-    def _remember(self, path, seconds, result):
-        self.cache[path] = self.monotonic() + seconds, result
-        self.cache.move_to_end(path)
+    def _remember(self, key, seconds, result):
+        now = self.monotonic()
+        self.cache[key] = now + seconds, result, now
+        self.cache.move_to_end(key)
         # History pages can include many decks. Retain the previous 16 MiB total cache bound.
-        while len(self.cache) > 32 or sum(len(v[1][0]) for v in self.cache.values()
+        while len(self.cache) > 128 or sum(len(v[1][0]) for v in self.cache.values()
                                          if not isinstance(v[1], SourceError)) > 16_777_216:
             self.cache.popitem(last=False)
+
+    @staticmethod
+    def _board_path(event, song):
+        section = f'challenges/{identifier(song.challenge_id)}/ranking' if song else 'total/latest'
+        return f'/api/v2/game/records/{event.server}/events/{identifier(event.event_id)}/{section}'
+
+    def retain_board(self, event, song, received):
+        """Extend a validated archived response from its original read time, never on a sliding basis."""
+        key = self._board_path(event, song), event_key(event)
+        with self.ready:
+            saved = self.cache.get(key)
+            if saved:
+                _, value, started = saved
+                if not isinstance(value, SourceError) and value[2] == received:
+                    self.cache[key] = started + _ARCHIVED_TTL, value, started
 
     def event(self, server, event_id, deadline):
         if server not in SERVERS:
@@ -237,8 +258,10 @@ class TotalArchive:
         section = f'challenges/{cid}' if cid else 'total'
         path = f'game/records/{server}/events/{eid}/{section}'
         if latest:
-            endpoint = 'ranking' if cid else 'latest'
-            data, headers, received = self._get(f'/api/v2/{path}/{endpoint}', deadline)
+            ended = archived.status in {'result', 'end'} and (not song or (
+                archived_song.enabled and archived_song.collect_status == 'archived'))
+            data, headers, received = self._get(self._board_path(event, song), deadline,
+                                                identity=key if ended else None)
             # Old Haneoka challenge archives have a real ranking page, but no
             # provider or snapshot identifier. Never feed them into official history.
             legacy_challenge = (archived_song is not None and archived_song.enabled

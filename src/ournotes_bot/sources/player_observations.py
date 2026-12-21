@@ -5,8 +5,12 @@
 # Effects: Local history reads and explicitly configured, anonymous archive reads only.
 from __future__ import annotations
 
-import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
+import logging
+from threading import BoundedSemaphore
 
 from ..domain.player_watch import Frame, project
 from ..domain.total_rankings import TotalRankingSnapshot, archive_join_issue, matches_public_archive
@@ -18,6 +22,7 @@ from .moenotes_events import BoardSnapshot, SourceError
 from .total_rankings import decode_haneoka_total, event_key, event_window
 
 _LOG = logging.getLogger(__name__)
+_HISTORY_WORKERS = 6
 
 
 def _public_frame(event, song, payload, players, details, profile_stamp=None, *, legacy=False):
@@ -73,6 +78,7 @@ class PlayerObservations:
         self.history = source.history
         self.totals = source.total_rankings
         self.archive = self.totals.archive
+        self._history_slots = BoundedSemaphore(_HISTORY_WORKERS)
 
     def _stop(self, deadline):
         cancel = thread_cancel_event.get()
@@ -167,6 +173,50 @@ class PlayerObservations:
         result = self._read(event, song, None, deadline, True, True)
         return result[-1] if result else None
 
+    def latest_many(self, boards, profiles, *, deadline):
+        """Read each board once under the caller's deadline. Never queue a thread per period."""
+        pending = deque(boards.items())
+        if not pending:
+            return {}
+
+        def worker():
+            result = {}
+            while pending and not self._stop(deadline):
+                if not self._history_slots.acquire(timeout=min(.1, max(0, deadline - self.source.monotonic()))):
+                    continue
+                try:
+                    try:
+                        key, (event, song) = pending.popleft()
+                    except IndexError:
+                        break
+                    try:
+                        frames = self._read(event, song, None, deadline, True, True, report_failure=True)
+                    except SourceError as exc:
+                        result[key] = None, exc.code
+                        continue
+                    if frames:
+                        # Compare whole observations first. Retain only the selected players' decks.
+                        last = frames[-1]
+                        if profiles is not None:
+                            last = replace(last, rows={k: last.rows[k] for k in profiles if k in last.rows})
+                        result[key] = last, None
+                    elif not self._stop(deadline):
+                        result[key] = None, None
+                finally:
+                    self._history_slots.release()
+            return result
+
+        def scoped():
+            with self.archive.query_scope():
+                return worker()
+
+        if not self.archive or len(pending) == 1:
+            return worker()
+        count = min(len(pending), _HISTORY_WORKERS)
+        with ThreadPoolExecutor(max_workers=count, thread_name_prefix='player-history') as pool:
+            jobs = [pool.submit(copy_context().run, scoped) for _ in range(count)]
+            return {key: value for job in jobs for key, value in job.result().items()}
+
     def current(self, event, song=None, *, deadline):
         """Read an already resolved live event when no verified archive frame is available."""
         if self._stop(deadline) or event.stale or event.source != self.history.active:
@@ -202,7 +252,8 @@ class PlayerObservations:
             store = chosen
         return store.player_frames(event, song, **options)
 
-    def _read(self, event, song, players, deadline, details, latest, profile_stamp=None, *, public_only=False):
+    def _read(self, event, song, players, deadline, details, latest, profile_stamp=None, *,
+              public_only=False, report_failure=False):
         if (self._stop(deadline) or song and not any(
                 s.challenge_id == song.challenge_id and s.music_id == song.music_id for s in event.songs)):
             return ()
@@ -269,8 +320,13 @@ class PlayerObservations:
                     del frames[current.stamp]
                 elif old is None or (current.complete, len(current.rows)) >= (old.complete, len(old.rows)):
                     frames[current.stamp] = current
+                if (latest and current.complete and frames.get(current.stamp) is current
+                        and (end := event_window(event)[1]) and current.stamp >= end):
+                    self.archive.retain_board(event, song, payload[2])
         except SourceError as exc:
             _LOG.info('player history incomplete: %s', exc.code)
+            if report_failure and not frames:
+                raise
             if not latest and last_public in frames:
                 frames[last_public] = replace(frames[last_public], truncated=True)
         return tuple(frames[k] for k in sorted(frames))

@@ -17,12 +17,19 @@ export class Notices {
   private groupTail = Promise.resolve()
   private seen = new Set<string>()
   private changed = new Map<string, number>()
+  private newsCooldown = new Map<string, number>()
+  private newsTask?: Promise<void>
   private task?: Promise<void>
   private nextRequest = 0
   constructor(private ctx: Context, private client: BackendClient, private identity: Identity, private ready: Promise<void>,
     private enabled: (id?: string) => boolean = () => true, private groups: () => NoticeScope = () => ({kind:'all',exclude_group_ids:[]})) {
     ctx.effect(() => ctx.root.on('internal/session', session => this.capture(session as Session)))
     ctx.setInterval(() => this.tick(), 30000)
+    ctx.setInterval(() => {
+      if (!this.active || this.newsTask || !this.client.readiness?.features?.includes('news_delivery_v1') || !this.enabled()) return
+      this.newsTask=this.pollNews().catch(() => this.ctx.logger('taki').warn('news delivery unavailable; check receipts'))
+        .finally(()=>{this.newsTask=undefined})
+    }, 5000)
     void ready.then(() => this.tick()).catch(() => undefined)
   }
   private base() { return { protocol, instance_id: this.identity.instanceId, app_id: this.identity.appId, gateway_epoch: this.client.epoch } }
@@ -108,8 +115,65 @@ export class Notices {
       await this.event(c,'ack',{attempt_id,result,message_id})
     }
   }
+  private async pollNews(): Promise<void> {
+    await this.ready
+    await this.groupTail
+    const bot = this.ctx.bots.find(b=>b.platform==='qq' && b.config.id===this.identity.appId && b.selfId===this.identity.selfId) as QQBot | undefined
+    if (!bot || bot.status!==Universal.Status.ONLINE || !this.active || !this.enabled()) return
+    const call = (event:string, data:object) => this.client.request('/v1/news/delivery',
+      {app:this.identity.appId,epoch:this.client.epoch,event,...data})
+    for (const [group,until] of this.newsCooldown) if (until<=Date.now()) this.newsCooldown.delete(group)
+    const scope={...this.groups()}
+    if (scope.kind==='none') return
+    if (scope.kind==='selected') scope.group_ids=scope.group_ids.filter(id=>!this.newsCooldown.has(id))
+    else scope.exclude_group_ids=[...new Set([...scope.exclude_group_ids,...this.newsCooldown.keys()])]
+    const item = await call('next',{scope}) as {
+      key?:{gid:string;part:number;post:string;ref:number;rev:number}; body?:string; kind?:1|2; url?:string
+    }
+    if (!item.key) return
+    const key=item.key, gid=key.gid
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(gid) || !Number.isInteger(key.part) || key.part<0 || key.part>4) return
+    const version=this.changed.get(gid)
+    const alive=()=>this.active && this.enabled(gid) && bot.status===Universal.Status.ONLINE && version===this.changed.get(gid)
+    if (!alive()) return
+    const api=Object.create(bot.internal) as typeof bot.internal
+    Object.assign(api,{http:()=>bot.http.extend({timeout:15000})})
+    const state=await api.getGuildBotState(gid).catch(()=>undefined)
+    if (state?.allow_proactive_msg !== true) {
+      this.newsCooldown.set(gid,Date.now()+60_000)
+      return
+    }
+    if (!alive()) return
+    let media: {file_info:string}|undefined
+    let failed=false
+    if (key.part) {
+      const url=new URL(item.url || '')
+      if (url.protocol!=='https:' || url.username || url.password ||
+        !((item.kind===1 && url.host==='pbs.twimg.com' && url.pathname.startsWith('/media/')) ||
+          (item.kind===2 && url.host==='video.twimg.com' && url.pathname.endsWith('.mp4')))) return
+      try {
+        const file=await api.sendFileGuild(gid,{file_type:item.kind,url:item.url,srv_send_msg:false})
+        if (file?.file_info) media={file_info:file.file_info}
+        else failed=true
+      } catch { failed=true }
+    } else if (!item.body || typeof item.body!=='string' || /https?:\/\//i.test(item.body)) return
+    await this.groupTail
+    if (!alive()) return
+    const intent=await call('intent',{key,scope:this.groups()}) as {token?:string}
+    if (!intent.token) return
+    let result='aborted',receipt:string|null=null
+    if (alive() && !failed) {
+      result='uncertain'
+      try {
+        const sent=classifyReceipt(await api.sendMessage(gid,media?{msg_type:7,media}:{msg_type:0,content:item.body!}))
+        result=sent.status==='success'?'success':sent.status==='failure'?'failed':'uncertain'
+        receipt=sent.messageId ?? null
+      } catch { /* ambiguous POST: persist as uncertain */ }
+    } else if (failed) result='failed'
+    await call('ack',{token:intent.token,result,receipt})
+  }
   async close(): Promise<void> {
     this.active=false
-    await Promise.allSettled([this.groupTail, ...(this.task ? [this.task] : [])])
+    await Promise.allSettled([this.groupTail, this.newsTask, ...(this.task ? [this.task] : [])])
   }
 }

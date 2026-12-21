@@ -653,6 +653,11 @@ _KNOWLEDGE_READ_TOOL = Tool(
 
 
 class ChatAgent:
+    async def translate_news(self, text, cfg):
+        """Translate public input without constructing a conversational turn or reading group memory."""
+        from .news_translation import translate
+        return await translate(self.runtime, text, cfg)
+
     def __init__(self,runtime,path):
         self.runtime=runtime
         self.store=ChatStore(path,runtime.backend.instance_id+'\0'+runtime.backend.app_id)

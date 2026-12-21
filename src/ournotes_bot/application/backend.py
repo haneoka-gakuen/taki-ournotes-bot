@@ -1217,7 +1217,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                      'features': ['classify', 'gateway_retire', 'ack_context_guard', 'notice_gateway_v1',
                                   'quoted_context_v1', 'fixed_snapshot_v1', 'current_model_permit_v1', 'independent_delivery_v1',
                                    'chat_observation_v1','chat_images_v1','chat_quote_hint_v1','chat_quote_images_v1',
-                                   'abort_reason_v1'] if backend.query_runtime is None else
+                                   'abort_reason_v1'] + (['news_delivery_v1'] if news and news.handoff and backend.notices else []) if backend.query_runtime is None else
                                  ['classify','gateway_retire','ack_context_guard','quoted_context_v1',
                                   'fixed_snapshot_v1','independent_delivery_v1'],
                      'reference_profiles': sorted(backend.reference_profiles)}, 200 if accepting else 503)
@@ -1480,6 +1480,9 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
         routes = [route for route in routes if not route.path.startswith((
             '/v1/chat/', '/v1/admin/chat/', '/v1/admin/model', '/v1/admin/library', '/v1/notices'))
             and '/model-permissions/' not in route.path]
+    news = getattr(backend.model_runtime,'news',None)
+    if news and backend.query_runtime is None:
+        routes.extend(news.routes(read_json,json))
     app.add_routes(routes)
     async def lifetime(app):
         async def load():

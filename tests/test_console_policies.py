@@ -10845,13 +10845,19 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_proactive_final_budget_retains_skip_while_direct_chat_answers(self):
         bodies=ChatAgentTests.capture_native_bodies(self)
         self.agent.budget=replace(self.agent.budget,model_calls=1)
+        self.assertEqual(self.agent.named_budget.model_calls,8)
         value=self.observation('有人已经说出了大家的看法');self.tick+=1.6
         self.client.request.return_value=self.result('{"participation":"skip"}')
         skipped,_,_=await self.candidate(value)
         self.assertIn('reply/skip/defer',bodies[-1]['messages'][-1]['content'])
         self.assertEqual(skipped['parts'],[])
         self.client.request.return_value=self.result('我在听。')
-        direct,_=await self.prepare_native('/聊 在吗',seq=2)
+        normal,_=await self.prepare_native('/聊 在吗',seq=2)
+        self.assertNotIn('本轮检索预算结束',bodies[-1]['messages'][-1]['content'])
+        self.assertIn('tools',bodies[-1])
+        self.event(normal,'intent');self.event(normal,'ack')
+        self.agent.named_budget=replace(self.agent.named_budget,model_calls=1)
+        direct,_=await self.prepare_native('/聊 在吗',seq=3)
         self.assertNotIn('这是未点名的群聊观察',bodies[-1]['messages'][0]['content'])
         from ournotes_bot.application.chat_agent import CHAT_SEMANTICS
         self.assertIn(CHAT_SEMANTICS,bodies[-1]['messages'][0]['content'])
@@ -11621,6 +11627,14 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 service_request_id('proactive','fixture','app','g1','next'),1)
 
     def test_web_candidate_reserves_only_affordable_searches(self):
+        self.agent.budget=replace(self.agent.budget,web_rounds=3)
+        self.check_web_candidate_reservation(50000)
+
+    def test_web_candidate_reserves_only_two_searches_by_default(self):
+        self.assertEqual(self.agent.budget.web_rounds,2)
+        self.check_web_candidate_reservation(41965)
+
+    def check_web_candidate_reservation(self, expected):
         from ournotes_bot.application.backend_protocol import Request
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.application.chat_jobs import service_request_id
@@ -11638,7 +11652,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             return self.agent.proactive.candidate(Request.parse(value,'fixture','app',self.now))
         first=candidate(1)
         self.assertIsNotNone(first)
-        self.assertEqual(first[0].reserved_cost_micro,50000)
+        self.assertEqual(first[0].reserved_cost_micro,expected)
         self.agent.proactive.controller.decide(first[0],'skip',actual_cost_micro=0)
         for index in range(3):
             job=service_request_id('proactive','fixture','app','g1','paid-'+str(index))

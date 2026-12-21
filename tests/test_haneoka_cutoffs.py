@@ -495,6 +495,48 @@ class HaneokaCutoffTests(unittest.TestCase):
         with patch.object(self.source, 'board', return_value=replace(second, fetched_ms=now)):
             self.assertEqual(reader.current(event, song, deadline=deadline).stamp, now - 60000)
 
+    def test_official_history_sorts_keys_without_spooling_rosters_and_skips_bad_latest(self):
+        from ournotes_bot.sources.history_partitions import ProviderHistory
+        self.fixture.provider = 'official'
+        store = ProviderHistory(HaneokaCutoffHistory(self.path / 'keys.db', min_free_mb=0))
+        self.source.history = store
+        event, board = self.board()
+        partition, = store.partitions()
+        start = board.fetched_ms
+        with closing(sqlite3.connect(partition.path)) as db, db:
+            initial = db.execute('SELECT id FROM observations').fetchone()[0]
+            data = json.loads(db.execute('SELECT payload FROM observation_provenance').fetchone()[0])
+            for i in range(1, 70):
+                stamp = start - i
+                ident = db.execute(
+                    'INSERT INTO observations(server,event,challenge,music,source_ms,received_ms,scores,digest,quality) '
+                    'SELECT server,event,challenge,music,?,received_ms,scores,digest,quality FROM observations '
+                    'WHERE id=?', (stamp, initial)).lastrowid
+                db.execute('INSERT INTO observation_players SELECT ?,players,quality FROM observation_players '
+                           'WHERE observation_id=?', (ident, initial))
+                db.execute('INSERT INTO observation_provenance VALUES(?,?)',
+                           (ident, json.dumps(dict(data, observed_ms=start+i))))
+            db.execute("UPDATE observation_players SET players='bad' WHERE observation_id=?", (ident,))
+        traces = []
+        connect = partition._connect
+
+        def traced():
+            db = connect()
+            db.set_trace_callback(traces.append)
+            return db
+
+        def read(latest):
+            return partition.player_frames(event, board.song, players=None, details=True,
+                                           latest=latest, stop=lambda: False)
+
+        with patch.object(partition, '_connect', traced):
+            self.assertEqual(read(True)[0].stamp, start + 68)
+            self.assertEqual([row.stamp for row in read(False)], list(range(start, start+69)))
+        for sql in traces:
+            if 'ORDER BY' in sql.upper():
+                self.assertNotIn('p.players', sql)
+                self.assertNotIn('d.details', sql)
+
     def test_clock_offset_displays_four_regions_without_warning_and_keeps_raw_time(self):
         for offset in (124000, -124000):
             self.fixture.now += 300

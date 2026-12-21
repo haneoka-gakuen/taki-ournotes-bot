@@ -54,6 +54,11 @@ def _identity(frame, request):
     return None
 
 
+def _board_key(period, target, *, arena=False, profile=None, position=None):
+    board = target if arena else (target.challenge_id, target.music_id) if target else None
+    return period.identity, period.start, period.end, board, profile if arena else None, position if arena else None
+
+
 def _matches(period, ranges, dates, region):
     if not period_matches(ranges, period.identity):
         return False
@@ -71,6 +76,7 @@ class _Reader:
         self.catalog = None
         self.archive = None
         self.cache = {}
+        self.failures = {}
         self.preloaded = (None, {})
         self.current = None
 
@@ -111,19 +117,43 @@ class _Reader:
 
     def preload(self, data, boards, *, anchor=False):
         r = self.request
+        if not r.arena and anchor and r.mode == 'history':
+            self.load_standings([(_period(data, False), data, boards)], None)
         if r.arena and self.active():
             sid = data['seasonId']
             position = r.position if anchor else None
             bands = tuple(target for _, target in boards)
             self.preloaded = (sid, arena_pages(self.repository, r.region, data, bands, position, self.deadline))
 
+    def load_standings(self, periods, profiles):
+        pending = {}
+        for period, data, boards in periods:
+            for _, target in boards:
+                key = _board_key(period, target)
+                if key not in self.cache:
+                    pending[key] = data, target
+        if not pending:
+            return
+        results = self.observations.latest_many(pending, profiles, deadline=self.deadline)
+        for key in pending:
+            frame, error = results.get(key, (None, 'total_history_interrupted'))
+            self.cache[key] = frame
+            if error:
+                timed_out = error in ('total_history_interrupted', 'player_history_incomplete',
+                                      'player_board_timeout')
+                self.failures[key] = '查询超时' if timed_out else '读取失败'
+
+    def check_history_failure(self):
+        if '查询超时' in self.failures.values() or not self.active():
+            raise PublicQueryError('data_unavailable', '战绩查询超时，请缩小期数范围后重试。')
+        if self.failures:
+            raise PublicQueryError('data_unavailable', '战绩读取失败，请稍后重试。')
+
     def latest(self, data, target, *, anchor=False, profile=None):
         r = self.request
         period = _period(data, r.arena)
         position = r.position if anchor else None
-        board_key = (period.identity, period.start, period.end,
-                     target if r.arena else (target.challenge_id, target.music_id) if target else None)
-        key = (*board_key, profile if r.arena else None, position if r.arena else None)
+        key = _board_key(period, target, arena=r.arena, profile=profile, position=position)
         if key not in self.cache:
             if not self.active():
                 return None
@@ -138,16 +168,18 @@ class _Reader:
                         frame = saved
                 if anchor and r.mode == 'history' and (owner := _identity(frame, r)):
                     # Keep the selected position on this season and league, even beyond page one.
-                    self.cache[(*board_key, owner, None)] = frame
+                    self.cache[_board_key(period, target, arena=True, profile=owner)] = frame
             else:
                 frame = self.observations.latest(data, target, deadline=self.deadline)
-                if anchor and self.current is not None and (frame is None or data.source != 'haneoka'):
-                    song = next((s for s in self.current.songs if s.challenge_id == target.challenge_id), None) if target else None
-                    fresh = self.observations.current(self.current, song, deadline=self.deadline)
-                    if fresh and (not frame or fresh.stamp >= frame.stamp):
-                        frame = fresh
             self.cache[key] = frame
-        return self.cache[key]
+        frame = self.cache[key]
+        if anchor and self.current is not None and (frame is None or data.source != 'haneoka') and self.active():
+            song = next((s for s in self.current.songs if s.challenge_id == target.challenge_id), None) if target else None
+            fresh = self.observations.current(self.current, song, deadline=self.deadline)
+            if fresh and (not frame or fresh.stamp >= frame.stamp):
+                self.cache[key] = frame = fresh
+                self.failures.pop(key, None)
+        return frame
 
     def series(self, data, target, profile, latest):
         if latest and latest.legacy_archive:
@@ -176,15 +208,22 @@ class _Reader:
             if _matches(period, r.ranges, r.dates, r.region) and _boards(data, r):
                 periods.append((period, data))
         if not periods:
+            if not r.arena:
+                self.check_history_failure()
             raise PublicQueryError('not_found', '筛选范围内没有可查的榜单。')
         periods.sort(key=lambda p: (p[0].start or 0, p[0].identity), reverse=True)
         rows = {key: [] for key in subjects}
         profiles = dict(subjects)
         legacy = False
-        for period, data in periods:
+        prepared = []
+        for _, data in periods:
             data = self.decorated(data)
             period = _period(data, r.arena)
             boards = _boards(data, r)
+            prepared.append((period, data, boards))
+        if not r.arena:
+            self.load_standings(prepared, subjects)
+        for period, data, boards in prepared:
             self.preload(data, boards)
             for key in subjects:
                 current = []
@@ -192,6 +231,8 @@ class _Reader:
                     frame = self.latest(data, target, profile=key)
                     legacy |= bool(frame and frame.legacy_archive)
                     row = placement(board, frame, key)
+                    if self.failures and (state := self.failures.get(_board_key(period, target))):
+                        row = replace(row, state=state)
                     current.append(row)
                     if row.entry and profiles[key] is None:
                         profiles[key] = row.entry
@@ -200,6 +241,8 @@ class _Reader:
         histories = tuple(PlayerHistory(key, profiles[key], tuple(rows[key]),
                                         tuple((origins or {}).get(key, ()))) for key in subjects)
         if not any(row.observed for player in histories for _, items in player.periods for row in items):
+            if not r.arena:
+                self.check_history_failure()
             raise PublicQueryError('data_unavailable', '暂无可核对的历届战绩。')
         if legacy:
             answer = replace(answer, filter_label=(answer.filter_label + '  含旧档观测（非终榜）').strip())
@@ -240,6 +283,8 @@ class _Reader:
                     players.setdefault(key, frame.rows[key])
                     origins.setdefault(key, []).append(f'#{period.identity}  {board.title}  T{r.position}')
             if not players:
+                if not r.arena:
+                    self.check_history_failure()
                 raise PublicQueryError('not_found', '未能在指定名次确认玩家 ID。')
             return self.history(answer, players, origins)
         sections = []

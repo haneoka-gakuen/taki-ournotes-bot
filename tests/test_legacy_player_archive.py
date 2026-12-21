@@ -2,12 +2,14 @@
 from contextlib import nullcontext
 from copy import deepcopy
 import json
+from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
 
 from ournotes_bot.domain.player_watch import Entry, Frame
 from ournotes_bot.query.player_watch import execute_watch
 from ournotes_bot.sources.haneoka.total_history import TotalArchive
+from ournotes_bot.sources.moenotes_events import SourceError
 from ournotes_bot.sources.player_observations import PlayerObservations
 
 
@@ -72,6 +74,129 @@ class LegacyPlayerArchiveTests(unittest.TestCase):
         snap = self.lookup(dict(self.ranking, provider='official', snapshotId='official-id'))
         self.assertFalse(snap.legacy_archive)
         self.assertEqual(snap.rows[PROFILE].rank, 11)
+
+    def test_history_loads_anchor_boards_together_once_and_keeps_their_players(self):
+        from ournotes_bot.domain.query_cancellation import thread_cancel_event
+
+        songs = self.catalog['events'][0]['challenges']
+        songs.append(dict(songs[0], id='2', musicId='100110'))
+        ready = Barrier(2)
+        signal = Event()
+
+        def fetch(url, *args, **kwargs):
+            if url.endswith('/archive'):
+                return self.fetch(url, *args, **kwargs)
+            self.assertIs(thread_cancel_event.get(), signal)
+            self.calls.append(url)
+            ready.wait(3)
+            cid = url.split('/')[-2]
+            data = deepcopy(self.ranking)
+            data['challengeId'] = cid
+            if cid == '2':
+                data['rows'][10]['profileId'] = '66600000011'
+            return 200, json.dumps(data).encode(), {}
+
+        self.archive.fetch = fetch
+        token = thread_cancel_event.set(signal)
+        try:
+            answer = execute_watch('jp id1 T11 历史', self.repo)
+        finally:
+            thread_cancel_event.reset(token)
+        self.assertEqual([h.profile for h in answer.histories], [PROFILE, '66600000011'])
+        self.assertEqual([[r.state for r in h.periods[0][1]] for h in answer.histories],
+                         [['', '未进前百'], ['未进前百', '']])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_only_completed_verified_archives_get_longer_non_sliding_cache(self):
+        now = 0
+        self.archive.monotonic = self.repo.event_cutoffs.monotonic = lambda: now
+        self.repo.event_cutoffs.deadline = lambda: now + 12
+        def ask():
+            answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+            return answer.histories[0].periods[0][1][0].entry.score
+        self.assertEqual(ask(), 19_999_989)
+        self.ranking['rows'][10].update(score=19_999_990, scoreExact='19999990')
+        now = 60
+        self.assertEqual(ask(), 19_999_989)
+        now = 901
+        self.assertEqual(ask(), 19_999_990)
+        self.catalog['events'][0]['startAtMs'] -= 1000
+        self.ranking['rows'][10].update(score=19_999_991, scoreExact='19999991')
+        now += 31
+        self.assertEqual(ask(), 19_999_991)
+        self.catalog['events'][0]['status'] = 'nowOn'
+        self.ranking.update(provider='official', snapshotId='live')
+        for score in (19_999_992, 19_999_993):
+            self.ranking['rows'][10].update(score=score, scoreExact=str(score))
+            now += 31
+            self.assertEqual(ask(), score)
+
+    def test_timeout_and_failed_board_are_not_a_miss_or_an_exit(self):
+        songs = self.catalog['events'][0]['challenges']
+        songs.extend(dict(songs[0], id=str(i), musicId=str(100108+i)) for i in range(2, 5))
+
+        def fetch(url, *args, **kwargs):
+            if '/challenges/2/' in url:
+                raise TimeoutError()
+            if '/challenges/3/' in url:
+                return 503, b'{}', {}
+            if '/challenges/4/' in url:
+                return 200, json.dumps(dict(self.ranking, challengeId='4', rows=self.ranking['rows'][:5])).encode(), {}
+            return self.fetch(url, *args, **kwargs)
+
+        self.archive.fetch = fetch
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual([row.state for row in answer.histories[0].periods[0][1]],
+                         ['', '查询超时', '读取失败', '暂无数据'])
+        self.assertIn('查询超时', answer.text)
+        self.assertNotIn('未进前百', answer.text)
+
+    def test_local_read_error_only_surfaces_without_a_usable_public_observation(self):
+        event = self.obs.events('jp', 12)[0]
+        self.repo.event_cutoffs.history.writer.events = lambda region: (event,)
+
+        def unavailable(*args, **kwargs):
+            raise SourceError('history_unavailable')
+
+        self.obs._local = unavailable
+        self.obs.archive = None
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual(answer.status, 'data_unavailable')
+        self.assertIn('读取失败', answer.message)
+        self.obs.archive = self.archive
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        row = answer.histories[0].periods[0][1][0]
+        self.assertEqual((row.entry.rank, row.state), (11, ''))
+
+    def test_invalid_board_is_not_presented_as_an_empty_history(self):
+        self.ranking['eventId'] = '2'
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual(answer.status, 'data_unavailable')
+        self.assertIn('读取失败', answer.message)
+        self.assertIsNone(self.lookup(self.ranking))
+
+    def test_unstarted_boards_after_deadline_are_marked_in_order(self):
+        songs = self.catalog['events'][0]['challenges']
+        songs.extend(dict(songs[0], id=str(i), musicId=str(100108+i)) for i in range(2, 10))
+        now = 0
+        self.archive.monotonic = self.repo.event_cutoffs.monotonic = lambda: now
+        finished = Event()
+        original = self.obs._read
+
+        def expire(event, song, *args, **kwargs):
+            nonlocal now
+            if song.challenge_id != '1':
+                self.assertTrue(finished.wait(3))
+                return ()
+            rows = original(event, song, *args, **kwargs)
+            now = 12
+            finished.set()
+            return rows
+
+        self.obs._read = expire
+        answer = execute_watch(f'jp {PROFILE} 历史', self.repo)
+        self.assertEqual([r.state for r in answer.histories[0].periods[0][1]], [''] + ['查询超时'] * 8)
+        self.assertEqual(len(self.calls), 2)
 
     def test_legacy_keeps_only_position_and_actual_identity(self):
         partial = deepcopy(self.ranking)

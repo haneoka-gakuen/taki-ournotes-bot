@@ -15905,11 +15905,15 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_topics import addressed_public_check as check
         for text in ('星云巡演几点开演？', '蓝港国际展览哪天开票？', '查一下北站末班车时间',
                      '帮我上网查明天博物馆几点开门', '帮我核实一下灯塔节是否延期', '向出版社核对新书发售日期',
-                     '雾都电视台的首播时间改了吗？', '这次海星GO几点开演？'):
+                     '雾都电视台的首播时间改了吗？', '这次海星GO几点开演？',
+                     '友邻线下活动票价公布了吗', '帮我查一下现在的新闻', '离星云演唱会还有多久？'):
             self.assertEqual(check(text, [], 'a', 'current').kind, 'direct', text)
+        for text in ('你能上网搜吗', '现在可以联网查网页吗？', '你会网搜吗'):
+            self.assertEqual(check(text, [], 'a', 'current').kind, 'availability', text)
         for text in ('你会去看演出吗？', '你觉得这次演出好看吗？', '我刚从场馆回来，累死了',
                      '日服挑战演出怎么跳过？', '游戏里 MyGO 自由演出是几点？', '演出得分是怎么计算的？',
-                     '群里说好看完公演在哪等？', '我和朋友的演出票放哪儿了？', '上次说的暗号是什么？'):
+                     '群里说好看完公演在哪等？', '我和朋友的演出票放哪儿了？', '上次说的暗号是什么？',
+                     '活动门票怎么拿？', '刚才我引用的消息是什么？'):
             self.assertFalse(check(text, [], 'a', 'current').kind, text)
         question = dict(role='user', speaker_id='a', message_id='q', text='星云巡演什么时候开票？')
         answer = dict(role='assistant', message_id='ack', reply_to='q', text='需要核对售票公告。')
@@ -15918,6 +15922,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
                                    ([dict(question,speaker_id='b'),answer],'ack'), ([question,answer],'missing'),
                                    ([question,answer,dict(question,message_id='other',speaker_id='b')],None)):
             self.assertFalse(check(current['text'],[*history,current],'a','current',reference).kind)
+        self.assertEqual(check('你不能自己去查吗', [question,answer,current], 'a', 'current').kind,'followup')
         private = dict(question, text='不要联网，星云巡演什么时候开票？')
         self.assertTrue(check(current['text'],[private,answer,current],'a','current','ack').blocked)
         self.assertEqual(check('仔细了解一下这次演出', [], 'a', 'current').kind, 'clarify')

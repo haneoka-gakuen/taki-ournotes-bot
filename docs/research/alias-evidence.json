@@ -1554,6 +1554,20 @@
       ],
       "accessed": "2026-12-16",
       "reason": "Independently corroborated Chinese usage; public ON song identity checked in both regional catalogs: https://haneoka.org/intl/zh-CN/songs/100077/"
+    },
+    {
+      "kind": "song",
+      "alias": "武士之心",
+      "target": "100085",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://music.apple.com/tw/playlist/spyair-essentials/pl.c332f59a3b7e4a77a4adc1fd4c67ad07",
+        "https://www.marumaru-x.com/japanese-song/play-y7ok5vjoq9"
+      ],
+      "accessed": "2026-12-21",
+      "reason": "Apple Music 与 marumaru 均将 SPYAIR 的歌曲称为「武士之心」，核对原曲完整标题后对应 ON 一家Dumb Rock! 翻唱（https://haneoka.org/intl/zh-CN/songs/100085/）；只收录歌名，不转载翻译或歌词。"
     }
   ]
 }

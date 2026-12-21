@@ -1,4 +1,4 @@
-# L3: Exact weighted usage and whole-bot primary USD budget; independent of legacy call counts.
+# L3: Exact weighted usage, atomic pre-send reply resizing and whole-bot primary USD budget.
 # Effects: SQLite reservations, settlements, and late adjustments; no messages or credentials.
 from __future__ import annotations
 
@@ -236,6 +236,36 @@ class UsageLedger:
             self.db.executemany('INSERT INTO attempt_actions VALUES(?,?,?,?,NULL,?)',
                                 [(attempt,kind,rate,count,'reserved') for kind,count,rate in action_budget])
             self.db.executemany('INSERT INTO expected_actions VALUES(?,?)',[(attempt,kind) for kind,_,_ in action_budget])
+
+    def fit_reply(self,attempt,profile,input_bound):
+        """Exchange a protected closing hold for the priced wire limits without a release gap."""
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row=self.get(attempt)
+            limits=self.db.execute('SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?',(attempt,)).fetchone()
+            require(row['state']=='reserved' and row['config_version']==profile.config_version
+                    and row['price']==encode(asdict(profile.price)) and limits is not None
+                    and 0<input_bound<=limits[0] and limits[1]<=profile.max_output_tokens
+                    and not self.db.execute('SELECT 1 FROM expected_actions WHERE attempt=?',(attempt,)).fetchone(),
+                    'invalid_reservation')
+            held=Fraction(row['reserved'])
+            require(held==profile.reserve(*limits),'invalid_reservation')
+            output=profile.max_output_tokens
+            amount=profile.reserve(input_bound,output)
+            if amount>held:
+                try:
+                    self.check(day(self.clock()),row['user_key'],row['group_key'],amount,profile,
+                               exclude=attempt,request=row['request_id'])
+                except ModelError as exc:
+                    if str(exc) not in ('quota_exceeded','primary_budget_exceeded'):raise
+                    # Spend only this reply's original hold. start() still checks current limits.
+                    output=(held-profile.reserve(input_bound,0))*profile.price.reference_rate//profile.price.output_rate
+                    require(limits[1]<=output<=profile.max_output_tokens,'invalid_reservation')
+                    amount=profile.reserve(input_bound,output)
+            self.db.execute('UPDATE attempt_bounds SET input_bound=?,output_bound=? WHERE attempt=?',
+                            (input_bound,output,attempt))
+            self.db.execute('UPDATE attempts SET reserved=? WHERE id=?',(str(amount),attempt))
+            return output
 
     def start(self,attempt,profile,*,admit_rollover=None):
         with self.db:

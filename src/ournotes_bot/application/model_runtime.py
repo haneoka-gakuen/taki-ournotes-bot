@@ -1,5 +1,5 @@
 # L3: Native /ask orchestration, current permits and exact usage ownership.
-# Effects: Normal two attempts; bounded site lookup up to three operations/four attempts.
+# Effects: Native dispatch and settlement, including repricing a protected chat reply before send.
 # Observations: Bounded transport metadata correlated by request/attempt, without bodies or secrets.
 from __future__ import annotations
 
@@ -246,6 +246,12 @@ class ModelRuntime:
     def capabilities_for(self,work):
         return self.proactive_capabilities if work.proactive is not None and not getattr(work,'continuation',False) and self.dedicated_proactive() else self.capabilities
 
+    @staticmethod
+    def closing_output(profile):
+        # Protect a full input and a usable reply while tool results are still unknown.
+        # The final wire request can reclaim unused input capacity or fund a longer answer.
+        return min(2048,profile.max_output_tokens) if profile.wire_profile=='openai-responses-v1' else profile.max_output_tokens
+
     def cost_status(self):
         result=self.usage.costs()
         result['engine']='agent' if self.agent else 'legacy'
@@ -253,7 +259,8 @@ class ModelRuntime:
         result['next_route']='blocked'
         try:
             profile=self.config.snapshot().profile
-            amount=(1 if self.agent else 2)*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
+            output=self.closing_output(profile) if self.agent else profile.max_output_tokens
+            amount=(1 if self.agent else 2)*profile.reserve(profile.max_input_tokens,output)
             result['admission_micro']=str(amount*profile.price.reference_rate/1_000_000)
             try:
                 self.usage.check_primary(day(self.usage.clock()),profile,amount)
@@ -325,7 +332,8 @@ class ModelRuntime:
         profile=work.model_snapshot.profile
         # Agent holds the final response before admitting the actual first body.
         slots=1 if self.agent and work.chat and work.proactive is None else 2
-        amount=slots*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
+        output=self.closing_output(profile) if slots==1 else profile.max_output_tokens
+        amount=slots*profile.reserve(profile.max_input_tokens,output)
         try:
             self.usage.check_primary(day(self.usage.clock()),profile,amount,user=self.usage.key('user',work.model_subject))
             self.record_route(work,'primary_budget_available')
@@ -645,6 +653,11 @@ class ModelRuntime:
         light=work.proactive is not None and getattr(work.proactive,'lightweight',False)
         self.check(work,deadline,leases)
         if service_policy is not None:require(self.agent.services.policy(work.model_snapshot,work.request.conversation_id)==service_policy,'chat_service_revoked')
+        flexible=(getattr(work,'chat',False) and work.proactive is None and service_policy is None
+                  and billing_request_id is None and max_output_tokens is None
+                  and profile.wire_profile=='openai-responses-v1')
+        if flexible and require_tool and len(tools)==1 and tools[0]['function']['name']=='web_search':
+            max_output_tokens=min(1024,profile.max_output_tokens)
         if light:
             require(reservation is not None and not tools and not require_tool and web is None
                     and billing_request_id is None and service_policy is None,'invalid_reservation')
@@ -683,12 +696,29 @@ class ModelRuntime:
         attempt=reservation or uuid.uuid4().hex
         billing_request_id=billing_request_id or work.service_request_id or work.request.request_id
         if reservation is None:
-            self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
-                         max_output_tokens=max_output_tokens)
+            try:
+                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
+                             max_output_tokens=max_output_tokens)
+            except ModelError as exc:
+                # Only a pre-admission denial can narrow the output. Hosted context and
+                # all allowed search fees remain reserved, including on unknown usage.
+                limit=self.closing_output(profile)
+                if (not flexible or limit>=profile.max_output_tokens
+                        or str(exc) not in ('quota_exceeded','primary_budget_exceeded')):raise
+                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
+                             max_output_tokens=limit)
+                profile=replace(profile,max_output_tokens=limit)
+                body['max_output_tokens']=limit
         else:
             held=self.usage.get(attempt)
             require(held['request_id']==billing_request_id and held['state']=='reserved','invalid_reservation')
-            if light or max_output_tokens is not None:
+            if flexible:
+                require(not tools and not action_budget and held['user_key']==user and held['group_key']==group,
+                        'invalid_reservation')
+                limit=self.usage.fit_reply(attempt,profile,bound)
+                profile=replace(profile,max_output_tokens=limit)
+                body['max_output_tokens']=limit
+            elif light or max_output_tokens is not None:
                 limits=self.usage.db.execute(
                     'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?',(attempt,)).fetchone()
                 output_key=next(key for key in ('max_output_tokens','max_completion_tokens','max_tokens') if key in body)

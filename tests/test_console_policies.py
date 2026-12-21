@@ -342,6 +342,27 @@ class WeightedUsageTests(unittest.TestCase):
         self.ledger=UsageLedger(self.path,'fixture',clock=lambda:self.now[0]);self.addCleanup(lambda:self.ledger.close())
         self.profile=native_profile()
 
+    def test_closing_hold_is_repriced_before_send_and_unknown_usage_keeps_wire_bound(self):
+        from fractions import Fraction
+        from ournotes_bot.domain.model_calls import ModelError, Usage
+        profile = replace(self.profile,provider='openai',wire_profile='openai-responses-v1',
+                          max_output_tokens=8192,user_daily_limit=38000)
+        self.ledger.reserve('r','final','u','g',replace(profile,max_output_tokens=2048),32768)
+        self.ledger.reserve('other','competing','u','g',replace(profile,max_output_tokens=128),512)
+        output = self.ledger.fit_reply('final',profile,30720)
+        self.assertEqual(output,3072)
+        self.ledger.start('final',profile)
+        with self.assertRaisesRegex(ModelError,'invalid_reservation'):
+            self.ledger.fit_reply('final',profile,30720)
+        self.ledger.settle('final',Usage())
+        self.assertEqual(Fraction(self.ledger.get('final')['reserved']), profile.reserve(30720,output))
+        self.ledger.settle('final',Usage(100,0,100,None,200,'known'))
+        self.assertEqual(self.ledger.get('final')['reserved'],'0')
+        self.ledger.release('competing','unused')
+        self.ledger.reserve('r','second','u','g',replace(profile,max_output_tokens=2048),32768)
+        self.assertEqual(self.ledger.fit_reply('second',profile,8192),8192)
+        self.assertEqual(Fraction(self.ledger.get('second')['reserved']),profile.reserve(8192,8192))
+
     def test_unknown_web_fee_stays_in_group_quota_until_late_count(self):
         from ournotes_bot.domain.model_calls import ModelError,ProviderAction,Usage
         profile=replace(self.profile,user_daily_limit=100000,group_daily_limit=100000,user_rate_requests=100,group_rate_requests=100)
@@ -15986,6 +16007,106 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertIn('还没核到',text)
             self.event(plan,'intent'); self.event(plan,'ack')
         self.client.request.assert_not_called()
+
+    async def test_addressed_search_fits_realistic_remaining_quota_without_underfunding(self):
+        from fractions import Fraction
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import Price, ToolCall, Usage
+        native = self.web_result()
+        price = Price('USD',8000000,400000,40000000,300000,'test-rate',1,True,'registered-default')
+        profile = replace(self.snapshot.profile,model='gpt-6-fixture',price=price,max_output_tokens=8192,
+                          user_daily_limit=5000000,group_daily_limit=50000000)
+        self.snapshot = replace(self.snapshot,profile=profile)
+        runtime = self.backend.model_runtime
+        runtime.capabilities.web = Mock(return_value=WebCapability(2,10000,'fixture'))
+        bodies = self.capture_native_bodies()
+        ledger = runtime.usage
+        # Prior spend of $0.44 leaves less than the old simultaneous holds of $1.33072.
+        from ournotes_bot.application.model_config import group_subject
+        user=ledger.key('user',group_subject('fixture','app','g1','u1'))
+        ledger.reserve('earlier','paid',user,None,profile,20000)
+        ledger.start('paid',profile)
+        ledger.settle('paid',Usage(20000,0,7000,None,27000,'known'))
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('check','web_search','{"query":"星云 香港 公演"}'),)),
+            native, self.result('主办方公告[W1]。')]
+        plan, attempts = await self.prepare_native('星云香港公演什么时候开票？')
+        self.assertEqual(len(attempts),3,plan['parts'])
+        self.assertIn('example.org/news',plan['parts'][0]['text'])
+        self.assertEqual(bodies[0]['max_output_tokens'],1024)
+        self.assertEqual(bodies[1]['max_output_tokens'],2048)
+        self.assertEqual(bodies[1]['max_tool_calls'],2)
+        for attempt,body in zip(attempts,bodies):
+            row=ledger.get(attempt)
+            self.assertEqual(row['user_key'],user)
+            bounds=ledger.db.execute('SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?',(attempt,)).fetchone()
+            self.assertEqual(bounds[1],body['max_output_tokens'])
+            if attempt==attempts[1]:self.assertEqual(bounds[0],profile.max_input_tokens)
+            self.assertEqual(row['state'],'settled')
+        self.assertFalse(ledger.db.execute("SELECT 1 FROM attempts WHERE state='reserved'").fetchone())
+        self.assertLess(sum(Fraction(r[0]) for r in ledger.db.execute("SELECT charged FROM attempts")),5000000)
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_recent_web_receipt_survives_source_challenge_and_denied_refresh(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import ToolCall
+        native=self.web_result()
+        caps=self.backend.model_runtime.capabilities
+        caps.web=Mock(return_value=WebCapability(2,10000,'fixture'))
+        self.client.request.side_effect=[
+            self.result(calls=(ToolCall('check','web_search','{"query":"星云 香港 公演"}'),)),
+            native,self.result('主办方写的是周日19点[W1]。')]
+        plan,attempts=await self.prepare_native('星云香港公演几点开演？')
+        self.assertEqual(len(attempts),3)
+        self.event(plan,'intent');self.event(plan,'ack')
+        self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,user_daily_limit=0))
+        plan,attempts=await self.prepare_native('你就一定要去haneoka找吗',seq=2)
+        self.assertFalse(attempts)
+        self.assertIn('example.org/news',plan['parts'][0]['text'])
+        self.event(plan,'intent');self.event(plan,'ack')
+        request=self.request
+        self.request=lambda msg,seq:dict(request(msg,seq),trigger='quoted_reply',
+            reference={'message_id':'accepted-'+plan['request_id'][:8],'adapter_profile_version':'fixture'})
+        plan,attempts=await self.prepare_native('那你倒是去啊',seq=3)
+        self.assertFalse(attempts)
+        text=plan['parts'][0]['text']
+        for item in ('额度','没能重新','周日19点','example.org/news'):self.assertIn(item,text)
+        self.assertNotIn('我还没核到',text)
+        self.event(plan,'intent');self.event(plan,'ack')
+
+    async def test_web_recall_requires_same_speaker_live_grant_and_projected_citation(self):
+        from dataclasses import asdict
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import ToolCall
+        native=self.web_result()
+        runtime=self.backend.model_runtime
+        grant=WebCapability(2,10000,'fixture')
+        runtime.capabilities.web=Mock(return_value=grant)
+        store=runtime.agent.store
+        scope=dict(instance_id='fixture',app_id='app',platform='qq',kind='group',conversation_id='g1')
+        self.client.request.side_effect=[
+            self.result(calls=(ToolCall('check','web_search','{"query":"星云 香港 公演"}'),)),
+            native,self.result('周日开票[W1]。 [假链接](https://example.org/fake)')]
+        plan,_=await self.prepare_native('星云香港公演什么时候开票？')
+        mid='accepted-'+plan['request_id'][:8]
+        def read(speaker='u1',cap=grant):
+            return store.delivered_web_reply(scope,mid,speaker,asdict(cap))
+        self.assertIsNone(read())
+        self.event(plan,'intent');self.event(plan,'ack')
+        self.assertEqual(read()[1],['https://example.org/news'])
+        self.assertIsNone(read('u2'))
+        self.assertIsNone(read(cap=replace(grant,generation='new')))
+        with patch.object(store,'clock',return_value=store.clock()+901):
+            self.assertIsNone(read())
+        plan,attempts=await self.prepare_native('刚才查到的结果呢？',seq=2)
+        self.assertFalse(attempts)
+        text=plan['parts'][0]['text']
+        self.assertIn('周日开票',text)
+        self.assertIn('https://example.org/news',text)
+        self.assertNotIn('example.org/fake',text)
+        self.event(plan,'intent');self.event(plan,'ack')
+        store.delete_messages(scope,[mid])
+        self.assertIsNone(read())
 
     async def test_required_web_quota_denial_does_not_buy_an_unsupported_reply(self):
         from ournotes_bot.application.chat_capabilities import WebCapability

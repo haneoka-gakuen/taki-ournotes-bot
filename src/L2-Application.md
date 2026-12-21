@@ -48,7 +48,7 @@ CLI 模式与组合、配置根/数据路径、包身份；为多个系统域提
 
 - [application/chat_agent.py](ournotes_bot/application/chat_agent.py) 为点名和主动聊天解析直接查询，保留相邻群聊与已送达问答。主动接话由 [chat_proactive_runtime.py](ournotes_bot/application/chat_proactive_runtime.py) 执行准入、预算检查和发言决策，确认参与后再走相同的乐曲分析、活动时间和公开导航。混合问题的 `song_analysis` 工具只接受已确认歌曲。[chat_tasks.py](ournotes_bot/application/chat_tasks.py) 在送达后保留个人追问条件和短时群内公开比较范围，数值每轮重查。见[群聊里的乐曲分析](../docs/QUERY_CHAT_PACKAGE2A.md#群聊里的乐曲分析)。
 
-- [application/chat_topics.py](ournotes_bot/application/chat_topics.py) 识别独立子问题、角色资料、公开查证及同一发言人追问的来源约束、首播调档、群内指代和防剧透要求，调用 [site_guide.py](ournotes_bot/application/site_guide.py) 按区服和用途提供本地菜单概览、相关页面与操作指引。两者均无读写副作用。取证、额度、来源有效期与送达由 [chat_agent.py](ournotes_bot/application/chat_agent.py) 处理。
+- [application/chat_topics.py](ournotes_bot/application/chat_topics.py) 识别独立子问题、角色资料、公开查证及同一发言人追问的来源约束、首播调档、群内指代和防剧透要求，调用 [site_guide.py](ournotes_bot/application/site_guide.py) 按区服和用途提供本地菜单概览、相关页面与操作指引。两者均无读写副作用。[chat_agent.py](ournotes_bot/application/chat_agent.py) 仅沿用同人同话题、经 `chat_store.py` 核对回执及批准的已送达网页来源。`model_runtime.py` 与 `usage_ledger.py` 在发送前按实际输入上界调整受保护的回复额度，见[查证排查](../docs/CHAT_AGENT_RUNBOOK.md#查证请求没有联网)。
 
 ## Dependencies
 

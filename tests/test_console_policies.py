@@ -15901,6 +15901,145 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertIn('https://example.org/news', plan['parts'][0]['text'])
             self.event(plan,'intent'); self.event(plan,'ack')
 
+    def test_public_checks_follow_fact_and_speaker_not_catalog_membership(self):
+        from ournotes_bot.application.chat_topics import addressed_public_check as check
+        for text in ('星云巡演几点开演？', '蓝港国际展览哪天开票？', '查一下北站末班车时间',
+                     '帮我上网查明天博物馆几点开门', '帮我核实一下灯塔节是否延期', '向出版社核对新书发售日期',
+                     '雾都电视台的首播时间改了吗？', '这次海星GO几点开演？',
+                     '友邻线下活动票价公布了吗', '帮我查一下现在的新闻', '离星云演唱会还有多久？'):
+            self.assertEqual(check(text, [], 'a', 'current').kind, 'direct', text)
+        for text in ('你能上网搜吗', '现在可以联网查网页吗？', '你会网搜吗'):
+            self.assertEqual(check(text, [], 'a', 'current').kind, 'availability', text)
+        for text in ('你会去看演出吗？', '你觉得这次演出好看吗？', '我刚从场馆回来，累死了',
+                     '日服挑战演出怎么跳过？', '游戏里 MyGO 自由演出是几点？', '演出得分是怎么计算的？',
+                     '群里说好看完公演在哪等？', '我和朋友的演出票放哪儿了？', '上次说的暗号是什么？',
+                     '活动门票怎么拿？', '刚才我引用的消息是什么？'):
+            self.assertFalse(check(text, [], 'a', 'current').kind, text)
+        question = dict(role='user', speaker_id='a', message_id='q', text='星云巡演什么时候开票？')
+        answer = dict(role='assistant', message_id='ack', reply_to='q', text='需要核对售票公告。')
+        current = dict(role='user', speaker_id='a', message_id='current', text='那你倒是去查一下呀')
+        for history, reference in (([question],None), ([question,dict(answer,reply_to='other')],None),
+                                   ([dict(question,speaker_id='b'),answer],'ack'), ([question,answer],'missing'),
+                                   ([question,answer,dict(question,message_id='other',speaker_id='b')],None)):
+            self.assertFalse(check(current['text'],[*history,current],'a','current',reference).kind)
+        self.assertEqual(check('你不能自己去查吗', [question,answer,current], 'a', 'current').kind,'followup')
+        private = dict(question, text='不要联网，星云巡演什么时候开票？')
+        self.assertTrue(check(current['text'],[private,answer,current],'a','current','ack').blocked)
+        self.assertEqual(check('仔细了解一下这次演出', [], 'a', 'current').kind, 'clarify')
+        correction = dict(question, text='一定要去游戏公告里找吗？')
+        hint = dict(answer, text='星云香港站应该看主办方官网和售票平台。')
+        self.assertEqual(check(current['text'],[correction,hint,current],'a','current','ack').kind,'followup')
+        blocked = [private, answer, dict(correction,message_id='q2'), dict(hint,message_id='last',reply_to='q2'), current]
+        self.assertTrue(check(current['text'],blocked,'a','current','last').blocked)
+
+    async def test_public_recheck_keeps_subject_across_source_correction_and_quote(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import ToolCall
+        self.allow_multiple_searches()
+        bodies = self.capture_native_bodies()
+        native = self.web_result()
+        self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2,10000,'fixture'))
+        query = '星云 香港 公演 官方 日程'
+        for seq, question in enumerate(('星云香港公演什么时候开票？', '麻烦你仔细了解一下这次演出的详情',
+                                         '为什么非得去 Haneoka 查？', '那你倒是去查一下呀'),1):
+            if seq==4:
+                request = self.request
+                def quoted(msg, seq):
+                    return dict(request(msg, seq), trigger='quoted_reply',
+                                reference={'message_id':ack, 'adapter_profile_version':'fixture'})
+                self.request = quoted
+            self.client.request.side_effect = [
+                self.result(calls=(ToolCall('verify','web_search',json.dumps({'query':query})),)),
+                native, self.result('主办方给出了时间[W1]。')]
+            plan, attempts = await self.prepare_native(question, seq=seq)
+            text = plan['parts'][0]['text']
+            if seq==3:
+                self.assertEqual(attempts,[])
+                self.assertIn('不用',text)
+            else:
+                self.assertEqual(len(attempts),3,(seq, text))
+                self.assertEqual([t['name'] for t in bodies[-3]['tools']],['web_search'])
+                self.assertEqual(bodies[-3]['tool_choice'],'required')
+                self.assertIn('星云香港公演',str(bodies[-3]['input']))
+                self.assertEqual(len(bodies[-2]['input']),2)
+                self.assertEqual(bodies[-2]['input'][-1]['content'],query)
+                self.assertIn('https://example.org/news',text)
+                self.assertNotIn('Haneoka',text)
+            self.event(plan,'intent'); self.event(plan,'ack')
+            ack = 'accepted-'+plan['request_id'][:8]
+
+    async def test_stale_approval_cannot_redirect_public_followup_to_game_tools(self):
+        self.web_result()
+        runtime = self.backend.model_runtime
+        caps = runtime.capabilities
+        caps.path.write_text(json.dumps(dict(schema='chat-capabilities/1',config_version='old',fingerprint='old',
+            web_search=dict(max_calls=2,unit_cost_micro=10000,currency='USD',evidence_ref='fixture'))))
+        for seq, question in enumerate(('帮我做一份星港参战攻略', '麻烦你仔细了解一下这次演出的详情',
+                                       '为什么非得去 Haneoka 查？', '那你倒是去查一下呀', '你能联网吗'),1):
+            plan, attempts = await self.prepare_native(question, seq=seq)
+            text = plan['parts'][0]['text']
+            self.assertEqual(attempts,[],(seq,text))
+            self.assertIn('网页',text)
+            self.assertNotIn('Haneoka',text)
+            if seq not in (3,5):
+                self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
+                self.assertIn('还没核到',text)
+            self.event(plan,'intent'); self.event(plan,'ack')
+        self.client.request.assert_not_called()
+
+    async def test_required_web_quota_denial_does_not_buy_an_unsupported_reply(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import ModelError
+        self.web_result()
+        runtime = self.backend.model_runtime
+        runtime.capabilities.web = Mock(return_value=WebCapability(2,10000,'fixture'))
+        reserve = runtime.reserve
+        def deny_lookup(work, attempt, user, group, bound, **kwargs):
+            if bound < self.snapshot.profile.max_input_tokens:
+                raise ModelError('quota_exceeded')
+            return reserve(work, attempt, user, group, bound, **kwargs)
+        with patch.object(runtime,'reserve',side_effect=deny_lookup):
+            plan, attempts = await self.prepare_native('星云香港公演什么时候开票？')
+        self.assertEqual(attempts,[])
+        self.assertIn('额度',plan['parts'][0]['text'])
+        self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
+        self.assertFalse(runtime.usage.db.execute("SELECT 1 FROM attempts WHERE state='reserved'").fetchone())
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_public_request_cannot_use_a_game_notice_or_an_unverified_answer(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.domain.model_calls import ToolCall
+        self.web_result()
+        bodies = self.capture_native_bodies()
+        self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2,10000,'fixture'))
+        wrong = dict(resource='notices', server='jp', query='车次')
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('wrong','site_search',json.dumps(wrong)),)),
+            self.result('我现在没法联网，日服公告说加开了车次。')]
+        with patch('ournotes_bot.application.site_lookup.SiteLookup.execute') as site:
+            plan, attempts = await self.prepare_native('请核实星城北站的末班车时间')
+            site.assert_not_called()
+        self.assertEqual(len(attempts),2)
+        for body in bodies:
+            self.assertEqual([t['name'] for t in body.get('tools',[])],['web_search'])
+        text = plan['parts'][0]['text']
+        self.assertIn('没核到',text)
+        for s in ('加开','日服公告','没法联网'):
+            self.assertNotIn(s,text)
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_public_gap_keeps_a_local_answer_and_asks_for_a_missing_subject(self):
+        self.web_result()
+        plan, attempts = await self.prepare_native('帮我了解一下这次演出的信息')
+        self.assertFalse(attempts)
+        self.assertIn('哪一场',plan['parts'][0]['text'])
+        self.event(plan,'intent'); self.event(plan,'ack')
+        plan, attempts = await self.prepare_native('Haneoka 配队工具怎么选曲？蓝港音乐节几点开演？', seq=2)
+        self.assertFalse(attempts)
+        self.assertIn('选择乐曲',plan['parts'][0]['text'])
+        self.assertIn('没核到',plan['parts'][0]['text'])
+        self.event(plan,'intent'); self.event(plan,'ack')
+
     async def test_agent_public_event_followup_rechecks_only_the_same_speakers_show(self):
         self.allow_multiple_searches()
         from ournotes_bot.application.chat_capabilities import WebCapability

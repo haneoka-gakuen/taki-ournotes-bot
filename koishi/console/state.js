@@ -300,7 +300,7 @@ export function sessionState() {
     }finally{busy.value=false;}
   }
   function acceptBudget(budget){
-    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,guard:budget.guard,dirty:false};
+    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,percent:budget.proactive_percent,guard:budget.guard,dirty:false};
   }
   function acceptModel(value){
     if(value.web_search){
@@ -378,12 +378,13 @@ export function sessionState() {
     const edit=budgetEdit.value;
     if(busy.value||!edit?.dirty)return;
     if(!/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)){showMessage('costs','请输入非负美元金额，最多六位小数。');return;}
-    const token=generation,daily=edit.daily;
+    const token=generation,daily=edit.daily,percent=edit.percent;
+    if(percent!=null&&(!Number.isInteger(percent)||percent<0||percent>100)){showMessage('costs','主动占比需为 0 到 100 的整数。');return;}
     busy.value=true;
     try{
-      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily});
+      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily,...(percent==null?{}:{proactive_percent:percent})});
       if(token!==generation)return;
-      edit.dirty=edit.daily!==daily;
+      edit.dirty=edit.daily!==daily||edit.percent!==percent;
       edit.guard=result.primary_budget.guard;
       budgetModel.value=result;
       acceptBudget(result.primary_budget);

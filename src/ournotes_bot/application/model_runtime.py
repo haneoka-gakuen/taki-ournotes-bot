@@ -204,6 +204,7 @@ class ModelRuntime:
         self.config=ModelConfiguration(getattr(backend.settings,'ai_profile_file',None),getattr(backend.settings,'query_ai_api_key',''),
                                        backend.instance_id,backend.app_id)
         self.usage=UsageLedger(path,backend.instance_id+'\0'+backend.app_id,
+            proactive_percent=40 if getattr(backend.settings,'chat_engine','legacy')=='agent' else None,
             primary_daily_usd=getattr(backend.settings,'ai_primary_daily_usd','2.5'),
             exempt_subjects=getattr(backend.settings,'ai_quota_exempt_subjects',()))
         self.fallback=ModelConfiguration(getattr(backend.settings,'ai_fallback_profile_file',None)
@@ -252,7 +253,7 @@ class ModelRuntime:
         result['next_route']='blocked'
         try:
             profile=self.config.snapshot().profile
-            amount=2*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
+            amount=(1 if self.agent else 2)*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
             result['admission_micro']=str(amount*profile.price.reference_rate/1_000_000)
             try:
                 self.usage.check_primary(day(self.usage.clock()),profile,amount)
@@ -322,8 +323,9 @@ class ModelRuntime:
     def route(self,work):
         if work.budget_fallback or work.proactive is not None and not getattr(work,'continuation',False):return
         profile=work.model_snapshot.profile
-        # Admit a bounded first request and its maximum final response together.
-        amount=2*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
+        # Agent holds the final response before admitting the actual first body.
+        slots=1 if self.agent and work.chat and work.proactive is None else 2
+        amount=slots*profile.reserve(profile.max_input_tokens,profile.max_output_tokens)
         try:
             self.usage.check_primary(day(self.usage.clock()),profile,amount,user=self.usage.key('user',work.model_subject))
             self.record_route(work,'primary_budget_available')

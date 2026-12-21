@@ -90,6 +90,7 @@ export function groupQuota(s){
   const v=s.groupUsage.value,id=s.groupId.value,model=s.model.value;
   const override=model?.groups?.[id];
   return h('section',[h('h3','群 AI 额度'),v?h('p',`今日已用与预留 ${quantity(v.spent_and_reserved)} / ${v.daily_limit} · ${v.rate_window_seconds} 秒内 ${v.rate_requests} 次`):h('p','群额度尚未取得'),
+    ...Object.entries(v?.pools||{}).map(([key,p])=>h('p',`${key==='addressed'?'点名与用户查询':'主动接话与群摘要'} · 已用与预留 ${quantity(p.spent_and_reserved)} / ${p.daily_limit} · ${v.rate_window_seconds} 秒内 ${p.rate_requests} 次`)),
     h('p',override?'此群使用独立额度':'此群继承默认额度'),
     h('form',{key:id,class:'quota-form',onSubmit:e=>{e.preventDefault();const d=new FormData(e.target);void s.saveModel(id,{group_daily_limit:Number(d.get('daily')),group_rate_requests:Number(d.get('rate'))});}},[
       h('label',['每日额度',h('input',{name:'daily',type:'number',min:0,max:1e12,required:true,placeholder:String(v?.daily_limit??''),'aria-label':'此群每日额度'})]),

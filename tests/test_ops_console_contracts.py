@@ -31,6 +31,19 @@ class ConsoleContractTests(unittest.TestCase):
         self.addCleanup(admin.db.close)
         return admin
 
+    def test_budget_split_save_and_validation(self):
+        admin=self.administration()
+        admin.runtime.usage.proactive_percent=40
+        value=dict(operation_id='d'*32,guard=admin.budget_settings()['guard'],daily_usd='2.5',proactive_percent=35)
+        with patch.object(admin,'settings',side_effect=admin.budget_settings):
+            saved=admin.save_budget(value)
+            self.assertEqual(saved['proactive_percent'],35)
+            self.assertEqual(admin.db.execute("SELECT value FROM budget WHERE key='proactive_percent'").fetchone()[0],'35')
+            for i,percent in enumerate((True, -1, 101, 0.5, None)):
+                with self.assertRaisesRegex(ModelError,'primary_budget_configuration'):
+                    admin.save_budget(dict(value,operation_id=str(i)*32,guard=saved['guard'],proactive_percent=percent))
+            self.assertEqual(admin.budget_settings(),saved)
+
     def test_budget_decimal_limits_conflict_and_audit_rollback(self):
         admin = self.administration()
         for value, micros in (("0", 0), ("0.000001", 1), ("999999.999999", 999999999999)):

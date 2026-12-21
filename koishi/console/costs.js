@@ -4,7 +4,7 @@ import { button, stamp } from './views.js';
 const number=v=>{if(v==null)return '未知';const [a,b=1]=String(v).split('/').map(Number);return Number.isFinite(a/b)?(a/b).toLocaleString('zh-CN',{maximumFractionDigits:6}):'未知';};
 export const money=v=>v==null?'未知':numberFraction(v,1e6);
 function numberFraction(v,d){const [a,b=1]=String(v).split('/').map(Number);return number(a/b/d);}
-const reasons={primary_budget_available:'主模型预算可覆盖首轮与最终回复的安全预留',primary_budget_exceeded:'主模型余额不足以覆盖安全预留',fallback_not_configured:'备用模型尚未配置',model_not_configured:'模型尚未配置',fallback_configuration:'备用模型配置不符合要求',reference_unit_mismatch:'主备计价单位不一致',primary_budget_currency:'主模型预算需要美元计价',usage_unavailable:'存在无法确定上限的用量，已暂停模型准入'};
+const reasons={primary_budget_available:'主模型余额通过初步检查，首轮按请求另行核算',primary_budget_exceeded:'主模型余额不足以覆盖安全预留',fallback_not_configured:'备用模型尚未配置',model_not_configured:'模型尚未配置',fallback_configuration:'备用模型配置不符合要求',reference_unit_mismatch:'主备计价单位不一致',primary_budget_currency:'主模型预算需要美元计价',usage_unavailable:'存在无法确定上限的用量，已暂停模型准入'};
 const reason=v=>reasons[v]||v||'原因未采集';
 const data=s=>s.overview.value?.backend?.sections?.service;
 export function costAlerts(s){
@@ -15,7 +15,7 @@ export function costAlerts(s){
  if(c?.next_route==='blocked')alerts.push('模型准入受阻：'+reason(c.route_reason));
  if(c&&c.fallback_ready!==true)alerts.push('备用模型未就绪：'+reason(c.fallback_reason)+'；主模型预算不足时无法继续服务');
  if(u?.billing_incomplete)alerts.push(`${u.billing_incomplete} 条用量未完整结算，相关预留继续保留`);
- if(c?.next_route==='fallback')alerts.push('下一轮预计使用 DeepSeek：'+reason(c.route_reason));
+ if(c?.next_route==='fallback')alerts.push('点名预计使用 DeepSeek：'+reason(c.route_reason));
  return h('section',[h('h2','模型费用提醒'),...alerts.map(t=>h('p',{role:'status'},t)),!alerts.length&&h('p','当前未发现模型费用或准入异常'),h('small','配置就绪不代表服务商连通已验证；实际调用仍受群权限、个人额度与并发限制。')]);
 }
 const usd=value=>value==null?'未知':'USD '+money(value);
@@ -61,8 +61,13 @@ export function costsView(s){
    !c?h('section',[h('p','费用尚未取得，请等待总览刷新。')]):h('div',[
      h('section',[h('h2','主模型准入预算'),h('small',c.day+' · 北京时间 00:00 重置 · 采集于 '+stamp(s.overview.value?.backend?.generated_at)),
        stats([['每日配置上限',usd(c.limit_micro)],['已用与预留合计',usd(c.primary_spent_and_reserved_micro)],['当前预算余量',usd(c.remaining_micro)]]),
-       h('p',['下一轮预计：',h('strong',route(c.next_route)),' · ',reason(c.route_reason)]),
-       h('small','首轮与最终回复安全预留 '+usd(c.admission_micro)+'。在途请求保留原模型。备用模型及豁免调用的费用仍计入下方账本。'),
+       ...Object.entries(c.pools||{}).map(([key,p])=>h('div',[
+         h('h3',key==='addressed'?'点名与用户查询':'主动接话与群摘要'),
+         stats([['每日上限',usd(p.limit_micro)],['已用与预留',usd(p.used_micro)],['可用余额',usd(p.remaining_micro)]]),
+         h('p',`已发生 ${usd(p.cost_micro)} · 进行中 ${usd(p.pending_micro)} · 待核定 ${usd(p.unknown_micro)}`),
+       ])),
+       h('p',['点名预计：',h('strong',route(c.next_route)),' · ',reason(c.route_reason)]),
+       h('small','准入初检金额 '+usd(c.admission_micro)+'。在途请求保留原模型。备用模型及豁免调用的费用仍计入下方账本。'),
      ]),
      h('section',[h('h2','今日费用账本'),
        h('dl',{class:'cost-definitions'},[
@@ -98,7 +103,17 @@ export function budgetEditor(s){
      h('p','当前生效：'+'USD '+budget.daily_usd),
      h('label',['每日上限（美元）',h('input',{type:'text',inputmode:'decimal','aria-label':'每日主模型预算（美元）',value:edit.daily,disabled:s.busy.value,
        onInput:e=>{edit.daily=e.target.value;edit.dirty=true;}})]),
-     h('small','最多六位小数。保存即时生效并持久保存。0 表示普通账号直接使用备用模型，服务器配置的额度豁免继续生效。'),
+     budget.proactive_percent!=null&&h('div',[
+       h('label',['主动占比（%）',h('input',{type:'number',min:0,max:100,step:1,value:edit.percent,disabled:s.busy.value,
+         onInput:e=>{edit.percent=e.target.valueAsNumber;edit.dirty=true;}})]),
+       Number.isInteger(edit.percent)&&edit.percent>=0&&edit.percent<=100&&/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)&&(()=>{
+         const total=Math.round(Number(edit.daily)*1e6),active=Math.floor(total*edit.percent/100);
+         return h('p',`点名 ${100-edit.percent}% · ${usd(total-active)}　主动 ${edit.percent}% · ${usd(active)}`);
+       })(),
+       h('p','按此比例分配主模型金额、群每日额度和群频率。两边互不借用。调整后保留今天的用量。'),
+       h('small',`已保存的主动占比 ${budget.proactive_percent}%`),
+     ]),
+     h('small','最多六位小数。保存即时生效并持久保存。总额为 0 时点名可转备用，主动暂停使用主模型，服务器配置的额度豁免继续生效。'),
      conflict&&h('p',{role:'alert'},'服务器预算版本已变化，请核对当前生效金额后继续。'),
      h('div',{class:'form-actions'},[
        h('small',{role:'status'},edit.dirty?'有未保存的每日预算':'当前显示已保存的预算'),

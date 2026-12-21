@@ -48,6 +48,10 @@ class ModelAdmin:
             self.db.execute("UPDATE actions SET state='interrupted' WHERE state='intent'")
         row=self.db.execute("SELECT value FROM budget WHERE key='primary_daily_usd'").fetchone()
         if row:self.runtime.usage.primary_daily_micro=self.budget_amount(row[0])
+        split=self.db.execute("SELECT value FROM budget WHERE key='proactive_percent'").fetchone()
+        if split and getattr(self.runtime.usage,'proactive_percent',None) is not None:
+            require(re.fullmatch(r'[0-9]{1,2}|100',split[0]),'primary_budget_configuration')
+            self.runtime.usage.proactive_percent=int(split[0])
 
     @staticmethod
     def budget_amount(value):
@@ -57,19 +61,27 @@ class ModelAdmin:
     def budget_settings(self):
         row=self.db.execute("SELECT value,revision FROM budget WHERE key='primary_daily_usd'").fetchone()
         amount=self.runtime.usage.primary_daily_micro
-        return {'daily_usd':row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
+        return {'proactive_percent':getattr(self.runtime.usage,'proactive_percent',None),
+                'daily_usd':row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
                 'guard':{'backend_epoch':self.backend.runtime,'revision':row[1] if row else 'environment'}}
 
     def save_budget(self,value):
-        require(isinstance(value,dict) and set(value)=={'operation_id','guard','daily_usd'},'model_admin_shape')
+        require(isinstance(value,dict) and set(value)-{'proactive_percent'}=={'operation_id','guard','daily_usd'},'model_admin_shape')
         if not self.begin(value,'save_budget','budget'):return self.settings()
         try:
             require(value['guard']==self.budget_settings()['guard'],'model_config_conflict')
             amount=self.budget_amount(value['daily_usd'])
+            percent=value.get('proactive_percent',getattr(self.runtime.usage,'proactive_percent',None))
+            if 'proactive_percent' in value:
+                require(getattr(self.runtime.usage,'proactive_percent',None) is not None and
+                        type(percent) is int and 0<=percent<=100,'primary_budget_configuration')
             with self.db:
+                if percent is not None:
+                    self.db.execute("INSERT OR REPLACE INTO budget VALUES('proactive_percent',?,?)",(str(percent),value['operation_id']))
                 self.db.execute("INSERT OR REPLACE INTO budget VALUES('primary_daily_usd',?,?)",(value['daily_usd'],value['operation_id']))
                 self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
             self.runtime.usage.primary_daily_micro=amount
+            self.runtime.usage.proactive_percent=percent
         except (ModelError,sqlite3.Error) as exc:
             self.finish(value['operation_id'],'failed' if isinstance(exc,ModelError) else 'unknown',{'code':str(exc) if isinstance(exc,ModelError) else 'model_save_unconfirmed'})
             raise

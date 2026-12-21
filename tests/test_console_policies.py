@@ -280,6 +280,48 @@ class WeightedUsageTests(unittest.TestCase):
         self.assertEqual(self.ledger.get('a')['state'],'settled')
         self.assertEqual(self.ledger.summary()['observation_error'],'usage_observation_unavailable')
 
+    def test_split_daily_budget_and_released_rate_slots(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.application.chat_jobs import service_request_id
+        ledger=self.ledger
+        ledger.proactive_percent=40
+        p=replace(self.profile,provider='openai',wire_profile='openai-responses-v1',
+            group_daily_limit=10**9,user_daily_limit=10**9,group_rate_requests=5,user_rate_requests=1)
+        job=service_request_id('proactive','fixture','app','g','one')
+        hold=p.reserve(100,p.max_output_tokens)*p.price.reference_rate/1000000
+        ledger.primary_daily_micro=hold*5/2
+        ledger.reserve(job,'auto','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'primary_budget_exceeded'):
+            ledger.reserve(job,'auto2','service','g',p,100)
+        ledger.reserve('named','n','u','g',p,100)
+        pools=ledger.costs()['pools']
+        self.assertEqual(pools['proactive']['remaining_micro'],'0')
+        self.assertEqual(pools['addressed']['used_micro'],str(hold))
+        ledger.release('n','cancelled')
+        ledger.reserve('replacement','n2','u','g',p,100)
+        ledger.start('n2',p)
+        with self.assertRaisesRegex(ModelError,'model_rate_limited'):
+            ledger.reserve('another','n3','u','g',p,100)
+
+    def test_group_weight_and_rate_are_independent_between_pools(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.application.chat_jobs import service_request_id
+        ledger=self.ledger
+        ledger.proactive_percent=40
+        job=lambda i:service_request_id('proactive','fixture','app','g',str(i))
+        hold=self.profile.reserve(100,self.profile.max_output_tokens)
+        p=replace(self.profile,group_daily_limit=int(hold*5/2),group_rate_requests=5)
+        ledger.reserve(job(1),'auto','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'quota_exceeded'):
+            ledger.reserve(job(2),'auto2','service','g',p,100)
+        p=replace(p,group_daily_limit=10**8)
+        ledger.reserve(job(2),'auto2','service','g',p,100)
+        with self.assertRaisesRegex(ModelError,'model_rate_limited'):
+            ledger.reserve(job(3),'auto3','other','g',p,100)
+        ledger.reserve('named','n','u','g',p,100)
+        ledger.release('auto2','cancelled')
+        ledger.reserve(job(3),'auto3','other','g',p,100)
+
     def test_configured_frequency_is_enforced_per_group_and_user(self):
         from ournotes_bot.domain.model_calls import ModelError
         profile=replace(self.profile,user_rate_requests=10,group_rate_requests=1,rate_window_seconds=20)
@@ -15221,6 +15263,23 @@ class ChatBudgetRoutingTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.client.request.return_value=self.result('fixture reply')
         return runtime
 
+    async def test_named_short_first_body_fits_below_two_maximum_requests(self):
+        runtime=self.configure(False)
+        runtime.usage.proactive_percent=40
+        profile=self.snapshot.profile
+        maximum=profile.reserve(profile.max_input_tokens,profile.max_output_tokens)*profile.price.reference_rate/1000000
+        runtime.usage.primary_daily_micro=maximum*3
+        plan,attempts=await self.prepare_native('/聊 今天过得怎么样')
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertEqual(len(attempts),1)
+        self.assertEqual(runtime.usage.get(attempts[0])['provider'],'openai')
+        runtime.fallback.snapshot.assert_not_called()
+        pools=runtime.usage.costs()['pools']
+        self.assertEqual(pools['proactive']['used_micro'],'0')
+        self.assertEqual(pools['addressed']['pending_micro'],'0')
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
     async def test_exhausted_primary_uses_deepseek_once_with_original_identity(self):
         runtime=self.configure()
         from dataclasses import asdict
@@ -16006,7 +16065,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, finished_at),
             worker_delays=(6.2, 13.35, 13.3), revoke_on_timeout=revoke)
         self.assertEqual([tools for _, tools in requests], [True, True, False])
-        self.assertEqual([round(end, 2) for end, _ in requests], [65, 65, 94])
+        self.assertEqual([round(end, 2) for end, _ in requests], [75, 75, 124])
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         timings = [e['data'] for e in events if e['kind']=='attempt_timing']
         self.assertEqual([t['attempt_id'] for t in timings], attempts)
@@ -16017,7 +16076,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_named_pilot_fast_search_keeps_the_option_to_check_more_sources(self):
         plan, _, requests = await self.prepare_addressed_web_timing(
             '<@!123> 讲讲kon里面是怎么面对升学的', 1, (6, 25, 34), worker_delays=(1, 1, 1))
-        self.assertEqual([(round(end, 2), tools) for end, tools in requests], [(65, True)] * 3)
+        self.assertEqual([(round(end, 2), tools) for end, tools in requests], [(75, True)] * 3)
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
         self.event(plan, 'intent')
         self.event(plan, 'ack')
@@ -16037,7 +16096,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'ack')
 
     async def test_named_pilot_final_timeout_only_sends_verified_links(self):
-        plan, charge = await self.pilot_web_turn(100)
+        plan, charge = await self.pilot_web_turn(130)
         part = plan['parts'][0]
         self.assertEqual(part['business_status'], 'execution_timeout')
         self.assertIn('[来源1](https://example.org/news)', part['text'])
@@ -16048,7 +16107,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'ack')
 
     async def test_named_pilot_timeout_rechecks_web_capability(self):
-        plan, _ = await self.pilot_web_turn(100, revoke=True)
+        plan, _ = await self.pilot_web_turn(130, revoke=True)
         detail = self.backend.diagnostics.read(plan['request_id'])
         self.assertEqual(detail['commands'][0]['outcome'], 'chat_capability_revoked')
         self.assertFalse(plan['send_allowed'])
@@ -16060,9 +16119,9 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         uncited = replace(self.web_result(), citations=())
         with patch.object(self, 'web_result', return_value=uncited):
             plan, _, requests = await self.prepare_addressed_web_timing(
-                '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, 85),
-                worker_delays=(6.2, 13.35, 13.3))
-        self.assertAlmostEqual(requests[-1][0], 80, places=3)
+                '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, 81, 105),
+                worker_delays=(6.2, 13.35, 13.3, 1))
+        self.assertAlmostEqual(requests[-1][0], 100, places=3)
         self.assertEqual(plan['parts'][0]['business_status'], 'execution_timeout')
         self.assertNotIn('https://', plan['parts'][0]['text'])
         self.event(plan, 'intent')
@@ -16085,7 +16144,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         status, requests = await self.replay_addressed_web_timing(question, 1, completions, old_timing=old_timing)
         self.assertEqual(status, 'execution_timeout' if old_timing else 'success')
         self.assertEqual(len(requests), 3)
-        self.assertAlmostEqual(requests[1][0], 55 if old_timing else 65, places=3)
+        self.assertAlmostEqual(requests[1][0], 55 if old_timing else 75, places=3)
         if old_timing:
             self.assertAlmostEqual(requests[2][0], 60, places=3)
 
@@ -16104,17 +16163,17 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_named_cutoff_leaves_final_attempt_after_routing_or_search_timeout(self):
         self.allow_multiple_searches()
         question = 'taki，聊聊邦邦乐队'
-        for index, completions in enumerate(((70, 76), (10, 70, 76))):
+        for index, completions in enumerate(((81, 94), (10, 81, 94))):
             with self.subTest(completions=completions):
                 status, requests = await self.replay_addressed_web_timing(question, index + 1, completions)
                 self.assertEqual(status, 'success')
                 self.assertEqual(len(requests), len(completions))
                 for cutoff, has_tools in requests[:-1]:
                     self.assertTrue(has_tools)
-                    self.assertAlmostEqual(cutoff, 65, places=3)
+                    self.assertAlmostEqual(cutoff, 75, places=3)
                 final_cutoff, has_tools = requests[-1]
                 self.assertFalse(has_tools)
-                self.assertAlmostEqual(final_cutoff, 80, places=3)
+                self.assertAlmostEqual(final_cutoff, 100, places=3)
 
     def test_native_budget_counts_all_actions_and_private_queries_are_rejected(self):
         from ournotes_bot.sources.model_provider import decode_attempt

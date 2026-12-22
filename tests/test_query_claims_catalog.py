@@ -322,6 +322,139 @@ class CatalogDirectoryAndSourceClaimsTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(source.pending)
 
+    def test_queued_history_shares_source_errors_but_not_the_owners_stop(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        from threading import Event
+        from time import monotonic
+        from ournotes_bot.domain.query_cancellation import thread_cancel_event
+        from ournotes_bot.sources.haneoka import public_queries
+
+        for reason in ('cancel', 'in_flight_cancel', 'batch_limit', 'timeout', 'source_429'):
+            with self.subTest(reason=reason):
+                queued, joined, stop, limited = Event(), Event(), Event(), Event()
+                shift = 0
+                clock = Mock(monotonic=lambda: monotonic() + shift)
+                reply = (429, b'', {}) if reason == 'source_429' else (200, b'{"cutoffs":[]}', {})
+                def respond(*args):
+                    if reason == 'in_flight_cancel':
+                        stop.set()
+                    return reply
+
+                fetch = Mock(side_effect=respond)
+                source = PublicQueries(fetch=fetch)
+                acquire = source.network.acquire
+
+                def claim_slot(*args, **kwargs):
+                    queued.set()
+                    return acquire(*args, **kwargs)
+
+                def join(*args, **kwargs):
+                    joined.set()
+                    return wait(*args, **kwargs)
+
+                def owner():
+                    token = thread_cancel_event.set(stop)
+                    try:
+                        return source.arena_timeline('jp', 2, 4, deadline=monotonic() + 2, limited=limited)
+                    finally:
+                        thread_cancel_event.reset(token)
+
+                with (patch.object(public_queries, 'time', clock), patch.object(public_queries, 'wait', join),
+                      patch.object(source.network, 'acquire', claim_slot), ThreadPoolExecutor(2) as pool):
+                    with source.network, source.network, source.network:
+                        first = pool.submit(owner)
+                        self.assertTrue(queued.wait(3))
+                        single = pool.submit(source.arena_timeline, 'jp', 2, 4)
+                        self.assertTrue(joined.wait(3))
+                        if reason == 'timeout':
+                            shift = 3
+                        elif reason == 'cancel':
+                            stop.set()
+                        elif reason == 'batch_limit':
+                            limited.set()
+                    with self.assertRaises(PublicQueryError) as err:
+                        first.result(timeout=3)
+                    expected = 'rate_limited' if reason in ('batch_limit', 'source_429') else 'data_unavailable'
+                    self.assertEqual(err.exception.status, expected)
+                    if reason == 'source_429':
+                        with self.assertRaises(PublicQueryError) as shared:
+                            single.result(timeout=3)
+                        self.assertEqual(shared.exception.status, 'rate_limited')
+                    else:
+                        self.assertEqual(single.result(timeout=3)[100], {})
+                fetch.assert_called_once()
+                self.assertFalse(source.pending)
+
+    def test_slow_overview_allows_an_independent_history_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+
+        two, three, release = Event(), Event(), Event()
+        started, lock = [], Lock()
+
+        def fetch(url, limit, timeout):
+            band = int(url.split('/')[-2])
+            with lock:
+                started.append(band)
+                if len(started) == 2:
+                    two.set()
+                if len(started) == 3:
+                    three.set()
+            if band <= 3:
+                self.assertTrue(release.wait(5))
+            return 200, b'{"cutoffs":[]}', {}
+
+        source = PublicQueries(fetch=fetch)
+        with ThreadPoolExecutor(2) as pool:
+            overview = pool.submit(source.arena_timelines, 'jp', 2, range(1, 6))
+            try:
+                self.assertTrue(two.wait(3))
+                three.wait(.2)
+                single = pool.submit(source.arena_timeline, 'jp', 2, 4)
+                self.assertTrue(three.wait(3))
+                self.assertEqual(started[2], 4)
+                self.assertEqual(single.result(timeout=3)[100], {})
+            finally:
+                release.set()
+            histories = overview.result(timeout=3)
+            self.assertEqual({key: value[100] for key, value in histories.items()}, {(2, b): {} for b in range(1, 6)})
+        self.assertEqual(sorted(started), [1, 2, 3, 4, 5])
+        self.assertFalse(source.pending)
+
+    def test_overlapping_regions_reserve_the_same_opportunity_for_a_single_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+
+        started, lock = [], Lock()
+        two, three, release = Event(), Event(), Event()
+
+        def fetch(url, limit, timeout):
+            region = url.split('/records/')[1].split('/')[0]
+            with lock:
+                started.append(region)
+                if len(started) == 2:
+                    two.set()
+                if len(started) == 3:
+                    three.set()
+            if region != 'kr':
+                self.assertTrue(release.wait(5))
+            return 200, b'{"cutoffs":[]}', {}
+
+        source = PublicQueries(fetch=fetch)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(source.arena_timelines, 'jp', 2, [1, 2])
+            try:
+                self.assertTrue(two.wait(3))
+                second = pool.submit(source.arena_timelines, 'tw', 2, [1, 2])
+                self.assertFalse(three.wait(.2))
+                self.assertEqual(source.arena_timeline('kr', 2, 1)[100], {})
+                self.assertEqual(started[2], 'kr')
+            finally:
+                release.set()
+            for job in (first, second):
+                self.assertEqual([r[100] for r in job.result(timeout=3).values()], [{}, {}])
+        self.assertFalse(source.pending)
+
     def test_arena_batch_stops_new_transfers_on_rate_limit_or_cancellation(self):
         from threading import Event
         from ournotes_bot.domain.query_cancellation import thread_cancel_event

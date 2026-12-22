@@ -61,23 +61,28 @@ def _selection(view, positions, target):
     return ordered
 
 
+def _official(snapshot, data):
+    return (snapshot.source == "haneoka" and snapshot.provider == "official"
+            and data.get("provider") == "official" and snapshot.normalization_version == "public/2")
+
+
 def _time_state(snapshot, data, season):
     stamp = data.get("observedAtMs")
     if (snapshot.time_kind != "source_observed" or type(stamp) is not int
             or stamp != snapshot.observed_ms or not season["startAt"] <= stamp <= season["endAt"]
-            or snapshot.server_ms is not None and stamp > snapshot.server_ms):
+            or snapshot.server_ms is not None and (type(snapshot.server_ms) is not int or stamp > snapshot.server_ms)):
         return None, "unknown_time"
     if snapshot.freshness == "stale" or data.get("stale"):
         return stamp, "stale"
-    if snapshot.freshness != "fresh" or snapshot.server_ms is None:
+    if (snapshot.freshness != "fresh" or snapshot.server_ms is None
+            or snapshot.age_seconds is not None and snapshot.server_ms != data.get("serverTimeMs")):
         return stamp, "unknown_freshness"
-    if (snapshot.source != "haneoka" or snapshot.provider != "official" or data.get("provider") != "official"
-            or snapshot.normalization_version != "public/2"):
+    if not _official(snapshot, data):
         return stamp, "unknown_source"
     return stamp, None
 
 
-def _slots(data, stamp, issue):
+def _slots(data, stamp, issue, stale_age):
     slots = {}
     for p, item in enumerate(data["rows"], data["start"]):
         if item["position"] != p:
@@ -86,7 +91,7 @@ def _slots(data, stamp, issue):
         if not key or not re.fullmatch(r"[1-9][0-9]{0,18}", key):
             key = None
         row = ArenaRow(p, item.get("rank"), item.get("name") or None, item.get("point"),
-                       stamp, issue or item["pointState"])
+                       stamp, issue or item["pointState"], trusted_stale_age_seconds=stale_age)
         cards = tuple((c['slot'], c['memberCardId'], c['supportCardId'])
                       for c in player_detail(item)['cards']) if key and p <= 100 and not issue else ()
         slots[p] = ArenaSlot(row, key, cards)
@@ -109,7 +114,15 @@ def _capture(snapshot, region, band, catalog, expected=None):
             raise PublicQueryError("invalid_source", "榜单来源或位置窗口不一致。")
         return None
     stamp, issue = _time_state(snapshot, data, season)
-    slots = _slots(data, stamp, issue)
+    # The stale flag alone proves neither origin nor age. Use the source's age
+    # including time spent in cache, without admitting the page to history.
+    stale_age = None
+    if (issue == "stale" and snapshot.freshness == "stale" and _official(snapshot, data)
+            and type(snapshot.server_ms) is int and snapshot.server_ms == data.get("serverTimeMs")
+            and type(snapshot.age_seconds) in (int, float)
+            and snapshot.age_seconds >= (snapshot.server_ms - stamp) / 1000):
+        stale_age = snapshot.age_seconds
+    slots = _slots(data, stamp, issue, stale_age)
     page = None if issue else ArenaPage(season["seasonId"], first, stamp, snapshot.snapshot_id, tuple(slots.values()))
     return _Observation(snapshot, slots, stamp, issue, page)
 
@@ -281,19 +294,27 @@ def _rank_scores(position, timeline: _Timeline, archive, now, keep, by_rank):
     return dict(sorted(points.items())), unmatched, disputes
 
 
-def _archives(source, result, seasons, positions, live, now):
+def _archives(source, result, seasons, positions, live, now, prefetched):
     """Read at most one timeline per requested league, outside the store transaction."""
     reader = getattr(source, "arena_timeline", None)
     needed = set(positions).intersection(ARENA_HISTORY_RANKS)
     archives, used, failures = {}, set(), []
-    if not reader or not needed or result.view in ("near", "board"):
+    if (prefetched is None and not reader) or not needed or result.view in ("near", "board"):
         return archives, result
     for season in seasons:
         sid, start = season["seasonId"], season["startAt"]
         if start > now:
             continue
         try:
-            archive = reader(result.region, sid, result.band)
+            if prefetched is None:
+                archive = reader(result.region, sid, result.band)
+            else:
+                # The batch already spent this query's budget. Never retry a failed band here.
+                archive = prefetched.get((sid, result.band))
+                if archive is None:
+                    raise PublicQueryError("data_unavailable", "未取得请求的激奏历史。")
+                if isinstance(archive, PublicQueryError):
+                    raise archive
         except PublicQueryError as exc:
             failures.append((sid, exc.status))
             if exc.status == "rate_limited":
@@ -312,9 +333,9 @@ def _archives(source, result, seasons, positions, live, now):
     return archives, replace(result, archive_ranks=tuple(sorted(used)), archive_errors=tuple(failures))
 
 
-def _history(source, result, seasons, positions, live, timelines, now_ms):
+def _history(source, result, seasons, positions, live, timelines, now_ms, prefetched):
     now = now_ms if now_ms is not None else seasons[0]["endAt"]
-    archives, result = _archives(source, result, seasons, positions, live, now)
+    archives, result = _archives(source, result, seasons, positions, live, now, prefetched)
     scores, unmatched, disputed = {}, set(), set()
     for season in seasons:
         sid, start = season["seasonId"], season["startAt"]
@@ -336,6 +357,11 @@ def _history(source, result, seasons, positions, live, timelines, now_ms):
                 disputed.add(p)
                 if current and slot and slot.row.observed_ms in conflicts:
                     live[p] = _conflict(p, slot.row.observed_ms)
+            if current and result.view == "overview" and slot and slot.row.state == "stale":
+                # A stale page never enters the store. Compare the displayed cell read-only.
+                saved = timelines[sid].get(slot.row.observed_ms, {}).get(p)
+                if saved and (saved.row.rank, saved.row.ap) != (slot.row.rank, slot.row.ap):
+                    disputed.add(p)
             if current and slot is None and result.errors:
                 last = next((t for t in reversed(series) if t <= now and series[t] is not None), None)
                 if last is not None:
@@ -493,7 +519,7 @@ def _in_minute(timeline, minute):
 def read_arena(source, *, region, band, season, view="overview", positions=(), target=None,
                seasons=(), history: Iterable[PublicSnapshot] = (), duration_ms=_HOUR,
                start_ms=None, end_ms=None, max_gap_ms=None, store=None, capture=None, now_ms=None,
-               prefetched=None, minute_window=False) -> ArenaResult:
+               prefetched=None, prefetched_timelines=None, minute_window=False) -> ArenaResult:
     selected = _selection(view, positions, target)
     explicit = start_ms is not None or end_ms is not None
     if (region not in ("jp", "tw", "kr", "en") or type(band) is not int
@@ -516,7 +542,7 @@ def read_arena(source, *, region, band, season, view="overview", positions=(), t
     result = ArenaResult(view, region, band, sid, "success", target=target, errors=errors)
     scores = {sid: {}}
     if view != "race":
-        scores, result = _history(source, result, scoped, selected, live, timelines, now_ms)
+        scores, result = _history(source, result, scoped, selected, live, timelines, now_ms, prefetched_timelines)
     has_prior = view == "seasons" and any(
         ap is not None for s in scoped[1:] for ap in scores[s["seasonId"]][selected[0]].values())
     if errors and not live and not has_prior:

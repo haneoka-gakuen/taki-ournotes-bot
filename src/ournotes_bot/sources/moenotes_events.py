@@ -657,14 +657,14 @@ class EventCutoffRepository:
         finally:
             lock.release()
 
-    def _get(self, url: str, deadline: float) -> tuple[bytes, dict]:
+    def _get(self, url: str, deadline: float, *, request_limit=4) -> tuple[bytes, dict]:
         if not _NETWORK_SLOTS.acquire(timeout=max(0, deadline - self.monotonic())):
             raise SourceError("budget")
         try:
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 raise SourceError("budget")
-            raw, headers = self.transport(url, min(4, remaining))
+            raw, headers = self.transport(url, min(request_limit, remaining))
             return raw, {k.lower(): str(v) for k, v in headers.items()}
         finally:
             _NETWORK_SLOTS.release()
@@ -935,8 +935,14 @@ class EventCutoffRepository:
     def boards(self, event: EventSnapshot, songs: tuple[EventSong, ...], deadline: float) -> tuple[BoardSnapshot, ...]:
         # Fetch each board concurrently, then serialize sibling writes to their shared history.
         # The store keeps its bounded wait for other requests and processes.
-        with ThreadPoolExecutor(max_workers=3, initializer=setattr,
-                                initargs=(self._diagnostic_local, 'history_writer', threading.Lock())) as pool:
+        writer = threading.Lock()
+        foreground = self.foreground_active
+
+        def initialize():
+            self._diagnostic_local.history_writer = writer
+            self._diagnostic_local.foreground_board = foreground
+
+        with ThreadPoolExecutor(max_workers=3, initializer=initialize) as pool:
             return tuple(pool.map(lambda song: self.board(event, song, deadline), songs))
 
     def _board_history_writer(self):

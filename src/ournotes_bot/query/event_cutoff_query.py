@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import json
 import unicodedata
+import logging
 from contextlib import nullcontext
 from datetime import datetime
 from dataclasses import dataclass, replace
@@ -262,6 +263,17 @@ class CutoffAnswer:
     movements: tuple[tuple[str, BoardChanges], ...] = ()
     missing: tuple[str, ...] = ()
     choices: InfoAnswer | None = None
+
+    def unavailable_song(self, board):
+        """Distinguish a failed board from an unoccupied rank or a closed challenge."""
+        if board is self.total or board.has_values:
+            return None
+        if board.error_code:
+            return board.error_code
+        if board.source == 'haneoka' and board.quality in (
+                'stale', 'clock_unknown', 'outside_period', 'conflict', 'no_values'):
+            return board.quality
+        return None
 
     def movement(self, board):
         key = 'total' if board is self.total else board.song.challenge_id
@@ -925,7 +937,13 @@ def _with_movements(answer, source, deadline):
         return replace(answer, status='data_unavailable',
                        message=f'{REGIONS[event.server].label} · {event.title}\n' +
                        ('\n'.join(missing) or '所选名次暂无可用分数。'))
+    failed = [(b, reason) for b in boards if (reason := answer.unavailable_song(b))]
+    for board, reason in failed:
+        logging.getLogger(__name__).warning(
+            "Cutoff board unavailable region=%s challenge=%s reason=%s",
+            event.server, board.song.challenge_id, reason)
     return replace(answer, movements=tuple(changes), missing=tuple(dict.fromkeys(missing)),
+                   status='partial' if failed and answer.status == 'success' else answer.status,
                    total=total, boards=tuple(boards))
 
 

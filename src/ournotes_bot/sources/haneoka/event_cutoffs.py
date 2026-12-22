@@ -15,7 +15,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from ...domain.player_watch import player_detail
-from .transport import public_response, response_failure
+from .transport import TemporaryFetchError, public_response, response_failure
 from .arena_profiles import ranking_profile_pages, with_ranking_profiles
 from .identity import matches_game_region
 from ..json_validation import decode_json as strict_json
@@ -159,14 +159,18 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
     @staticmethod
     def _transport(url, timeout):
         try:
-            # For a 4s JP ranking, allow 2.5s for slow headers and leave 1.5s for a retry.
+            # Keep the 2.5s first-header ceiling. Extra song time belongs to the
+            # body and the existing retry, never to an additional attempt.
             jp_ranking = url.startswith(f"{API}/jp/events/") and url.endswith(("/ranking", "/total/latest"))
+            share = min(0.625, 2.5 / timeout) if jp_ranking and timeout > 0 else 0.5
             status, body, headers = public_response(
-                url, MAX_BYTES, timeout, error_body=True, first_header_share=0.625 if jp_ranking else 0.5)
+                url, MAX_BYTES, timeout, error_body=True, first_header_share=share)
             if status != 200:
                 code, retry = response_failure(status, body, headers)
                 raise SourceError(code, retry if retry is not None else 30)
             return body, headers
+        except TemporaryFetchError as exc:
+            raise SourceError("timeout" if isinstance(exc.__cause__, TimeoutError) else "upstream") from exc
         except RuntimeError as exc:
             raise SourceError("upstream") from exc
 
@@ -175,7 +179,11 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
         if (parts.scheme != "https" or parts.netloc != "haneoka.org" or parts.query or parts.fragment
                 or not re.fullmatch(r"/api/v1/game/records/(jp|tw|kr|en)/events/(?:current|[1-9][0-9]{0,18}/(?:challenges/[1-9][0-9]{0,18}/ranking|total/latest))", parts.path)):
             raise SourceError("invalid_url")
-        raw, headers = super()._get(url, deadline)
+        # Only foreground JP challenge reads may borrow spare time from the
+        # original query deadline. Leave discovery, total and sampling budgets alone.
+        extra = (getattr(self._diagnostic_local, 'foreground_board', False)
+                 and url.startswith(f"{API}/jp/events/") and url.endswith("/ranking"))
+        raw, headers = super()._get(url, deadline, request_limit=6 if extra else 4)
         if len(raw) > MAX_BYTES:
             raise SourceError("oversize")
         return raw, headers

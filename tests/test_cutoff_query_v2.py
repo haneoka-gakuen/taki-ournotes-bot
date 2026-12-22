@@ -728,6 +728,54 @@ class RankingProfileTests(unittest.TestCase):
                 self.assertEqual(urls.count('backup'), int(outcome == 'miss'))
                 self.assertEqual(urls.count('a8'), int(outcome != 'miss'))
 
+    def test_timeout_uses_only_reserved_backup_without_another_read(self):
+        from threading import Event
+
+        for case in ('timeout', 'changed', 'expiring', 'cancelled', 'late'):
+            with self.subTest(case=case):
+                self.api._recent.clear()
+                row = ('owner', 1, ('first', 'second'))
+                self.load.side_effect = lambda _, url, t: self.raw if url == 'second' else None
+                expected = self.render([row])
+                self.assertTrue(expected)
+                if case == 'changed':
+                    row = ('owner', 2, row[2])
+                elif case == 'expiring':
+                    key, (_, data) = self.api._recent.popitem()
+                    self.api._recent[key] = (self.api.monotonic() + 1, data)
+
+                started, release = Event(), Event()
+
+                def fetch(*args):
+                    started.set()
+                    release.wait(3)
+                    return None
+
+                def prepare():
+                    self.assertTrue(started.wait(1))
+                    if case == 'cancelled':
+                        budget.stop.set()
+                    else:
+                        budget.deadline = self.api.monotonic()
+                    if case == 'late':
+                        with self.api._lock:
+                            task = next(iter(self.api._pending.values()))
+                        release.set()
+                        task.future.result(timeout=1)
+
+                self.load.reset_mock()
+                self.load.side_effect = fetch
+                try:
+                    with self.api.profile_scope():
+                        budget = self.api.profile_budget()
+                        budget.stop = Event()
+                        actual = self.render([row], prepare=prepare)
+                finally:
+                    release.set()
+                self.assertEqual(actual, expected if case in ('timeout', 'late') else {})
+                self.load.assert_called_once_with('jp', 'first', 7.5)
+
+
     def test_warm_backup_only_releases_a_slot_for_the_same_observation_through_deadline(self):
         from threading import Event
 

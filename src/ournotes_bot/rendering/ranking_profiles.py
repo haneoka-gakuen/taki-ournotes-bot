@@ -268,6 +268,9 @@ class _Roster:
                     self.advance(group, 1)
                 while self.active and (left := self.budget.remaining()):
                     self.done.wait(timeout=min(left, .1))
+                # A first page can miss the deadline before its callback tries page two.
+                for group, backup in self.backups.items():
+                    self.ready.setdefault(group, backup)
             return art
         finally:
             with self.done:

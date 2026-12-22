@@ -17,7 +17,7 @@ from ournotes_bot.application.notice_gateway import NoticeGateway
 from ournotes_bot.application.notice_reports import NoticeStore
 from ournotes_bot.application.replies import PreparedReply
 from ournotes_bot.config import Settings
-from ournotes_bot.domain.query_policy import ExecutionPolicy
+from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE, ExecutionPolicy
 from ournotes_bot.domain.regions import REGIONS
 from ournotes_bot.query.continuation import QueryContext
 
@@ -114,6 +114,29 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.backend.submit(latest))["send_allowed"])
             self.assertEqual(begin.call_count, 1)
             self.assertEqual(self.backend.gate.prepare.await_count, 1)
+
+    async def test_query_worker_gets_earlier_of_message_and_topic_deadlines(self):
+        self.backend.gate = replies.QueryGate(1, 1)
+        deadlines = []
+
+        def prepare(*args):
+            deadlines.append(CURRENT_CONTENT_DEADLINE.get())
+            return PreparedReply("synthetic answer")
+
+        with patch.object(replies, "prepare_reply", prepare):
+            near_expiry = {**self.request(1, 295500), "body": "/查激奏榜线 日服"}
+            started = time.monotonic()
+            await self.backend.submit(near_expiry)
+            await self.wait_prepared(near_expiry["request_id"])
+            self.assertGreaterEqual(deadlines[0], started + 2.5)
+            self.assertLessEqual(deadlines[0], time.monotonic() + 2.5)
+
+            self.backend.contexts.ttl = 30
+            fresh = self.request(2)
+            admitted = await self.backend.submit(fresh)
+            await self.wait_prepared(fresh["request_id"])
+            work = self.backend.works[admitted["delivery_id"]]
+            self.assertEqual(deadlines[1], self.backend.contexts.deadline(work.key))
 
     async def test_authenticated_classification_keeps_ledger_and_query_untouched(self):
         client = TestClient(TestServer(create_app(self.backend, "x"*32)))

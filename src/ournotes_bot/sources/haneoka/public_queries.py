@@ -4,19 +4,20 @@
 # Pos: Sources / Haneoka public query reads, independent of catalog publication.
 # Effects: Anonymous HTTPS reads; bounded memory cache, no collection or credentials.
 from collections import OrderedDict, deque
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import replace
 from functools import partial
 import json
 import re
-from threading import BoundedSemaphore, Event, RLock
+from threading import BoundedSemaphore, Condition, Event, RLock
 import time
 from urllib.parse import urlencode, urlsplit
 
-from ...domain.arena_history import ARENA_HISTORY_RANKS
+from ...domain.arena_history import ARENA_HISTORY_RANKS, observation_age_seconds
 from ...domain.public_queries import PublicQueryError, PublicSnapshot
 from ...domain.query_cancellation import thread_cancel_event
+from ...domain.query_policy import CURRENT_CONTENT_DEADLINE
 from ..errors import ChartDataError
 from ..json_validation import decode_json
 from .identity import release_identity, GAME_REGIONS
@@ -72,7 +73,7 @@ def observed_snapshot(snapshot, value, region, now, ttl):
     sid = value.get('snapshotId')
     if sid is not None and (not isinstance(sid, str) or len(sid) > 1024):
         raise PublicQueryError('invalid_source', '快照身份格式异常。')
-    age = ((server - observed) / 1000 + max(0, now - snapshot.fetched_at)
+    age = (observation_age_seconds(server, observed, snapshot.fetched_at, now)
            if observed is not None and server is not None and server >= observed else None)
     freshness = 'stale' if stale is True or age is not None and age > ttl else 'fresh' if age is not None else 'unknown'
     time_kind = 'source_observed' if value.get('observedAtMs') is not None else 'source_fetched'
@@ -137,15 +138,38 @@ def arena_document(value):
 
 _CONCURRENCY = 3
 _TIMEOUT = 25
+_OVERVIEW_TIMELINE_TIMEOUT = 6
+_OVERVIEW_HISTORY_BUDGET = 12
+_SINGLE_HISTORY_TIMEOUT = 5
+_RENDER_RESERVE = 2
+_CLOSE_RESERVE = .05
+_MIN_HISTORY_TRANSFER = .02
+
+
+def _reply_limit(deadline, *, required=False):
+    content = CURRENT_CONTENT_DEADLINE.get()
+    if content is None:
+        return deadline
+    # Current standings still have value when there is no time for optional history.
+    reserve = min(_RENDER_RESERVE, max(0, content - time.monotonic()) / 2) if required else _RENDER_RESERVE
+    return min(deadline, content - reserve)
+
+
+class _ReadStopped(PublicQueryError):
+    """This caller lost its turn. The source did not report a failure."""
 
 
 def _remaining(deadline):
     stopped = thread_cancel_event.get()
     if stopped is not None and stopped.is_set():
-        raise PublicQueryError('data_unavailable', '本次查询已取消。')
+        raise _ReadStopped('data_unavailable', '本次查询已取消。')
+    return _time_left(deadline)
+
+
+def _time_left(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise PublicQueryError('data_unavailable', '读取榜单超时，请稍后重试。')
+        raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
     return remaining
 
 
@@ -156,48 +180,93 @@ class PublicQueries:
         self.cooldowns = OrderedDict()
         self.pending = {}
         self.network = BoundedSemaphore(_CONCURRENCY)
+        self._capacity = Condition(self.lock)
+        self._foreground_waiters = 0
+        self._history_turn = Condition()
+        self._history_reads = {}
 
-    def read(self, path, *, ttl=60, project=None, deadline=None, limited=None):
+    def _acquire(self, deadline, limited, background):
+        with self._capacity:
+            if not background:
+                self._foreground_waiters += 1
+            try:
+                while True:
+                    remaining = _remaining(deadline)
+                    if limited is not None and limited.is_set():
+                        raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
+                    # A timer can wake up a fraction of a clock tick early. Keep
+                    # cache hits, but don't dispatch another HTTP request on that tail.
+                    if background and remaining < _MIN_HISTORY_TRANSFER:
+                        raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
+                    if not (background and self._foreground_waiters) and self.network.acquire(False):
+                        return
+                    self._capacity.wait(min(.1, remaining))
+            finally:
+                if not background:
+                    self._foreground_waiters -= 1
+
+    def read(self, path, *, ttl=60, project=None, deadline=None, limited=None, background=False):
         deadline = time.monotonic()+_TIMEOUT if deadline is None else deadline
-        _remaining(deadline)
-        with self.lock:
-            cached = self.cache.get(path)
-            if cached is not None and 0 <= self.clock() - cached.fetched_at < ttl:
-                self.cache.move_to_end(path)
-            else:
-                cached = None
+        while True:
+            _remaining(deadline)
+            with self.lock:
+                cached = self.cache.get(path)
+                if cached is not None and 0 <= self.clock() - cached.fetched_at < ttl:
+                    self.cache.move_to_end(path)
+                    break
                 failure = self.cooldowns.get(path)
                 if failure and failure[0] > self.clock():
                     raise PublicQueryError(failure[1], failure[2], max(1, int(failure[0] - self.clock())))
-                owner = path not in self.pending
-                future = self.pending.setdefault(path, Future())
-        if cached is None:
-            if owner:
-                try:
-                    while not self.network.acquire(timeout=min(.1, _remaining(deadline))):
-                        pass
-                    try:
-                        if limited is not None and limited.is_set():
-                            raise PublicQueryError('rate_limited', '来源限流，请稍后重新查询。')
-                        cached, result = self._fetch_checked(path, project, deadline)
-                    finally:
-                        self.network.release()
-                except BaseException as exc:
-                    # Unblock all callers on the same transfer, including cancellation.
-                    future.set_exception(exc)
-                    raise
+                future = self.pending.get(path)
+                if future is None:
+                    future = self.pending[path] = Future()
+                    owner = True
                 else:
-                    future.set_result(cached)
-                    return result
-                finally:
-                    with self.lock:
-                        del self.pending[path]
+                    owner = False
+            if owner:
+                return self._transfer(path, project, deadline, limited, background, future)
             while not future.done():
                 wait((future,), timeout=min(.1, _remaining(deadline)))
+            _remaining(deadline)
             cached = future.result()
-        # Only raw, validated bytes are shared. Each caller recomputes its own
-        # age, game region and presentation, even on simultaneous intl reads.
-        return project(cached, decode_json(cached.body)) if project is not None else cached
+            if cached is not None:
+                break
+            # An abandoned reservation has no response. Compete again under our own limits.
+        _remaining(deadline)
+        result = project(cached, decode_json(cached.body)) if project is not None else cached
+        _remaining(deadline)
+        return result
+
+    def _transfer(self, path, project, deadline, limited, background, future):
+        try:
+            self._acquire(deadline, limited, background)
+            try:
+                if limited is not None and limited.is_set():
+                    raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
+                cached, result = self._fetch_checked(path, project, deadline)
+            except PublicQueryError as exc:
+                if limited is not None and exc.status == 'rate_limited':
+                    limited.set()
+                raise
+            finally:
+                with self._capacity:
+                    self.network.release()
+                    self._capacity.notify_all()
+        except _ReadStopped:
+            with self.lock:
+                del self.pending[path]
+                future.set_result(None)
+            raise
+        except BaseException as exc:
+            with self.lock:
+                del self.pending[path]
+                future.set_exception(exc)
+            raise
+        with self.lock:
+            del self.pending[path]
+            future.set_result(cached)
+        _remaining(deadline)
+        return result
 
     def _fetch_checked(self, path, project, deadline):
         try:
@@ -216,16 +285,21 @@ class PublicQueries:
                     while len(self.cooldowns) > 128:
                         self.cooldowns.popitem(last=False)
             raise PublicQueryError(code, message, retry)
+        # An already received response belongs to all callers. Finish validation
+        # within the original budget, then check each caller's cancellation separately.
+        _time_left(deadline)
         try:
             value = decode_json(body)
             if not isinstance(value, dict):
                 raise ValueError('Expected object')
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise PublicQueryError('invalid_source', '来源资料格式异常。') from exc
+        _time_left(deadline)
         snapshot = PublicSnapshot(body, self.clock(), path)
         # Validate the resource before replacing the last successful snapshot.
         result = project(snapshot, value) if project is not None else snapshot
         with self.lock:
+            _time_left(deadline)
             self.cache[path] = snapshot
             self.cooldowns.pop(path, None)
             self.cache.move_to_end(path)
@@ -236,13 +310,17 @@ class PublicQueries:
     def arena(self, region, *, deadline=None):
         region = region_value(region)
         server = 'jp' if region == 'jp' else 'intl'
+
+        def read_limit():
+            return _reply_limit(deadline if deadline is not None else time.monotonic() + _TIMEOUT, required=True)
+
         try:
             identity = self.read(f'/api/v1/servers/{server}/release?projection=identity',
-                                 project=lambda snapshot, value: release_identity(value, server), deadline=deadline)
+                                 project=lambda snapshot, value: release_identity(value, server), deadline=read_limit())
         except ChartDataError as exc:
             raise PublicQueryError('invalid_source', '竞技场资料版本身份异常。') from exc
         path = f'/api/v1/servers/{server}/arena?' + urlencode({'release': identity['releaseId'], 'projection': 3})
-        return self.read(path, ttl=1800, deadline=deadline,
+        return self.read(path, ttl=1800, deadline=read_limit(),
                          project=partial(self._arena_view, identity=identity, server=server, region=region))
 
     @staticmethod
@@ -308,7 +386,7 @@ class PublicQueries:
 
         return self.read(path, project=project, deadline=deadline)
 
-    def arena_timeline(self, region, season, band):
+    def arena_timeline(self, region, season, band, *, deadline=None, limited=None):
         """Read the four historical rank series, never the single standings snapshot."""
         region = region_value(region)
         if any(type(v) is not int or v < 1 for v in (season, band)):
@@ -330,7 +408,9 @@ class PublicQueries:
                     raise PublicQueryError('invalid_source', '激奏历史榜线档位声明无效。')
                 ranks = tuple(declared)
             previous = 0
-            for item in objects(value.get('cutoffs')):
+            for i, item in enumerate(objects(value.get('cutoffs'))):
+                if i % 128 == 0:
+                    _time_left(deadline)
                 at = integer(item.get('atMs'), minimum=1)
                 timestamp(at)
                 scores = item.get('scores')
@@ -349,7 +429,21 @@ class PublicQueries:
             return series
 
         # Optional history must not consume a full board timeout for every season.
-        return self.read(path, ttl=180, project=project, deadline=time.monotonic() + 5)
+        if deadline is None:
+            deadline = _reply_limit(time.monotonic() + _SINGLE_HISTORY_TIMEOUT)
+        return self.read(path, ttl=180, project=project, deadline=deadline, limited=limited,
+                         background=limited is not None)
+
+    def arena_timelines(self, region, season, bands, *, rate_limited=False):
+        """Fetch only the five-band overview's history, after the current pages."""
+        deadline = _reply_limit(time.monotonic() + _OVERVIEW_HISTORY_BUDGET)
+
+        def read_band(band, limited, end):
+            return self.arena_timeline(region, season, band, deadline=end, limited=limited)
+
+        items = (((season, band), band) for band in bands)
+        return self._arena_batch(items, read_band, 'arena-history', deadline,
+                                 history_region=region, rate_limited=rate_limited)
 
     def board(self, request, season, thresholds=(), *, deadline=None, limited=None):
         request = replace(request, region=region_value(request.region))
@@ -372,32 +466,103 @@ class PublicQueries:
 
     def board_pages(self, requests, season, *, deadline=None):
         """Read all selected Arena pages within one HTTP budget. Keep partial results."""
-        limit = time.monotonic() + _TIMEOUT
+        limit = _reply_limit(time.monotonic() + _TIMEOUT, required=True)
         deadline = min(deadline, limit) if deadline is not None else limit
+
+        def read_page(request, limited, end):
+            return self.board(request, season, deadline=end, limited=limited)
+
+        items = (((r.band, r.first), r) for r in requests)
+        return self._arena_batch(items, read_page, 'arena-page', deadline)
+
+    def _history_delay(self, resource):
+        # Stagger the last lane across batches. Aim to leave a standalone read
+        # half a second to receive its reply even if the first two take six seconds.
+        active = {key for key, _ in self._history_reads.values()}
+        if resource in active or len(active) < _CONCURRENCY - 1:
+            return 0
+        earliest = min(end for _, end in self._history_reads.values())
+        return earliest - time.monotonic() - (_SINGLE_HISTORY_TIMEOUT - .5)
+
+    def _arena_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False):
         limited = Event()
-        queue = deque(requests)
+        if rate_limited:
+            limited.set()
+        items = dict(items)
+        queue = deque(items.items())
+        results = {}
+        last_end = 0
+        changed = self._history_turn if history_region else Condition()
+        stopped = thread_cancel_event.get()
+        available = deadline - time.monotonic()
+        if available <= 0 or stopped and stopped.is_set():
+            return {key: PublicQueryError('data_unavailable', '读取榜单超时或查询已取消。') for key in items}
+        # Leave time inside the shared deadline to release reservations and close HTTP scopes.
+        read_until = deadline - min(_CLOSE_RESERVE, available / 10)
 
         def worker():
-            pages = {}
-            # Keep one anonymous connection per worker for the whole batch.
-            # After a 429 remaining jobs may still use valid cached pages.
+            nonlocal last_end
+            reader = object()
             with public_http_scope():
                 while True:
+                    with changed:
+                        if (history_region and queue and not limited.is_set()
+                                and read_until - time.monotonic() > _SINGLE_HISTORY_TIMEOUT - .5):
+                            delay = min(self._history_delay((history_region, queue[0][0])),
+                                        read_until - time.monotonic())
+                            if delay > 0 and changed.wait(delay):
+                                continue
+                        if not queue or time.monotonic() >= read_until or stopped and stopped.is_set():
+                            return
+                        key, item = queue.popleft()
+                        last_end = deadline
+                        if history_region:
+                            last_end = min(deadline, time.monotonic() + _OVERVIEW_TIMELINE_TIMEOUT)
+                            self._history_reads[reader] = ((history_region, key), last_end)
+                        end = min(last_end, read_until)
                     try:
-                        request = queue.popleft()
-                    except IndexError:
-                        return pages
-                    key = (request.band, request.first)
-                    try:
-                        pages[key] = self.board(request, season, deadline=deadline, limited=limited)
+                        value = read_item(item, limited, end)
+                        _remaining(end)
                     except PublicQueryError as exc:
                         if exc.status == 'rate_limited':
                             limited.set()
-                        pages[key] = exc
+                        value = exc
+                    finally:
+                        if history_region:
+                            with changed:
+                                del self._history_reads[reader]
+                                changed.notify_all()
+                    with changed:
+                        results[key] = value
 
-        with ThreadPoolExecutor(max_workers=_CONCURRENCY, thread_name_prefix='arena-page') as pool:
-            jobs = [pool.submit(copy_context().run, worker) for _ in range(min(len(queue), _CONCURRENCY))]
-            return {key: value for job in jobs for key, value in job.result().items()}
+        pool = ThreadPoolExecutor(max_workers=_CONCURRENCY, thread_name_prefix=thread_name)
+        pending = set()
+        try:
+            pending = {pool.submit(copy_context().run, worker) for _ in range(min(len(items), _CONCURRENCY))}
+            while pending:
+                with changed:
+                    limit = deadline if queue else last_end
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    break
+                if stopped and stopped.is_set():
+                    _, pending = wait(pending, timeout=min(.12, remaining))
+                    break
+                done, pending = wait(pending, timeout=min(.05, remaining), return_when=FIRST_COMPLETED)
+                for job in done:
+                    job.result()
+        finally:
+            with changed:
+                queue.clear()
+                changed.notify_all()
+                finished = results.copy()
+            # A non-interruptible decode or connection close still owns its slot
+            # and scope until it unwinds. Never wait past the caller's budget.
+            pool.shutdown(wait=not pending, cancel_futures=True)
+        for key in items:
+            if key not in finished:
+                finished[key] = PublicQueryError('data_unavailable', '读取榜单超时或查询已取消。')
+        return finished
 
     def _board_view(self, snapshot, value, *, request, season, thresholds, source_first):
         population = request.mode == '人数'

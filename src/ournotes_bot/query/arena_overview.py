@@ -3,12 +3,13 @@
 # Output: A season candidate list or five measured Arena standings in one table.
 # Pos: Query / Arena season and band selection.
 # Effects: Foreground board reads and optional scoped history. No scheduled sampling.
+from dataclasses import replace
 from datetime import datetime
 
-from ..domain.arena_history import ArenaResult
-from ..domain.public_queries import ArenaRequest, PublicQueryError
+from ..domain.arena_history import ArenaResult, observation_age_seconds
+from ..domain.public_queries import ArenaRequest, PublicQueryError, PublicSnapshot
 from ..domain.regions import REGIONS
-from .arena_history import _page, read_arena
+from .arena_history import OVERVIEW, _page, read_arena
 from .contracts.info import InfoRow, InfoView
 from .entity_lexicon import BANDS
 from .info_query import answer
@@ -111,6 +112,53 @@ def _rows(records, positions, target):
         yield InfoRow(title, (f'{label} · {message}',))
 
 
+def _overview_pages(pages, now):
+    """Date the whole table before storing any page, including the time spent waiting for history."""
+    updated = dict(pages)
+    offsets = []
+    for key, page in pages.items():
+        if (not isinstance(page, PublicSnapshot) or page.freshness not in ('fresh', 'stale')
+                or type(page.server_ms) is not int or type(page.observed_ms) is not int
+                or page.server_ms < page.observed_ms or type(page.fetched_at) not in (int, float)
+                or not 0 <= page.fetched_at <= now):
+            continue
+        age = observation_age_seconds(page.server_ms, page.observed_ms, page.fetched_at, now)
+        if (type(page.age_seconds) not in (int, float)
+                or not (page.server_ms - page.observed_ms) / 1000 <= page.age_seconds <= age):
+            continue
+        if page.freshness == 'stale' or page.age_seconds <= 1200:
+            offsets.append(page.server_ms - round(page.fetched_at * 1000))
+        updated[key] = replace(page, age_seconds=age, freshness='stale' if age > 1200 else page.freshness)
+    # A common source clock offset is harmless. Reject a spread beyond one board cache lifetime.
+    aligned = len(offsets) == len(pages) and bool(offsets) and max(offsets) - min(offsets) <= 60_000
+    return updated, aligned
+
+
+def _only_minor_staleness(results):
+    """Count displayed cells, not pages or leagues. Preserve all per-band outcomes."""
+    if tuple(r.band for r in results) != tuple(BANDS):
+        return False
+    count = 0
+    for result in results:
+        if (result.status not in ('success', 'no_history', 'partial')
+                or result.errors or result.archive_errors or result.disputed_ranks
+                or tuple(row.position for row in result.rows) != OVERVIEW):
+            return False
+        before = count
+        for row in result.rows:
+            if row.ap is None or row.observed_ms is None:
+                return False
+            if row.state in ('value', 'source_zero'):
+                continue
+            age = row.trusted_stale_age_seconds
+            if row.state != 'stale' or age is None or not 20 * 60 < age <= 30 * 60:
+                return False
+            count += 1
+        if result.status == 'partial' and count == before:
+            return False
+    return 1 <= count <= 2
+
+
 def five_bands(request, repository, season, *, now_ms):
     """Parallelize independent public page reads, then persist and evaluate one band at a time."""
     source = repository.public_queries
@@ -124,6 +172,17 @@ def five_bands(request, repository, season, *, now_ms):
         pages = [ArenaRequest(region=request.region, mode='榜单', band=band, first=first, last=first+99)
                  for first in starts for band in BANDS if band in bands]
         prefetched = batch(pages, sid)
+    timelines = None
+    history_batch = getattr(source, 'arena_timelines', None)
+    if request.view == 'overview' and history_batch is not None and season['startAt'] <= now_ms:
+        limited = any(isinstance(page, PublicQueryError) and page.status == 'rate_limited'
+                      for page in (prefetched or {}).values())
+        timelines = history_batch(request.region, sid, [b for b in BANDS if b in bands],
+                                  rate_limited=limited)
+    aligned = False
+    if request.view == 'overview' and prefetched is not None:
+        clock = getattr(source, 'clock', None)
+        prefetched, aligned = _overview_pages(prefetched, clock() if clock else now_ms / 1000)
     results = []
     for band in BANDS:
         if band not in bands:
@@ -132,7 +191,7 @@ def five_bands(request, repository, season, *, now_ms):
         result = read_arena(source, region=request.region, band=band, season=season, view=request.view,
                             positions=() if request.view == 'overview' else positions, target=request.target,
                             store=getattr(repository, 'arena_history', None), max_gap_ms=3_600_000,
-                            prefetched=prefetched, now_ms=now_ms)
+                            prefetched=prefetched, prefetched_timelines=timelines, now_ms=now_ms)
         results.append(result)
     results = tuple(results)
     if not any(map(has_ap, results)):
@@ -143,4 +202,6 @@ def five_bands(request, repository, season, *, now_ms):
             raise PublicQueryError('data_unavailable', '所选激奏榜暂未取得有效观测，请稍后重试。')
         raise PublicQueryError('not_found', '所选赛季和档位暂无激奏榜线观测。')
     status = 'partial' if any(not has_ap(r) or r.status not in ('success', 'no_history') for r in results) else 'success'
+    if status == 'partial' and aligned and _only_minor_staleness(results):
+        status = 'success'
     return results, tuple(_rows(results, positions, request.target)), status

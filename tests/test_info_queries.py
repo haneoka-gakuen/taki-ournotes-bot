@@ -1811,6 +1811,160 @@ class PublicQueryContractTests(unittest.TestCase):
         result = execute_arena('jp', failed, command='查激奏榜线', now=1797512075)
         self.assertEqual((result.status, result.views), ('data_unavailable', ()))
 
+    def test_arena_overview_shares_history_budget_and_never_refetches_failed_bands(self):
+        from threading import Barrier
+        from unittest.mock import patch
+        from ournotes_bot.query.public_queries import execute_arena
+        from ournotes_bot.sources.haneoka import public_queries
+
+        repo, calls = self._arena_source([1797512074848, 0])
+        source = repo.public_queries
+        original = source.fetch
+        budgets = []
+        clock = SimpleNamespace(now=100)
+        clock.monotonic = lambda: clock.now
+        # Three simultaneous transfers, then five seconds left in the shared window.
+        wave = Barrier(3, action=lambda: setattr(clock, 'now', 107), timeout=5)
+
+        def fetch(url, limit, timeout):
+            if not url.endswith('/timeline'):
+                return original(url, limit, timeout)
+            self.assertEqual(len(calls), 20)
+            band = int(url.split('/')[-2])
+            budgets.append((band, timeout))
+            if band <= 3:
+                wave.wait()
+            if band == 2:
+                raise TimeoutError()
+            return 200, b'{"cutoffs":[]}', {}
+
+        source.fetch = fetch
+        with patch.object(public_queries, 'time', clock):
+            answer = execute_arena('日服', repo, command='查激奏榜线', now=1797512075)
+        # The final 50 ms of the shared window is for closing the workers' HTTP scopes.
+        self.assertEqual(sorted((b, round(t, 3)) for b, t in budgets),
+                         [(1, 6), (2, 6), (3, 6), (4, 4.95), (5, 4.95)])
+        bands = answer.views[0].arena.all_bands
+        self.assertEqual(answer.status, 'partial')
+        self.assertEqual([b.archive_errors for b in bands], [((2, 'data_unavailable'),)] * 3 + [(), ()])
+        self.assertEqual(sum(r.ap is not None for b in bands for r in b.rows), 45)
+        self.assertFalse(source.pending)
+
+    def test_arena_overview_rejects_late_decoding_on_cold_and_cached_history(self):
+        from unittest.mock import patch
+        from ournotes_bot.sources.haneoka import public_queries as public
+        from ournotes_bot.domain.public_queries import PublicQueryError
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                repo, calls = self._arena_source([1797512075000, 0])
+                source = repo.public_queries
+                if warm:
+                    source.arena_timeline('jp', 2, 1)
+                clock = SimpleNamespace(now=0)
+                clock.monotonic = lambda: clock.now
+                decode = public.decode_json
+
+                def slow_decode(body):
+                    result = decode(body)
+                    clock.now += 6.1
+                    return result
+
+                with patch.object(public, 'time', clock), patch.object(public, 'decode_json', slow_decode):
+                    history = source.arena_timelines('jp', 2, [1])
+                self.assertIsInstance(history[2, 1], PublicQueryError)
+                self.assertEqual(history[2, 1].status, 'data_unavailable')
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(source.cache), int(warm))
+                self.assertFalse(source.pending)
+
+    def test_arena_overview_does_not_start_another_transfer_on_a_fractional_millisecond(self):
+        from unittest.mock import patch
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        from ournotes_bot.sources.haneoka import public_queries as public
+
+        repo, calls = self._arena_source([1797512075000, 0])
+        source = repo.public_queries
+        source.arena_timeline('jp', 2, 5)
+        calls.clear()
+        token = CURRENT_CONTENT_DEADLINE.set(102.0004)
+        try:
+            with patch.object(public, 'time', SimpleNamespace(monotonic=lambda: 100)):
+                history = source.arena_timelines('jp', 2, [4, 5])
+        finally:
+            CURRENT_CONTENT_DEADLINE.reset(token)
+        self.assertEqual(calls, [])
+        self.assertIsInstance(history[2, 4], PublicQueryError)
+        self.assertEqual(history[2, 5][100], {})
+        self.assertFalse(source.pending)
+
+    def test_arena_overview_stops_waiting_for_blocked_history_and_closes_workers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        import time
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+        from ournotes_bot.query.public_queries import execute_arena
+
+        repo, calls = self._arena_source([1797512075000, 0])
+        source = repo.public_queries
+        fetch = source.fetch
+        started, release = Event(), Event()
+
+        def blocked(url, limit, timeout):
+            if url.endswith('/leagues/1/timeline'):
+                started.set()
+                self.assertTrue(release.wait(4))
+            return fetch(url, limit, timeout)
+
+        def query():
+            token = CURRENT_CONTENT_DEADLINE.set(time.monotonic() + 2.6)
+            try:
+                return execute_arena('日服', repo, command='查激奏榜线', now=1797512075)
+            finally:
+                CURRENT_CONTENT_DEADLINE.reset(token)
+
+        source.fetch = blocked
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(query)
+            try:
+                self.assertTrue(started.wait(2))
+                answer = job.result(timeout=1.5)
+                bands = answer.views[0].arena.all_bands
+                self.assertEqual(answer.status, 'partial')
+                self.assertEqual([b.archive_errors for b in bands], [((2, 'data_unavailable'),)] + [()] * 4)
+                self.assertEqual(sum(r.ap is not None for b in bands for r in b.rows), 45)
+            finally:
+                release.set()
+        until = time.monotonic() + 2
+        while source.pending and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertFalse(source.pending)
+        self.assertEqual(len(calls), 25)
+        self.assertFalse(any(p.endswith('/leagues/1/timeline') for p in source.cache))
+
+    def test_arena_overview_rate_limit_keeps_cached_history_and_stops_new_reads(self):
+        from ournotes_bot.query.public_queries import execute_arena
+        repo, calls = self._arena_source([1797512074848, 0])
+        source = repo.public_queries
+        source.arena_timeline('jp', 2, 5)
+        calls.clear()
+        original = source.fetch
+
+        def fetch(url, limit, timeout):
+            if url.endswith('/timeline'):
+                calls.append(url)
+                return 429, b'{}', {'retry-after': '30'}
+            return original(url, limit, timeout)
+
+        source.fetch = fetch
+        answer = execute_arena('日服', repo, command='查激奏榜线', now=1797512075)
+        bands = answer.views[0].arena.all_bands
+        self.assertEqual(answer.status, 'partial')
+        self.assertEqual([b.archive_errors for b in bands], [((2, 'rate_limited'),)] * 4 + [()])
+        self.assertIn(sum(url.endswith('/timeline') for url in calls), range(1, 4))
+        self.assertFalse(source.pending)
+
     def test_arena_five_bands_keeps_ap_cells_without_abnormal_annotations(self):
         from dataclasses import replace
         from ournotes_bot.query.public_queries import execute_arena
@@ -1828,6 +1982,167 @@ class PublicQueryContractTests(unittest.TestCase):
         cells = arena_panel(replace(sheet, all_bands=boards))['rows'][0]['cells']
         expected = (number(boards[0].rows[0].ap), '—', '0', number(boards[3].rows[0].ap))
         self.assertEqual(cells[:4], [dict(text=value, color=MUTED) for value in expected])
+
+    def test_arena_overview_tolerates_at_most_two_trusted_late_cells(self):
+        import json
+        from ournotes_bot.query.public_queries import execute_arena
+
+        now = 1797512075000
+
+        def query(ages, *, provider='official', fail_history=False, timeout_band=None, missing=False, command='日服'):
+            repo, _ = self._arena_source([now, 0])
+            original = repo.public_queries.fetch
+
+            def fetch(url, limit, timeout):
+                status, body, headers = original(url, limit, timeout)
+                if url.endswith('/timeline'):
+                    if int(url.split('/')[-2]) == timeout_band:
+                        raise TimeoutError()
+                    return (503, b'{}', {}) if fail_history else (status, body, headers)
+                page = json.loads(body)
+                key = page['bandId'], page['start']
+                if key in ages:
+                    page.update(observedAtMs=now-ages[key], serverTimeMs=now, provider=provider)
+                if missing and key == (2, 101):
+                    page['rows'].pop()
+                return status, json.dumps(page).encode(), headers
+
+            repo.public_queries.fetch = fetch
+            return execute_arena(command, repo, command='查激奏榜线', now=now/1000)
+
+        for age, expected in ((1199999, 'success'), (1200000, 'success'), (1200001, 'success'),
+                              (1800000, 'success'), (1800001, 'partial')):
+            with self.subTest(age=age):
+                answer = query({(1, 901): age})
+                self.assertEqual(answer.status, expected)
+                first = answer.views[0].arena.all_bands[0]
+                self.assertEqual(first.rows[-1].state, 'stale' if age > 1200000 else 'value')
+                if age > 1200000:
+                    self.assertEqual(first.status, 'partial')
+                    self.assertIsNone(first.rows[-1].delta_1h)
+
+        two = {(1, 901): 1200001, (2, 901): 1800000}
+        self.assertEqual(query(two).status, 'success')
+        self.assertEqual(query({(1, 101): 1500000, (1, 401): 1500000}).status, 'success')
+        self.assertEqual(query({**two, (3, 401): 1300000}).status, 'partial')
+        self.assertEqual(query({(1, 1): 1300000}).status, 'partial')  # six requested cells
+        self.assertEqual(query(two, provider='other').status, 'partial')
+        self.assertEqual(query(two, fail_history=True).status, 'partial')
+        for band in (1, 5):
+            with self.subTest(timeout_band=band):
+                answer = query({(1, 901): 1500000}, timeout_band=band)
+                results = answer.views[0].arena.all_bands
+                self.assertEqual(answer.status, 'partial')
+                self.assertEqual([r.band for r in results if r.archive_errors], [band])
+                self.assertEqual(sum(row.ap is not None for r in results for row in r.rows), 45)
+                self.assertEqual(results[0].rows[-1].state, 'stale')
+                self.assertEqual(results[0].rows[-1].observed_ms, now - 1500000)
+        self.assertEqual(query(two, missing=True).status, 'partial')
+        self.assertEqual(query(two, command='日服 MyGO').status, 'partial')
+        self.assertEqual(query(two, command='日服 单档 T1000').status, 'partial')
+
+    def test_arena_overview_checks_old_cells_against_local_observations_without_writing_them(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from ournotes_bot.query.public_queries import execute_arena
+        from ournotes_bot.sources.arena_store import ArenaHistory
+
+        stamp = 1797512075000
+        clock = [stamp, 0]
+        repo, _ = self._arena_source(clock)
+        original = repo.public_queries.fetch
+
+        def fetch(url, limit, timeout):
+            status, body, headers = original(url, limit, timeout)
+            if url.endswith('/1/ranking?start=901'):
+                page = json.loads(body)
+                page.update(observedAtMs=stamp, serverTimeMs=clock[0])
+                body = json.dumps(page).encode()
+            return status, body, headers
+
+        repo.public_queries.fetch = fetch
+        with tempfile.TemporaryDirectory() as folder:
+            repo.arena_history = ArenaHistory(Path(folder)/'test.db', enabled=True, min_free_mb=0,
+                scope=('bot', 'app', 'qq', 'group', 'test'), access='public', clock=repo.public_queries.clock)
+            for minutes, change, expected in ((0, 0, 'success'), (25, -1, 'partial'), (27, 0, 'success')):
+                with self.subTest(minutes=minutes):
+                    clock[:] = stamp + minutes * 60_000, change
+                    answer = execute_arena('日服', repo, command='查激奏榜线', now=clock[0]/1000)
+                    self.assertEqual(answer.status, expected)
+                    band = answer.views[0].arena.all_bands[0]
+                    row = band.rows[-1]
+                    self.assertEqual((row.ap, row.observed_ms), (1000 + change, stamp))
+                    self.assertEqual(row.state, 'stale' if minutes else 'value')
+                    self.assertEqual((row.delta_1h, row.delta_24h), (None, None))
+                    self.assertEqual([p.ap for p in band.trends[-1].points], [1000])
+                    self.assertEqual(band.disputed_ranks, (1000,) if change else ())
+
+    def test_arena_overview_dates_pages_together_after_history_in_all_regions(self):
+        import json
+        from dataclasses import replace
+        from ournotes_bot.query.public_queries import execute_arena
+
+        now = 1797512075000
+
+        def query(region='jp', *, age=1500000, delay=0, drift=0, offset=0, cached=False, metadata=None):
+            clock = [now, 0]
+            repo, calls = self._arena_source(clock)
+            source = repo.public_queries
+            original = source.fetch
+
+            def fetch(url, limit, timeout):
+                status, body, headers = original(url, limit, timeout)
+                if url.endswith('/timeline'):
+                    if not cached:
+                        clock[0] = now + delay
+                    return status, body, headers
+                page = json.loads(body)
+                late = (page['bandId'], page['start']) == (1, 901)
+                server = now + offset + (drift if late else 0)
+                page.update(region=region, serverTimeMs=server, observedAtMs=server - (age if late else 0))
+                return status, json.dumps(page).encode(), headers
+
+            source.fetch = fetch
+            if metadata:
+                read = source.board
+
+                def board(request, *args, **kwargs):
+                    page = read(request, *args, **kwargs)
+                    if (request.band, request.first) == (2, 901):
+                        return replace(page, **metadata)
+                    return page
+
+                source.board = board
+            if cached:
+                execute_arena(region, repo, command='查激奏榜线', now=now/1000)
+                clock[0] = now + delay
+                calls.clear()
+            answer = execute_arena(region, repo, command='查激奏榜线', now=clock[0]/1000)
+            if cached:
+                self.assertFalse(calls)
+            return answer
+
+        for region in ('jp', 'tw', 'kr', 'en'):
+            with self.subTest(region=region):
+                self.assertEqual(query(region, age=1799800, delay=200).status, 'success')
+                self.assertEqual(query(region, age=1799800, delay=201).status, 'partial')
+        for drift in (3_600_000, -4*86400000):
+            with self.subTest(drift=drift):
+                self.assertEqual(query(drift=drift).status, 'partial')
+                self.assertEqual(query(offset=drift).status, 'success')
+        for metadata in (dict(fetched_at=None), dict(server_ms=str(now)), dict(age_seconds=None),
+                         dict(server_ms=now + 1, age_seconds=.001)):
+            with self.subTest(metadata=metadata):
+                self.assertEqual(query(metadata=metadata).status, 'partial')
+        for cached in (True, False):
+            with self.subTest(cached=cached):
+                self.assertEqual(query(age=1799800, delay=200, cached=cached).status, 'success')
+                for delay, state in ((200, 'value'), (201, 'stale')):
+                    answer = query(age=1199800, delay=delay, cached=cached)
+                    band = answer.views[0].arena.all_bands[0]
+                    self.assertEqual(band.rows[-1].state, state)
+                    self.assertEqual(bool(band.trends[-1].points), state == 'value')
 
     def test_arena_season_ranges_use_opening_day_and_preserve_ranking_query(self):
         from ournotes_bot.query.public_queries import execute_arena, parse_arena

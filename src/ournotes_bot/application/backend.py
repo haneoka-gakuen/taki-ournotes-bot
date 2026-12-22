@@ -687,20 +687,21 @@ class Backend:
         resource_token = CURRENT_PRIVATE_RESOURCE.set(lookup)
         policy_token = CURRENT_POLICY.set(work.request.policy)
         scope_token = CURRENT_QUERY_SCOPE.set((self.instance_id, self.app_id, work.request.request_id))
-        deadline_token = CURRENT_CONTENT_DEADLINE.set(min(work.content_deadline,
-            self.contexts.deadline(work.key) or work.content_deadline))
+        deadline_token = None
         try:
             self.expire()
             if not work.active: return
             work.lock = self.contexts.lock(ContextKey(work.request.platform,work.request.kind,
                 work.request.conversation_id,'chat-agent') if work.chat else work.key)
             # Only this topic's predecessor owns the lock through its final ACK.
-            remaining = max(.001, work.request.timestamp_ms / 1000 + WINDOW - self.clock())
             now = time.monotonic()
+            remaining = max(.001, work.request.timestamp_ms / 1000 + WINDOW - self.clock())
             if work.proactive is not None:
                 remaining = min(remaining, work.content_deadline - now)
             if work.hermes_send_deadline is not None:
                 remaining = min(remaining, work.hermes_send_deadline - now)
+            deadline_token = CURRENT_CONTENT_DEADLINE.set(min(
+                now + remaining, work.content_deadline, self.contexts.deadline(work.key) or work.content_deadline))
             await asyncio.wait_for(work.lock.acquire(), remaining)
             work.lock_acquired = True
             self.expire()
@@ -842,7 +843,8 @@ class Backend:
             CURRENT_PRIVATE_RESOURCE.reset(resource_token)
             CURRENT_POLICY.reset(policy_token)
             CURRENT_QUERY_SCOPE.reset(scope_token)
-            CURRENT_CONTENT_DEADLINE.reset(deadline_token)
+            if deadline_token is not None:
+                CURRENT_CONTENT_DEADLINE.reset(deadline_token)
             # Only release a lock this task actually acquired (see acquired flag below).
             if work.lock is not None and work.lock_acquired:
                 work.lock.release()

@@ -10,6 +10,12 @@ from dataclasses import dataclass, field
 ARENA_HISTORY_RANKS = (1, 10, 50, 100)
 
 
+def observation_age_seconds(server_ms: int, observed_ms: int, fetched_at: float, now: float) -> float:
+    """Compare millisecond timestamps without subtracting large floating-point seconds."""
+    elapsed_ms = max(0, round(now * 1000) - round(fetched_at * 1000))
+    return (server_ms - observed_ms + elapsed_ms) / 1000
+
+
 @dataclass(frozen=True, repr=False)
 class ArenaPlayer:
     """Same-row public display data only. Never stored in ArenaHistory."""
@@ -39,6 +45,8 @@ class ArenaRow:
     net: int | None = None
     net_rank: int | None = None
     entry: str | None = None
+    # Only for overview completeness. A stale score remains ineligible for history.
+    trusted_stale_age_seconds: float | None = None
 
 
 @dataclass(frozen=True)

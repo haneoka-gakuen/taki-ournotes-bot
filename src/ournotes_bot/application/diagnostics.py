@@ -154,7 +154,7 @@ class Diagnostics:
         if kind=='reply_ready' and not data:
             return '{}'
         if kind=='attempt_timing':
-            offsets={'claim_start_ms','claim_done_ms','permit_wait_ms','permit_granted_ms',
+            offsets={'assigned_ms','agent_ready_ms','relay_ms','claim_start_ms','claim_done_ms','permit_wait_ms','permit_granted_ms',
                      'http_start_ms','http_done_ms','attempt_done_ms'}
             if (not {'attempt_id','lane','attempt_done_ms'} <= set(data) <= offsets|{'attempt_id','lane'}
                     or data['lane'] not in ('ordinary','continuation','evidence','named')

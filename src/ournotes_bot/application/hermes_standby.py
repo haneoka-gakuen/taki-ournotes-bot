@@ -48,6 +48,26 @@ class StandbyLane:
                 return
         await worker.close()
 
+    async def wait_for_refill(self, ended, deadline):
+        """On the single recheck, join only an existing compact prewarm.
+
+        Do not queue behind a live turn, take a model slot, or cancel the
+        shared initializer when this candidate is replaced.
+        """
+        if not self.compact or not self.enabled or self.ready or self.running:
+            return
+        pending = {task for task in self.initializing if not task.done()}
+        remaining = min(8.0, deadline - monotonic())
+        if not pending or remaining <= 0:
+            return
+        stopped = asyncio.create_task(ended.wait())
+        try:
+            await asyncio.wait(pending | {stopped}, timeout=remaining,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopped.cancel()
+            await asyncio.gather(stopped, return_exceptions=True)
+
     async def claim(self, deadline, *, priority, wait):
         async with self.changed:
             ticket = (priority, next(self.sequence))

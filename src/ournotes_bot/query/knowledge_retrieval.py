@@ -403,6 +403,22 @@ def add_vectors(rows, encoder: SemanticEncoder, cached):
 # Match the subject of a request to article labels, not merely a number or a
 # repeated acronym in another article. Multiple intents may share one turn.
 # These anchors change ordering only inside the already approved scope.
+_LIVE_TOPICS = (
+    (r'判定(?:区间|范围|窗)|(?<![a-z])(?:perfect|great|good|bad|miss|just|p)\s*(?:判定)?窗|'
+     r'(?:毫秒|ms).{0,8}(?:算|判)|(?:判定窗|基础窗).{0,8}(?:毫秒|ms)', ('判定时间窗',)),
+    (r'^(?:.{0,4}服\s*)?p\s*窗\s*(?:多少|多大|几|多宽|[?？]|$)|普通\s*tap\s*判定', ('判定区间',)),
+    (r'combo\s*区间|连击区间|激奏连击', ('combo区间', '激奏连击')),
+    (r'判辅|辅助(?:等级|强度)|固定最大|自动调整辅助|(?:great|good).{0,8}转(?:成|为)?(?:perfect|p)', ('辅助强度',)),
+    (r'(?:扣|掉).{0,4}血|(?:perfect|great|good|bad|miss|just).{0,14}(?:多少分|得分权重|分值|倍率)',
+     ('判定得分与 life',)),
+    (r'\d+\s*连(?=击|加成|分|和\d+连|以后|倍率|断)|(?:连击|combo).{0,8}(?:加成|倍率|加分)', ('连击加成与分数',)),
+    (r'(?:开|用).{0,4}辅助.{0,10}(?:ap|fc|全连|得分|扣分)', ('辅助模式影响',)),
+    (r'判定.{0,8}(?:调|一格)|偏移量|校准', ('判定偏移',)),
+    (r'加分.{0,8}(?:叠加|相加|相乘|加算|乘算|覆盖)', ('技能叠加',)),
+    (r'(?:普通|自由).{0,8}(?:演出|live).{0,10}just|just.{0,10}(?:普通|自由)演出', ('just 在哪里出现',)),
+)
+_LIVE_TOPICS = tuple((re.compile(trigger), labels) for trigger, labels in _LIVE_TOPICS)
+
 _CHAT_TOPICS = (
     (r'挑[战戰].{0,22}跳|跳(?:过|過|了|掉|歌|一下|一首)|扫荡|スキップ|live\s*skip', ('演出跳过', '跳过奖励')),
     (r'平均分|单次最高分|[时時]限.{0,12}最优|保证最优|证明最优|(?:配队|队伍|阵容).{0,20}(?:差|不同|不一样|结果|限时)|'
@@ -457,6 +473,8 @@ _SNAPSHOT_ID = re.compile(r'(?:留影|快照|スナップ|(?<![a-z])snap(?:shot)
 
 def _topic_hits(text, rows):
     subjects = [labels for trigger, labels in _CHAT_TOPICS if trigger.search(text)]
+    if not OTHER_RHYTHM_GAME.search(text) and not re.search(r'抽卡|保底|卡池|招募|连抽|邦邦', text):
+        subjects.extend(labels for trigger, labels in _LIVE_TOPICS if trigger.search(text))
     # Match a season and its ticket together. Loose S1 and S2 mentions
     # also occur in transition notices and do not identify a voucher.
     if re.search(r'[券票]|チケット', text):

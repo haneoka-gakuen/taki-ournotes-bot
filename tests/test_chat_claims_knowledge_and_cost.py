@@ -27,6 +27,85 @@ class KnowledgeTableTests(unittest.TestCase):
                 self.assertEqual(labelled_tables(text), text)
 
 
+class LiveKnowledgeTests(unittest.TestCase):
+    def test_draft_player_questions_return_scoped_source_and_answer_together(self):
+        from types import SimpleNamespace
+        from scripts.prepare_live_knowledge import drafts
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+        from ournotes_bot.query import knowledge_retrieval as search
+        from ournotes_bot.sources.knowledge_files import parse_document
+
+        docs = [parse_document(text) for text in drafts()]
+        self.assertTrue(all(doc.review_status == 'draft' for doc in docs))
+        self.assertEqual(len(docs), len({doc.id for doc in docs}))
+        rows = search.build_lexical_index([(doc, SimpleNamespace(approval_revision=0)) for doc in docs])
+        self.assertEqual(len(rows), len(docs), 'Keep conditions and sources in a single passage')
+        for server, question, expected, *facts in (
+            ('jp', 'PERFECT 的判定区间多大来着', 'on-live-timing-1', '±50', '100 ms'),
+            ('intl', '国际服P窗多少', 'on-live-timing-1', '±50'),
+            ('common', '日服和国际服普通tap判定一样吗', 'on-live-timing-1', '±50'),
+            ('jp', '早50ms刚好算P吗', 'on-live-timing-1', '边界'),
+            ('jp', '辅助5级普通单点的good是多少毫秒', 'on-live-timing-1', '±129'),
+            ('jp', 'critical tap的P窗', 'on-live-timing-2', '±92'),
+            ('intl', '粉键判定前后多少ms', 'on-live-timing-5', '前83/后67'),
+            ('jp', 'flick开满辅助perfect窗', 'on-live-timing-5', '前108/后67'),
+            ('jp', '长条头判定范围', 'on-live-timing-10', '±50'),
+            ('jp', '长按松手能晚多少毫秒', 'on-live-timing-11', '前84/后66'),
+            ('jp', '类型12对应哪个音符', 'on-live-timing-12', '未确认'),
+            ('jp', 'critical长按头判定', 'on-live-timing-15', '±92'),
+            ('jp', 'trace判定窗口', 'on-live-timing-21', '±67'),
+            ('intl', '滑条尾判定', 'on-live-timing-22', '±92'),
+            ('jp', '激奏just基础窗口几ms', 'on-live-timing-1', '±2'),
+            ('jp', 'bad和miss分别扣多少血', 'on-live-grades', '扣50', '扣100'),
+            ('intl', 'great和good给多少分', 'on-live-grades', '80%', '50%'),
+            ('jp', 'JUST比P多多少分', 'on-live-grades', '230%'),
+            ('jp', '99连和100连有啥差别', 'on-live-combo', '100 连'),
+            ('intl', '激奏400连加多少', 'on-live-combo', '400 连'),
+            ('jp', '普通combo加成500以后呢', 'on-live-combo', '500 连'),
+            ('jp', '开辅助还能AP吗', 'live-assist', '90%'),
+            ('jp', '粉键必须按箭头划吗', 'live-notes', '任意方向'),
+            ('intl', '判定调一格是几ms', 'live-offset', '没有给出'),
+            ('jp', 'GOOD断连吗', 'live-clear', '续连'),
+            ('jp', '空血之后还能拿分吗', 'live-life', '0.3'),
+            ('jp', '长条中间的点怎么算分', 'live-score', '10%'),
+            ('jp', '加分技能怎么叠加', 'live-stack', '1.30'),
+            ('intl', '队长技能何时发动', 'live-skills', '队长'),
+            ('jp', '普通演出有just吗', 'live-just', '只有激奏'),
+            ('jp', 'COMBO区间断了之前还算吗', 'live-gekiso-combo', '最大连击'),
+            ('jp', '日服luck平局怎么比', 'live-luck-jp', '最终'),
+            ('intl', '国际服luck平局怎么比', 'live-luck-intl', '英文'),
+            ('jp', 'RUSH续抽概率多少', 'live-rush', '概率'),
+            ('intl', '激奏奖励看个人还是全队', 'live-reward', '全员'),
+            ('jp', 'HSR怎么算', 'live-hsr', '舍入'),
+            ('intl', '竞技场能刷rating吗', 'live-hsr-modes', '不计入'),
+            ('common', '两服High Score Rating公式一样吗', 'live-hsr', '舍入'),
+            ('jp', '激奏每场一定有三种区间吗', 'live-gekiso', '三种'),
+            ('jp', '判辅会把great变成p吗', 'live-assist-level', '限次'),
+            ('intl', '自动调整辅助要连续20个P吗', 'live-assist-level', '未核实'),
+            ('jp', 'GOOD判定会断连吗', 'live-clear', '续连'),
+            ('jp', 'BAD判定会断连吗', 'live-clear', '清空连击'),
+            ('jp', 'great判定可以转成perfect吗', 'live-assist-level', '限次'),
+            ('jp', 'JUST判定比PERFECT高吗', 'live-just', '更严格'),
+            ('jp', 'MISS判定会掉多少血', 'on-live-grades', '扣100'),
+            ('jp', 'P窗粉键多大', 'on-live-timing-5', '前83/后67'),
+            ('jp', 'P窗critical tap怎么看', 'on-live-timing-2', '±67'),
+        ):
+            with self.subTest(question=question):
+                scope = KnowledgeScope(server=server)
+                pool = tuple(row for row in rows if set(scope.servers) <= set(row.chunk.servers)
+                             and row.chunk.applicability.matches(scope, '2026-12-23'))
+                query = search.chat_search_terms(question, question=question)
+                ranked = search.rank(query, pool, None, distinct_documents=True)
+                hits = search.bounded(search.complete_sections(ranked, pool), 4, prioritize_adjacent=True)
+                self.assertIn(expected, [chunk.doc_id for chunk in hits])
+                found = next(chunk for chunk in hits if chunk.doc_id == expected)
+                self.assertTrue(all(fact in found.text for fact in facts))
+                for region in scope.servers:
+                    path = '/jp/' if region == 'jp' else '/en/'
+                    self.assertTrue(any(path in ref.uri and ref.locator for ref in found.source_refs))
+                self.assertFalse(found.applicability.matches(KnowledgeScope(server=server, version='0.1'), '2026-12-23'))
+
+
 class KnowledgeApplicabilityTests(unittest.TestCase):
     def test_agent_aliases_are_bounded_and_do_not_conflate_pickup_or_personal_photos(self):
         from ournotes_bot.query.knowledge_retrieval import chat_search_terms

@@ -152,6 +152,9 @@ class ChatTaskContinuityTests(unittest.TestCase):
     def test_card_pairs_share_a_type_only_for_joined_ids(self):
         for question, expected in (
             ('日服成员卡31和32帮我对比下', ['card:31','card:32']),
+            ('成员卡31vs32哪张好', ['card:31','card:32']),
+            ('留影31VS32的支援技能', ['support_card:31','support_card:32']),
+            ('成员卡31和32分钟的活动有什么关系', ['card:31']),
             ('角色卡31、32的技能', ['card:31','card:32']),
             ('留影31和32都拉满', ['support_card:31','support_card:32']),
             ('留影31和32分别有什么效果', ['support_card:31','support_card:32']),

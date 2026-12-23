@@ -2683,6 +2683,7 @@ class ChatAgent:
             runtime.backend.diagnostics.chat_event(request.request_id,'control',runtime.backend.clock(),
                                                   action='public_check',status=public_check.kind)
         web_failure = 'no_evidence'
+        mixed_rules = False
         if topics:
             lines, pending, leases, operations, has_local_answer = await self.prepare_topics(
                 work, topics, registry, site, leases, tool_deadline, deadline, trace_evidence)
@@ -2704,6 +2705,7 @@ class ChatAgent:
             reply_prefix = ''.join(line+'\n' for line in lines)
             messages.append({'role':'user','content':json.dumps({'pending_questions':pending},ensure_ascii=False)})
             lookup = 'web_search' if any('public_check' in item for item in pending) else ''
+            mixed_rules = any('just_evidence' in item for item in pending)
             web_only = all('public_check' in item for item in pending)
             force_final = (all('story_evidence' in item or 'just_evidence' in item for item in pending)
                            or runtime.input_bound(work,messages,initial_tools)>work.model_snapshot.profile.max_input_tokens)
@@ -2915,6 +2917,12 @@ class ChatAgent:
                 return PreparedReply(local_text,parse_origin='policy',processing_route='local',business_status=status,
                                      evidence=leases,evidence_deadline=work.content_deadline if leases else None)
             runtime.check(work, deadline, leases)
+        # Preloaded rules (including one question in a mixed request) bypass
+        # the tool loop. Keep the evidence and closing message adjacent.
+        if work.knowledge_scope_leases or mixed_rules:
+            guided = {**messages[0], 'content':messages[0]['content']+'\n'+KNOWLEDGE_EVIDENCE_REPLY}
+            if runtime.input_bound(work,[guided,*messages[1:]],[] if force_final else initial_tools)<=work.model_snapshot.profile.max_input_tokens:
+                messages[0]=guided
         decision_output_limit = lightweight_profile(work.model_snapshot.profile, False).max_output_tokens if staged else None
         try:
             # A pre-read fact can already be answered. Keep its final permit
@@ -3141,8 +3149,12 @@ class ChatAgent:
                             if (ordinary_text and not (route or mechanic or operations or work.chat_task.goal)
                                     and not any(m.get('images') or m.get('tool_calls') or m['role']=='tool' for m in messages)):
                                 closing = situational_closing(generation,closing)
-                            if web_citations:
-                                guided = {'role':'system','content':closing+'\n'+WEB_EVIDENCE_REPLY}
+                            # The staged reply rebuilds its system context from scratch.
+                            for guide in (WEB_EVIDENCE_REPLY if web_citations else None,
+                                          KNOWLEDGE_EVIDENCE_REPLY if mixed_rules or work.knowledge_scope_leases else None):
+                                if not guide:
+                                    continue
+                                guided = {'role':'system','content':closing+'\n'+guide}
                                 if runtime.input_bound(work,[*generation,guided],[])<=work.model_snapshot.profile.max_input_tokens:
                                     closing=guided['content']
                             generation.append({'role':'system','content':closing})
@@ -3260,7 +3272,7 @@ class ChatAgent:
                 messages.append({'role':'assistant','content':None,'response_items':items,'reasoning_content':result.reasoning_content,
                     'tool_calls':[{'id':call.id,'type':'function','function':{'name':call.name,'arguments':call.arguments}} for call in calls]})
                 had_web_citations=bool(web_citations)
-                had_knowledge=bool(work.knowledge_scope_leases)
+                had_knowledge=mixed_rules or bool(work.knowledge_scope_leases)
                 # Pre-allocate tool budget slots in call order. Run independent read-only
                 # calls concurrently while preserving strict sequential stops when a batch
                 # contains an invalid/unregistered tool call or updates research_task state.

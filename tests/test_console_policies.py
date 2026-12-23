@@ -4239,6 +4239,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         pending = json.loads(bodies[0]['messages'][-2]['content'])['pending_questions']
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]['just_evidence']['data']['passages'][0]['text'], chunk.text)
+        self.assertEqual(json.dumps(bodies[0]['messages'], ensure_ascii=False).count('实际机制未核实'), 1)
         self.assertNotIn('日服', pending[0]['question'])
         self.assertIn('选择乐曲', plan['parts'][0]['text'])
         self.assertIn('公式还没核到', plan['parts'][0]['text'])
@@ -4483,6 +4484,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.event(plan,'intent');self.event(plan,'ack')
                 self.assertFalse(bodies[-1].get('tools'))
                 evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
+                self.assertEqual(json.dumps(bodies[-1]['messages'], ensure_ascii=False).count('实际机制未核实'), 1)
                 self.assertEqual(evidence['status'],'ok')
                 data = json.loads(evidence['data'])
                 self.assertEqual([doc['doc_id'] for doc in data['documents']],[doc_id])
@@ -10044,6 +10046,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 if item.get('type')=='function_call_output' and item['call_id']=='evidence'))
             self.assertEqual(output['status'],'ok')
             data=json.loads(output['data']);evidence.append(data)
+            self.assertEqual(json.dumps(request, ensure_ascii=False).count('实际机制未核实'), 1)
             self.assertIn(body,'\n'.join(p['text'] for p in data['passages']))
             self.assertEqual(data['documents'][0]['doc_id'],'fixture')
             self.assertEqual(data['documents'][0]['approval_revision'],1)

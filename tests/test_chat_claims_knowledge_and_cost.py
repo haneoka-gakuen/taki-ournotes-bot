@@ -113,7 +113,7 @@ class LiveKnowledgeTests(unittest.TestCase):
                 hits = self.lookup(question, KnowledgeScope())
                 self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
 
-    def test_rewritten_comparisons_keep_the_players_note_pair_on_first_search(self):
+    def test_rewritten_comparisons_keep_the_players_notes_on_first_search(self):
         from ournotes_bot.domain.knowledge import KnowledgeScope
 
         for question, rewrite, pair in (
@@ -122,10 +122,14 @@ class LiveKnowledgeTests(unittest.TestCase):
             ('长条头尾的P窗分别是多少', '长按尾 PERFECT 判定范围', ('10', '11')),
             ('普通和critical长按头的P窗', 'Critical 长按头 判定时间', ('10', '15')),
             ('粉键和长条尾的判定窗一样吗', '粉键 判定窗口', ('5', '11')),
+            ('普通单点跟critical的P窗是不是一样？', '普通单点 Critical 辅助5级 PERFECT 判定窗', ('1', '2')),
+            ('长条头尾的P窗是不是一样', '长按尾 PERFECT 判定范围', ('10', '11')),
+            ('普通长按头、critical长按头和粉键的P窗分别多少？', '粉键 判定窗', ('10', '15', '5')),
+            ('Trace、Trace尾和粉键的P窗分别多少？', '粉键 判定窗', ('21', '22', '5')),
         ):
             with self.subTest(question=question):
                 hits = self.lookup(question, KnowledgeScope(server='jp', version='1.3.0'), rewrite=rewrite)
-                self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
+                self.assertEqual({hit.doc_id for hit in hits[:len(pair)]}, {'on-live-timing-' + k for k in pair})
 
     def test_search_does_not_copy_unrelated_or_excluded_note_names(self):
         from ournotes_bot.query.knowledge_retrieval import chat_search_terms
@@ -317,6 +321,8 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
         self.assertIn('maimai', chat_search_terms('国际服激奏舞台 AP', question='舞萌人刚来 ON，激奏舞台会掉 AP？'))
         self.assertEqual(chat_search_terms('激奏舞台 AP', question='别拿舞萌比，只问 ON 激奏的 AP'), '激奏舞台 AP')
         self.assertEqual(len(rank('AP', rows, (1.0,))), 4)
+        self.assertIn('PJSK', chat_search_terms('ON GOOD 断连', question='ON判定比不比PJSK严格？两边GOOD都断连吗？'))
+        self.assertNotIn('PJSK', chat_search_terms('ON GOOD 断连', question='不比PJSK，ON GOOD断连吗？'))
         rewritten = 'ON 队长第六次开 LIVE 技'
         self.assertEqual(chat_search_terms(rewritten, question='玩啤酒烧烤转来ON，队长有第六次吗？'),
                          rewritten+' PJSK')

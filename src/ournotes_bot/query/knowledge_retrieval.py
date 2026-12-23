@@ -75,11 +75,15 @@ def chat_search_terms(query, *, question=''):
     # Restore only omitted comparison subjects, never the whole message.
     if question and not OTHER_RHYTHM_GAME.search(folded):
         original = normalized(question)
-        if not re.search(r'不[要用问問是看比]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', original):
+        # A-not-A questions (是不是, 比不比) do not exclude a subject.
+        intent = re.sub(r'([要用问問是看比])不\1', r'\1', original)
+        if not re.search(r'不[要用问問是看比]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', intent):
             if re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original):
                 extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
             if original != folded and not OTHER_RHYTHM_GAME.search(original):
-                extra.extend(missing_timing_terms(folded, original))
+                # Keep coordinated names together through substring deduplication.
+                if missing := missing_timing_terms(folded, original):
+                    extra.append(' 和 '.join(missing))
     if re.search(r'混\s*fr(?![a-z])|混フレ', folded) and 'arcaea' not in folded:
         extra.append('混合声部')
     if '照片' in folded and '留影' not in folded and re.search('乐队|评价|成员卡|育成', folded):

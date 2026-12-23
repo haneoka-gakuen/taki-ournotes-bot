@@ -28,18 +28,82 @@ class KnowledgeTableTests(unittest.TestCase):
 
 
 class LiveKnowledgeTests(unittest.TestCase):
-    def test_draft_player_questions_return_scoped_source_and_answer_together(self):
+    def setUp(self):
         from types import SimpleNamespace
         from scripts.prepare_live_knowledge import drafts
-        from ournotes_bot.domain.knowledge import KnowledgeScope
         from ournotes_bot.query import knowledge_retrieval as search
         from ournotes_bot.sources.knowledge_files import parse_document
 
         docs = [parse_document(text) for text in drafts()]
         self.assertTrue(all(doc.review_status == 'draft' for doc in docs))
         self.assertEqual(len(docs), len({doc.id for doc in docs}))
-        rows = search.build_lexical_index([(doc, SimpleNamespace(approval_revision=0)) for doc in docs])
-        self.assertEqual(len(rows), len(docs), 'Keep conditions and sources in a single passage')
+        self.rows = search.build_lexical_index([(doc, SimpleNamespace(approval_revision=0)) for doc in docs])
+        self.assertEqual(len(self.rows), len(docs), 'Keep conditions and sources in a single passage')
+
+    def lookup(self, question, scope):
+        from ournotes_bot.query import knowledge_retrieval as search
+
+        pool = tuple(row for row in self.rows if set(scope.servers) <= set(row.chunk.servers)
+                     and row.chunk.applicability.matches(scope, '2026-12-23'))
+        query = search.chat_search_terms(question, question=question)
+        ranked = search.rank(query, pool, None, distinct_documents=True)
+        limit = 6 if scope.server == 'common' else 4
+        return search.bounded(search.complete_sections(ranked, pool), limit, prioritize_adjacent=True)
+
+    def test_versions_follow_server_corrections_and_never_cross(self):
+        from ournotes_bot.natural_query.native_tools import scope_for
+
+        previous = None
+        for server, version, question in (
+            ('jp', '1.3.0', '日服1.3.0 普通Tap的PERFECT判定区间多大'),
+            ('intl', '1.3.1', '国际服1.3.1呢？'),
+            ('jp', None, '那日服呢？'),
+        ):
+            scope = scope_for(question, dict(server=server, version=version, date=None), previous,
+                              reset_on_server_change=True)
+            hit = self.lookup('普通Tap的PERFECT判定区间', scope)[0]
+            self.assertEqual(hit.doc_id, 'on-live-timing-1')
+            self.assertIn('±50 ms', hit.text)
+            self.assertFalse(self.lookup('P判多宽', replace(scope, version='1.3.1' if server == 'jp' else '1.3.0')))
+            previous = scope
+
+    def test_named_notes_take_priority_even_when_the_grade_is_missing(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, ids in (
+            ('P判多宽', ['1']),
+            ('长条尾的p判多宽', ['11']),
+            ('长按尾的JUST判定窗口有多大', ['11']),
+            ('普通长按尾能打出just吗', ['11']),
+            ('粉键和长条尾perfect判定窗口一样吗', ['5', '11']),
+            ('critical tap和普通tap的P窗差几ms', ['1', '2']),
+            ('滑条尾的JUST窗口', ['22']),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope())
+                expected = {'on-live-timing-' + key for key in ids}
+                self.assertEqual({hit.doc_id for hit in hits[:len(ids)]}, expected)
+                if 'just' in question.lower():
+                    self.assertIn('JUST', hits[0].text)
+                    self.assertIn('未列', hits[0].text)
+                    self.assertFalse(any('±2 ms' in hit.text for hit in hits))
+                if ids == ['11'] and 'p判' in question:
+                    self.assertIn('前84/后66', hits[0].text)
+
+    def test_engine_explanations_have_their_own_verifiable_reference(self):
+        for row in self.rows:
+            chunk = row.chunk
+            if '引擎' not in chunk.text:
+                continue
+            with self.subTest(article=chunk.doc_id):
+                refs = [s for s in chunk.source_refs if s.kind == 'reviewed_analysis']
+                self.assertEqual(len(refs), 1)
+                self.assertIn('[source:' + refs[0].source_id + ']', chunk.text)
+                self.assertIn('live-engine.md#', refs[0].uri)
+
+    def test_draft_player_questions_return_scoped_source_and_answer_together(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
         for server, question, expected, *facts in (
             ('jp', 'PERFECT 的判定区间多大来着', 'on-live-timing-1', '±50', '100 ms'),
             ('intl', '国际服P窗多少', 'on-live-timing-1', '±50'),
@@ -72,8 +136,11 @@ class LiveKnowledgeTests(unittest.TestCase):
             ('intl', '队长技能何时发动', 'live-skills', '队长'),
             ('jp', '普通演出有just吗', 'live-just', '只有激奏'),
             ('jp', 'COMBO区间断了之前还算吗', 'live-gekiso-combo', '最大连击'),
-            ('jp', '日服luck平局怎么比', 'live-luck-jp', '最终'),
-            ('intl', '国际服luck平局怎么比', 'live-luck-intl', '英文'),
+            ('jp', '日服luck平局怎么比', 'live-luck', '最终'),
+            ('intl', '国际服luck平局怎么比', 'live-luck', '英文'),
+            ('common', '日服和国际服LUCK区间同分怎么判，英文有区别吗', 'live-luck', '最终激奏分', 'LUCK pt', '待核实'),
+            ('common', '国际服和日服luck同分规则一样吗', 'live-luck', '英文', '待核实'),
+            ('jp', '激奏有人点直接开始怎么抽歌', 'live-gekiso', '其他玩家', '全员'),
             ('jp', 'RUSH续抽概率多少', 'live-rush', '概率'),
             ('intl', '激奏奖励看个人还是全队', 'live-reward', '全员'),
             ('jp', 'HSR怎么算', 'live-hsr', '舍入'),
@@ -92,11 +159,7 @@ class LiveKnowledgeTests(unittest.TestCase):
         ):
             with self.subTest(question=question):
                 scope = KnowledgeScope(server=server)
-                pool = tuple(row for row in rows if set(scope.servers) <= set(row.chunk.servers)
-                             and row.chunk.applicability.matches(scope, '2026-12-23'))
-                query = search.chat_search_terms(question, question=question)
-                ranked = search.rank(query, pool, None, distinct_documents=True)
-                hits = search.bounded(search.complete_sections(ranked, pool), 4, prioritize_adjacent=True)
+                hits = self.lookup(question, scope)
                 self.assertIn(expected, [chunk.doc_id for chunk in hits])
                 found = next(chunk for chunk in hits if chunk.doc_id == expected)
                 self.assertTrue(all(fact in found.text for fact in facts))

@@ -1,14 +1,23 @@
 """Shared names for timing drafts and note-specific chat searches."""
 import re
 
+_LONG = ('长按', '长条')
+_HEAD = ('头', '起点')
+_TAIL = ('尾', '终点', '结束')
+
+
+def _long_aliases(parts):
+    return [stem + part for stem in _LONG for part in parts]
+
+
 NOTES = {
     '1': ('普通单点 Tap', ['普通单点', '普通点击', 'tap', '单点', '蓝键']),
-    '2': ('Critical Tap 特殊单点', ['critical tap', '特殊单点', '重音', '暴击单点']),
+    '2': ('Critical Tap 特殊单点', ['critical tap', 'critical 单点', '特殊单点', '重音', '暴击单点']),
     '5': ('Flick 拨动（含拨动尾）', ['flick', '拨动', '粉键', '划键', '上滑', '甩键', '粉尾', '粉条尾']),
-    '10': ('普通长按头', ['长按头', '长条起点', '长条头', '长按起点']),
-    '11': ('普通长按尾', ['长按尾', '长条尾', '松手', '尾判', '长按结束']),
+    '10': ('普通长按头', _long_aliases(_HEAD)),
+    '11': ('普通长按尾', [*_long_aliases(_TAIL), '松手', '尾判']),
     '12': ('未确认名称的类型 12', ['类型12']),
-    '15': ('Critical 长按头', ['critical 长按头', 'critical 长条头', '特殊长按头']),
+    '15': ('Critical 长按头', [kind + name for kind in ('critical ', '特殊') for name in _long_aliases(_HEAD)]),
     '21': ('Trace 及部分中间节点', ['trace', '滑条中点', '滑键', '中间点']),
     '22': ('Trace 尾', ['trace 尾', '滑条尾', '滑键尾']),
 }
@@ -28,7 +37,8 @@ _ALIAS = re.compile('|'.join(
 
 
 _JOIN = r'\s*(?:和|跟|与|及|、|/|vs)\s*'
-_ENDS = re.compile(rf'(长按|长条)(头|尾|起点|结束)(?:{_JOIN})?(头|尾|起点|结束)')
+_PART = '|'.join(_HEAD + _TAIL)
+_ENDS = re.compile(rf"({'|'.join(_LONG)})({_PART})(?:{_JOIN})?({_PART})")
 _VARIANTS = re.compile(
     rf'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?{_JOIN}'
     r'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?'

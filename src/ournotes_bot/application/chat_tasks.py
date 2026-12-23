@@ -404,7 +404,7 @@ def explicit_entities(repository, text):
     boundary = r'(?:[和与與跟、，,。？?；;\n]|比[较較]|[对對]比|[换換]成|改成|\bvs\.?\b)(?![^《》\n]{0,96}》)'
     song_clauses = []
     paired = re.sub(r'((角色卡|成[员員]卡|卡牌|card)\s*#?\d+\s*(?:和|与|與|跟|、|vs)\s*)'
-                    r'(?=#?\d+(?![\d.%％]|\s*(?:级|級|秒|格|点|點|次|倍|分|pt)))(?![^《》\n]{0,96}》)',
+                    r'(?=#?\d)(?![^《》\n]{0,96}》)',
                     r'\1\2', text, flags=re.I)
     for part in re.split(boundary, paired, maxsplit=24, flags=re.I)[:24]:
         if not part.strip(): continue

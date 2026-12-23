@@ -1,7 +1,6 @@
 # L3: Request-local read-only site navigation over a pinned catalog and notices.
 # Effects: Bounded public source reads, including one automatic detail read for a unique notice.
 # Opaque handles never persist or grant URL access.
-from dataclasses import replace
 import json
 import re
 import time
@@ -543,11 +542,6 @@ class SiteLookup:
                     intl_view=regional_catalog(select_region(REGIONS['tw']).capture_catalog())
                 except DataError:
                     intl_view=None
-            if intl_view is None:
-                snapshot=getattr(self.source_catalog,'source_snapshot',None)
-                if isinstance(snapshot,dict) and isinstance(snapshot.get('documents'),dict) and 'intl' in snapshot['documents']:
-                    intl_meta={**self.source_catalog.metadata,'catalog_server':'intl'}
-                    intl_view=regional_catalog(replace(self.source_catalog,metadata=intl_meta))
             require(intl_view is not None,'source_unavailable')
             self.catalogs['intl']=intl_view
             return intl_view

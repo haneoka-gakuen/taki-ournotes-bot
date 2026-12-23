@@ -432,13 +432,19 @@ def projected_readings(task, name, data, question):
     readings = dict(task.readings)
     if name == 'site_read':
         ref = data.get('entity_ref', '')
-        if ref.startswith(('card:', 'support_card:')) and data.get('server') == (
-                requested_server(chat_query_question(question)) or 'jp'):
+        if ref.startswith(('card:', 'support_card:')):
+            server = data['server']
+            scope = requested_server(chat_query_question(question)) or 'jp'
             fields = data['fields']
             complete = {'summary'}
             if fields.get('skills_complete'):
                 complete.update(key for key in ('skills', 'skill_mechanics') if fields.get(key))
-            readings[ref] = readings.get(ref, set()) | complete
+            if scope == 'common':
+                covered = readings.get(ref, set()) | {f'{key}:{server}' for key in complete}
+                covered.update(key for key in complete if f'{key}:jp' in covered and f'{key}:intl' in covered)
+                readings[ref] = covered
+            elif server == scope:
+                readings[ref] = readings.get(ref, set()) | complete
     else:
         for item in data['items']:
             ref = item['entity_ref']
@@ -3499,9 +3505,9 @@ class ChatAgent:
                                 next_bound=runtime.input_bound(work,projected,[tool.wire() for tool in registry.values()])
                                 if next_bound<=next_limit:
                                     break
-                        if (next_bound > next_limit and explicit_text and not staged and not next_lookup
-                                and visible_card_fields and (work.knowledge_scope_leases or proofs
-                                    or any(c.name in ('knowledge_search','knowledge_read') for c in calls))
+                        if (call_idx == len(calls)-1 and next_bound > next_limit and explicit_text
+                                and not staged and not next_lookup and visible_card_fields
+                                and (work.knowledge_scope_leases or proofs)
                                 and 'calculate' in registry and not focus_knowledge):
                             for names in (('knowledge_search','knowledge_read','read_entity_fields','site_read','calculate'),
                                           ('calculate',)):
@@ -3510,7 +3516,7 @@ class ChatAgent:
                                 if next_bound <= next_limit:
                                     registry = reduced
                                     break
-                        if next_bound>next_limit:
+                        if next_bound > next_limit and call_idx == len(calls)-1:
                             force_final=True
                     if call.name in ('story_search','story_read') and output['status'] in (
                             'not_available','source_unavailable','no_results','ok','budget_exhausted'):

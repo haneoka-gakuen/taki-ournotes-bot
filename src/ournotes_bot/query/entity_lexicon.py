@@ -743,16 +743,18 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
                 for band in card.catalog.get("bands", ()):
                     if band and any(_mentioned(text, name) for name in band_name_variants(band)):
                         bands.setdefault(band.casefold(), band)
+    numeric_text = text
+    if explicit_card_ids and intent in ("card", "support_card"):
+        numeric_text = re.sub(r'(?<!\d)\d+(?:\.\d+)?(?=\s*(?:[%％]|级|級|秒|格|点|點|次|倍|pt|分(?=$|[\s，。！？、])))',
+                              ' ', text, flags=re.I)
     if "card" in allowed:
         for card in repository.cards:
             names = {card.title, *card.localized.get("title", {}).values()}
-            id_matches = (_explicit_card_id(text, card.id) if explicit_card_ids
+            id_matches = (_explicit_card_id(numeric_text, card.id) if explicit_card_ids
                           else _mentioned(text, str(card.id)))
             if id_matches or any(_mentioned(text, name) for name in names):
                 found.add(EntityRef("card", card.id))
     if "support_card" in allowed:
-        numeric_text = (re.sub(r'\d+(?:\.\d+)?(?=\s*(?:[%％]|级|級|秒|格|点|點|次|倍|分|pt))', ' ', text, flags=re.I)
-                        if explicit_card_ids else text)
         for card in repository.support_cards:
             if _mentioned(numeric_text, str(card.id)) or any(_mentioned(text, name) for name in
                    {card.title, *card.localized.get("title", {}).values()}):

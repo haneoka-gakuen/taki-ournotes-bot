@@ -6555,6 +6555,91 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ModelError, 'tool_arguments_invalid'):
                     validate_call(call, registry)
 
+    def skill_cards(self):
+        from ournotes_bot.data import Skill
+        from test_query import CHARACTERS, SUPPORTS, build_support_cards
+
+        self.catalog()
+        template = build_support_cards(CHARACTERS, SUPPORTS)[0]
+        levels = [{'zh': f'第{i}级发动{i*10}%', 'ja': '日本語' * 60, 'en': 'alternate' * 50}
+                  for i in range(1, 6)]
+        effects = [dict(level=i, effectType=9, effectValue=i, condition_summary={'band': '测试团'})
+                   for i in range(1, 6)]
+        self.repo.support_cards = [
+            replace(template, id=i, title=f'合成留影{i}', skills=(Skill('fixture', '合成', f'条件{i}'),),
+                    catalog=dict(detail_loaded=True, skill_index_complete=True, skill_levels=[levels],
+                                 resolved_skills={'support': dict(id=i, effects=effects)}))
+            for i in (81, 82)]
+        return ['support_card:81', 'support_card:82']
+
+    async def test_card_comparison_keeps_rule_and_calculator_after_duplicate_details(self):
+        refs = self.skill_cards()
+        NativeRuntimeTests.reviewed_fixture(self, '红色夹具规则，基础概率为20%。')
+        bodies = self.capture_native_bodies()
+        read = self.call('read_entity_fields', entity_refs=refs, fields=['skills'], difficulty='')
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('site_search', resource='support_cards', server='jp', query=''), read)),
+            self.result(calls=(self.call('site_read', handle='item1'), self.call('site_read', handle='item2'),
+                               self.call('knowledge_search', query='红色', server='jp', version=None, date=None))),
+            self.result(calls=(self.call('calculate', code='result = 0.5 * 0.2', description='合成概率'),)),
+            self.result('计算结果为10%。')]
+        plan, _ = await self.prepare_native('/聊 对比留影81和留影82的满级技能，按红色规则计算概率')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        search, skills, first, second, rule, calc = outputs
+        self.assertNotIn('alternate', str(skills))
+        for row, detail in zip(skills['data']['items'], (first, second)):
+            self.assertEqual(row['fields']['skill_levels'][0]['levels']['5'], '第5级发动50%')
+            self.assertNotIn('skill_mechanics', row['fields'])
+            self.assertEqual(detail['data']['entity_ref'], row['entity_ref'])
+            self.assertEqual(detail['data']['reused_fields']['skills'], read.id)
+            self.assertNotIn('skill_levels', detail['data']['fields'])
+            self.assertIn('skill_mechanics', detail['data']['fields'])
+        self.assertIn('基础概率为20%', rule['data'])
+        self.assertAlmostEqual(calc['result'], 0.1)
+
+    async def test_card_text_first_allows_reuse_and_explicit_mechanics_and_translation(self):
+        refs = self.skill_cards()[:1]
+        bodies = self.capture_native_bodies()
+        detail = self.call('site_read', handle='item1', skill_view='text')
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('site_search', resource='support_cards', server='jp', query=''),)),
+            self.result(calls=(detail,)),
+            self.result(calls=(self.call('read_entity_fields', entity_refs=refs, difficulty='',
+                                         fields=['skills', 'skill_mechanics', 'skill_localized']),)),
+            self.result('已核实技能说明。')]
+        plan, _ = await self.prepare_native('/聊 查留影81技能，对照日文和触发条件')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        _, text, result = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertNotIn('skill_mechanics', text['data']['fields'])
+        row = result['data']['items'][0]
+        self.assertEqual(row['reused_fields']['skills'], detail.id)
+        self.assertNotIn('skill_levels', row['fields'])
+        self.assertIn('日本語', str(row['fields']['skill_localized']))
+        self.assertIn('测试团', str(row['fields']['skill_mechanics']))
+        self.assertFalse(row['missing_fields'])
+
+    async def test_over_budget_rule_is_a_gap_even_when_declared_fields_are_complete(self):
+        refs = self.skill_cards()[:1]
+        NativeRuntimeTests.reviewed_fixture(self, '红色夹具规则，预算外细节。')
+        runtime = self.backend.model_runtime
+        original = runtime.input_bound
+        def bound(work, messages, tools, **kwargs):
+            if any(m['role'] == 'tool' and '预算外细节' in m['content'] for m in messages):
+                return work.model_snapshot.profile.max_input_tokens
+            return original(work, messages, tools, **kwargs)
+        self.client.request.side_effect = [
+            self.result(calls=(self.task_call(refs, ['summary']),
+                              self.call('read_entity_fields', entity_refs=refs, fields=['summary'], difficulty=''),
+                              self.call('knowledge_search', query='红色', server='jp', version=None, date=None))),
+            self.result('规则尚未核实。')]
+        with patch.object(runtime, 'input_bound', side_effect=bound):
+            plan, _ = await self.prepare_native('/聊 留影81的卡名和红色规则是什么')
+        task = self.backend.works[plan['delivery_id']].chat_task
+        self.assertIn('knowledge_search:budget_exhausted', task.open_gaps)
+        self.assertNotIn('knowledge_search', [row['tool'] for row in task.read_items])
+        self.assertEqual(task.coverage()['status'], 'partial')
+
     async def test_card_and_snap_comparisons_keep_partial_skills_and_actual_attribute_units(self):
         from test_query import CHARACTERS, CARDS, SONGS, META, SUPPORTS, build_data, build_support_cards
         from ournotes_bot.data import Skill

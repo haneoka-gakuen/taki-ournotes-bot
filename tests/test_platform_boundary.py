@@ -1028,11 +1028,17 @@ class KnowledgeAuthorityTests(unittest.TestCase):
         with self.assertRaisesRegex(KnowledgeError, 'delivery_metadata_mismatch'):
             validate_delivery(scan, delivery)
 
-        self.write_fixture(2, server='jp', server_versions={'jp': '1.3.1'})
+        for revision, server in enumerate(('jp', 'intl'), start=2):
+            self.write_fixture(revision, server=server, server_versions={server: '1.3.1'})
+            self.service.refresh()
+            self.assertFalse(self.service.valid(hit.lease))
+            self.assertEqual(self.retrieve(server=server, version='1.3.1').code, 'ok')
+            self.assertEqual(self.retrieve(server='common', version='1.3.1').code, 'missing')
+            item, = self.confirmed_fixture_delivery(self.service.root)['items']
+            self.assertEqual(item['applicability']['server_versions'], {server: '1.3.1'})
+        self.write_fixture(4, server=('jp', 'intl'), server_versions={'jp': '1.3.1', 'intl': '1.3.1'})
         self.service.refresh()
-        self.assertFalse(self.service.valid(hit.lease))
-        self.assertEqual(self.retrieve(version='1.3.1').code, 'ok')
-        self.assertEqual(self.retrieve(server='common', version='1.3.1').code, 'missing')
+        self.assertEqual(self.retrieve(server='common', version='1.3.1').code, 'ok')
 
     def test_server_versions_require_exact_coverage_and_no_shared_version(self):
         from ournotes_bot.domain.knowledge import KnowledgeError

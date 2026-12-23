@@ -4,6 +4,19 @@
   "entries": [
     {
       "kind": "band",
+      "alias": "go",
+      "target": "MyGO!!!!!",
+      "status": "maintainer_requested",
+      "language": "en",
+      "evidence_kind": "maintainer_request",
+      "sources": [
+        "docs/ALIAS_SOURCES.md"
+      ],
+      "accessed": "2026-12-23",
+      "reason": "维护者指定 go 为 MyGO!!!!! 的查询简称，供激奏榜线等入口共用。"
+    },
+    {
+      "kind": "band",
       "alias": "卖狗",
       "target": "MyGO!!!!!",
       "status": "legacy_pending",

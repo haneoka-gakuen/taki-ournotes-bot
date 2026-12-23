@@ -127,7 +127,8 @@ class HaneokaFacilityTests(unittest.TestCase):
                 patch.dict(os.environ, {"OURNOTES_PUBLIC_HTTP_PROXY": ""}):
             for path in ("catalog"+version, "bands"+version, "song-meta"+version,
                          "songs"+version, "songs"+version+"&limit=100&cursor=x_b-1",
-                         "songs"+version+"&id=10&id=20"):
+                         "songs"+version+"&id=10&id=20", "songs/relations/band/0"+version,
+                         "songs/relations/band/5"+version):
                 url = transport.ORIGIN + base + path
                 transport.public_get(url, 4, 3)
                 self.assertEqual(session.url, url)
@@ -146,7 +147,8 @@ class HaneokaFacilityTests(unittest.TestCase):
                 self.assertEqual(session.url, url + '?token=test')
             for path in ("songs", "songs"+version+"&cursor=x", "songs"+version+"&limit=999",
                          "songs"+version+"&limit=100&cursor=x%26token", "cards"+version,
-                         "catalog"+version+"&id=1"):
+                         "catalog"+version+"&id=1", "songs/relations/band/1"+version+"&id=1",
+                         "songs/relations/band/-1"+version, "songs/relations/band/1"):
                 url = transport.ORIGIN + base + path
                 transport.public_get(url, 4, 3, music=True)
                 self.assertEqual(session.url, url)

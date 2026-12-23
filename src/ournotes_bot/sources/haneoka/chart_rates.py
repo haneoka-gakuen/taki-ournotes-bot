@@ -92,32 +92,36 @@ def _ss(rows, index):
 
 def decode_rates(raw, snapshot):
     """The public static file has no release headers. Bind both IDs and each chart's count."""
+    return decode_rate_rows(raw, snapshot.source.release_id, snapshot.source.source_id, chart_counts(snapshot))
+
+
+def chart_counts(snapshot):
+    return {f'{song.song_id}:{i}': values['notes']
+            for song in snapshot.songs for i, chart in enumerate(song.charts)
+            if 'play_level' in (values := dict(chart)) and values.get('notes')}
+
+
+def decode_rate_rows(raw, release_id, source_id, counts):
     table = decode_json(raw)
     if (not isinstance(table, dict) or table.get('schema') != 'haneoka-chart-rates-v12'
-            or table.get('releaseId') != snapshot.source.release_id
-            or table.get('sourceId') != snapshot.source.source_id
+            or table.get('releaseId') != release_id
+            or table.get('sourceId') != source_id
             or not isinstance(table.get('charts'), dict)):
         raise ValueError('chart rate version or shape mismatch')
     timelines = _timeline_index(table.get('scoreTimelines'))
     great = table.get('greatFactor')
     great = great if _rate(great) and great <= 1 else None
     results = {}
-    for song in snapshot.songs:
-        for i, chart in enumerate(song.charts):
-            values = dict(chart)
-            count = values.get('notes')
-            if 'play_level' not in values or not count:
-                continue
-            key = f'{song.song_id}:{i}'
-            row = table['charts'].get(key)
-            if not isinstance(row, dict) or type(row.get('notes')) is not int or row['notes'] != count:
-                continue
-            base, windows, ranks = (row.get(k) for k in ('base', 'windows', 'ranks'))
-            if not (isinstance(windows, list) and len(windows) == 25 and all(
-                    isinstance(w, list) and len(w) == 5 and all(_rate(v) for v in w) for w in windows)):
-                windows = []
-            battle = _ss(ranks, 2)
-            results[key] = LiveRates(count, base if _rate(base) and base else None, tuple(map(tuple, windows)),
-                                     great, _ss(ranks, 1), 5 * battle if battle and battle <= 2_147_483_647 // 5 else None,
-                                     _peak(timelines.get(key), count))
+    for key, count in counts.items():
+        row = table['charts'].get(key)
+        if not isinstance(row, dict) or type(row.get('notes')) is not int or row['notes'] != count:
+            continue
+        base, windows, ranks = (row.get(k) for k in ('base', 'windows', 'ranks'))
+        if not (isinstance(windows, list) and len(windows) == 25 and all(
+                isinstance(w, list) and len(w) == 5 and all(_rate(v) for v in w) for w in windows)):
+            windows = []
+        battle = _ss(ranks, 2)
+        results[key] = LiveRates(count, base if _rate(base) and base else None, tuple(map(tuple, windows)),
+                                 great, _ss(ranks, 1), 5 * battle if battle and battle <= 2_147_483_647 // 5 else None,
+                                 _peak(timelines.get(key), count))
     return results

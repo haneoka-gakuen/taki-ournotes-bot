@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ournotes_bot.commands import handle_command, resolve_command
@@ -1089,6 +1089,30 @@ class CatalogConcurrencyTests(unittest.TestCase):
 
 
 class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_refresh_requires_guest_publication_and_checks_for_replacement(self):
+        publication = SimpleNamespace(snapshot=dict(
+            identities={s: {'server': s} for s in ('jp', 'intl')},
+            documents={s: {'songs': {}} for s in ('jp', 'intl')}))
+        repo = SimpleNamespace(data_source='haneoka', refresh_song_traits=lambda: None,
+                               practice_publication=Mock(return_value=None),
+                               song_metrics=SimpleNamespace(warm_rates=Mock(return_value=True)))
+        owner = RuntimeTasks(repo, SimpleNamespace(cutoff_sampling_enabled=False))
+        try:
+            self.assertIn('song_rates', owner.recover()['restored'])
+            self.assertIn('song_rates', owner.recover()['unchanged'])
+            self.assertEqual(owner.refresh_song_rates()['code'], 'empty')
+            repo.song_metrics.warm_rates.assert_not_called()
+            repo.practice_publication.side_effect = [publication, publication, None]
+            self.assertEqual(owner.refresh_song_rates()['code'], 'snapshot_changed')
+            repo.song_metrics.warm_rates.assert_called_once_with({'server': 'jp'}, {})
+            repo.practice_publication.side_effect = None
+            repo.practice_publication.return_value = publication
+            repo.song_metrics.warm_rates.side_effect = [False, True]
+            self.assertEqual(owner.refresh_song_rates()['code'], 'partial')
+            self.assertEqual(repo.song_metrics.warm_rates.call_count, 3)
+        finally:
+            await owner.close()
+
     async def test_practice_refresh_is_single_optional_and_pauses_for_catalog(self):
         repo = SimpleNamespace(data_source='haneoka', refresh_song_traits=lambda: None,
                                practice_publication=lambda: None)

@@ -233,16 +233,11 @@ def recommend_songs(repository, *, server: str, difficulty: str, low: int, high:
         return '请确认区服、谱面难度、等级范围和数量。'
     try:
         metrics = repository.song_metrics
-        snapshot = metrics.current(server)
+        snapshot, rates = metrics.current_fc(server) if fc else (metrics.current(server), {})
         source = snapshot.source
         if source.server != server:
             raise MetaError('source_incomplete', _BAD_VERSION)
         stats.update(visible_count=len(snapshot.songs), release=source.release_id)
-        rates = {}
-        if fc:
-            snapshot, rates = metrics.analysis(snapshot, references=True, rates=True)
-            if snapshot.source != source:
-                raise MetaError('source_incomplete', _BAD_VERSION)
         dates = _debut_dates(repository, source) if goal == 'latest' else {}
         rows, unknown, peers = _select(snapshot, difficulty, low, high, set(band_ids), dates, rates)
         return _report(snapshot, rows, unknown, peers, difficulty, low, high,

@@ -87,3 +87,7 @@ RANKING_FILES = (
 CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 QUERY_CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 CODE_FILES += ('../domain/calculator.py',)
+MUSIC_FILES = ('../query/song_selection.py', '../query/song_recommendation.py',
+               '../query/song_metrics.py', '../sources/haneoka/song_metrics.py')
+CODE_FILES += ('chat_tool_trace.py', 'song_scope.py') + MUSIC_FILES
+QUERY_CODE_FILES += MUSIC_FILES

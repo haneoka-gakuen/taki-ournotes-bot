@@ -359,8 +359,15 @@ def validate_timestamp(saved, now):
     return fetched
 
 
-def _check_visible_index(rows, total, ident, id_field, fetch_page):
+def check_visible_index(resource, rows, total, ident, spec, fetch_page):
     """Require the full index to agree with an independently traversed public collection."""
+    entities = spec.get("entities")
+    if (not isinstance(entities, dict) or not 0 < len(rows) < total
+            or spec.get("access") != f"api/v1/catalog/{resource}/access.json"
+            or entities.get("algorithm") != "fnv1a32-mod-256"
+            or entities.get("count") != total):
+        raise ValueError("incomplete Catalog index")
+    id_field = ENTITIES[resource]
     query = [("limit", 100)]
     seen_ids, seen_cursors = set(), set()
     # A page can stop at the item limit or after scanning eight of 256 shards.
@@ -1239,12 +1246,8 @@ class CatalogRepository:
                 if len(rows) != count:
                     # The manifest counts storage rows. Guest visibility can filter
                     # both index and page results while leaving the storage total.
-                    if (spec.get("access") != f"api/v1/catalog/{resource}/access.json"
-                            or spec.get("entities", {}).get("algorithm") != "fnv1a32-mod-256"
-                            or spec["entities"].get("count") != count):
-                        raise ValueError("incomplete Catalog index")
-                    _check_visible_index(
-                        rows, count, ident, ENTITIES[resource],
+                    check_visible_index(
+                        resource, rows, count, ident, spec,
                         lambda page: get(server, resource, ident, page=page),
                     )
                     # The shared snapshot's count describes its validated rows.

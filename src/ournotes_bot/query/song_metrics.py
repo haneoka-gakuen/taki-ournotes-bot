@@ -40,7 +40,47 @@ def _filter_value(field, raw):
     if field == 'level' and '.' in raw:
         raise MetaError('invalid_argument', INTEGER_LEVEL_HINT)
     value = float(raw)
+    if field == 'level' and not 1 <= value <= 40:
+        raise MetaError('invalid_argument', '谱面等级请填写 1 到 40 的整数。')
     return int(value) if value.is_integer() else value
+
+
+_LEVEL_RANGE = re.compile(r'(?<![\d./-])(?:lv\.?\s*)?(\d{1,2})\s*级?\s*[~〜至到–—-]\s*(\d{1,2})(?![\d./-])\s*级?')
+_OTHER_METRIC = re.compile(r'(?:bpm|nps|密度|时长|音符数?|note\s*数?)\s*$', re.I)
+
+
+def _level_intervals(text, filters):
+    # Interpret ranges before consuming labels or sort terms. "BPM 24~29"
+    # cannot silently turn into a level filter after the BPM label disappears.
+    def interval(match):
+        suffix = match.string[match.end():].lstrip()
+        if (_OTHER_METRIC.search(match.string[:match.start()])
+                or '级' not in match[0] and re.match(r'秒|首|月|日|号|年|键|个|(?:bpm|nps)(?!最|至少|至多|不|[>=<])', suffix)):
+            raise MetaError('invalid_argument', '请把谱面等级范围写成 24～29 级。')
+        filters.extend((MetaFilter('level', 'gte', _filter_value('level', match[1])),
+                        MetaFilter('level', 'lte', _filter_value('level', match[2]))))
+        return ' '
+
+    def strict(match):
+        if _OTHER_METRIC.search(match.string[:match.start()]):
+            return match[0]
+        value = _filter_value('level', match[2])
+        above = match[1] == '高于'
+        filters.append(MetaFilter('level', 'gte' if above else 'lte', value + (1 if above else -1)))
+        return ' '
+
+    text, count = _LEVEL_RANGE.subn(interval, text)
+    if count > 1:
+        raise MetaError('invalid_argument', '一次只能指定一个谱面等级区间。')
+    return re.sub(r'(?<!不)(高于|低于)\s*(\d{1,2})(?![\d.])\s*级?', strict, text)
+
+
+def _check_level_bounds(filters):
+    bounds = [f for f in filters if f.field == 'level']
+    low = max([1] + [f.value for f in bounds if f.op in ('gte', 'eq')])
+    high = min([40] + [f.value for f in bounds if f.op in ('lte', 'eq')])
+    if low > high:
+        raise MetaError('invalid_argument', '谱面等级范围冲突，请确认上下限。')
 
 
 def meta_question_text(question):
@@ -123,6 +163,8 @@ def parse_meta_question(question, repository, *, named_songs=True):
     if len(limits) > 1:
         raise MetaError('invalid_argument', '请只指定一个结果数量。')
     limit = count(limits[0]) if limits else None
+    if difficulty:
+        text = _level_intervals(text, filters)
     sort_patterns = ((r'最短', 'duration_seconds', 'asc'), (r'最长', 'duration_seconds', 'desc'),
         (HIGHEST_LEVEL, 'level' if difficulty else 'max_level', 'desc'),
         (rf'(?:{NOTE}\s*数?|音符数?)\s*(?:最多|最高)', 'notes', 'desc'),
@@ -161,6 +203,9 @@ def parse_meta_question(question, repository, *, named_songs=True):
         for match in re.finditer(pattern, text):
             filters.append(MetaFilter('level', 'gte' if match[2] == '以上' else 'lte', _filter_value('level', match[1])))
         text = re.sub(pattern, ' ', text)
+    _check_level_bounds(filters)
+    if len(filters) >= 2:
+        text = text.replace('且', ' ')
     if limit is None:
         match = re.search(r'(?<!哪)(\d+|[一二两三四五六七八九十]+)\s*首', text)
         if match:

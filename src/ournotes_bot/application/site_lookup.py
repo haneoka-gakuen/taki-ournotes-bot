@@ -13,7 +13,7 @@ from ..domain.attributes import ATTRIBUTE_NAMES
 from ..domain.info_catalog import CardRef, character_options
 from ..domain.model_calls import ModelError, require
 from ..domain.regions import REGIONS
-from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_name_variants, mentions_alias,
+from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_id, band_name_variants, mentions_alias,
                                     character_name_variants, information_character_aliases)
 from ..sources.errors import ChartDataError
 from ..sources.haneoka.notices import Notices, verify_catalog
@@ -103,6 +103,59 @@ def _recency_key(row):
     if isinstance(end, (int, float)):
         return (float(end), row.id)
     return (0.0, row.id)
+
+
+_LATEST_SONGS = re.compile(r'(?:最新|最近|近期|刚刚?)(?:实装|收录|新增|上线|加入|追加)?(?:的)?(?:新?歌曲?|乐曲|曲目|曲子|新曲)|新曲|新歌')
+_SONG_REQUEST = r'(?:的|所有|全部|最新|最近|近期|新|有哪些|有什么|收录|实装|新增|上线|加入|追加)*(?:歌曲?|乐曲|曲目|曲子|曲库|曲列表|新曲)'
+
+
+def _song_scope(question, query):
+    """Use explicit band intent before literal-title priority (e.g. Ave Mujica)."""
+    text = normalize(re.sub(r'《[^》]+》|「[^」]+」|“[^”]+”|"[^"]+"', '', question))
+    latest = bool(_LATEST_SONGS.search(text))
+    raw = normalize(query)
+    listing = latest and (raw in _RECENT_QUERIES or bool(_LATEST_SONGS.fullmatch(raw)))
+    term = re.sub(_SONG_REQUEST + '$', '', raw).removeprefix('乐队').removesuffix('乐队')
+    ident = band_id(term) if term else None
+    if not ident:
+        return None, latest, listing
+    # A tool may rewrite a nickname to the official name. The request itself
+    # must still establish band intent; never expand a quoted title to a band.
+    if (f'《{term}》' in normalize(question) or f'「{term}」' in normalize(question)
+            or re.search(re.escape(term) + r'(?:这首|同名曲)', text)):
+        return None, False, False
+    if re.search(r'五团|按乐队|各乐队', text):
+        return ident, latest, False
+    names = {term, *band_name_variants(BANDS[ident])}
+    names.update(normalize(alias) for alias, target in band_aliases()
+                 if band_name_variants(target) & band_name_variants(BANDS[ident]))
+    for name in names:
+        if not name or name not in text or (len(name) == 1 and not mentions_alias(question, name)):
+            continue
+        suffix = text.partition(name)[2]
+        if (name.endswith('团') or '乐队' + name in text or suffix.startswith('乐队')
+                or re.match(_SONG_REQUEST, suffix)):
+            return ident, latest, False
+    return None, latest, False
+
+
+def _latest_songs(rows, server, now):
+    # available_at includes event debuts and the existing launch-date correction.
+    # Raw start_at may still be a placeholder or the later regular release.
+    zone = REGIONS['jp' if server == 'jp' else 'tw'].tz
+    dated = []
+    for row in rows:
+        value = (row.catalog or {}).get('available_at')
+        if (not isinstance(value, str) or not value
+                or row.catalog.get('chart_source', {}).get('memory_only')):
+            continue
+        try:
+            stamp = datetime.fromisoformat(value.replace('/', '-')).replace(tzinfo=zone).timestamp()
+        except (ValueError, OSError, OverflowError):
+            continue
+        if stamp <= now:
+            dated.append((stamp, row))
+    return [row for _, row in sorted(dated, key=lambda pair: (-pair[0], pair[1].id))]
 
 
 def _alias_groups():
@@ -708,15 +761,23 @@ class SiteLookup:
             if ns and stripped_temporal.endswith(ns) and len(stripped_temporal) > len(ns):
                 stripped_temporal = stripped_temporal[:-len(ns)]
                 break
-        if not needle:
+        band, latest, recent_listing = None, False, False
+        if base_resource == 'songs':
+            if not self.allow_rewrite and len(needle) == 1 and any(normalize(a) == needle for a, _ in band_aliases()):
+                require(mentions_alias(self.question, query), 'query_entity_mismatch')
+            band, latest, recent_listing = _song_scope(self.question, query)
+        if band:
+            variants = band_name_variants(BANDS[band])
+            found = [row for row in rows if any(
+                variants & band_name_variants(name) for name in row.band.split(' / '))]
+            match_mode = 'band_exact'
+        elif not needle or recent_listing:
             found = list(rows)
             match_mode = 'listing'
         elif query.isdecimal():
             found = [row for row in rows if str(row['id'] if isinstance(row, dict) else row.id) == query]
             match_mode = 'id_exact'
         elif base_resource == 'songs' and (choices := exact_song_selection(view, query)) is not None:
-            if not self.allow_rewrite and len(needle) == 1 and any(normalize(a) == needle for a, _ in band_aliases()):
-                require(mentions_alias(self.question, query), 'query_entity_mismatch')
             found = list(choices)
             match_mode = 'entity_exact'
         elif base_resource in ('gachas', 'events') and stripped_temporal in _ACTIVE_QUERIES:
@@ -757,6 +818,9 @@ class SiteLookup:
                             scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
                             found = [row for _, _, row in scored]
                             match_mode = 'token_ranked'
+        if latest:
+            candidate_count = len(found)
+            found = _latest_songs(found, server, now)
         page_size = 8 if self.rich_details else 6
         offset = (args.get('page', 1) - 1) * page_size
         items = [self._candidate_item(resource, row, server, now) for row in found[offset:offset + page_size]]
@@ -764,6 +828,11 @@ class SiteLookup:
                       limited_listing=resource.startswith('notices:'), page=args.get('page', 1),
                       more=offset + page_size < len(found), items=items, match_mode=match_mode,
                       note='匹配只覆盖本次关键词，不代表相似搜索。候选标题不是正文。多个候选须按用户条件选择或澄清；公告保留源顺序，含置顶，第一条未必发布时间最新。')
+        if latest:
+            for row, item in zip(found[offset:offset + page_size], items):
+                item.pop('start_at', None)
+                item['available_at'] = row.catalog['available_at']
+            result.update(ordered_by='available_at_desc', excluded_without_verified_debut=candidate_count - len(found))
         if active_fallback:
             result['active_fallback'] = True
         return result

@@ -550,5 +550,135 @@ class SongTraitsTests(unittest.TestCase):
         self.assertIn('歌曲颜色', handle_command('/数据状态', self.repo))
 
 
+class SongRecommendationTests(unittest.TestCase):
+    """A retained first page or a high NPS value cannot stand in for FC evidence."""
+
+    def setUp(self):
+        from ournotes_bot.domain.meta_query import MetaSource
+        self.source = MetaSource('jp', 'r-fixture', 'source-fixture', 123)
+        self.repo = Mock()
+        self.stats = {}
+        self.options = dict(server='jp', difficulty='EXPERT', low=24, high=29, band_ids=(1,),
+                            goal='harder', limit=2, stats=self.stats)
+
+    @staticmethod
+    def row(i, level, fc, bands=(1,), *, title='', nps=4, confidence='低'):
+        from ournotes_bot.domain.meta_query import ChartReference, MetaSong
+        ref = ChartReference(fc=(fc, confidence) if fc is not None else None)
+        chart = (('play_level', level), ('level', level), ('nps', nps), ('notes', 533))
+        return MetaSong(str(100000 + i), title or f'歌{i}', bands, '组合', '', 120,
+                        ((), (), (), chart), references=(ChartReference(),) * 3 + (ref,))
+
+    def answer(self, *songs, rates=None, **kwargs):
+        from ournotes_bot.domain.meta_query import MetaSnapshot
+        from ournotes_bot.query.song_recommendation import recommend_songs
+        snap = MetaSnapshot(self.source, tuple(songs))
+        self.repo.song_metrics.current.return_value = snap
+        self.repo.song_metrics.analysis.return_value = snap, rates or {}
+        return recommend_songs(self.repo, **{**self.options, **kwargs})
+
+    def test_peers_precede_band_filter_and_density_is_not_a_substitute(self):
+        from types import SimpleNamespace
+        songs = [self.row(1, 25, 25.2, nps=14), self.row(2, 25, 26.5, nps=3),
+                 self.row(3, 25, 25.4, (2,)), self.row(4, 25, 25.8, (2,)),
+                 self.row(5, 25, None, nps=20), self.row(6, 23, 27), self.row(7, 27, 27.2)]
+        text = self.answer(*songs, rates={'100002:3': SimpleNamespace(peak=(40200, 18))})
+        for expected in ('《歌2》', '25级', 'FC 26.5', '+1.5', '同级中位 25.6', '4 张',
+                         '40.2 秒起 2 秒 18 个判定', '均为低可信', '缺少', '27级仅1张'):
+            self.assertIn(expected, text)
+        for other in ('歌1', '歌3', '歌4', '歌5', '歌6', '歌7'):
+            self.assertNotIn(other, text)
+        self.assertEqual(self.stats, dict(status='partial', release='r-fixture', visible_count=7,
+                                        matched_count=4, analyzed_count=3, displayed_count=1))
+
+    def test_two_sides_agree_with_nominal_and_median_and_ties_survive(self):
+        songs = [self.row(1, 25, 24.0), self.row(2, 25, 25.3), self.row(3, 25, 25.4),
+                 self.row(5, 25, 26.2), self.row(4, 25, 26.2)]
+        text = self.answer(*songs, goal='both')
+        self.assertIn('偏难 并列 《歌4》', text)
+        self.assertIn('偏易 《歌1》', text)
+        self.assertNotIn('歌2', text)
+        self.assertNotIn('歌5', text)
+        text = self.answer(*songs, goal='fc_high')
+        self.assertLess(text.index('歌4'), text.index('歌5'))
+        self.assertEqual(self.stats['displayed_count'], 2)
+        self.assertNotIn('歌2', self.answer(*songs, goal='easier'))
+
+    def test_small_sample_lists_facts_and_missing_estimates_remain_unknown(self):
+        text = self.answer(self.row(1, 29, 29.1), self.row(2, 29, 29.3))
+        self.assertIn('29级仅2张', text)
+        self.assertIn('仅列估值', text)
+        self.assertNotIn('偏难候选', text)
+        self.assertIn('FC 29.3', text)
+        text = self.answer(self.row(1, 25, None), self.row(2, None, None))
+        self.assertIn('缺少', text)
+        self.assertIn('无法核实', text)
+        self.assertEqual(self.stats['status'], 'partial')
+        self.assertEqual(self.stats['displayed_count'], 0)
+
+    def test_full_snapshot_before_limits_and_collaboration_counted_once(self):
+        songs = [self.row(i, 25, 25) for i in range(1, 18)]
+        songs += [self.row(18, 25, 25.9, (1, 2)), self.row(19, 25, 25.1, (3,)), self.row(20, 25, 28, (6,))]
+        text = self.answer(*songs, band_ids=(1, 2, 3, 4, 5), limit=1)
+        self.assertEqual(text.count('《歌18》'), 2)
+        self.assertNotIn('《歌20》', text)
+        self.assertIn('Ave Mujica', text)
+        self.assertEqual(self.stats['matched_count'], 19)
+        self.assertEqual(self.stats['displayed_count'], 2)
+        self.assertIn('歌20', self.answer(*songs, band_ids=(), limit=1))
+        self.assertEqual(self.stats['displayed_count'], 1)
+
+    def test_latest_uses_regional_available_at_and_same_source_only(self):
+        from types import SimpleNamespace
+        dates = ['2025/01/01'] * 9 + ['2025/01/02 12:00', '2025/01/02 12:00', '', '2999/11/11']
+        songs = [self.row(i, 25, None) for i in range(len(dates))]
+        catalog = [SimpleNamespace(id=int(s.song_id), catalog={'available_at': d}) for s, d in zip(songs, dates)]
+        identity = dict(releaseId=self.source.release_id, sourceId=self.source.source_id)
+        raw = dict(identities={'jp': identity}, documents={'jp': {'songs': {s.song_id: {} for s in songs}}})
+        self.repo.capture_catalog.return_value = SimpleNamespace(
+            metadata={'catalog_server': 'jp'}, source_snapshot=raw, songs=catalog, cache_state='fresh')
+        text = self.answer(*reversed(songs), goal='latest')
+        self.assertLess(text.index('歌9'), text.index('歌10'))
+        self.assertIn('2025/01/02 12:00', text)
+        self.assertEqual(self.stats['analyzed_count'], 11)
+        self.assertNotIn('歌12', text)
+        identity['sourceId'] = 'changed'
+        self.assertIn('版本不一致', self.answer(*songs, goal='latest'))
+        self.assertEqual(self.stats['status'], 'source_incomplete')
+        self.repo.song_metrics.analysis.assert_not_called()
+
+    def test_list_validates_scope_and_never_guesses_missing_bands(self):
+        text = self.answer(self.row(1, 25, 25, None), self.row(2, 25, 26), goal='list')
+        self.assertIn('歌2', text)
+        self.assertNotIn('歌1', text)
+        self.assertNotIn('FC', text)
+        self.assertEqual(self.stats['status'], 'partial')
+        self.repo.song_metrics.analysis.assert_not_called()
+        self.assertIn('版本不一致', self.answer(server='intl'))
+        self.assertEqual(self.stats['status'], 'source_incomplete')
+        self.assertIn('请确认', self.answer(low=29, high=28))
+        self.assertEqual(self.stats['status'], 'invalid_argument')
+        self.assertIn('请确认', self.answer(difficulty=''))
+
+    def test_long_recommendations_keep_every_band_and_whole_evidence_rows(self):
+        rows = [self.row(i, 25, 25 + i / 100, (i % 5 + 1,), title='练习曲' * 12 + str(i))
+                for i in range(50)]
+        text = self.answer(*rows, goal='fc_high', limit=10, band_ids=(1, 2, 3, 4, 5))
+        self.assertLessEqual(len(text), 1500)
+        self.assertGreaterEqual(self.stats['displayed_count'], 5)
+        self.assertEqual(self.stats['displayed_count'], text.count('同级中位'))
+        self.assertEqual(text.count('全连负荷从高到低'), 5)
+        self.assertIn('篇幅有限', text)
+
+    def test_source_failure_never_reuses_prior_counts_or_implicates_absent_songs(self):
+        from ournotes_bot.domain.meta_query import MetaError
+        self.answer(self.row(1, 25, 26))
+        self.repo.song_metrics.current.side_effect = MetaError('source_unavailable', '指标暂不可用')
+        self.assertEqual(self.answer(), '指标暂不可用')
+        self.assertEqual(self.stats['status'], 'source_unavailable')
+        self.assertNotIn('release', self.stats)
+        self.assertEqual(self.stats['displayed_count'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

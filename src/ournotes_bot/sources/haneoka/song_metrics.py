@@ -15,6 +15,7 @@ from ...domain.meta_query import ChartReference, MetaError, MetaSnapshot, MetaSo
 from ..json_validation import decode_json
 from ..errors import ChartDataError
 from .identity import release_identity, check_headers
+from .catalog import check_visible_index
 from .transport import ORIGIN, public_get, public_http_scope
 from .catalog_assets import asset_url
 from .chart_rates import decode_rates
@@ -192,15 +193,16 @@ class SongMetricsRepository:
     def _collect(self, server, deadline):
         total = 0
         documents = {}
-        def get(resource, identity=None, ids=()):
+        def get(resource, identity=None, ids=(), *, page=()):
             nonlocal total
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 raise MetaError('source_unavailable', '歌曲指标来源读取超时。')
             query = [('release', identity['releaseId'])] if identity else [('projection', 'identity')]
             query += [('id', key) for key in ids]
+            query.extend(page)
             limit = 512_000 if identity is None else 8_000_000
-            reused = identity is not None and resource in documents
+            reused = identity is not None and resource in documents and not page
             try:
                 if reused:
                     value = documents[resource]
@@ -237,10 +239,14 @@ class SongMetricsRepository:
         identity = release_identity(get('release'), server)
         source = MetaSource(server, identity['releaseId'], identity['sourceId'], self.clock())
         cached = self._cache.get(server)
-        if cached and (cached.source.release_id, cached.source.source_id) == (source.release_id, source.source_id):
-            return replace(cached, source=source)
         if self.documents is not None:
             documents = self.documents(server, identity) or {}
+        # Visibility may change within a single release. A current guest publication
+        # can confirm the same ID set, otherwise verify the public index again.
+        same_release = cached and (cached.source.release_id, cached.source.source_id) == (source.release_id, source.source_id)
+        if same_release and isinstance(documents.get('songs'), dict) and (
+                documents['songs'].keys() == {song.song_id for song in cached.songs}):
+            return replace(cached, source=source)
         catalog = get('catalog', identity)
         if catalog.get('server') != server or catalog.get('sourceId') != source.source_id:
             raise MetaError('source_incomplete', '目录来源版本不一致。')
@@ -253,14 +259,31 @@ class SongMetricsRepository:
             if type(count) is not int or not 1 <= count <= 5000:
                 raise MetaError('source_incomplete', '来源目录数量无效。')
             rows = get(name, identity)
-            if len(rows) != count or any(not re.fullmatch(r'[1-9][0-9]{0,15}', k) for k in rows):
+            if any(not re.fullmatch(r'[1-9][0-9]{0,15}', k) for k in rows):
+                raise MetaError('source_incomplete', '来源目录数量或 ID 不完整。')
+            if name == 'songs' and len(rows) < count and name not in documents:
+                try:
+                    check_visible_index(name, rows, count, identity, info,
+                                        lambda page: get(name, identity, page=page))
+                except MetaError:
+                    raise
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise MetaError('source_incomplete', '公开歌曲目录和分页结果不一致。') from exc
+            elif len(rows) != count:
                 raise MetaError('source_incomplete', '来源目录数量或 ID 不完整。')
             return rows
-        songs, meta, bands = collection('songs'), collection('song-meta'), collection('bands')
-        if set(meta) != set(songs) or any(not isinstance(v, dict) or v.get('bandId') != int(k) for k, v in bands.items()):
-            raise MetaError('source_incomplete', '歌曲指标或乐队目录不完整。')
+        songs = collection('songs')
         if any(not isinstance(v, dict) or v.get('musicId') != int(k) for k, v in songs.items()):
             raise MetaError('source_incomplete', '歌曲索引身份不一致。')
+        if same_release and songs.keys() == {song.song_id for song in cached.songs}:
+            return replace(cached, source=source)
+        meta, bands = collection('song-meta'), collection('bands')
+        # Storage metadata can include invisible entries only up to the verified
+        # manifest gap. Never fetch, cache or expose their song details.
+        if (not songs.keys() <= meta.keys() or len(meta) > resources['songs']['count']
+                or any(not isinstance(v, dict) or v.get('bandId') != int(k) for k, v in bands.items())):
+            raise MetaError('source_incomplete', '歌曲指标或乐队目录不完整。')
+        meta = {k: meta[k] for k in songs}
         records = []
         keys = sorted(songs, key=int)
         for start in range(0, len(keys), 100):
@@ -291,7 +314,9 @@ class SongMetricsRepository:
         try:
             current = self._cache.get(server)
             if current is None or (current.source.release_id, current.source.source_id) != (
-                    source.release_id, source.source_id):
+                    source.release_id, source.source_id) or (
+                    current.songs is not snapshot.songs and
+                    tuple(s.song_id for s in current.songs) != tuple(s.song_id for s in snapshot.songs)):
                 return snapshot, {}
             if references and current.compact:
                 try:

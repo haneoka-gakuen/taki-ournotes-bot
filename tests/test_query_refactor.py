@@ -20,6 +20,32 @@ from ournotes_bot.natural_query.query_validation import OutcomeCode, validate_ca
 
 
 class QueryRefactorTests(unittest.TestCase):
+    def test_song_selection_validated_arguments_and_independent_switches(self):
+        from ournotes_bot.query.song_selection import parse_selection
+        previous = parse_selection('五团 FC 诈称曲有哪些？')
+        for text in ('EX 24~29', 'EX 24～29级', 'EX 24-29', 'EX 24至29',
+                     'EX 24到29', 'EX 24级以上且29级以下', 'EX 高于23且低于30'):
+            with self.subTest(text=text):
+                scope = parse_selection(text, previous)
+                self.assertEqual((scope.goal, scope.difficulty, scope.low, scope.high),
+                                 ('harder', 'EXPERT', 24, 29))
+        changed = parse_selection('那换成韩服，缩小到25～27', scope)
+        self.assertEqual((changed.region, changed.low, changed.high), ('kr', 25, 27))
+        for text in ('EX 29~24', 'EX 24~41', 'EX 0~25', 'EX 24~26 27级', '日服韩服 EX 25级'):
+            self.assertTrue(parse_selection(text, scope).issue, text)
+        for text in ('不要 FC 诈称曲', 'GBP EX 24～29 诈称曲', '歌名《24-29》的 FC 诈称曲',
+                     '五团12月23日最新歌曲', '五团 24～29 秒的歌曲有哪些', '我已经 FC 了 EX 25',
+                     'EX 24～29 NPS最高的前10首', '按刚才的范围给我讲剧情', '推荐最新的纵连谱面',
+                     '怎么练习短纵连和长纵连', '五团 BPM 24~29 诈称曲'):
+            self.assertIsNone(parse_selection(text, scope), text)
+        query = '给我推荐短纵连和长纵连练习曲'
+        with patch.dict(os.environ, {'OURNOTES_SONG_PRACTICE': '0'}):
+            self.assertIsNone(parse_selection(query))
+            self.assertTrue(parse_selection('EX 24～29', scope))
+        with patch.dict(os.environ, {'OURNOTES_SONG_SELECTION': '0'}):
+            self.assertTrue(parse_selection(query))
+            self.assertIsNone(parse_selection('EX 24～29', scope))
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -676,6 +702,63 @@ class QueryRefactorTests(unittest.TestCase):
         result = select_meta(replace(spec, filters=(MetaFilter('duration_seconds','lte',80),)), snap)
         self.assertFalse(result.rows)
         self.assertEqual(result.status,'partial')
+
+    def test_level_intervals_are_grounded_and_do_not_consume_other_numbers(self):
+        from dataclasses import asdict
+        from ournotes_bot.domain.meta_query import MetaError
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.natural_query.native_tools import grounded_meta
+        from ournotes_bot.query.song_metrics import parse_meta_question
+
+        def question(levels):
+            return f'日服 EX {levels} NPS最高的前10首'
+        expected = parse_meta_question(question('24级以上 29级以下'), self.repo)
+        args = {'queries': [json.loads(json.dumps(asdict(expected)))]}
+        for form in ('24~29级', '24～29', '24-29级', '24至29', '24 到 29 级', '24级以上且29级以下',
+                     '高于23级且低于30级', '24级〜29级', '高于23且低于30', 'Lv.24–29'):
+            with self.subTest(levels=form):
+                self.assertEqual(grounded_meta(question(form), args, self.repo), (expected,))
+        with self.assertRaises(ModelError):
+            grounded_meta(question('25~29级'), args, self.repo)
+        for invalid in ('29~24级', '29级以上且24级以下', '24~41级', '0~29级', '24.5~29级', '24~29秒',
+                        '24~29 30~31', '1/24~1/29', 'BPM 24~29', '24~29 BPM', '24~29级 等级>=30', '高于40级', '低于1级'):
+            with self.subTest(invalid=invalid), self.assertRaises(MetaError):
+                parse_meta_question(question(invalid), self.repo, named_songs=False)
+        title = parse_meta_question('《24~29》 EX 的 NPS 是多少？', self.repo)
+        self.assertFalse(title.filters)
+        self.assertIn('《24~29》', title.subject)
+
+    def test_site_song_band_scope_and_debut_order_precede_pagination(self):
+        from ournotes_bot.application.site_lookup import SiteLookup
+        from datetime import datetime, timezone
+
+        self.repo.metadata.update(data_source='haneoka', data_version='fixture', text_version='fixture')
+        titles = ['Ave Mujica'] + [f'第{i}首' for i in range(1, 12)]
+        dates = ['2026/09/24'] * 8 + ['2026/12/16 15:00', '2026/12/16 15:00', '', '2027/01/01']
+        self.repo.songs = [replace(self.repo.songs[0], id=100001+i, title=title, titles=(title,),
+                                   band='Ave Mujica', catalog={'available_at': day},
+                                   start_at='2026-12-22T00:00:00Z')
+                           for i, (title, day) in enumerate(zip(titles, dates))]
+        def lookup(question, query='Ave Mujica', page=1):
+            search = SiteLookup(self.repo, question, verify=lambda *_: None, rich_details=True, allow_rewrite=True,
+                                clock=lambda: datetime(2026, 12, 23, tzinfo=timezone.utc).timestamp())
+            return search.search(dict(resource='songs', server='jp', query=query, page=page), None)
+        self.assertEqual(lookup('查《Ave Mujica》这首歌')['total_in_snapshot'], 1)
+        self.assertEqual(lookup('Ave Mujica是哪个乐队的歌')['total_in_snapshot'], 1)
+        self.assertEqual(lookup('按五团分别列出曲目')['total_in_snapshot'], 12)
+        self.assertEqual(lookup('五团中《Ave Mujica》这首歌是谁唱的')['total_in_snapshot'], 1)
+        ordinary = lookup('Ave Mujica乐队有哪些歌')
+        self.assertEqual(ordinary['total_in_snapshot'], 12)
+        self.assertEqual(ordinary['items'][0]['title'], 'Ave Mujica')
+        recent = lookup('Ave Mujica 最近实装的歌')
+        self.assertEqual(recent['total_in_snapshot'], 10)
+        self.assertEqual([r['id'] for r in recent['items'][:2]], [100009, 100010])
+        self.assertEqual(recent['items'][0]['available_at'], dates[8])
+        self.assertTrue(recent['more'])
+        second = lookup('鸡团最新歌曲', '鸡团', page=2)
+        self.assertEqual([r['id'] for r in second['items']], [100007, 100008])
+        self.assertFalse(second['more'])
+        self.assertEqual(lookup('最新歌曲', '最新歌曲')['items'][0]['id'], 100009)
 
     def test_meta_unknown_conditions_and_contract_limits_are_terminal(self):
         from ournotes_bot.domain.meta_query import MetaError, MetaQuerySpec, MetaOrder

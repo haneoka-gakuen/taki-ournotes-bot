@@ -381,6 +381,17 @@ class QueryAgent:
         if decimal_song_question(question, repository):
             return self._finish_terminal(state, OutcomeCode.INVALID_ARGUMENTS, INTEGER_LEVEL_HINT, cache=False)
 
+        from ..query.song_selection import answer_selection, parse_selection
+        selection = parse_selection(question)
+        if selection:
+            stats = {}
+            text = answer_selection(selection, repository, stats)
+            state.local_parsed = True
+            code = {'ok': OutcomeCode.SUCCESS, 'partial': OutcomeCode.SUCCESS,
+                    'empty': OutcomeCode.EMPTY, 'invalid_argument': OutcomeCode.INVALID_ARGUMENTS,
+                    'clarify': OutcomeCode.AMBIGUOUS}.get(stats.get('status', 'ok'), OutcomeCode.DATA_UNAVAILABLE)
+            return self._finish_terminal(state, code, text, cache=False)
+
         from ..domain.meta_query import MetaError
         from ..query.song_metrics import parse_meta_question
         try:

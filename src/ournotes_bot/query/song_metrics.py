@@ -275,11 +275,22 @@ def _level_comparison(text):
 
 
 def parse_chat_ranking_question(question):
-    """Recognize a complete, single-song ranking in ordinary chat."""
+    """Recognize complete rankings that fit one ordinary chat reply."""
     text = unicodedata.normalize('NFKC', question).casefold().strip()
     comparison = _level_comparison(text)
     if comparison:
         return comparison
+    if re.search(r'nps|密度', text) and re.search(r'\d', text):
+        # Explicit bounded requests need no speculative tool arguments. Treat
+        # extra constraints, titles and larger pages as regular chat as before.
+        try:
+            metric = parse_meta_question(text, None, named_songs=False)
+        except MetaError:
+            metric = None
+        if (metric and metric.limit <= 10 and len(metric.order_by) == 2
+                and metric.order_by[0].field == 'nps' and len(metric.filters) == 2
+                and {f.op for f in metric.filters if f.field == 'level'} == {'gte', 'lte'}):
+            return metric
     if not re.search(rf'最短|最长|{HIGHEST_LEVEL}', text) or not re.search(r'歌|谱面|时长|哪一?首', text):
         return None
     # A joined address is valid only when the remainder forms a complete band ranking.

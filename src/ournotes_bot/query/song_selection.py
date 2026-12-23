@@ -66,7 +66,7 @@ _OTHER = re.compile(r'《|》|「|」|https?://|gbp|pjsk|maimai|arcaea|osu!|世�
                     r'\d[./:]\d|\d{3,}|(?:\d+\s*(?:月|日|号|秒|键|毫秒))|昨天|上星期|上个月|[红蓝绿紫黄]色|翻唱|原创')
 _SONG = re.compile(r'谱面|练习曲|曲目|曲子|歌曲|新曲|新歌|收录|实装|哪[一几]?首|歌单|曲库|乐曲|歌|首')
 _WANT = re.compile(r'哪些|哪[几一]?首|有啥|有什么|有没有|推荐|给我|帮我|找|筛|挑|列|整理|查询|查一|看看|盘点|排名|排行|清单|一览|合集|分别|说说')
-_RECENT = re.compile(r'最新|新收录|新实装|最近(?:新|增加|新增|加入|收录|实装|更新|追加|上架)|最近的?新[歌曲]')
+_RECENT = re.compile(r'最新|新收录|新实装|最近(?:新|增加|新增|加入|收录|实装|更新|追加|上架)|最近的?(?:新?[歌曲]|乐曲)')
 _SPECIAL = re.compile(r'短纵连?|长纵连?|纵连')
 _HISTORY = re.compile(r'(?:目前|我)?(?:已经|已|刚)?(?:攻克|打过|打完|打通|通过|过了|能打|打得过|打得动|fc了|全连了)[^,。!?;]{0,42}(?:[,。;]|$)')
 
@@ -74,6 +74,10 @@ _HISTORY = re.compile(r'(?:目前|我)?(?:已经|已|刚)?(?:攻克|打过|打�
 def _clean(question):
     text = unicodedata.normalize('NFKC', question).casefold().strip()
     return re.sub(r'^(?:<@!?\w+>|@?taki|@?立希)[\s,:]*', '', text).strip()
+
+
+def shared_scope_requested(question):
+    return bool(_SHARE.search(_clean(question)))
 
 
 def _bounds(text, diff):
@@ -123,10 +127,11 @@ def _goal(text, bands):
         easy = '逆诈称' in text
         hard = '诈称' in text.replace('逆诈称', '')
         return 'both' if easy and hard else 'easier' if easy else 'harder'
-    if _FC.search(text) and _WANT.search(text) and re.search(r'(?:高|低)于(?:标级|标定等级|标称等级)', text):
+    if (_FC.search(text) or '实际难度' in text) and _WANT.search(text) and re.search(
+            r'(?:高|低)于(?:标级|标定等级|标称等级)', text):
         return 'harder' if '高于' in text else 'easier'
     if _RECENT.search(text) and _SONG.search(text) and (_WANT.search(text) or bands
-                                                       or re.search(r'最新(?:的)?(?:[几一两\d]首)?(?:曲目|歌曲?|乐曲|新曲)', text)):
+                                                       or re.search(r'(?:最新|最近)(?:的)?(?:[几一两\d]首)?(?:曲目|歌曲?|乐曲|新曲)', text)):
         return 'latest'
     if (bands or _RANGE.search(text)) and _FC.search(text) and re.search(r'最难|最高|偏难|最难打|从高到低', text):
         return 'fc_high'
@@ -145,7 +150,7 @@ def parse_selection(question, previous=None, *, shared=False):
         return None
     text = _HISTORY.sub(' ', raw)
     # A technical goal must come from a user request, not a quoted bot promise.
-    explicit_share = bool(_SHARE.search(text))
+    explicit_share = shared_scope_requested(text)
     if shared and not explicit_share:
         previous = None
     bands = tuple(range(1, 6)) if _ALL.search(text) else tuple(
@@ -166,9 +171,9 @@ def parse_selection(question, previous=None, *, shared=False):
         bare = re.sub(name, '', bare)
     bare = re.sub(r'主要打|我打|我主要打|同样|我也|再试一次|再试试|给我一份|这个|范围|难度|区间|用|改成|换成|改为|切到|缩小到|缩到|且|'
                   r'改到|换到|再来|继续|只看|还是|那|呢|吧|呀|了|就|也|请你|请|着重|找|在|内|按|只|的|我|要|[\s,。?!:、]', '', bare)
-    follow = previous and (explicit_share and (goal or not bare) or (not bare and (
-        regions or diffs or bands or _RANGE.search(text) or _SINGLE.search(text) or '再试' in text
-        or any(pattern.search(text) for pattern, _ in LEVEL_PHRASES))))
+    changed = (regions or diffs or bands or _RANGE.search(text) or _SINGLE.search(text) or '再试' in text
+               or any(pattern.search(text) for pattern, _ in LEVEL_PHRASES))
+    follow = previous and (explicit_share and goal or not bare and (explicit_share or changed))
     if previous and goal and not follow and (re.match(r'^(?:那|改成|换成|只看|同样|再看)', text)
                                               or re.fullmatch(r'(?:逆)?诈称[谱曲]?呢[?。]?', text)):
         follow = True

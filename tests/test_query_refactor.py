@@ -23,6 +23,8 @@ class QueryRefactorTests(unittest.TestCase):
     def test_song_selection_validated_arguments_and_independent_switches(self):
         from ournotes_bot.query.song_selection import parse_selection
         previous = parse_selection('五团 FC 诈称曲有哪些？')
+        self.assertFalse(parse_selection('找五团实际难度高于标级的歌曲').fc_requested)
+        self.assertEqual(parse_selection('日服最近的歌曲有哪些').goal, 'latest')
         for text in ('EX 24~29', 'EX 24～29级', 'EX 24-29', 'EX 24至29',
                      'EX 24到29', 'EX 24级以上且29级以下', 'EX 高于23且低于30'):
             with self.subTest(text=text):
@@ -708,7 +710,7 @@ class QueryRefactorTests(unittest.TestCase):
         from ournotes_bot.domain.meta_query import MetaError
         from ournotes_bot.domain.model_calls import ModelError
         from ournotes_bot.natural_query.native_tools import grounded_meta
-        from ournotes_bot.query.song_metrics import parse_meta_question
+        from ournotes_bot.query.song_metrics import parse_chat_ranking_question, parse_meta_question
 
         def question(levels):
             return f'日服 EX {levels} NPS最高的前10首'
@@ -718,6 +720,10 @@ class QueryRefactorTests(unittest.TestCase):
                      '高于23级且低于30级', '24级〜29级', '高于23且低于30', 'Lv.24–29'):
             with self.subTest(levels=form):
                 self.assertEqual(grounded_meta(question(form), args, self.repo), (expected,))
+                self.assertEqual(parse_chat_ranking_question(question(form)), expected)
+        for text in ('GBP EX 24~29 NPS最高的前10首', '日服 EX 24~29 NPS最高的前20首',
+                     '日服 EX 24~29 NPS最高的前10首，适合练纵连吗？'):
+            self.assertIsNone(parse_chat_ranking_question(text))
         with self.assertRaises(ModelError):
             grounded_meta(question('25~29级'), args, self.repo)
         for invalid in ('29~24级', '29级以上且24级以下', '24~41级', '0~29级', '24.5~29级', '24~29秒',

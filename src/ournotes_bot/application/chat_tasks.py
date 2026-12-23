@@ -236,7 +236,7 @@ class TaskContexts:
                 and all(valid_source(mid, stamp) for mid, stamp in task.source_messages.items())):
             return task.analysis
 
-    def song_selection(self, request, rows, preview, valid_source):
+    def song_selection(self, request, rows, preview, valid_source, *, share=False):
         """Only an acknowledged, visible answer and its actual user can anchor a scope."""
         current = request.message_id
         reference = request.reference and request.reference['message_id']
@@ -246,14 +246,31 @@ class TaskContexts:
         if not earlier:
             return None
         by_id = {r['message_id']: r for r in earlier}
-        answer = by_id.get(reference) if reference else earlier[-1]
+        scope_key = self.key(request)
+        if reference:
+            answer = by_id.get(reference)
+        elif share:
+            # Commit order is the order of receipts, including when the wall
+            # clock is tied. Never search past a different most recent topic.
+            latest = next((task for key, task in reversed(self.tasks.items())
+                           if key[0] == scope_key[0] and task.delivery in by_id), None)
+            answer = by_id.get(latest.delivery) if latest else None
+            if earlier[-1]['role'] != 'assistant' or not any(
+                    task.delivery == earlier[-1]['message_id'] and key[0] == scope_key[0]
+                    for key, task in self.tasks.items()):
+                return None
+        else:
+            # Another speaker can receive a reply while this player is typing.
+            # The player's own delivered clarification retains its exact identity.
+            own = self.tasks.get(scope_key)
+            answer = by_id.get(own.delivery) if own and own.selection else None
         if not answer or answer['role'] != 'assistant' or (not reference and preview and
                 preview.strip() != answer['text'].strip()):
             return None
         user = by_id.get(answer.get('reply_to'))
         if not user or user['role'] != 'user':
             return None
-        key = (self.key(request)[0], user['speaker_id'])
+        key = (scope_key[0], user['speaker_id'])
         task = self.tasks.get(key)
         if (not task or not task.selection or task.delivery != answer['message_id']
                 or not 0 < task.selection_ack_ms <= request.timestamp_ms

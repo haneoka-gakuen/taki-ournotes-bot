@@ -6411,6 +6411,14 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('24', practice)
         self.assertNotIn('合成', practice)
         self.assertEqual(self.repo.song_metrics.current.call_count, 2)
+        # All four ACKs share a clock tick. Stored ordering timestamps can put
+        # the earlier, longer FC chain after this speaker's own clarification.
+        with patch('ournotes_bot.query.song_practice.read_index', return_value={}):
+            reply = await send('EX 24～29', 5)
+        self.assertIn('0/2', reply)
+        self.assertIn('纵连', reply)
+        self.assertNotIn('估值', reply)
+        self.assertEqual(self.repo.song_metrics.current.call_count, 3)
         self.client.request.assert_not_called()
 
     async def test_song_selection_practice_reply_checks_real_index_and_avoids_chart_fetch(self):
@@ -6446,6 +6454,22 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await ask('/查 EX 24～29 ' + question, 4), answer)
             fetch.assert_not_called()
             self.client.request.assert_not_called()
+
+    async def test_song_selection_range_metrics_are_answered_without_a_model(self):
+        self.analysis_catalog()
+        baseline = self.repo.song_metrics.current('jp')
+        self.repo.song_metrics.current.side_effect = None
+        self.repo.song_metrics.current.return_value = replace(baseline, songs=tuple(
+            replace(song, charts=(*song.charts[:3], (*song.charts[3], ('level', 28))))
+            for song in baseline.songs))
+        self.repo.song_metrics.current.reset_mock()
+        plan, attempts = await self.prepare_native('/聊 日服 EX 24~29级 NPS最高的前10首')
+        self.assertFalse(attempts)
+        text = plan['parts'][0]['text']
+        self.assertIn('NPS', text)
+        self.assertLess(text.index('合成星河'), text.index('合成晴空'))
+        self.repo.song_metrics.current.assert_called_once_with('jp')
+        self.client.request.assert_not_called()
 
     async def test_song_selection_rollover_and_query_parity(self):
         self.analysis_catalog()

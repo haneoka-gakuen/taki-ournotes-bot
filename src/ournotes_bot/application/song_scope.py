@@ -5,15 +5,17 @@ import re
 
 from ..domain.regions import CURRENT_REGION, REGIONS
 from ..natural_query.native_tools import chat_query_question
-from ..query.song_selection import answer_selection, parse_selection
+from ..query.song_selection import answer_selection, parse_selection, shared_scope_requested
 from .replies import PreparedReply
 
 
 async def song_scope_reply(agent, work, question, history, preview, valid_source, deadline):
     request = work.request
     rows = [json.loads(item['content']) for item in history]
-    prior = agent.tasks.song_selection(request, rows, preview, valid_source)
-    plan = parse_selection(chat_query_question(question), prior[0].selection if prior else None,
+    question = chat_query_question(question)
+    prior = agent.tasks.song_selection(request, rows, preview, valid_source,
+                                       share=shared_scope_requested(question))
+    plan = parse_selection(question, prior[0].selection if prior else None,
                            shared=bool(prior and prior[2]))
     if plan is None:
         return None

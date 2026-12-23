@@ -110,7 +110,7 @@ def _snapshot(saved, song, chart, now, server="jp"):
     if hashlib.sha256(raw).hexdigest() != saved.get("sha256"):
         raise ChartDataError("Haneoka chart cache checksum mismatch")
     score = validate_score(raw)
-    return ChartData(score, "haneoka", identity["releaseId"], identity["sourceId"], "cached", server)
+    return ChartData(score, "haneoka", identity["releaseId"], identity["sourceId"], "cached", server, saved["sha256"])
 
 
 def _read(path):
@@ -169,7 +169,11 @@ def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None) -> Chart
                 saved = _read(path)
                 cached = _snapshot(saved, song, chart, now, server)
                 if (now - saved["fetched_at"] < CHART_CACHE_TTL
-                        and (captured is None or cached.release_id == identity['releaseId'])):
+                        and (captured is None or (
+                            cached.release_id == identity['releaseId']
+                            and cached.source_id == identity['sourceId']
+                            and all(entry.get(k) == v for k, v in _select(saved["song"], song, chart).items())
+                        ))):
                     return cached
             except (OSError, ValueError, TypeError, RecursionError, ChartDataError):
                 pass

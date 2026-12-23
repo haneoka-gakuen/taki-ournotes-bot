@@ -989,6 +989,14 @@ class CatalogRepository:
         self.saved, self.saved_publication = publication.snapshot, publication
         return publication
 
+    def public_chart_songs(self, region):
+        """Read the verified anonymous disk snapshot only, without refreshing or publishing."""
+        saved = visible_snapshot(self._read_envelope())
+        records, _ = validate(saved, self.clock(), region=region)
+        ident = saved["identities"][region.catalog]
+        return ident, tuple(song for song in records[0]
+                            if song.catalog["chart_source"]["identity"] == ident)
+
     def _read_public_snapshot(self):
         try:
             return self._read()

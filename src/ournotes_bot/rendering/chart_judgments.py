@@ -20,7 +20,7 @@ def f(value):
     return struct.unpack('f', struct.pack('f', value))[0]
 
 
-def judgments(notes, position, ms_position, bases, eighths):
+def judgments(notes, position, ms_position, bases, eighths, *, observe=None):
     def read(raw):
         node = dict(type='tap', t=0, pos=0, size=6, visible=True,
                     crit=False, dir='up', ease='linear')
@@ -140,5 +140,8 @@ def judgments(notes, position, ms_position, bases, eighths):
                 if op==122: identity=long_lines.get(slot,guide_lines.get(slot,-1))
                 item['ids']=[identity]
                 if identity in active: active[identity]['middle'].append(item)
-            if op not in UNJUDGED: result.append(item['ms'])
+            if op not in UNJUDGED:
+                result.append(item['ms'])
+                if observe is not None:
+                    observe(item['ms'], op, item['lane'], item['width'])
     return [v/1000 for v in sorted(result)]

@@ -1008,6 +1008,19 @@ class CatalogTests(unittest.TestCase):
             *_,report=self.repo.synchronize_with_info()
         self.assertTrue(report['persisted']);self.assertEqual(self.repo._read(),self.repo.saved)
 
+    def test_practice_source_is_verified_public_disk_only(self):
+        self.repo._write(self.saved)
+        for code in ('jp', 'tw'):
+            region = REGIONS[code]
+            identity, songs = self.repo.public_chart_songs(region)
+            self.assertEqual(identity, self.saved['identities'][region.catalog])
+            self.assertEqual({str(s.id) for s in songs}, set(self.saved['documents'][region.catalog]['songs']))
+        self.assertFalse(self.calls)
+        self.repo._revoked_path.touch()
+        with self.assertRaises(ValueError):
+            self.repo.public_chart_songs(REGIONS['jp'])
+
+
     def setUp(self):
         fixture = json.loads(FIXTURE.read_bytes())
         self.saved, self.expected = fixture["snapshot"], fixture["expected_yume"]

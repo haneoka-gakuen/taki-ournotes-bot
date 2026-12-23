@@ -404,8 +404,10 @@ def explicit_entities(repository, text):
     boundary = r'(?:[和与與跟、，,。？?；;\n]|比[较較]|[对對]比|[换換]成|改成|\bvs\.?\b)(?![^《》\n]{0,96}》)'
     song_clauses = []
     card_kind = rf'(?:{_MEMBER_CUE.pattern}|卡牌|card|(?:{_SUPPORT_CUE.pattern})卡?)'
-    paired = re.sub(rf'(({card_kind})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(?=#?\d)(?![^《》\n]{0,96}》)',
-                    r'\1和\2', text, flags=re.I)
+    paired = re.sub(
+        rf'(({card_kind})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(#?\d+)(?:\s*[号號]\s*({card_kind}))?'
+        r'(?![^《》\n]{0,96}》)',
+        lambda m: m[1] + '和' + (m[4] or m[2]) + m[3], text, flags=re.I)
     for part in re.split(boundary, paired, maxsplit=24, flags=re.I)[:24]:
         if not part.strip(): continue
         if support and member:

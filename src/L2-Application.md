@@ -24,7 +24,7 @@ ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及�
 
 ## Responsibilities
 
-群聊选曲由 `application/song_scope.py` 在已核对来源的可见对话中恢复公开筛选条件。只有已确认送达的追问或结果能接续。`application/chat_tool_trace.py` 固定调用时的工具名及可用性，分别记录执行和写回模型上下文的状态。`application/song_practice_index.py` 是独立的低优先级索引任务，聊天不调用它下载谱面。
+群聊选曲由 `application/song_scope.py` 在已核对来源的可见对话中恢复公开筛选条件。只有已确认送达的追问或结果能接续。`application/chat_tool_trace.py` 固定调用时的工具名及可用性，分别记录执行和写回模型上下文的状态。`application/runtime_tasks.py` 调度 `application/song_practice_index.py` 跟随匿名公开曲库分批核验双服四档谱面，切版复核原谱后复用未变片段。聊天路径不下载原谱。
 
 CLI 模式与组合、配置根/数据路径、包身份；为多个系统域提供无业务反向依赖的 AI 传输和文案查找叶子。组合根与共享叶子的调用方向必须分开描述。
 

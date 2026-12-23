@@ -6455,6 +6455,19 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             fetch.assert_not_called()
             self.client.request.assert_not_called()
 
+    async def test_song_selection_public_filters_do_not_require_full_regional_sync(self):
+        self.analysis_catalog()
+        self.repo.data_source = 'haneoka'
+        self.repo.current_query_view.side_effect = AssertionError('unexpected full catalog sync')
+        for seq, prefix in enumerate(('/聊 ', '/查 '), 1):
+            plan, attempts = await self.prepare_native(prefix+'国际服 HARD 1~40级 推荐短纵连和长纵连谱面', seq=seq)
+            self.assertFalse(attempts)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            self.assertIn('国际服 HARD', plan['parts'][0]['text'])
+        self.assertEqual([c.args[0] for c in self.repo.song_metrics.current.call_args_list], ['intl']*2)
+        self.client.request.assert_not_called()
+
     async def test_song_selection_range_metrics_are_answered_without_a_model(self):
         self.analysis_catalog()
         baseline = self.repo.song_metrics.current('jp')

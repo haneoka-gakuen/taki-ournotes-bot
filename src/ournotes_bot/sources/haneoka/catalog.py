@@ -359,7 +359,7 @@ def validate_timestamp(saved, now):
     return fetched
 
 
-def check_visible_index(resource, rows, total, ident, spec, fetch_page):
+def check_visible_index(resource, rows, total, ident, spec, fetch_page, *, collect=False):
     """Require the full index to agree with an independently traversed public collection."""
     entities = spec.get("entities")
     if (not isinstance(entities, dict) or not 0 < len(rows) < total
@@ -370,6 +370,7 @@ def check_visible_index(resource, rows, total, ident, spec, fetch_page):
     id_field = ENTITIES[resource]
     query = [("limit", 100)]
     seen_ids, seen_cursors = set(), set()
+    verified = {}
     # A page can stop at the item limit or after scanning eight of 256 shards.
     for _ in range(32 + (total + 99) // 100):
         page = fetch_page(query)
@@ -383,10 +384,12 @@ def check_visible_index(resource, rows, total, ident, spec, fetch_page):
                     or key != str(integer(item["value"][id_field], 1))):
                 raise ValueError("Catalog public page identity mismatch")
             seen_ids.add(key)
+            if collect:
+                verified[key] = item["value"]
         cursor = page["nextCursor"]
         if cursor is None:
             if seen_ids == rows.keys():
-                return
+                return verified
             break
         if not isinstance(cursor, str) or not 0 < len(cursor) <= 2048 or cursor in seen_cursors:
             break
@@ -1403,10 +1406,10 @@ class CatalogRepository:
         waiting for a background refresh; the Meta consumer revalidates its contract.
         """
         for publication in (self._query_publication, self.saved_publication):
-            if publication is None or publication.authorized:
+            if publication is None or publication.authorized or publication.withdrawn:
                 continue
             snapshot = publication.snapshot
-            if snapshot['identities'][server] == current:
+            if snapshot['identities'] != self._rejected_identities and snapshot['identities'][server] == current:
                 return snapshot['documents'][server]
         return None
 

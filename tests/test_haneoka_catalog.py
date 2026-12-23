@@ -342,13 +342,59 @@ class CatalogTests(unittest.TestCase):
             return source.encoded(value), {'x-haneoka-release-id': ident['releaseId'],
                                            'x-haneoka-source-id': ident['sourceId']}
 
-        metrics = SongMetricsRepository(fetch=fetch)
+        # The default anonymous reader may spend the reserve only on a
+        # verified storage gap. The enclosing request always wins.
+        from ournotes_bot.domain.query_cancellation import music_deadline
+        clock = [0.]
+        def public(url, limit, timeout, *, music):
+            self.assertTrue(music)
+            raw, h = fetch(url, limit, timeout)
+            query = parse_qs(urlsplit(url).query)
+            if 'limit' in query:
+                clock[0] += 10
+                value = json.loads(raw)
+                for item in value['items']:
+                    item['value'] = songs[item['id']]
+                raw = source.encoded(value)
+            return raw, h
+        with patch('ournotes_bot.sources.haneoka.song_metrics.public_get', side_effect=public):
+            direct = SongMetricsRepository(monotonic=lambda: clock[0])
+            self.assertEqual(len(direct.current('jp').songs), len(songs))
+            self.assertEqual(detail_ids, [])
+            self.assertEqual(clock[0], 20)
+            token = music_deadline.set(29)
+            try:
+                with self.assertRaises(MetaError) as expired:
+                    SongMetricsRepository(monotonic=lambda: clock[0]).current('jp')
+                self.assertEqual(expired.exception.status, 'source_unavailable')
+            finally:
+                music_deadline.reset(token)
+
+        pages = []
+        def interrupted(url, limit, timeout):
+            query = parse_qs(urlsplit(url).query)
+            if 'limit' in query:
+                pages.append(query.get('cursor', ['first'])[0])
+                if len(pages) == 2:
+                    raise TimeoutError
+            return fetch(url, limit, timeout)
+
+        metrics = SongMetricsRepository(fetch=interrupted)
+        with self.assertRaises(MetaError) as interrupted_error:
+            metrics.current('jp')
+        self.assertEqual(interrupted_error.exception.status, 'source_unavailable')
+        self.assertEqual(metrics._cache, {})
         snapshot = metrics.current('jp')
+        self.assertEqual(pages, ['first', 'p2', 'p2'])
         self.assertEqual([s.song_id for s in snapshot.songs], list(songs))
         self.assertEqual(detail_ids, list(songs))
         # A later publication can withdraw a row without changing releaseId.
+        pages.clear()
+        with self.assertRaises(MetaError):
+            metrics.current('jp')
         del songs[page_ids.pop()]
         self.assertEqual(len(metrics.current('jp').songs), 102)
+        self.assertEqual(pages, ['first', 'p2', 'first', 'p2'])
         self.assertIs(metrics.analysis(snapshot, rates=False)[0], snapshot)
         page_ids.pop()
         with self.assertRaises(MetaError):

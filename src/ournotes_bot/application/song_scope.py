@@ -4,9 +4,24 @@ import json
 import re
 
 from ..domain.regions import CURRENT_REGION, REGIONS
+from ..domain.query_cancellation import music_deadline
 from ..natural_query.native_tools import chat_query_question
 from ..query.song_selection import answer_selection, parse_selection, shared_scope_requested
 from .replies import PreparedReply
+
+
+async def run_song_query(runtime, work, deadline, leases, function, args, *, catalog=False, extra=()):
+    # The metrics reader independently verifies the selected public server.
+    # Only release dates and entity resolution require a full catalog view.
+    repository = runtime.backend.query_repository()
+    if catalog or getattr(repository, 'data_source', None) != 'haneoka':
+        repository = await runtime.current_repository()
+    runtime.check(work, deadline, leases)
+    token = music_deadline.set(deadline)
+    try:
+        return await runtime.backend.gate.run(function, args, repository, *extra)
+    finally:
+        music_deadline.reset(token)
 
 
 async def song_scope_reply(agent, work, question, history, preview, valid_source, deadline):
@@ -41,9 +56,8 @@ async def song_scope_reply(agent, work, question, history, preview, valid_source
     else:
         token = CURRENT_REGION.set(REGIONS[plan.region])
         try:
-            repository = await runtime.current_repository()
-            runtime.check(work, deadline, ())
-            text = await runtime.backend.gate.run(answer_selection, plan, repository, stats)
+            text = await run_song_query(runtime, work, deadline, (), answer_selection, plan,
+                                        catalog=plan.goal == 'latest', extra=(stats,))
             if isinstance(text, PreparedReply):
                 return text
         finally:

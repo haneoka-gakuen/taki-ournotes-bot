@@ -6,6 +6,7 @@ from threading import Event
 
 
 thread_cancel_event: ContextVar[Event | None] = ContextVar('thread_cancel_event', default=None)
+music_deadline: ContextVar[float | None] = ContextVar('music_deadline', default=None)
 
 
 # Bound only inside a shared leaderboard thumbnail worker. Other callers,

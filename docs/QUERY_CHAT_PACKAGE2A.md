@@ -54,7 +54,9 @@
 
 纯类型和白名单位于 `domain/meta_query.py`。`MetaQuerySpec` v1 只允许 song、jp/intl、规范难度、注册字段及匹配的运算符：最多 8 个 AND 条件、3 项排序（含最后的数字歌曲 ID 升序）、1–50 条结果。`from_dict` 拒绝未知键及错误类型；`execute_many` 最多 4 个规范查询，供后续工具接口复用。
 
-`sources/haneoka/song_metrics.py` 复用公共 transport。每次新查询先在线读取 `/release?projection=identity`，再读取固定 release 的 catalog、song-meta、songs 索引、songs 批次和 bands。批次至多 100 ID，校验 missing、数量、ID 集合及每个网络响应的 release/source。单响应不超过 8 MB、总读取不超过 32 MB，共用 18 秒读取预算。同版资源可以复用每服一份内存快照；身份读取失败也不能使用旧结果冒充当前数据，不写持久缓存。
+`sources/haneoka/song_metrics.py` 每次新查询先在线读取 `/release?projection=identity`。纯选曲和范围指标直接核对目标服，实装日期和实体解析仍需完整资料。缺少同版目录时并行读取固定版本的 catalog 与歌曲索引，再并行读取 song-meta、bands 和公开分页。公开数少于存储数时，必须完整走到末页，确认公开 ID 集合完全相同。可直接使用完整的分页详情，缺少详情才按最多 100 ID 分批读取。所有响应校验 release/source。无代理匿名读取仅对指定路径尝试 haneoka.com，保留 haneoka.org 回退。
+
+单响应最多 8 MB，合计最多 32 MB。常规总预算 18 秒。仅独立联网且需逐页核验公开范围时增加一次 12 秒余量，受上层选曲请求剩余时间约束。遇临时失败，每服最多在内存保留 8 MB 已验证分页、最长 120 秒。续查重新核对身份、清单和完整公开索引，重放分页校验，任何变化都从头读取。同版可复用每服一份内存快照。身份失败或分页不完整不发布结果。
 
 Meta 内存快照为空时，也可复用主目录已经整体校验并发布的同区服、同 release/source 原始文档。复用后仍核对 Meta 的数量、ID、难度、字段完整性及序列化后的大小预算。主目录旧缓存未保存的资源按原流程下载。完整 `/问` 的 `current_query_view` 仍先独立核验两服主目录身份。
 

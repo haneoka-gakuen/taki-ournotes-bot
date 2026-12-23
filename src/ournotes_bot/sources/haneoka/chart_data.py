@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -27,7 +28,7 @@ from ...data import Chart, Song, normalize
 from ..chart_data import CHART_CACHE_TTL, MAX_CHART_BYTES, ChartData, _parse_score
 from ..errors import ChartDataError
 from ..json_validation import decode_json
-from .transport import ORIGIN, public_get
+from .transport import ORIGIN, public_get, public_response
 from .identity import release_identity, check_headers
 from .chart_paths import ASSET_PREFIX, chart_asset_url
 
@@ -134,7 +135,7 @@ def _save(path, saved):
         temporary.unlink(missing_ok=True)
 
 
-def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None) -> ChartData:
+def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None, *, revalidate=False) -> ChartData:
     if (type(song.id) is not int or not 0 < song.id <= 2**53 - 1
             or chart.difficulty not in DIFFICULTIES or chart not in song.charts):
         raise ChartDataError("Invalid requested chart identity")
@@ -164,10 +165,17 @@ def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None) -> Chart
     with _cache_lock(path):
         now = time.time()
         cached = None
+        validator = None
         if not memory_only:
             try:
                 saved = _read(path)
                 cached = _snapshot(saved, song, chart, now, server)
+                if revalidate and captured is not None:
+                    prior = _select(saved['song'], song, chart)
+                    tag = saved.get('etag')
+                    if (isinstance(tag, str) and re.fullmatch(r'"[0-9a-f]{32}"', tag)
+                            and all(prior.get(k) == entry.get(k) for k in ('file', 'scoreId', 'noteCount'))):
+                        validator = tag
                 if (now - saved["fetched_at"] < CHART_CACHE_TTL
                         and (captured is None or (
                             cached.release_id == identity['releaseId']
@@ -199,7 +207,16 @@ def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None) -> Chart
                 check_headers(headers, identity)
                 row = decode_json(raw)
                 entry = _select(row, song, chart)
-            raw, headers = get(chart_asset_url(entry.get("file"), identity["releaseId"], server), MAX_CHART_BYTES)
+            url = chart_asset_url(entry.get("file"), identity["releaseId"], server)
+            if validator:
+                # A 304 must confirm the same validator on the current release.
+                status, raw, headers = public_response(url, MAX_CHART_BYTES, TIMEOUT, if_none_match=validator)
+                if status == 304 and headers.get('etag') == validator:
+                    raw = base64.b64decode(saved['raw_chart'], validate=True)
+                elif status != 200:
+                    raise ChartDataError("Unverified chart response")
+            else:
+                raw, headers = get(url, MAX_CHART_BYTES)
             check_headers(headers, identity)
             saved = {"schema": 1, "source": "haneoka", "identity": identity, "fetched_at": now,
                      "song": {"musicId": row["musicId"], "musicTitle": row["musicTitle"],
@@ -207,6 +224,9 @@ def load_chart(song: Song, chart: Chart, cache_dir: Path | None = None) -> Chart
                               "difficulty": [{key: entry.get(key) for key in
                                               ("difficulty", "difficultyName", "scoreId", "playLevel", "noteCount", "file")}]},
                      "raw_chart": base64.b64encode(raw).decode("ascii"), "sha256": hashlib.sha256(raw).hexdigest()}
+            tag = headers.get('etag')
+            if revalidate and isinstance(tag, str) and re.fullmatch(r'"[0-9a-f]{32}"', tag):
+                saved['etag'] = tag
             result = replace(_snapshot(saved, song, chart, now, server), cache_state="fresh")
             if memory_only:
                 return result

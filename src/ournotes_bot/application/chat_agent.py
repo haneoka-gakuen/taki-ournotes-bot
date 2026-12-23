@@ -31,7 +31,7 @@ from ..query.continuation import catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
 from ..query.info_query import available as info_available, text_value
 from ..query.song_metrics import analysis_request, execute_chat_ranking, parse_chat_ranking_question
-from .song_scope import song_scope_reply
+from .song_scope import run_song_query, song_scope_reply
 from ..query.song_analysis import AnalysisAnswer
 from ..query.song_analysis_intent import analysis_topic, parse_analysis, tool_analysis
 from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen_episode_query
@@ -2725,9 +2725,8 @@ class ChatAgent:
         if local_ranking is not None:
             if proactive_evidence and not self.proactive.controller.take_tool(work.proactive, budget.tool_calls):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted')
-            repository = await runtime.current_repository()
-            runtime.check(work, deadline, leases)
-            result = await runtime.backend.gate.run(execute_chat_ranking, local_ranking, repository)
+            result = await run_song_query(runtime, work, deadline, leases, execute_chat_ranking,
+                                          local_ranking, catalog=bool(analysis))
             runtime.check(work, deadline, leases)
             if isinstance(result, PreparedReply):
                 return skip_proactive_evidence('source_unavailable') if proactive_evidence else result

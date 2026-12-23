@@ -2,7 +2,7 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
-RULE = "tap-v1"
+RULE = "tap-v2"
 MIN_MS, MAX_MS = 70, 200
 
 
@@ -48,6 +48,12 @@ def tap_runs(events):
             # Curve control points can legitimately leave the playfield.
             times.append(ms)
             continue
+        if op in (20, 22) and width > 0:
+            # Some hold endpoints extend past an edge (e.g. -1..5). Only
+            # interrupt the intersecting lanes. Never count a hold as a tap.
+            right = min(24, left + width)
+            left = max(0, left)
+            width = right - left
         if not (0 <= ms <= 3_600_000 and 0 <= left < left + width <= 24):
             raise ValueError('Invalid judgment geometry')
         times.append(ms)

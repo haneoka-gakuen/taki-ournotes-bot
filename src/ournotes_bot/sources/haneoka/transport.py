@@ -80,8 +80,19 @@ class TemporaryFetchError(ChartDataError):
     """Connection failure or transient HTTP response, never a validation failure."""
 
 
-def public_get(url, limit, timeout, *, retry_http_500=False):
-    status, body, headers = public_response(url, limit, timeout, retry_http_500=retry_http_500)
+def _pinned_music(parts):
+    """Only the anonymous music reader may opt into these fixed endpoints."""
+    match = re.fullmatch(r"/api/v1/servers/(?:jp|intl)/(catalog|songs|song-meta|bands)", parts.path)
+    if not match:
+        return False
+    release = r"release=r-[a-f0-9]{20}"
+    if match[1] == 'songs':
+        release += r"(?:(?:&id=[1-9][0-9]{0,15}){1,100}|&limit=100(?:&cursor=[a-zA-Z0-9_-]{1,2048})?)?"
+    return bool(re.fullmatch(release, parts.query))
+
+
+def public_get(url, limit, timeout, *, retry_http_500=False, music=False):
+    status, body, headers = public_response(url, limit, timeout, retry_http_500=retry_http_500, music=music)
     if status in (408, 429, 500, 502, 503, 504):
         raise TemporaryFetchError(f"Haneoka HTTP {status}")
     if status != 200:
@@ -90,11 +101,11 @@ def public_get(url, limit, timeout, *, retry_http_500=False):
 
 
 def public_response(url, limit, timeout, *, header_retry=True, error_body=False, retry_http_500=False,
-                    if_none_match=None, first_header_share=0.5):
+                    if_none_match=None, first_header_share=0.5, music=False):
     """Bounded anonymous response, including pending and rate-limit status."""
     return _response(url, limit, timeout, header_retry=header_retry, error_body=error_body,
                      retry_http_500=retry_http_500, if_none_match=if_none_match,
-                     first_header_share=first_header_share)
+                     first_header_share=first_header_share, music=music)
 
 
 def authorized_get(url, limit, timeout, token, *, header_retry=False, retry_http_500=False):
@@ -109,7 +120,7 @@ def authorized_get(url, limit, timeout, token, *, header_retry=False, retry_http
 
 
 def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, token=None,
-              if_none_match=None, first_header_share=0.5):
+              if_none_match=None, first_header_share=0.5, music=False):
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "haneoka.org" or parts.fragment:
         raise ChartDataError("Invalid Haneoka URL")
@@ -125,7 +136,8 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
     # Keep the canonical .org URL for cache keys and the existing single retry.
     proxy = public_proxy_options() if token is None else {}
     first_url = url
-    if token is None and not proxy and header_retry and _prefer_com(parts):
+    pinned = music and _pinned_music(parts)
+    if token is None and not proxy and header_retry and (_prefer_com(parts) or pinned):
         first_url = parts._replace(netloc="haneoka.com").geturl()
 
     async def read():
@@ -144,14 +156,16 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
                 try:
                     async with AsyncExitStack() as stack:
                         # Slow bodies can exhaust the budget even after a fast 200.
-                        # Keep the first download, including its body, within half the deadline.
-                        budget = (aiohttp.ClientTimeout(total=timeout / 2, ceil_threshold=timeout)
+                        # Reserve half for fallback, except near the end of a
+                        # music page chain where another connection rarely fits.
+                        share = .95 if primary and pinned and timeout < 5 else first_header_share
+                        budget = (aiohttp.ClientTimeout(total=timeout * max(.5, share), ceil_threshold=timeout)
                                   if primary else aiohttp.ClientTimeout(total=timeout))
                         response = await asyncio.wait_for(stack.enter_async_context(session.get(
                             first_url if primary else url, allow_redirects=False, timeout=budget,
                             headers=request_headers,
                             **proxy,
-                        )), timeout * first_header_share if can_retry else None)
+                        )), timeout * share if can_retry else None)
                         can_retry = primary and response.status == 200
                         if retry_http_500 and attempt == 0 and response.status == 500:
                             # Give a transient upstream failure one retry under the same deadline.

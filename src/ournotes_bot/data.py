@@ -399,6 +399,27 @@ class SongRepository:
         source = self._catalog_repository
         return source.metrics_documents(server, identity) if source is not None else None
 
+    def practice_publication(self):
+        """Borrow the last verified anonymous publication, never a user's query view."""
+        source = self._catalog_repository
+        publication = source.saved_publication if source is not None else None
+        if (not publication or publication.authorized or publication.withdrawn
+                or publication.snapshot is not source.saved
+                or self.cache_state not in ('fresh', 'cached')
+                or not 0 <= source.clock() - publication.snapshot['fetched_at'] < self.cache_ttl_hours * 3600):
+            return None
+        return publication
+
+    def practice_songs(self, publication, region):
+        if self.practice_publication() is not publication:
+            return ()
+        identity = publication.snapshot['identities'][region.catalog]
+        result = publication.variants.get(False) if region.code == 'jp' else None
+        if result is None:
+            result = self._catalog_repository.regional_result(publication, region, stale=False)
+        return tuple(song for song in result[0][0] if
+                     (song.catalog or {}).get('chart_source', {}).get('identity') == identity)
+
     def refresh_song_traits(self) -> None:
         """Run off the QQ event loop; source failure cannot invalidate the main catalog."""
         if self.data_source == "haneoka":

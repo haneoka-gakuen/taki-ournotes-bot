@@ -81,6 +81,206 @@ class HaneokaChartTests(unittest.TestCase):
         self.assertEqual(self.load().cache_state,'cached')
         self.assertEqual(len(self.responses.requests),1)
 
+    def test_practice_cache_cannot_reuse_changed_score_or_source(self):
+        import hashlib
+        self.song = replace(self.song, catalog={'chart_source': {
+            'identity': self.responses.identity, 'song': self.responses.song}})
+        self.assertEqual(self.load().raw_sha256, hashlib.sha256(self.responses.raw).hexdigest())
+        self.assertEqual(self.load().cache_state, 'cached')
+        self.responses.song['difficulty'][3]['scoreId'] += 1
+        self.assertEqual(self.load().cache_state, 'fresh')
+        self.responses.identity['sourceId'] = 'different'
+        self.assertEqual(self.load().cache_state, 'fresh')
+
+    def test_practice_conditional_download_requires_verified_bytes_tag_and_new_identity(self):
+        tag = '"' + 'a'*32 + '"'
+        ident = self.responses.identity
+        song = replace(self.song, catalog={'chart_source': {'identity': ident, 'song': self.responses.song}})
+        def load():
+            return source.load_chart(song, self.chart, self.root, revalidate=True)
+        def tagged(*args):
+            body, headers = self.responses(*args)
+            return body, dict(headers, etag=tag)
+        self.fetch.side_effect = tagged
+        old = load()
+        ident['releaseId'] = 'r-' + 'b'*20
+        headers = {'x-haneoka-release-id': ident['releaseId'], 'x-haneoka-source-id': ident['sourceId'], 'etag': tag}
+        with patch.object(source, 'public_response') as http:
+            for wrong in ({'etag': '"different"'}, {'x-haneoka-release-id': old.release_id},
+                          {'x-haneoka-source-id': 'other'}):
+                http.return_value = 304, b'', {**headers, **wrong}
+                self.assertEqual(load().cache_state, 'stale')
+            http.return_value = 304, b'', headers
+            checked = load()
+            self.assertEqual(http.call_args.kwargs['if_none_match'], tag)
+            self.assertIn(ident['releaseId'], http.call_args.args[0])
+            self.assertEqual((checked.release_id, checked.raw_sha256), (ident['releaseId'], old.raw_sha256))
+            self.assertEqual(load().cache_state, 'cached')
+            self.fetch.assert_called_once()
+            ident['releaseId'] = 'r-' + 'c'*20
+            http.return_value = 200, self.responses.raw + b' ', {**headers, 'x-haneoka-release-id': ident['releaseId']}
+            self.assertNotEqual(load().raw_sha256, old.raw_sha256)
+            self.responses.song['difficulty'][3]['scoreId'] += 1
+            self.assertEqual(load().cache_state, 'fresh')
+            self.assertEqual(self.fetch.call_count, 2)
+
+    def test_practice_index_is_public_release_pinned_incremental_and_read_only_in_chat(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.song_practice_index import build, publish
+        from ournotes_bot.query.song_practice import index_path, practice_answer, read_index
+        from ournotes_bot.domain.meta_query import MetaSong, MetaSnapshot, MetaSource
+
+        row = self.responses.song
+        row['difficulty'][3]['noteCount'] = 8
+        chart = replace(self.chart, notes=8)
+        song = replace(self.song, charts=(chart,), catalog={'chart_source': {'identity': IDENTITY, 'song': row}})
+        self.responses.raw = encoded({'meta': {'version': 100}, 'score': {
+            'events': {'bpm': [{'t': 0, 'bpm': 150}]},
+            'notes': [{'t': t, 'pos': 6, 'size': 6} for t in (0, 120, 240, 360, 480, 960, 1080, 1200)]}})
+        meta = MetaSong(str(song.id), song.title, (1, 2), '', '', None,
+                        ((), (), (), (('level', 9), ('notes', 8))))
+        current = MetaSource('jp', IDENTITY['releaseId'], IDENTITY['sourceId'], 1)
+        repo = SimpleNamespace(song_metrics=SimpleNamespace(current=lambda _: snapshot))
+        snapshot = MetaSnapshot(current, (meta, replace(meta, song_id='100015', title='未读')))
+        stats = {}
+        def answer(question='短纵长纵', bands=()):
+            return practice_answer(question, repo, server='jp', difficulty='EXPERT', low=9, high=9, band_ids=bands, stats=stats)
+        def update(candidate):
+            return build(IDENTITY, [candidate], 'EXPERT', 9, 9, 1)
+        with patch.dict(os.environ, {'OURNOTES_RUNTIME_DATA_DIR': str(self.root)}):
+            self.assertIn('缺少', answer())
+            private = replace(song, catalog={'chart_source': dict(song.catalog['chart_source'], memory_only=True)})
+            self.assertEqual(update(private)['ready'], 0)
+            self.fetch.assert_not_called()
+            self.assertEqual(update(song)['ready'], 1)
+            self.assertEqual(update(song)['attempts'], 0)
+            self.assertNotIn('测试曲', answer('双押切换'))
+            self.assertIn('1/2', answer())
+            self.assertEqual(stats, dict(status='partial', release=current.release_id, visible_count=2,
+                                         matched_count=2, analyzed_count=1, displayed_count=2))
+            self.assertIn('连点 5 下', answer('長縱', (2,)))
+            self.assertIn('连点 3 下', answer('短纵'))
+            self.assertNotIn('连点 5 下', answer('短纵'))
+            self.assertNotIn('测试曲', answer(bands=(3,)))
+            self.assertNotIn('未读', answer())
+            path = index_path('jp', current.release_id, current.source_id, 'EXPERT')
+            with patch('os.replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                publish(path, {})
+            self.assertIn('连点 5 下', answer())
+            wrong = index_path('jp', current.release_id, 'new', 'EXPERT')
+            wrong.write_bytes(path.read_bytes())
+            self.assertEqual(read_index(wrong), {})
+            snapshot = MetaSnapshot(replace(current, release_id='r-' + 'b'*20), (meta,))
+            self.assertNotIn('测试曲', answer())
+            snapshot = MetaSnapshot(current, ())
+            self.assertNotIn('测试曲', answer())
+            snapshot = MetaSnapshot(current, (meta,))
+            path.write_bytes(b'{')
+            self.assertIn('缺少', answer())
+            self.fetch.assert_called_once()
+
+    def test_automatic_practice_refresh_tracks_digest_visibility_and_restarts(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application import song_practice_index as module
+        from ournotes_bot.query.song_practice import index_path, read_index
+
+        def song(number):
+            row = dict(self.responses.song, musicId=number)
+            return replace(self.song, id=number, charts=(self.chart,),
+                           catalog={'chart_source': {'identity': identity, 'song': row}})
+        def load(candidate, *args, **kwargs):
+            reads.append(candidate.id)
+            if candidate.id in missing:
+                raise ChartDataError("unavailable")
+            return SimpleNamespace(cache_state='fresh', raw_sha256=digests[candidate.id] * 64, score={},
+                                   source='haneoka', server='jp', release_id=identity['releaseId'],
+                                   source_id=identity['sourceId'])
+        def publication():
+            return SimpleNamespace(delivery_revision=object(),
+                                   snapshot={'identities': {'jp': identity, 'intl': dict(identity, server='intl')}})
+        def path():
+            return index_path('jp', identity['releaseId'], identity['sourceId'], 'EXPERT')
+        identity = dict(IDENTITY)
+        active = publication()
+        numbers = [1, 2, 3]
+        reads, missing, digests = [], {1}, {1: 'a', 2: 'b', 3: 'c', 4: 'd'}
+        repo = SimpleNamespace(practice_publication=lambda: active,
+                               practice_songs=lambda p, r: [song(i) for i in numbers] if r.catalog == 'jp' else [])
+        worker = module.PracticeRefresh(repo, batch=2)
+        with patch.dict(os.environ, {'OURNOTES_RUNTIME_DATA_DIR': str(self.root)}), \
+                patch.object(module, 'load_chart', side_effect=load), \
+                patch.object(module, 'extract', return_value=[]) as extract:
+            self.assertEqual(worker.advance(0)['missing'], 1)
+            for i in range(1, 9):
+                worker.advance(i)
+            self.assertEqual(reads, [1, 2, 3, 1])
+            self.assertEqual(worker.advance(9)['code'], 'cached')
+            missing.clear()
+            self.assertEqual(worker.advance(310)['ready'], 3)
+            self.assertEqual(extract.call_count, 3)
+            self.assertEqual(module.PracticeRefresh(repo).advance(311)['attempts'], 0)
+            # Only the addition and one changed digest require extraction. A
+            # removed song cannot be carried into a new edition's query index.
+            numbers = [2, 3, 4]
+            identity = dict(identity, releaseId='r-'+'b'*20)
+            active = publication()
+            digests[3] = 'e'
+            first = worker.advance(312)
+            self.assertEqual((reads[-2:], first['reused']), ([4, 2], 1))
+            self.assertEqual(set(read_index(path())), {'2', '4'})
+            for i in range(313, 321):
+                worker.advance(i)
+            self.assertEqual(extract.call_count, 5)
+            self.assertEqual(set(read_index(path())), {'2', '3', '4'})
+            path().write_bytes(b'{')
+            self.assertEqual(worker.advance(621)['reused'], 2)
+            numbers = [2]
+            active = publication()
+            self.assertEqual(worker.advance(622)['attempts'], 0)
+            self.assertEqual(set(read_index(path())), {'2'})
+            identity = dict(identity, releaseId='r-'+'c'*20)
+            checks = iter((True, False))
+            result = module.build(identity, [song(2)], 'EXPERT', 1, 40, 1, current=lambda: next(checks))
+            self.assertEqual(result['code'], 'superseded')
+            self.assertFalse(path().exists())
+            active = None
+            self.assertEqual(worker.advance(623)['code'], 'empty')
+
+    def test_practice_clock_and_non_taps(self):
+        from ournotes_bot.application.song_practice_index import extract
+        score = {'events': {'bpm': [{'t': 0, 'bpm': 120}, {'t': 480, 'bpm': 150}]},
+                 'notes': [{'t': t, 'pos': 4, 'size': 8} for t in (480, 600, 720)]}
+        run, = extract(score, 3)
+        self.assertEqual((run['start'], run['end'], run['count']), (500, 700, 3))
+        with self.assertRaises(ValueError):
+            extract(score, 4)
+        for kind in ('trace', 'flick'):
+            score['notes'][1]['type'] = kind
+            self.assertEqual(extract(score, 3), [])
+        score['notes'] = [{'type': 'long', 'node': [{'t': t, 'pos': 4, 'size': 8}
+                                                    for t in (480, 600, 720)]}]
+        self.assertEqual(extract(score, 3), [])
+
+    def test_practice_rejects_slow_drift_alternation_and_duplicate_times(self):
+        from ournotes_bot.domain.practice_runs import tap_runs
+        def runs(*events):
+            return list(tap_runs(events))
+        a = (0, 1, 0, 6)
+        self.assertEqual(runs(a, (100, 20, -1, 6), (200, 1, 0, 6)), [])
+        self.assertEqual(runs((0, 20, 19, 6), (100, 20, 19, 6)), [])
+        self.assertEqual(runs((0, 22, 13, 12), (100, 1, 18, 6)), [])
+        with self.assertRaises(ValueError):
+            runs((0, 1, -1, 6))
+        self.assertEqual(runs(a, a), [])
+        self.assertEqual(runs(a, (201, 1, 0, 6)), [])
+        self.assertEqual(runs(a, (90, 1, 12, 6), (180, 1, 0, 6)), [])
+        self.assertEqual(runs(a, (100, 1, 0, 6), (270, 1, 0, 6)), [])
+        self.assertFalse(any(r.count >= 3 for r in runs(a, (100, 1, 4, 6), (200, 1, 8, 6))))
+        run, = runs(a, (0, 1, 12, 6), (100, 1, 1, 6), (200, 1, 2, 6),
+                    (300, 1, 1, 6), (400, 1, 0, 6))
+        self.assertEqual((run.count, run.left, run.right, run.mixed), (5, 2, 6, True))
+
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

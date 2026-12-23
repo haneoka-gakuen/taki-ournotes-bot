@@ -3630,6 +3630,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             ('taki你怎么看；另外，日服与国际服时长最短的是哪首歌','','intl','invalid_argument'),
             ('taki你怎么看；另外，国际服 HARD 25级以上时长最短的是哪首歌','','intl','invalid_argument'),
             ('taki你怎么看？\n国际服 Our Notes 时长最短的是哪首歌','','intl','invalid_argument'),
+            ('/聊 Our Notes 国际服 时长最短的是哪首歌','','intl','ok'),
         )
         for seq,(question,preview,server,status) in enumerate(cases,1):
             with self.subTest(question=question,status=status):
@@ -3651,6 +3652,13 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 if status=='invalid_argument':self.repo.song_metrics.current.assert_not_called()
                 else:self.repo.song_metrics.current.assert_called_once_with(server)
                 if status=='ok':self.assertIn('合成短曲',str(output['data']))
+                if status == 'ok' and not preview:
+                    recorded = self.backend.model_runtime.agent.store.db.execute(
+                        "SELECT data FROM events WHERE kind='tool' ORDER BY rowid DESC LIMIT 1").fetchone()
+                    self.assertEqual(json.loads(recorded[0])['coverage'], [
+                        dict(server='intl', release='fixture-release', matched=1, complete=1,
+                             unknown=0, shown=1, more=False)])
+                    self.assertNotIn('coverage', output)
                 self.event(plan,'intent');self.event(plan,'ack')
 
     async def test_named_reconnect_keeps_last_permit_for_answer(self):
@@ -5012,6 +5020,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tools',bodies[-1])
         results=[json.loads(m['content'])['status'] for m in bodies[-1]['messages'] if m['role']=='tool']
         self.assertEqual(results.count('budget_exhausted'),1)
+        recorded = self.backend.model_runtime.agent.store.db.execute(
+            "SELECT data FROM events WHERE kind='tool' ORDER BY rowid DESC LIMIT 1").fetchone()
+        skipped = json.loads(recorded[0])
+        self.assertEqual((skipped['execution_status'], skipped['execution_reason'], skipped['execution_ms']),
+                         ('skipped', 'tool_call_limit', 0))
         self.assertEqual(plan['parts'][0]['business_status'],'success')
         self.event(plan,'intent');self.event(plan,'ack')
         # A fresh request really reaches the sixth permit (old hard cap was four).
@@ -5024,6 +5037,60 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(m['role']=='tool' for m in bodies[-1]['messages']),5)
         self.assertEqual(next_plan['parts'][0]['business_status'],'success')
         self.event(next_plan,'intent');self.event(next_plan,'ack')
+
+    async def test_batch_records_dispatch_menu_before_trimming_and_pre_budget_results(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        runtime = self.backend.model_runtime
+        original_bound, original_execute = runtime.input_bound, runtime.agent.execute
+        bodies = self.capture_native_bodies()
+        calls = (ToolCall('a', 'knowledge_search', '{}'),
+                 ToolCall('b', 'song_metrics', json.dumps(dict(queries=[dict(
+                     resource_server='jp', difficulty='expert', limit=10,
+                     filters=[dict(field='level', op='gte', value=24),
+                              dict(field='level', op='lte', value=29)])]))),
+                 ToolCall('c', 'site_search', json.dumps(dict(resource='songs', query='SECRET_QUERY'))))
+        self.client.request.side_effect = [self.result(calls=calls), self.result('没有足够的谱面依据。')]
+
+        def crowded(work, messages, tools, **kwargs):
+            last = messages[-1]
+            if last['role'] == 'tool':
+                # Drop the second tool from the next menu while processing the first.
+                if (last['tool_call_id'] == 'a' and any(t['function']['name'] == 'song_metrics' for t in tools)
+                        or last['tool_call_id'] == 'c' and 'SECRET_RESULT' in last['content']):
+                    return work.model_snapshot.profile.max_input_tokens
+            return original_bound(work, messages, tools, **kwargs)
+
+        async def execute(work, call, question, site, leases, *args, **kwargs):
+            if call.id == 'a':
+                return {'status':'ok', 'data':'合成知识'}, leases
+            if call.id == 'c':
+                return dict(status='ok', data=dict(kind='candidates', server='jp', release='fixture',
+                            match_mode='band_exact', ordered_by='available_at_desc', excluded_without_verified_debut=1,
+                            total_in_snapshot=27, more=True, page=1, items=['SECRET_RESULT'])), leases
+            return await original_execute(work, call, question, site, leases, *args, **kwargs)
+
+        with patch.object(runtime, 'input_bound', side_effect=crowded), patch.object(
+                runtime.agent, 'execute', side_effect=execute):
+            plan, _ = await self.prepare_native('/聊 主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertEqual([o['status'] for o in outputs], ['ok', 'invalid_argument', 'budget_exhausted'])
+        self.assertNotIn('SECRET_RESULT', str(outputs))
+        self.assertNotIn('execution_status', str(outputs))
+        events = [json.loads(row[0]) for row in runtime.agent.store.db.execute(
+            "SELECT data FROM events WHERE kind='tool' ORDER BY rowid")]
+        self.assertEqual([e['name'] for e in events], [c.name for c in calls])
+        self.assertEqual([e['ordinal'] for e in events], [1, 2, 3])
+        self.assertTrue(all(e['offered'] for e in events))
+        self.assertEqual(events[1]['execution_reason'], 'no_metric_intent')
+        self.assertEqual(events[2]['execution_status'], 'ok')
+        self.assertEqual(events[2]['transcript'], 'tool_result_input_budget')
+        self.assertEqual(events[2]['page'], dict(total_in_snapshot=27, more=True, page=1, shown=1,
+                         match_mode='band_exact', ordered_by='available_at_desc', excluded_without_verified_debut=1))
+        self.assertEqual(events[2]['source'], dict(server='jp', release='fixture'))
+        self.assertNotIn('SECRET', str(events))
+        self.event(plan,'intent');self.event(plan,'ack')
 
     async def test_invalid_tool_calls_can_recover_without_echoing_input(self):
         from ournotes_bot.domain.model_calls import ToolCall
@@ -6400,6 +6467,171 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             return MetaSnapshot(MetaSource(server, 'fixture-release', 'fixture-source', self.now), tuple(songs))
         self.repo.song_metrics.current = Mock(side_effect=snapshot)
         self.repo.song_metrics.analysis = Mock(side_effect=lambda snap, **kw: (snap, rates if kw['rates'] else {}))
+
+    async def test_song_selection_keeps_acknowledged_goal_and_separates_speakers(self):
+        self.analysis_catalog()
+        async def send(question, seq):
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(attempts, [], plan)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            return plan['parts'][0]['text']
+
+        first = await send('请按狗、鸡、梦、茉、家五团找 FC 难度高于标级的诈称谱', 1)
+        self.assertIn('EXPERT', first)
+        self.repo.song_metrics.current.assert_not_called()
+        text = await send('主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。', 2)
+        for term in ('五团', '24～29', '合成晴空', '合成星河', '低可信'):
+            self.assertIn(term, text)
+        self.repo.song_metrics.current.assert_called_once_with('jp')
+        self.current_user = 'u2'
+        self.assertEqual(await send('按刚才的范围也给我一份', 3), text)
+        self.current_user = 'u3'
+        practice = await send('推荐一下怎么练习短纵连和长纵连，并且给出几个推荐谱面', 4)
+        self.assertIn('HARD', practice)
+        self.assertNotIn('24', practice)
+        self.assertNotIn('合成', practice)
+        self.assertEqual(self.repo.song_metrics.current.call_count, 2)
+        # All four ACKs share a clock tick. Stored ordering timestamps can put
+        # the earlier, longer FC chain after this speaker's own clarification.
+        with patch('ournotes_bot.query.song_practice.read_index', return_value={}):
+            reply = await send('EX 24～29', 5)
+        self.assertIn('0/2', reply)
+        self.assertIn('纵连', reply)
+        self.assertNotIn('估值', reply)
+        self.assertEqual(self.repo.song_metrics.current.call_count, 3)
+        self.client.request.assert_not_called()
+
+    async def test_song_selection_practice_reply_checks_real_index_and_avoids_chart_fetch(self):
+        import tempfile
+        from ournotes_bot.application.song_practice_index import publish
+        from ournotes_bot.query.song_practice import index_path
+
+        self.analysis_catalog()
+        question = '推荐一下怎么练习短纵连和长纵连，并且给出几个推荐谱面'
+        async def ask(body, seq):
+            plan, attempts = await self.prepare_native(body, seq=seq)
+            self.assertFalse(attempts, plan)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            return plan['parts'][0]['text']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', OURNOTES_RUNTIME_DATA_DIR=tmp), \
+                patch('ournotes_bot.sources.haneoka.chart_data.public_get') as fetch:
+            initial = await ask('/聊 ' + question, 1)
+            self.assertIn('HARD', initial)
+            self.assertNotIn('合成', initial)
+            self.repo.song_metrics.current.assert_not_called()
+            missing = await ask('/聊 EX 24～29', 2)
+            self.assertIn('0/2', missing)
+            self.assertNotIn('合成', missing)
+            path = index_path('jp', 'fixture-release', 'fixture-source', 'EXPERT')
+            publish(path, {str(100001 + i): dict(score=1000+i, level=28, notes=950-i*100,
+                        sha256='a' * 64, runs=[dict(start=1200, end=1200+(n-1)*100, count=n,
+                        shortest=100, longest=100, left=6, right=18, mixed=False)])
+                        for i, n in enumerate((3, 5))})
+            answer = await ask('/聊 再试一次', 3)
+            for term in ('2/2', '短纵《合成晴空》', '长纵《合成星河》', '1.200～1.600', '5 下', '100 毫秒'):
+                self.assertIn(term, answer)
+            self.assertEqual(await ask('/查 EX 24～29 ' + question, 4), answer)
+            fetch.assert_not_called()
+            self.client.request.assert_not_called()
+
+    async def test_song_selection_public_filters_do_not_require_full_regional_sync(self):
+        self.analysis_catalog()
+        self.repo.data_source = 'haneoka'
+        self.repo.current_query_view.side_effect = AssertionError('unexpected full catalog sync')
+        for seq, prefix in enumerate(('/聊 ', '/查 '), 1):
+            plan, attempts = await self.prepare_native(prefix+'国际服 HARD 1~40级 推荐短纵连和长纵连谱面', seq=seq)
+            self.assertFalse(attempts)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            self.assertIn('国际服 HARD', plan['parts'][0]['text'])
+        self.assertEqual([c.args[0] for c in self.repo.song_metrics.current.call_args_list], ['intl']*2)
+        self.client.request.assert_not_called()
+
+    async def test_song_selection_range_metrics_are_answered_without_a_model(self):
+        self.analysis_catalog()
+        baseline = self.repo.song_metrics.current('jp')
+        self.repo.song_metrics.current.side_effect = None
+        self.repo.song_metrics.current.return_value = replace(baseline, songs=tuple(
+            replace(song, charts=(*song.charts[:3], (*song.charts[3], ('level', 28))))
+            for song in baseline.songs))
+        self.repo.song_metrics.current.reset_mock()
+        plan, attempts = await self.prepare_native('/聊 日服 EX 24~29级 NPS最高的前10首')
+        self.assertFalse(attempts)
+        text = plan['parts'][0]['text']
+        self.assertIn('NPS', text)
+        self.assertLess(text.index('合成星河'), text.index('合成晴空'))
+        self.repo.song_metrics.current.assert_called_once_with('jp')
+        self.client.request.assert_not_called()
+
+    async def test_song_selection_rollover_and_query_parity(self):
+        self.analysis_catalog()
+        query = '日服 五团 EX 24～29 级有哪些 FC 诈称谱？'
+        for idx, body in enumerate(('/聊 ' + query, '换成HARD呢', '/查 ' + query), 1):
+            if idx == 2:
+                body = '/聊 ' + body
+            plan, attempts = await self.prepare_native(body, seq=idx)
+            self.assertFalse(attempts, plan)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            text = plan['parts'][0]['text']
+            self.assertIn('HARD' if idx == 2 else 'EXPERT', text)
+            self.assertIn('24～29', text)
+            self.assertEqual('合成星河' in text, idx != 2)
+        self.client.request.assert_not_called()
+
+    async def test_song_selection_verified_reply_and_unlinked_preview(self):
+        self.analysis_catalog()
+        first, attempts = await self.prepare_native('/聊 五团有哪些诈称曲？')
+        self.assertFalse(attempts)
+        self.event(first, 'intent')
+        self.event(first, 'ack')
+        raw = self.request('native2', 2)
+        raw.update(trigger='quoted_reply', reference={
+            'message_id': 'accepted-' + first['request_id'][:8], 'adapter_profile_version': 'fixture'})
+        with patch.object(self, 'request', return_value=raw):
+            second, attempts = await self.prepare_native('/聊 按 FC，EX 24～29', seq=2)
+        self.assertFalse(attempts)
+        self.assertIn('五团', second['parts'][0]['text'])
+        self.event(second, 'intent')
+        self.event(second, 'ack')
+        preview = {**self.request('native3', 3), 'quoted_text': second['parts'][0]['text']}
+        with patch.object(self, 'request', return_value=preview):
+            third, attempts = await self.prepare_native('/聊 那只看狗团呢', seq=3)
+        self.assertFalse(attempts)
+        self.assertIn('MyGO', third['parts'][0]['text'])
+        self.assertNotIn('Ave Mujica', third['parts'][0]['text'])
+        self.event(third, 'intent')
+        self.event(third, 'ack')
+        self.client.request.assert_not_called()
+
+    async def test_song_selection_expiry_and_personal_filters(self):
+        self.analysis_catalog()
+        tasks = self.backend.model_runtime.agent.tasks
+        first, _ = await self.prepare_native('/聊 日服五团 FC 诈称谱有哪些')
+        self.assertFalse(tasks.tasks)
+        self.event(first, 'intent')
+        self.event(first, 'ack')
+        task = next(iter(tasks.tasks.values()))
+        self.assertTrue(task.selection)
+        self.current_user = 'u2'
+        self.client.request.return_value = self.result('你想找哪类歌？')
+        second, attempts = await self.prepare_native('/聊 EX 24~29', seq=2)
+        self.assertTrue(attempts)
+        self.event(second, 'intent')
+        self.event(second, 'ack')
+        self.current_user = 'u1'
+        task.updated -= tasks.window + 1
+        raw = self.request('native3', 3)
+        raw.update(trigger='quoted_reply', reference={
+            'message_id': 'accepted-' + first['request_id'][:8], 'adapter_profile_version': 'fixture'})
+        with patch.object(self, 'request', return_value=raw):
+            third, attempts = await self.prepare_native('/聊 那 EX 24～29 呢', seq=3)
+        self.assertTrue(attempts)
+        self.event(third, 'intent')
+        self.event(third, 'ack')
+        self.repo.song_metrics.current.assert_not_called()
 
     async def test_song_analysis_chat_rechecks_scope_and_never_carries_fc_into_ordinary_questions(self):
         self.analysis_catalog()

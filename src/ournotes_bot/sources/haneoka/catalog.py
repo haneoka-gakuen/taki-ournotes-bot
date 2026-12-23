@@ -359,10 +359,18 @@ def validate_timestamp(saved, now):
     return fetched
 
 
-def _check_visible_index(rows, total, ident, id_field, fetch_page):
+def check_visible_index(resource, rows, total, ident, spec, fetch_page, *, collect=False):
     """Require the full index to agree with an independently traversed public collection."""
+    entities = spec.get("entities")
+    if (not isinstance(entities, dict) or not 0 < len(rows) < total
+            or spec.get("access") != f"api/v1/catalog/{resource}/access.json"
+            or entities.get("algorithm") != "fnv1a32-mod-256"
+            or entities.get("count") != total):
+        raise ValueError("incomplete Catalog index")
+    id_field = ENTITIES[resource]
     query = [("limit", 100)]
     seen_ids, seen_cursors = set(), set()
+    verified = {}
     # A page can stop at the item limit or after scanning eight of 256 shards.
     for _ in range(32 + (total + 99) // 100):
         page = fetch_page(query)
@@ -376,10 +384,12 @@ def _check_visible_index(rows, total, ident, id_field, fetch_page):
                     or key != str(integer(item["value"][id_field], 1))):
                 raise ValueError("Catalog public page identity mismatch")
             seen_ids.add(key)
+            if collect:
+                verified[key] = item["value"]
         cursor = page["nextCursor"]
         if cursor is None:
             if seen_ids == rows.keys():
-                return
+                return verified
             break
         if not isinstance(cursor, str) or not 0 < len(cursor) <= 2048 or cursor in seen_cursors:
             break
@@ -982,6 +992,14 @@ class CatalogRepository:
         self.saved, self.saved_publication = publication.snapshot, publication
         return publication
 
+    def public_chart_songs(self, region):
+        """Read the verified anonymous disk snapshot only, without refreshing or publishing."""
+        saved = visible_snapshot(self._read_envelope())
+        records, _ = validate(saved, self.clock(), region=region)
+        ident = saved["identities"][region.catalog]
+        return ident, tuple(song for song in records[0]
+                            if song.catalog["chart_source"]["identity"] == ident)
+
     def _read_public_snapshot(self):
         try:
             return self._read()
@@ -1239,12 +1257,8 @@ class CatalogRepository:
                 if len(rows) != count:
                     # The manifest counts storage rows. Guest visibility can filter
                     # both index and page results while leaving the storage total.
-                    if (spec.get("access") != f"api/v1/catalog/{resource}/access.json"
-                            or spec.get("entities", {}).get("algorithm") != "fnv1a32-mod-256"
-                            or spec["entities"].get("count") != count):
-                        raise ValueError("incomplete Catalog index")
-                    _check_visible_index(
-                        rows, count, ident, ENTITIES[resource],
+                    check_visible_index(
+                        resource, rows, count, ident, spec,
                         lambda page: get(server, resource, ident, page=page),
                     )
                     # The shared snapshot's count describes its validated rows.
@@ -1392,10 +1406,10 @@ class CatalogRepository:
         waiting for a background refresh; the Meta consumer revalidates its contract.
         """
         for publication in (self._query_publication, self.saved_publication):
-            if publication is None or publication.authorized:
+            if publication is None or publication.authorized or publication.withdrawn:
                 continue
             snapshot = publication.snapshot
-            if snapshot['identities'][server] == current:
+            if snapshot['identities'] != self._rejected_identities and snapshot['identities'][server] == current:
                 return snapshot['documents'][server]
         return None
 

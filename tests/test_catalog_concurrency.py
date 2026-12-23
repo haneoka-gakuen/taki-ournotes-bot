@@ -78,6 +78,26 @@ class CatalogConcurrencyTests(unittest.TestCase):
                                         "x-haneoka-source-id": identity["sourceId"]}
 
 
+    def test_practice_owner_uses_only_live_saved_guest_charts(self):
+        from ournotes_bot.domain.regions import REGIONS
+        self.repo.refresh()
+        publication = self.repo.practice_publication()
+        self.assertIsNotNone(publication)
+        self.catalog_calls.clear()
+        for code in ('jp', 'tw'):
+            region = REGIONS[code]
+            songs = self.repo.practice_songs(publication, region)
+            self.assertTrue(songs)
+            self.assertEqual({s.catalog['chart_source']['identity']['server'] for s in songs}, {region.catalog})
+        self.assertEqual(self.catalog_calls, [])
+        publication.withdrawn = True
+        self.assertIsNone(self.repo.practice_publication())
+        self.assertFalse(self.repo.practice_songs(publication, REGIONS['jp']))
+        self.assertIsNone(self.source.metrics_documents('jp', publication.snapshot['identities']['jp']))
+        publication.withdrawn = False
+        self.now += 7 * 3600
+        self.assertIsNone(self.repo.practice_publication())
+
     def test_invalid_international_refresh_preserves_readers_and_dates(self):
         from ournotes_bot.domain.regions import REGIONS
         for server, hour in (("jp", 1), ("intl", 2)):
@@ -1069,6 +1089,33 @@ class CatalogConcurrencyTests(unittest.TestCase):
 
 
 class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_practice_refresh_is_single_optional_and_pauses_for_catalog(self):
+        repo = SimpleNamespace(data_source='haneoka', refresh_song_traits=lambda: None,
+                               practice_publication=lambda: None)
+        settings = SimpleNamespace(cutoff_sampling_enabled=False, chart_source='haneoka')
+        for flag in ('OURNOTES_PRACTICE_REFRESH', 'OURNOTES_SONG_PRACTICE', ''):
+            env = {key: '0' if key == flag else '1'
+                   for key in ('OURNOTES_PRACTICE_REFRESH', 'OURNOTES_SONG_PRACTICE')}
+            with patch.dict(os.environ, env):
+                owner = RuntimeTasks(repo, settings)
+                try:
+                    first = owner.recover()
+                    if flag:
+                        self.assertNotIn('song_practice', first['restored'])
+                        continue
+                    self.assertIn('song_practice', first['restored'])
+                    self.assertIn('song_practice', owner.recover()['unchanged'])
+                    lock = owner.resource_locks.setdefault('refresh_catalog', threading.Lock())
+                    def advance(now, *, available):
+                        return {'code': 'ready' if available() else 'empty'}
+                    with patch.object(owner.practice, 'advance', side_effect=advance):
+                        with lock:
+                            self.assertEqual(owner.refresh_practice()['code'], 'empty')
+                        self.assertEqual(owner.refresh_practice()['code'], 'ready')
+                finally:
+                    await owner.close()
+                self.assertTrue(all(t.done() for t in owner.tasks))
+
     async def test_manual_and_recurring_refresh_share_one_worker_and_copy_context(self):
         marker = ContextVar('catalog_test')
         seen = []

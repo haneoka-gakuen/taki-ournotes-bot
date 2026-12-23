@@ -310,14 +310,29 @@ def meta_questions(question):
     return (question,)
 
 
+class MetaGroundingError(ModelError):
+    """Keep the existing wire code while distinguishing local rejection paths."""
+    def __init__(self, reason, code='invalid_argument'):
+        super().__init__(code)
+        self.reason = reason
+
+
 def grounded_meta(question,args,repository):
     questions=meta_questions(question)
-    require(len(args['queries'])==len(questions),'invalid_argument')
+    if len(args['queries']) != len(questions):
+        raise MetaGroundingError('query_count_mismatch')
     try:
         expected=tuple(parse_meta_question(q,repository,named_songs=False) for q in questions)
+    except MetaError as exc:
+        raise MetaGroundingError('question_rejected', exc.status) from None
+    try:
         specs=tuple(MetaQuerySpec.from_dict(value) for value in args['queries'])
-    except MetaError as exc: raise ModelError(exc.status) from None
-    require(all(expected) and specs==expected,'invalid_argument')
+    except MetaError as exc:
+        raise MetaGroundingError('spec_rejected', exc.status) from None
+    if not all(expected):
+        raise MetaGroundingError('no_metric_intent')
+    if specs != expected:
+        raise MetaGroundingError('condition_mismatch')
     return specs
 
 

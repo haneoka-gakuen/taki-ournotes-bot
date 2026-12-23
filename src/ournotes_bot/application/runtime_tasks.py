@@ -5,11 +5,25 @@ import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from ..config import read_flag
 from ..domain.query_cancellation import thread_cancel_event
 from ..sources.haneoka.authorized_assets import prefetch
 from ..sources.cutoff_sampler import HistorySampler
 
 logger = logging.getLogger(__name__)
+
+
+def _practice_priority():
+    # Linux schedules native threads independently. Do not change the host
+    # process priority on platforms that lack this distinction.
+    import os
+    import sys
+    if sys.platform == 'linux':
+        try:
+            tid = threading.get_native_id()
+            os.setpriority(os.PRIO_PROCESS, tid, max(10, os.getpriority(os.PRIO_PROCESS, tid)))
+        except OSError:
+            pass
 
 
 async def drain_task(task, *, on_cancel=None):
@@ -60,6 +74,15 @@ class RuntimeTasks:
         # Large Haneoka rebuilds must reuse the same worker's allocator arenas.
         self._catalog_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix='taki-catalog')
                               if getattr(repository, 'data_source', None) == 'haneoka' else None)
+        self._practice_pool = None
+        if (self._catalog_pool and callable(getattr(repository, 'practice_publication', None))
+                and getattr(settings, 'chart_source', None) == 'haneoka'
+                and read_flag('OURNOTES_SONG_PRACTICE', True)
+                and read_flag('OURNOTES_PRACTICE_REFRESH', True)):
+            from .song_practice_index import PracticeRefresh
+            self.practice = PracticeRefresh(repository)
+            self._practice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='taki-practice',
+                                                      initializer=_practice_priority)
         self.tasks = []
         self.named_tasks = {}
         self.closing = False
@@ -85,6 +108,14 @@ class RuntimeTasks:
                     current=self.observations[name]
                     if name == 'sample_arena':
                         current['last_result'] = result
+                    if name == 'refresh_practice' and code == 'superseded':
+                        success = True
+                    if name == 'refresh_practice' and 'server' in result:
+                        current['last_result'] = result
+                        current['coverage'] = {f'{server}/{diff}': list(counts)
+                                               for (server, diff), counts in self.practice.coverage.items()}
+                        if result['attempts'] and result['code'] == 'partial' and not result['missing']:
+                            success = True
                     current.update(running=False,last_finished_at=time.time(),last_error_code=None if success else code,
                         consecutive_failures=0 if success else current.get('consecutive_failures',0)+1)
                     if success:current['last_successful_at']=time.time()
@@ -111,6 +142,8 @@ class RuntimeTasks:
                 try:
                     if function == self.refresh_catalog and self._catalog_pool is not None:
                         await finish_thread(self.execute, function, executor=self._catalog_pool)
+                    elif function == self.refresh_practice:
+                        await finish_thread(self.execute, function, executor=self._practice_pool)
                     else:
                         await finish_thread(lambda:self.execute(function))
                 except Exception as exc:
@@ -156,6 +189,12 @@ class RuntimeTasks:
             snapshot.metadata.get('text_version'), snapshot.last_successful_sync_at)
         return {'code':snapshot.cache_state}
 
+    def refresh_practice(self):
+        def available():
+            refresh = self.resource_locks.get('refresh_catalog')
+            return not self.closing and not (refresh and refresh.locked())
+        return self.practice.advance(time.monotonic(), available=available)
+
     def watch_knowledge(self):
         return self.knowledge.watch()
 
@@ -174,6 +213,8 @@ class RuntimeTasks:
         if self.closing:raise RuntimeError('runtime_closing')
         restored,unchanged=[],[]
         definitions={'catalog':(self.refresh_catalog,1800,True),'traits':(self.repository.refresh_song_traits,300,False)}
+        if self._practice_pool is not None:
+            definitions['song_practice'] = (self.refresh_practice, 5, False)
         if self.arena_sampler is not None:
             definitions['arena_sampling'] = (self.arena_sampler.sample_arena, self.arena_sampler.interval, False)
         if self.infographic is not None:
@@ -214,3 +255,5 @@ class RuntimeTasks:
             if self._catalog_pool is not None:
                 # Operations.quiesce owns any in-flight manual sync. Keep the event loop free.
                 self._catalog_pool.shutdown(wait=False)
+            if self._practice_pool is not None:
+                self._practice_pool.shutdown(wait=False)

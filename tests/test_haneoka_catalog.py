@@ -309,6 +309,106 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(new.songs[0].references[3].score, normal['score'])
         self.assertFalse(metrics.analysis(snap)[1])
 
+    def test_cold_song_metrics_verify_visible_index_before_filtering_storage_metadata(self):
+        from ournotes_bot.sources.haneoka.song_metrics import SongMetricsRepository
+        from ournotes_bot.domain.meta_query import MetaError
+
+        ident = self.saved['identities']['jp']
+        songs = {str(i): dict(musicId=i, musicTitle=[str(i)], bandIds=[2],
+                              difficulty=[dict(difficulty=3, playLevel=25)]) for i in range(100001, 100104)}
+        storage = {k: {} for k in [*songs, '100104']}
+        spec = dict(count=104, access='api/v1/catalog/songs/access.json',
+                    entities=dict(algorithm='fnv1a32-mod-256', count=104))
+        resources = {'songs': spec, 'song-meta': {'count': 104}, 'bands': {'count': 1}}
+        catalog = dict(server='jp', sourceId=ident['sourceId'], resources=resources)
+        page_ids = list(songs)
+        detail_ids = []
+        def fetch(url, limit, timeout):
+            name = urlsplit(url).path.rsplit('/', 1)[1]
+            query = parse_qs(urlsplit(url).query)
+            if name != 'release':
+                self.assertEqual(query['release'], [ident['releaseId']])
+            if name == 'songs' and 'limit' in query:
+                second = query.get('cursor') == ['p2']
+                keys = page_ids[100:] if second else page_ids[:100]
+                value = dict(total=104, release=ident, nextCursor=None if second else 'p2',
+                             items=[dict(id=key, value={'musicId': int(key)}) for key in keys])
+            elif name == 'songs' and 'id' in query:
+                detail_ids.extend(query['id'])
+                value = dict(items={k: songs[k] for k in query['id']}, missing=[])
+            else:
+                value = {'release': ident, 'catalog': catalog, 'songs': songs, 'song-meta': storage,
+                         'bands': {'2': dict(bandId=2, bandName=['Ave Mujica'])}}[name]
+            return source.encoded(value), {'x-haneoka-release-id': ident['releaseId'],
+                                           'x-haneoka-source-id': ident['sourceId']}
+
+        # The default anonymous reader may spend the reserve only on a
+        # verified storage gap. The enclosing request always wins.
+        from ournotes_bot.domain.query_cancellation import music_deadline
+        clock = [0.]
+        def public(url, limit, timeout, *, music):
+            self.assertTrue(music)
+            raw, h = fetch(url, limit, timeout)
+            query = parse_qs(urlsplit(url).query)
+            if 'limit' in query:
+                clock[0] += 10
+                value = json.loads(raw)
+                for item in value['items']:
+                    item['value'] = songs[item['id']]
+                raw = source.encoded(value)
+            return raw, h
+        with patch('ournotes_bot.sources.haneoka.song_metrics.public_get', side_effect=public):
+            direct = SongMetricsRepository(monotonic=lambda: clock[0])
+            self.assertEqual(len(direct.current('jp').songs), len(songs))
+            self.assertEqual(detail_ids, [])
+            self.assertEqual(clock[0], 20)
+            token = music_deadline.set(29)
+            try:
+                with self.assertRaises(MetaError) as expired:
+                    SongMetricsRepository(monotonic=lambda: clock[0]).current('jp')
+                self.assertEqual(expired.exception.status, 'source_unavailable')
+            finally:
+                music_deadline.reset(token)
+
+        pages = []
+        def interrupted(url, limit, timeout):
+            query = parse_qs(urlsplit(url).query)
+            if 'limit' in query:
+                pages.append(query.get('cursor', ['first'])[0])
+                if len(pages) == 2:
+                    raise TimeoutError
+            return fetch(url, limit, timeout)
+
+        metrics = SongMetricsRepository(fetch=interrupted)
+        with self.assertRaises(MetaError) as interrupted_error:
+            metrics.current('jp')
+        self.assertEqual(interrupted_error.exception.status, 'source_unavailable')
+        self.assertEqual(metrics._cache, {})
+        snapshot = metrics.current('jp')
+        self.assertEqual(pages, ['first', 'p2', 'p2'])
+        self.assertEqual([s.song_id for s in snapshot.songs], list(songs))
+        self.assertEqual(detail_ids, list(songs))
+        # A later publication can withdraw a row without changing releaseId.
+        pages.clear()
+        with self.assertRaises(MetaError):
+            metrics.current('jp')
+        del songs[page_ids.pop()]
+        self.assertEqual(len(metrics.current('jp').songs), 102)
+        self.assertEqual(pages, ['first', 'p2', 'first', 'p2'])
+        self.assertIs(metrics.analysis(snapshot, rates=False)[0], snapshot)
+        page_ids.pop()
+        with self.assertRaises(MetaError):
+            metrics.current('jp')
+        page_ids[:] = songs
+        del storage['100001']
+        storage['100105'] = {}
+        with self.assertRaises(MetaError):
+            SongMetricsRepository(fetch=fetch).current('jp')
+        storage['100001'] = storage.pop('100105')
+        spec['access'] = 'wrong'
+        with self.assertRaises(MetaError):
+            SongMetricsRepository(fetch=fetch).current('jp')
+
     def test_metrics_reuses_only_valid_published_resources_and_fetches_missing_at_same_release(self):
         from ournotes_bot.sources.haneoka.song_metrics import SongMetricsRepository
         from ournotes_bot.domain.meta_query import MetaError
@@ -953,6 +1053,19 @@ class CatalogTests(unittest.TestCase):
         with patch.object(self.repo,'_collect',side_effect=AssertionError('catalog refetch')):
             *_,report=self.repo.synchronize_with_info()
         self.assertTrue(report['persisted']);self.assertEqual(self.repo._read(),self.repo.saved)
+
+    def test_practice_source_is_verified_public_disk_only(self):
+        self.repo._write(self.saved)
+        for code in ('jp', 'tw'):
+            region = REGIONS[code]
+            identity, songs = self.repo.public_chart_songs(region)
+            self.assertEqual(identity, self.saved['identities'][region.catalog])
+            self.assertEqual({str(s.id) for s in songs}, set(self.saved['documents'][region.catalog]['songs']))
+        self.assertFalse(self.calls)
+        self.repo._revoked_path.touch()
+        with self.assertRaises(ValueError):
+            self.repo.public_chart_songs(REGIONS['jp'])
+
 
     def setUp(self):
         fixture = json.loads(FIXTURE.read_bytes())

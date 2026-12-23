@@ -9,6 +9,7 @@ import re
 
 from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
 from ..query.song_analysis_intent import Deck, SongAnalysis
+from ..query.song_selection import SongSelection
 from ..structured_query import QuerySpec, resolve_query
 from .site_lookup import card_skill_fields
 
@@ -50,6 +51,8 @@ class ResearchTask:
     delivery: str = ''
     transition: str = ''
     analysis: SongAnalysis | None = None
+    selection: SongSelection | None = None
+    selection_ack_ms: int = 0
     last_question: str = ''
     discovered_entities: dict[str, dict] = field(default_factory=dict)
     read_items: list[dict] = field(default_factory=list)
@@ -238,6 +241,51 @@ class TaskContexts:
                 and all(valid_source(mid, stamp) for mid, stamp in task.source_messages.items())):
             return task.analysis
 
+    def song_selection(self, request, rows, preview, valid_source, *, share=False):
+        """Only an acknowledged, visible answer and its actual user can anchor a scope."""
+        current = request.message_id
+        reference = request.reference and request.reference['message_id']
+        # Persisted ACK timestamps are nudged past all sources when timestamps tie.
+        # Use actual receipt time below, not that derived ordering timestamp.
+        earlier = [r for r in rows if r['message_id'] != current]
+        if not earlier:
+            return None
+        by_id = {r['message_id']: r for r in earlier}
+        scope_key = self.key(request)
+        if reference:
+            answer = by_id.get(reference)
+        elif share:
+            # Commit order is the order of receipts, including when the wall
+            # clock is tied. Never search past a different most recent topic.
+            latest = next((task for key, task in reversed(self.tasks.items())
+                           if key[0] == scope_key[0] and task.delivery in by_id), None)
+            answer = by_id.get(latest.delivery) if latest else None
+            if earlier[-1]['role'] != 'assistant' or not any(
+                    task.delivery == earlier[-1]['message_id'] and key[0] == scope_key[0]
+                    for key, task in self.tasks.items()):
+                return None
+        else:
+            # Another speaker can receive a reply while this player is typing.
+            # The player's own delivered clarification retains its exact identity.
+            own = self.tasks.get(scope_key)
+            answer = by_id.get(own.delivery) if own and own.selection else None
+        if not answer or answer['role'] != 'assistant' or (not reference and preview and
+                preview.strip() != answer['text'].strip()):
+            return None
+        user = by_id.get(answer.get('reply_to'))
+        if not user or user['role'] != 'user':
+            return None
+        key = (scope_key[0], user['speaker_id'])
+        task = self.tasks.get(key)
+        if (not task or not task.selection or task.delivery != answer['message_id']
+                or not 0 < task.selection_ack_ms <= request.timestamp_ms
+                or user['message_id'] not in task.source_messages
+                or self.clock() - task.updated >= self.window or len(task.source_messages) >= 40
+                or not all(valid_source(mid, stamp) for mid, stamp in task.source_messages.items())
+                or not valid_source(answer['message_id'], answer['timestamp_ms'])):
+            return None
+        return task, answer, user['speaker_id'] != request.user_id
+
     def close_group_analysis(self, request):
         self.group_analyses.pop(self.key(request)[0], None)
 
@@ -285,6 +333,7 @@ class TaskContexts:
             self.tasks.pop(old, None); self.paused.pop(old, None)
             self.topic_cutoffs.pop(old, None)
         task = deepcopy(previous) if previous else ResearchTask()
+        task.selection = None
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
@@ -333,9 +382,9 @@ class TaskContexts:
             mid, stamp, updated = self.topic_cutoffs[key]
             if now - updated < self.window: self.topic_cutoffs[key] = (mid, stamp, now)
             else: self.topic_cutoffs.pop(key, None)
-        if not task.goal and not task.analysis and not task.has_findings():
+        if not task.goal and not task.analysis and not task.selection and not task.has_findings():
             previous = self.tasks.get(key)
-            if previous and (previous.analysis or (
+            if previous and (previous.analysis or previous.selection or (
                     not previous.goal and previous.source_messages.keys() <= task.source_messages.keys())):
                 self.tasks.pop(key, None)
             return False

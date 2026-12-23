@@ -28,7 +28,7 @@ def seconds_at(tick,bpms):
 
 
 
-def judged_times(score):
+def judged_times(score, *, observe=None):
     """Count eighth-beat judgments using the source meter and binary32 clock.
 
     Visible/automatic guides use the same source conversion as merged slide
@@ -85,7 +85,7 @@ def judged_times(score):
             if now>=ms(end):return
             yield now
     from .chart_judgments import judgments
-    return judgments((score or {}).get('notes',[]), position, ms_position, bases, eighths)
+    return judgments((score or {}).get('notes',[]), position, ms_position, bases, eighths, observe=observe)
 
 
 

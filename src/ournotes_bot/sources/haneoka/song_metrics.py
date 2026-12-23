@@ -2,25 +2,33 @@
 # Effects: Scoped public HTTP; same-release Catalog reuse, per-server cache, no stale fallback.
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Lock
 from urllib.parse import urlencode
 
 from ...domain.meta_query import ChartReference, MetaError, MetaSnapshot, MetaSong, MetaSource, DIFFICULTIES
+from ...domain.query_cancellation import music_deadline, thread_cancel_event
 from ..json_validation import decode_json
 from ..errors import ChartDataError
 from .identity import release_identity, check_headers
+from .catalog import check_visible_index
 from .transport import ORIGIN, public_get, public_http_scope
 from .catalog_assets import asset_url
 from .chart_rates import decode_rates
 
 
 logger = logging.getLogger(__name__)
+
+
+def _public_music(url, limit, timeout):
+    return public_get(url, limit, timeout, music=True)
 
 
 def number(value, *, integer=False, zero=False):
@@ -150,11 +158,12 @@ def normalize_song(key, row, meta, bands, server, release, source_id=''):
 
 
 class SongMetricsRepository:
-    def __init__(self, *, fetch=public_get, clock=time.time, monotonic=time.monotonic, documents=None):
+    def __init__(self, *, fetch=_public_music, clock=time.time, monotonic=time.monotonic, documents=None):
         self.fetch, self.clock, self.monotonic = fetch, clock, monotonic
         self.documents = documents
         self._locks = {s: Lock() for s in ('jp', 'intl')}
         self._cache = {}
+        self._progress = {}
         self._rates = {}
         self._analysis_locks = {s: Lock() for s in self._locks}
         self._observations = {}
@@ -168,8 +177,10 @@ class SongMetricsRepository:
     def current(self, server):
         if server not in self._locks:
             raise MetaError('invalid_argument', '歌曲指标区服只支持 jp / intl。')
-        deadline = self.monotonic() + 18
-        if not self._locks[server].acquire(timeout=18):
+        now = self.monotonic()
+        end = music_deadline.get()
+        deadline = min(now + 18, end if end is not None else math.inf)
+        if deadline <= now or not self._locks[server].acquire(timeout=deadline - now):
             raise MetaError('source_unavailable', '歌曲指标查询繁忙，请稍后重试。')
         try:
             snapshot=self._collect(server, deadline)
@@ -191,16 +202,25 @@ class SongMetricsRepository:
 
     def _collect(self, server, deadline):
         total = 0
+        size_lock = Lock()
         documents = {}
-        def get(resource, identity=None, ids=()):
+        stop = thread_cancel_event.get()
+        def account(raw, limit):
             nonlocal total
+            with size_lock:
+                total += len(raw)
+                if len(raw) > limit or total > 32_000_000:
+                    raise MetaError('source_incomplete', '歌曲指标响应超出读取预算。')
+
+        def get(resource, identity=None, ids=(), *, page=()):
             remaining = deadline - self.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or stop and stop.is_set():
                 raise MetaError('source_unavailable', '歌曲指标来源读取超时。')
             query = [('release', identity['releaseId'])] if identity else [('projection', 'identity')]
             query += [('id', key) for key in ids]
+            query.extend(page)
             limit = 512_000 if identity is None else 8_000_000
-            reused = identity is not None and resource in documents
+            reused = identity is not None and resource in documents and not page
             try:
                 if reused:
                     value = documents[resource]
@@ -220,9 +240,7 @@ class SongMetricsRepository:
                 raise MetaError('source_unavailable', '歌曲指标来源暂不可用，请稍后重试。') from exc
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
                 raise MetaError('source_incomplete', '复用的歌曲资料结构不完整。') from exc
-            total += len(raw)
-            if len(raw) > limit or total > 32_000_000:
-                raise MetaError('source_incomplete', '歌曲指标响应超出读取预算。')
+            account(raw, limit)
             try:
                 value = decode_json(raw)
                 if not isinstance(value, dict):
@@ -237,34 +255,91 @@ class SongMetricsRepository:
         identity = release_identity(get('release'), server)
         source = MetaSource(server, identity['releaseId'], identity['sourceId'], self.clock())
         cached = self._cache.get(server)
-        if cached and (cached.source.release_id, cached.source.source_id) == (source.release_id, source.source_id):
-            return replace(cached, source=source)
         if self.documents is not None:
             documents = self.documents(server, identity) or {}
-        catalog = get('catalog', identity)
+        if documents:
+            self._progress.pop(server, None)
+        # Visibility may change within a single release. A current guest publication
+        # can confirm the same ID set, otherwise verify the public index again.
+        same_release = cached and (cached.source.release_id, cached.source.source_id) == (source.release_id, source.source_id)
+        if same_release and isinstance(documents.get('songs'), dict) and (
+                documents['songs'].keys() == {song.song_id for song in cached.songs}):
+            return replace(cached, source=source)
+        parallel = not documents and self.fetch is _public_music
+        listing = None
+        if parallel:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='taki-music') as pool:
+                manifest = pool.submit(get, 'catalog', identity)
+                listing = get('songs', identity)
+                catalog = manifest.result()
+        else:
+            catalog = get('catalog', identity)
         if catalog.get('server') != server or catalog.get('sourceId') != source.source_id:
             raise MetaError('source_incomplete', '目录来源版本不一致。')
         resources = catalog.get('resources')
         if not isinstance(resources, dict):
             raise MetaError('source_incomplete', '来源目录缺失。')
+        page_songs = {}
+        spec = resources.get('songs')
+        if (parallel and isinstance(spec, dict) and type(spec.get('count')) is int
+                and 0 < len(listing) < spec['count'] <= 5000):
+            # Only the independently verified public cursor chain gets a
+            # reserve. Never reset the clock per page or extend a chat turn.
+            end = music_deadline.get()
+            deadline = min(deadline + 12, end if end is not None else math.inf)
+        elif parallel:
+            self._progress.pop(server, None)
+
         def collection(name):
             info = resources.get(name, {})
             count = info.get('count') if isinstance(info, dict) else None
             if type(count) is not int or not 1 <= count <= 5000:
                 raise MetaError('source_incomplete', '来源目录数量无效。')
-            rows = get(name, identity)
-            if len(rows) != count or any(not re.fullmatch(r'[1-9][0-9]{0,15}', k) for k in rows):
+            rows = listing if name == 'songs' and listing is not None else get(name, identity)
+            if any(not re.fullmatch(r'[1-9][0-9]{0,15}', k) for k in rows):
+                raise MetaError('source_incomplete', '来源目录数量或 ID 不完整。')
+            if name == 'songs' and len(rows) < count and name not in documents:
+                try:
+                    page_songs.update(self._visible_songs(identity, rows, info,
+                                      lambda page: get(name, identity, page=page), account))
+                except MetaError:
+                    raise
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise MetaError('source_incomplete', '公开歌曲目录和分页结果不一致。') from exc
+            elif len(rows) != count:
                 raise MetaError('source_incomplete', '来源目录数量或 ID 不完整。')
             return rows
-        songs, meta, bands = collection('songs'), collection('song-meta'), collection('bands')
-        if set(meta) != set(songs) or any(not isinstance(v, dict) or v.get('bandId') != int(k) for k, v in bands.items()):
-            raise MetaError('source_incomplete', '歌曲指标或乐队目录不完整。')
+        meta = bands = None
+        if parallel and not same_release:
+            # A cursor chain is inherently serial. Independent, pinned public
+            # resources can be loaded while it runs, under the same deadline.
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix='taki-music') as pool:
+                meta_job = pool.submit(collection, 'song-meta')
+                band_job = pool.submit(collection, 'bands')
+                songs = collection('songs')
+                meta, bands = meta_job.result(), band_job.result()
+        else:
+            songs = collection('songs')
         if any(not isinstance(v, dict) or v.get('musicId') != int(k) for k, v in songs.items()):
             raise MetaError('source_incomplete', '歌曲索引身份不一致。')
+        if same_release and songs.keys() == {song.song_id for song in cached.songs}:
+            return replace(cached, source=source)
+        if meta is None:
+            meta, bands = collection('song-meta'), collection('bands')
+        # Storage metadata can include invisible entries only up to the verified
+        # manifest gap. Never fetch, cache or expose their song details.
+        if (not songs.keys() <= meta.keys() or len(meta) > resources['songs']['count']
+                or any(not isinstance(v, dict) or v.get('bandId') != int(k) for k, v in bands.items())):
+            raise MetaError('source_incomplete', '歌曲指标或乐队目录不完整。')
+        meta = {k: meta[k] for k in songs}
         records = []
         keys = sorted(songs, key=int)
         for start in range(0, len(keys), 100):
             requested = keys[start:start + 100]
+            if all('difficulty' in page_songs.get(k, {}) and 'musicTitle' in page_songs[k] for k in requested):
+                records.extend(normalize_song(k, page_songs[k], meta[k], bands, server,
+                                              source.release_id, source.source_id) for k in requested)
+                continue
             batch = get('songs', identity, requested)
             items = batch.get('items')
             if batch.get('missing') != [] or not isinstance(items, dict) or set(items) != set(requested):
@@ -280,18 +355,49 @@ class SongMetricsRepository:
         self._cache[server] = snapshot
         return snapshot
 
+    def _visible_songs(self, identity, rows, info, fetch, account):
+        # Keep only a bounded, in-memory prefix on transient failure. Recheck
+        # identity, manifest, full guest listing AND the cursor chain on retry.
+        server = identity['server']
+        key = hashlib.sha256(json.dumps([identity, info, rows], sort_keys=True).encode()).digest()
+        now = self.monotonic()
+        saved = self._progress.pop(server, None)
+        started, prefix = (saved[1:] if saved and saved[0] == key and now - saved[1] < 120 else (now, {}))
+        pages = {}
+        def page(query):
+            cursor = tuple(query)
+            if cursor in prefix:
+                value = prefix[cursor]
+                account(json.dumps(value).encode(), 8_000_000)
+            else:
+                value = fetch(query)
+            pages[cursor] = value
+            return value
+        try:
+            return check_visible_index('songs', rows, info['count'], identity, info, page, collect=True)
+        except MetaError as exc:
+            # The validator only asks for another page after accepting its predecessor.
+            if (exc.status == 'source_unavailable' and pages and
+                    len(json.dumps(list(pages.values())).encode()) <= 8_000_000):
+                self._progress[server] = key, started, pages
+            raise
+
     @public_http_scope()
     def analysis(self, snapshot, *, references=False, rates=True):
         """Optional enrichment never substitutes data for a different release or blocks basic metrics."""
         source = snapshot.source
         server = source.server
-        deadline = self.monotonic() + 6
-        if not self._analysis_locks[server].acquire(timeout=6):
+        now = self.monotonic()
+        end = music_deadline.get()
+        deadline = min(now + 6, end if end is not None else math.inf)
+        if deadline <= now or not self._analysis_locks[server].acquire(timeout=deadline - now):
             return snapshot, {}
         try:
             current = self._cache.get(server)
             if current is None or (current.source.release_id, current.source.source_id) != (
-                    source.release_id, source.source_id):
+                    source.release_id, source.source_id) or (
+                    current.songs is not snapshot.songs and
+                    tuple(s.song_id for s in current.songs) != tuple(s.song_id for s in snapshot.songs)):
                 return snapshot, {}
             if references and current.compact:
                 try:

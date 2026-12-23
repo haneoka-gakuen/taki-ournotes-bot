@@ -1,4 +1,4 @@
-"""Five support-card themes fed by one captured query and its translated text."""
+"""Single-band and mixed support details from one captured catalog."""
 from datetime import date, datetime
 import re
 
@@ -26,11 +26,14 @@ def _band_icon(key):
     return dict(name=_BANDS[key], image='band_Icon_mygo.png' if key == 1 else f'band-{key}-emblem.png')
 
 
-def _tier_rows(text, band):
+def _tier_rows(text, bands):
     """Only project comparable readings. A changed sentence needs the full level copy."""
     first = text[0]
     member = re.search(r'若为「(.+?)」成员', first)
-    if member and member[1].replace(' ', '') != _BANDS.get(band, '').replace(' ', ''):
+    if member and member[1].replace(' ', '') not in {_BANDS[b].replace(' ', '') for b in bands}:
+        return None
+    if len(bands) > 1 and any(line.count('若为「') > 1 for line in text):
+        # One set of conditional row labels cannot describe two different targets.
         return None
     timing = re.match(r'(JUST|COMBO)激奏开始后\d+秒内', first)
     if timing:
@@ -75,7 +78,7 @@ def _tier_rows(text, band):
 def _bonus_event(card, bands, record, banner):
     """Dedicated effects and same-rank generic effects must share both benefit curves."""
     colors, teams = set(), set()
-    own, other = [], []
+    own, matched = [], []
     for section in record.details:
         if section.name != '加成':
             continue
@@ -96,7 +99,7 @@ def _bonus_event(card, bands, record, banner):
             elif fact.bonus_attribute in _ATTR:
                 colors.add(fact.bonus_attribute)
                 if fact.bonus_attribute == card.card_type:
-                    other.append(benefit)
+                    matched.append((dict(_attribute(fact.bonus_attribute), label='属性'), benefit))
             elif fact.bonus_band_names:
                 team = next((n for n in _BANDS if fact.image_url == _expected_image(
                     f"/assets/{card.catalog.get('server', 'jp')}/Assets/AddressableResources/Band/{n}/band_logo.png", record.release)), None)
@@ -104,7 +107,7 @@ def _bonus_event(card, bands, record, banner):
                     return None
                 teams.add(team)
                 if team in bands:
-                    other.append(benefit)
+                    matched.append((dict(_band_icon(team), label='乐队'), benefit))
             else:
                 return None
     if len(own) != 1:
@@ -114,9 +117,13 @@ def _bonus_event(card, bands, record, banner):
         targets.append(dict(label='属性', icons=[_attribute(n) for n in sorted(colors)]))
     if teams:
         targets.append(dict(label='乐队', icons=[_band_icon(n) for n in sorted(teams)]))
-    total = [sum(col) for col in zip(*(own + other))]
-    bonuses = [[name, *(f'+{n:g}%' for n in nums)]
-               for name, nums in (('合计', total), ('其中专属', own[0]))]
+    if len(bands) > 1 and teams.intersection(bands):
+        # The catalog gives a curve for each target, not a stacking rule for mixed cards.
+        curves = [('本卡专属', own[0]), *matched]
+    else:
+        total = [sum(col) for col in zip(own[0], *(curve for _, curve in matched))]
+        curves = [('合计', total), ('其中专属', own[0])]
+    bonuses = [[name, *(f'+{n:g}%' for n in nums)] for name, nums in curves]
     return dict(id=record.id, name=record.title, scope='活动道具掉落、本卡活动综合力',
                 banner=banner, targets=targets, bonuses=bonuses)
 
@@ -131,6 +138,7 @@ _LABELS = {
     '同属性联动': ('同タイプ連携', 'Type link'), '等级上限': ('レベル上限', 'Level cap'),
     '属性': ('タイプ', 'Type'), '乐队': ('バンド', 'Band'), '合计': ('合計', 'Total'),
     '其中专属': ('個別分', 'Card only'), '当期精选': ('ピックアップ', 'Featured'),
+    '本卡专属': ('個別', 'Card only'),
     '活动道具掉落、本卡活动综合力': ('イベントアイテム獲得量・このスナップの総合力', 'Event item drops and this Snap’s event power'),
 }
 
@@ -159,7 +167,10 @@ def _translate(model, locale):
         for target in event['targets']:
             target['label'] = label(target['label'])
         for row in event['bonuses']:
-            row[0] = label(row[0])
+            if isinstance(row[0], str):
+                row[0] = label(row[0])
+            else:
+                row[0]['label'] = label(row[0]['label'])
     for pool in model['gachas']:
         pool['role'] = label(pool['role'])
 
@@ -181,12 +192,20 @@ def build_support_detail(card, art, locale='zh', *, activities=()):
             or meta.get('acquisition') not in _CATEGORIES or card.card_type not in _ATTR
             or card.rarity not in _RARITY or not card.start_at or not card.title):
         return None
-    people = meta.get('people', [])
-    bands = list(dict.fromkeys(p['band'] for p in people))
+    people = meta.get('people')
+    if not people or any(not isinstance(p, dict) or type(p.get('band')) is not int
+                         or p['band'] not in _BANDS or not isinstance(p.get('name'), dict)
+                         or type(p.get('id')) is not int or p['id'] < 1 for p in people):
+        return None
+    ids = [p['id'] for p in people]
     members = [p['name'].get(locale) or p['name'].get('ja') for p in people]
-    if (not people or not all(members) or [p['id'] for p in people] != meta.get('character_ids')
-            or bands != meta.get('band_ids') or any(b not in _BANDS for b in bands)
-            or len(bands) != 1 and bands != list(_BANDS)):
+    lineup = {}
+    for person, name in zip(people, members):
+        lineup.setdefault(person['band'], []).append(name)
+    bands = list(lineup)
+    if (not all(isinstance(name, str) and name.strip() for name in members)
+            or ids != meta.get('character_ids') or len(set(ids)) != len(ids)
+            or bands != meta.get('band_ids')):
         return None
     band = bands[0] if len(bands) == 1 else 0
     ranks = sorted(meta.get('level_limits', []), key=lambda r: r['_rank'])
@@ -219,7 +238,7 @@ def build_support_detail(card, art, locale='zh', *, activities=()):
         text = [t.get('zh') for t in terms]
         if len(text) != 5 or not all(text) or text[-1] != skill.description:
             return None
-        rows = _tier_rows(text, band)
+        rows = _tier_rows(text, bands)
         if not rows:
             return None
         requests['live-' + filename] = icon
@@ -270,6 +289,8 @@ def build_support_detail(card, art, locale='zh', *, activities=()):
                  attribute=_attribute(card.card_type), ranks=[r['_rank'] for r in ranks], stats=stats,
                  growth=[['等级上限', *limits], ['同属性联动', *links]], skills=skills, events=events,
                  gachas=sorted(pools, key=lambda p: p['id']))
+    if len(bands) > 1:
+        model['lineup'] = [dict(bandId=b, members=names) for b, names in lineup.items()]
     if locale != 'zh':
         _translate(model, locale)
     return HtmlSheet('support-detail', model, assets, {0: 1280, 1: 1280, 3: 1240}.get(band, 1120), 3)

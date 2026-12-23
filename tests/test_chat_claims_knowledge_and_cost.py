@@ -321,7 +321,9 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
         self.assertIn('maimai', chat_search_terms('国际服激奏舞台 AP', question='舞萌人刚来 ON，激奏舞台会掉 AP？'))
         self.assertEqual(chat_search_terms('激奏舞台 AP', question='别拿舞萌比，只问 ON 激奏的 AP'), '激奏舞台 AP')
         self.assertEqual(len(rank('AP', rows, (1.0,))), 4)
-        self.assertIn('PJSK', chat_search_terms('ON GOOD 断连', question='ON判定比不比PJSK严格？两边GOOD都断连吗？'))
+        for question in ('ON判定比不比PJSK严格？两边GOOD都断连吗？',
+                         'ON 的 GOOD 不比 PJSK 宽松吗？两边都会断连？'):
+            self.assertIn('PJSK', chat_search_terms('ON GOOD 断连', question=question))
         self.assertNotIn('PJSK', chat_search_terms('ON GOOD 断连', question='不比PJSK，ON GOOD断连吗？'))
         rewritten = 'ON 队长第六次开 LIVE 技'
         self.assertEqual(chat_search_terms(rewritten, question='玩啤酒烧烤转来ON，队长有第六次吗？'),

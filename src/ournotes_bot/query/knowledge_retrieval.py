@@ -77,7 +77,8 @@ def chat_search_terms(query, *, question=''):
         original = normalized(question)
         # A-not-A questions (是不是, 比不比) do not exclude a subject.
         intent = re.sub(r'([要用问問是看比])不\1', r'\1', original)
-        if not re.search(r'不[要用问問是看比]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', intent):
+        # Clause-initial 不比 declines comparison. A 不比 B ... 吗 asks for one.
+        if not re.search(r'(?:^|[,。!?;\n])\s*不比|不[要用问問是看]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', intent):
             if re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original):
                 extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
             if original != folded and not OTHER_RHYTHM_GAME.search(original):

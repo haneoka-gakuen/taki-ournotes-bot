@@ -12,7 +12,7 @@ import re
 import unicodedata
 
 from ..domain.knowledge import EvidenceChunkV1, KnowledgeError, SemanticEncoder
-from .live_notes import TIMING_TITLES, timing_titles
+from .live_notes import TIMING_TITLES, missing_timing_terms, timing_titles
 
 CHUNK_CHARS = 360
 MAX_CHUNKS = 2_000
@@ -72,13 +72,14 @@ def chat_search_terms(query, *, question=''):
     extra = [term for pattern, term in _CHAT_TERMS if term not in folded and re.search(pattern, folded)]
     if not OTHER_RHYTHM_GAME.search(folded) and re.search(r'(?<![a-z])p\s*(?:判(?!断)|窗)', folded):
         extra.append('PERFECT 判定窗口')
-    # Tool rewrites can accidentally drop the game in a comparison.
-    # Restore only an explicitly named title, never the rest of the message.
+    # Restore only omitted comparison subjects, never the whole message.
     if question and not OTHER_RHYTHM_GAME.search(folded):
         original = normalized(question)
-        if (re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original)
-                and not re.search(r'不[要用问問是看]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', original)):
-            extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
+        if not re.search(r'不[要用问問是看比]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', original):
+            if re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original):
+                extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
+            if original != folded and not OTHER_RHYTHM_GAME.search(original):
+                extra.extend(missing_timing_terms(folded, original))
     if re.search(r'混\s*fr(?![a-z])|混フレ', folded) and 'arcaea' not in folded:
         extra.append('混合声部')
     if '照片' in folded and '留影' not in folded and re.search('乐队|评价|成员卡|育成', folded):
@@ -609,8 +610,15 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
                 semantic[i] = similarity
     topics = _topic_hits(query_text, rows, note_titles) if distinct_documents else {}
     fused = {}
+    full_match = None
     for scores in (lexical, semantic):
         ordered = sorted(scores, key=lambda i: (-scores[i], rows[i].chunk.chunk_id))
+        # Fusion can bury the lexical leader below weaker hits on both lists.
+        # Check just its body for all query terms present in the scoped index.
+        if distinct_documents and scores is lexical and semantic and ordered and len(frequency) > 1:
+            body = re.sub(r'^#{1,4} .*$', '', rows[ordered[0]].chunk.text, flags=re.M)
+            if frequency.keys() <= tokens(body).keys():
+                full_match = ordered[0]
         for position, i in enumerate(ordered, 1):
             fused[i] = fused.get(i, 0)+1/(60+position)
     ranked = tuple(rows[i].chunk for i in sorted(fused, key=lambda i: (
@@ -618,6 +626,7 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
         -len(topics[rows[i].chunk.key]) if topics else 0,
         -len(entities & rows[i].passage_terms) if entities else 0,
         -sum(name in rows[i].chunk.text for name in controls) if controls else 0,
+        i != full_match,
         -fused[i], rows[i].chunk.chunk_id)))
     if not distinct_documents:
         return ranked

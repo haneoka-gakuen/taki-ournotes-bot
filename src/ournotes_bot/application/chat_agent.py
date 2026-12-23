@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, unquote, parse_qsl
 from ..config import runtime_data_dir
 from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
 from ..domain.calculator import run_calculation
-from ..domain.knowledge import KnowledgeError
+from ..domain.knowledge import KnowledgeError, KnowledgeScope
 from ..domain.model_calls import ModelError, ToolCall, require
 from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
@@ -165,6 +165,12 @@ RESEARCH_SEMANTICS = '''
 ON 规则先查 knowledge_search，截断或跨条目引用用 knowledge_read 续读。仅当上下文指向本群旧发言或约定时查群记忆。
 多项规则按条件分项提交 research_task(set)，evidence 绑定已读 chunk_id；knowledge=true 且无实体时 entity_refs=[]、entity_ref=""。用户取消用 cancel。
 '''
+
+
+KNOWLEDGE_EVIDENCE_REPLY = (
+    '资料有出入时，先核对区服、版本和语言。仍有分歧，首句就点明争议，分别说明各出处的说法和能确认的部分。'
+    '缺少直接证据就说明实际机制未核实，不凭多数说法或译文差异猜测哪种更可信、是否误译或各服是否相同。'
+)
 
 
 WEB_EVIDENCE_REPLY = (
@@ -3254,6 +3260,7 @@ class ChatAgent:
                 messages.append({'role':'assistant','content':None,'response_items':items,'reasoning_content':result.reasoning_content,
                     'tool_calls':[{'id':call.id,'type':'function','function':{'name':call.name,'arguments':call.arguments}} for call in calls]})
                 had_web_citations=bool(web_citations)
+                had_knowledge=bool(work.knowledge_scope_leases)
                 # Pre-allocate tool budget slots in call order. Run independent read-only
                 # calls concurrently while preserving strict sequential stops when a batch
                 # contains an invalid/unregistered tool call or updates research_task state.
@@ -3529,8 +3536,13 @@ class ChatAgent:
                         runtime.check(work,deadline,leases)
                         return PreparedReply(text,parse_origin='model',processing_route='model',business_status='success',
                                              evidence=leases,evidence_deadline=work.content_deadline)
+                guides=[]
                 if task_enabled and web_citations and not had_web_citations:
-                    guidance={'role':'system','content':WEB_EVIDENCE_REPLY}
+                    guides.append(WEB_EVIDENCE_REPLY)
+                if work.knowledge_scope_leases and not had_knowledge:
+                    guides.append(KNOWLEDGE_EVIDENCE_REPLY)
+                for guide in guides:
+                    guidance={'role':'system','content':guide}
                     next_tools=[] if force_final else [tool.wire() for tool in registry.values()]
                     if runtime.input_bound(work,[*messages,guidance],next_tools)<=work.model_snapshot.profile.max_input_tokens-2048:
                         messages.append(guidance)
@@ -3835,7 +3847,9 @@ class ChatAgent:
                     args={**args,'server':'jp'}
                 context_version=evidence_version(runtime.backend.settings,args['server'])
                 scope=scope_for(scope_question,{'server':args['server'],'version':args.get('version'),'date':args.get('date')},
-                                default_version=context_version)
+                                default_version=context_version,
+                                allow_common=not work.knowledge_scope_ambiguous and
+                                             work.knowledge_scope==KnowledgeScope(server='common'))
                 await finish_thread(knowledge.observe)
                 read=await finish_thread(partial(knowledge.read_document,scope,args['document_id'],
                     section=args.get('section') or None,offset=args.get('offset',0)))
@@ -4091,10 +4105,12 @@ class ChatAgent:
                     args={**args,'version':None,'query':(season+' '+(args.get('query') or scope_question))[:500]}
                 # A single-server search cannot prove a comparison. Narrow
                 # explicitly paired questions to documents approved for both.
-                if args['server']!='common' and requested_server(scope_question)=='common':
+                paired = requested_server(scope_question)=='common'
+                if args['server']!='common' and paired:
                     args={**args,'server':'common'}
                 context_version = evidence_version(runtime.backend.settings, args['server'])
                 scope=scope_for(scope_question,args,previous,reset_on_server_change=True,default_version=context_version,
+                                allow_common=not (evidence_route or mechanic_server or args.get('followup') or work.proactive),
                                 pending_server=work.knowledge_target[0] if args.get('followup') and work.knowledge_target else None)
                 def conditions(proofs):
                     if focus or mechanic_server:
@@ -4116,7 +4132,7 @@ class ChatAgent:
                     # Retain adjacent conditions before diversifying by document.
                     # Keep the full budget for comparisons and explicit research.
                     retrieval_options['prioritize_adjacent'] = True
-                    if not (args.get('mode')=='compare' or scope.server=='common'
+                    if not (args.get('mode')=='compare' or paired or (previous and scope.server=='common')
                             or work.chat_task.goal or multiple_questions(scope_question)):
                         retrieval_options['limit'] = 4
                 if scope.server == mechanic_server and not args.get('followup'):

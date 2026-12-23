@@ -54,12 +54,29 @@ def _shared_note(match):
     return ' 和 '.join(regular if modifier == '普通' else critical for modifier in (first, second))
 
 
-def timing_titles(text):
+def timing_titles(text, *, joined_only=False):
     """Use the longest name at each position so Critical Tap does not also select Tap."""
     if not re.search(r'毫秒|(?<![a-z])ms(?![a-z])|窗|判定(?:区间|范围|时间)|'
-                     r'(?<![a-z])(?:(?:tap|flick|trace)\s*判定|just(?![a-z]))', text):
+                     r'(?<![a-z])(?:(?:tap|flick|trace)\s*判定|just(?![a-z])|p\s*判(?!断))', text):
         return set()
     # Resolve shared nouns before dropping unrelated tables from a comparison.
     text = _ENDS.sub(r'\1\2 和 \1\3', text)
     text = _VARIANTS.sub(_shared_note, text)
-    return {_COMPACT[m[0].replace(' ', '')] for m in _ALIAS.finditer(' '.join(text.split()))}
+    text = ' '.join(text.split())
+    names = list(_ALIAS.finditer(text))
+    if joined_only and any(not re.fullmatch(_JOIN + r'(?:普通\s*)?', text[a.end():b.start()])
+                           for a, b in zip(names, names[1:])):
+        return set()
+    return {_COMPACT[m[0].replace(' ', '')] for m in names}
+
+
+def missing_timing_terms(query, question):
+    """A rewrite can lose a shared noun, excluding an explicitly compared table."""
+    selected = timing_titles(query)
+    if not selected:
+        return []
+    requested = timing_titles(question, joined_only=True)
+    if not selected < requested:
+        return []
+    missing = requested - selected
+    return [aliases[0] for name, aliases in NOTES.values() if timing_title(name) in missing]

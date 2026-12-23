@@ -95,6 +95,21 @@ class LiveKnowledgeTests(unittest.TestCase):
                 if ids == ['11'] and 'p判' in question:
                     self.assertIn('前84/后66', hits[0].text)
 
+    def test_comparisons_with_a_shared_note_name_keep_both_tables(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, pair in (
+            ('长条头尾的P窗分别是多少', ('10', '11')),
+            ('长按头和尾的判定范围', ('10', '11')),
+            ('长条尾和头的P窗', ('10', '11')),
+            ('长条头尾的JUST窗口一样吗', ('10', '11')),
+            ('普通单点跟critical的判定时间', ('1', '2')),
+            ('普通和critical长按头的P窗', ('10', '15')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope())
+                self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
+
     def test_engine_explanations_have_their_own_verifiable_reference(self):
         for row in self.rows:
             chunk = row.chunk

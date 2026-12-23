@@ -85,7 +85,7 @@ def _public_music_path(parts):
     # The v12 reader independently checks releaseId and sourceId in the body.
     if not parts.query and re.fullmatch(r"/data/chart-rates/(?:jp|intl)\.json", parts.path):
         return True
-    match = re.fullmatch(r"/api/v1/servers/(?:jp|intl)/(catalog|songs|song-meta|bands)", parts.path)
+    match = re.fullmatch(r"/api/v1/servers/(?:jp|intl)/(catalog|songs|song-meta|bands|songs/relations/band/[0-9]{1,6})", parts.path)
     if not match:
         return False
     release = r"release=r-[a-f0-9]{20}"
@@ -163,7 +163,11 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
                         # music page chain where another connection rarely fits.
                         brief = primary and direct_music and timeout < 5
                         share = .95 if brief else first_header_share
-                        budget = (aiohttp.ClientTimeout(total=timeout * (.95 if brief else .5), ceil_threshold=timeout)
+                        # A second download of the whole timeline rarely fits
+                        # into three seconds. Keep header fallback, let a 200
+                        # finish its body inside the same six-second envelope.
+                        rates = direct_music and parts.path.startswith('/data/chart-rates/')
+                        budget = (aiohttp.ClientTimeout(total=timeout * (.95 if brief or rates else .5), ceil_threshold=timeout)
                                   if primary else aiohttp.ClientTimeout(total=timeout))
                         response = await asyncio.wait_for(stack.enter_async_context(session.get(
                             first_url if primary else url, allow_redirects=False, timeout=budget,

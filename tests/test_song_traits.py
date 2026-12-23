@@ -555,8 +555,12 @@ class SongRecommendationTests(unittest.TestCase):
 
     def setUp(self):
         from ournotes_bot.domain.meta_query import MetaSource
+        from ournotes_bot.sources.haneoka.song_metrics import SongMetricsRepository
         self.source = MetaSource('jp', 'r-fixture', 'source-fixture', 123)
         self.repo = Mock()
+        self.repo.song_metrics = SongMetricsRepository()
+        self.repo.song_metrics.current = Mock()
+        self.repo.song_metrics.analysis = Mock()
         self.stats = {}
         self.options = dict(server='jp', difficulty='EXPERT', low=24, high=29, band_ids=(1,),
                             goal='harder', limit=2, stats=self.stats)

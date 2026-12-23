@@ -41,6 +41,19 @@ class QueryRefactorTests(unittest.TestCase):
                      '怎么练习短纵连和长纵连', '五团 BPM 24~29 诈称曲'):
             self.assertIsNone(parse_selection(text, scope), text)
         query = '给我推荐短纵连和长纵连练习曲'
+        pending = parse_selection('国际服五团 FC 诈称曲有哪些？')
+        clarified = parse_selection('EX 24~29 ' + query, pending)
+        self.assertEqual((clarified.server, clarified.difficulty, clarified.low, clarified.high),
+                         ('intl', 'EXPERT', 24, 29))
+        limited = parse_selection('国际服五团 EX 24~29 每团3首 FC 诈称谱有哪些')
+        for prefix, expected in (('', ('intl', 'EXPERT', 24, 29)), ('日服', ('jp', 'EXPERT', 24, 29)),
+                                 ('HARD', ('intl', 'HARD', 24, 29)), ('日服 HARD 20~22', ('jp', 'HARD', 20, 22))):
+            practice = parse_selection(prefix + query, limited)
+            self.assertEqual((practice.server, practice.difficulty, practice.low, practice.high), expected)
+            self.assertEqual(practice.band_ids, (1, 2, 3, 4, 5))
+            self.assertFalse(practice.fc_requested)
+            self.assertEqual(practice.limit, 0)
+        self.assertFalse(parse_selection(query, limited, shared=True).difficulty)
         with patch.dict(os.environ, {'OURNOTES_SONG_PRACTICE': '0'}):
             self.assertIsNone(parse_selection(query))
             self.assertTrue(parse_selection('EX 24～29', scope))

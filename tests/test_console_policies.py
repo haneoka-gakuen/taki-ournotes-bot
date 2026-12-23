@@ -6463,7 +6463,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             for n, row in enumerate((hd, ex), 2):
                 rates[f'{key}:{n}'] = LiveRates(dict(row)['notes'], 4 + i, ((.25,) * 5,) * 25, .8,
                                                  8_000_000, 70_000_000, (12345, 30 + i))
-        def snapshot(server):
+        def snapshot(server, *, fc_only=False):
             return MetaSnapshot(MetaSource(server, 'fixture-release', 'fixture-source', self.now), tuple(songs))
         self.repo.song_metrics.current = Mock(side_effect=snapshot)
         self.repo.song_metrics.analysis = Mock(side_effect=lambda snap, **kw: (snap, rates if kw['rates'] else {}))
@@ -6483,7 +6483,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         text = await send('主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。', 2)
         for term in ('五团', '24～29', '合成晴空', '合成星河', '低可信'):
             self.assertIn(term, text)
-        self.repo.song_metrics.current.assert_called_once_with('jp')
+        self.repo.song_metrics.current.assert_called_once_with('jp', fc_only=True)
         self.current_user = 'u2'
         self.assertEqual(await send('按刚才的范围也给我一份', 3), text)
         self.current_user = 'u3'
@@ -6500,6 +6500,59 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('纵连', reply)
         self.assertNotIn('估值', reply)
         self.assertEqual(self.repo.song_metrics.current.call_count, 3)
+        self.client.request.assert_not_called()
+
+    async def test_fc_to_practice_uses_only_live_delivered_filters(self):
+        from ournotes_bot.application.song_practice_index import publish
+        from ournotes_bot.query.song_practice import index_path
+
+        self.analysis_catalog()
+        self.repo.data_source = 'haneoka'
+        self.repo.current_query_view.side_effect = AssertionError('unexpected full sync')
+        practice = '推荐一下怎么练习短纵连和长纵连，并且给出几个推荐谱面'
+        seq = 0
+
+        async def send(text, quote=None):
+            nonlocal seq
+            seq += 1
+            raw = self.request('native' + str(seq), seq)
+            if quote:
+                raw.update(trigger='quoted_reply', reference={
+                    'message_id': 'accepted-' + quote['request_id'][:8], 'adapter_profile_version': 'fixture'})
+            with patch.object(self, 'request', return_value=raw):
+                plan, attempts = await self.prepare_native('/聊 ' + text, seq=seq)
+            self.assertFalse(attempts)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            return plan, plan['parts'][0]['text']
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', OURNOTES_RUNTIME_DATA_DIR=tmp):
+            for seq_id, quoted in enumerate((False, True)):
+                self.current_user = 'player' + str(seq_id)
+                first, _ = await send('国际服请按狗、鸡、梦、茉、家五团找 FC 难度高于标级的诈称谱')
+                fc, text = await send('主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。',
+                                      first if quoted else None)
+                self.assertIn('五团', text)
+                path = index_path('intl', 'fixture-release', 'fixture-source', 'EXPERT')
+                publish(path, {str(100001 + i): dict(score=1000+i, level=28, notes=950-i*100,
+                        sha256='a' * 64, runs=[dict(start=1200, end=1200+(n-1)*100, count=n,
+                        shortest=100, longest=100, left=6, right=18, mixed=False)])
+                        for i, n in enumerate((3, 5))})
+                reply, text = await send(practice, fc if quoted else None)
+                for term in ('国际服 EXPERT 24～29', '2/2', '短纵《合成晴空》', '长纵《合成星河》'):
+                    self.assertIn(term, text)
+                self.assertNotIn('估值', text)
+                self.current_user = 'other' + str(seq_id)
+                _, text = await send(practice, reply if quoted else None)
+                self.assertIn('你主要打', text)
+                self.current_user = 'player' + str(seq_id)
+                changed, text = await send('日服 HARD 20~22 ' + practice)
+                self.assertIn('日服 HARD 20～22', text)
+                tasks = self.backend.model_runtime.agent.tasks
+                for task in tasks.tasks.values():
+                    task.updated -= tasks.window + 1
+                _, text = await send(practice, changed if quoted else None)
+                self.assertIn('你主要打', text)
         self.client.request.assert_not_called()
 
     async def test_song_selection_practice_reply_checks_real_index_and_avoids_chart_fetch(self):

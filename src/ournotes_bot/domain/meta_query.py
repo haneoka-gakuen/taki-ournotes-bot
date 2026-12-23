@@ -180,6 +180,7 @@ class MetaSnapshot:
     source: MetaSource
     songs: tuple[MetaSong, ...]
     compact: bool = False
+    fc_only: bool = False
 
 
 @dataclass(frozen=True)

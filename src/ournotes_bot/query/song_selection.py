@@ -174,6 +174,11 @@ def parse_selection(question, previous=None, *, shared=False):
     changed = (regions or diffs or bands or _RANGE.search(text) or _SINGLE.search(text) or '再试' in text
                or any(pattern.search(text) for pattern, _ in LEVEL_PHRASES))
     follow = previous and (explicit_share and goal or not bare and (explicit_share or changed))
+    # A switch from FC comparisons to a drill is itself a follow-up. Only
+    # the acknowledged user's chart filters carry over, not the FC ranking.
+    if (previous and goal == 'practice'
+            and previous.goal in ('harder', 'easier', 'both', 'fc_high', 'practice')):
+        follow = True
     if previous and goal and not follow and (re.match(r'^(?:那|改成|换成|只看|同样|再看)', text)
                                               or re.fullmatch(r'(?:逆)?诈称[谱曲]?呢[?。]?', text)):
         follow = True
@@ -196,7 +201,7 @@ def parse_selection(question, previous=None, *, shared=False):
     counts = _COUNT.findall(text)
     if len(counts) > 1:
         return replace(default, issue='请告诉我要列几首，分团时按每团计算。')
-    limit = default.limit
+    limit = 0 if goal == 'practice' else default.limit
     if counts:
         value = counts[0].replace('两', '二')
         limit = int(value) if value.isdecimal() else '零一二三四五六七八九十'.index(value)

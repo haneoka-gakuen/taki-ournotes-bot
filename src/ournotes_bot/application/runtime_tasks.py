@@ -195,6 +195,19 @@ class RuntimeTasks:
             return not self.closing and not (refresh and refresh.locked())
         return self.practice.advance(time.monotonic(), available=available)
 
+    def refresh_song_rates(self):
+        publication = self.repository.practice_publication()
+        if publication is None:
+            return {'code': 'empty'}
+        complete = True
+        for server, identity in publication.snapshot['identities'].items():
+            if self.closing or self.repository.practice_publication() is not publication:
+                return {'code': 'snapshot_changed'}
+            songs = publication.snapshot['documents'][server]['songs']
+            if not self.repository.song_metrics.warm_rates(identity, songs):
+                complete = False
+        return {'code': 'ready' if complete else 'partial'}
+
     def watch_knowledge(self):
         return self.knowledge.watch()
 
@@ -213,6 +226,10 @@ class RuntimeTasks:
         if self.closing:raise RuntimeError('runtime_closing')
         restored,unchanged=[],[]
         definitions={'catalog':(self.refresh_catalog,1800,True),'traits':(self.repository.refresh_song_traits,300,False)}
+        if (self._catalog_pool and callable(getattr(self.repository, 'practice_publication', None))
+                and callable(getattr(getattr(self.repository, 'song_metrics', None), 'warm_rates', None))
+                and read_flag('OURNOTES_SONG_SELECTION', True)):
+            definitions['song_rates'] = (self.refresh_song_rates, 60, False)
         if self._practice_pool is not None:
             definitions['song_practice'] = (self.refresh_practice, 5, False)
         if self.arena_sampler is not None:

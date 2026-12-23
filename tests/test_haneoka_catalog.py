@@ -250,7 +250,7 @@ class CatalogTests(unittest.TestCase):
         documents = {'catalog': dict(server='jp', sourceId='source-v1', resources={
             name: {'count': 1} for name in ('songs', 'song-meta', 'bands')}), 'song-meta': _legacy_metrics(meta),
             'songs': {'100027': dict(musicId=100027, musicTitle=['KiLLKiSS'], bandIds=[2],
-                                     difficulty=[dict(difficulty=3, playLevel=28)])},
+                                     difficulty=[dict(difficulty=3, playLevel=28, noteCount=4)])},
             'bands': {'2': dict(bandId=2, bandName=['Ave Mujica'])}}
         before = copy.deepcopy(documents)
         # 0, 0, 1999 and 2000 ms. The right endpoint is excluded; simultaneous judgments count.
@@ -277,6 +277,13 @@ class CatalogTests(unittest.TestCase):
         snap = metrics.current('jp')
         self.assertEqual(calls, ['release'])
         self.assertIsNone(snap.songs[0].references[3].fc)
+        # A pending timeline read must not consume the reference-only budget.
+        with metrics._rate_locks['jp']:
+            self.assertFalse(metrics.warm_rates(ident, documents['songs']))
+            reference_only, no_rates = metrics.analysis(snap, references=True, rates=False)
+            self.assertEqual(reference_only.songs[0].references[3].fc, (26.8, '低'))
+            self.assertEqual(no_rates, {})
+        self.assertEqual(calls, ['release', 'song-meta'])
         enriched, rows = metrics.analysis(snap, references=True)
         self.assertEqual(calls, ['release', 'song-meta', 'jp.json'])
         ref = enriched.songs[0].references[3]
@@ -286,6 +293,8 @@ class CatalogTests(unittest.TestCase):
         # The JS table floors the mean over 120 orders, including floating point error.
         self.assertEqual(deck_score(row, Deck(), 93.3), (5150289, 2506223))
         self.assertEqual(metrics.analysis(metrics.current('jp'), references=True)[1], rows)
+        self.assertEqual(calls, ['release', 'song-meta', 'jp.json', 'release'])
+        self.assertTrue(metrics.warm_rates(ident, documents['songs']))
         self.assertEqual(calls, ['release', 'song-meta', 'jp.json', 'release'])
         self.assertEqual(documents, before)
         for override in (dict(releaseId='stale'), dict(sourceId='wrong'), dict(schema='unknown')):
@@ -308,6 +317,91 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(new.songs[0].references[3].gekisou_score)
         self.assertEqual(new.songs[0].references[3].score, normal['score'])
         self.assertFalse(metrics.analysis(snap)[1])
+        # Neither an old file nor an incomplete timeline poisons the new version.
+        table['releaseId'] = ident['releaseId']
+        rate['notes'] = 4
+        with patch.dict(table, scoreTimelines={'format': 'bad'}):
+            self.assertIsNone(metrics.analysis(new)[1]['100027:3'].peak)
+        with patch.object(metrics, 'fetch', side_effect=TimeoutError):
+            self.assertFalse(metrics.analysis(new)[1])
+        self.assertTrue(metrics.warm_rates(ident, documents['songs']))
+        size = len(calls)
+        self.assertEqual(metrics.analysis(metrics.current('jp'))[1]['100027:3'].peak, (0, 3))
+        self.assertEqual(calls[size:], ['release'])
+
+    def test_cold_fc_verifies_all_public_band_groups_and_upgrades_for_full_metrics(self):
+        from ournotes_bot.domain.meta_query import MetaError
+        from ournotes_bot.sources.haneoka.song_metrics import SongMetricsRepository
+
+        ident = self.saved['identities']['jp']
+        estimate = dict(target='fc-operation-load', estimatedConstant=26.8, sourceId=ident['sourceId'],
+                        quality=dict(status='low-confidence', canonicalJudgedCount=4))
+        songs = {str(i): dict(musicId=i, musicTitle=[str(i)], bandId=i % 2, bandIds=[1],
+                     difficulty=[dict(difficulty=3, playLevel=25, noteCount=4, difficultyEstimate=estimate)])
+                 for i in range(100001, 100004)}
+        spec = dict(count=4, access='api/v1/catalog/songs/access.json',
+                    entities=dict(algorithm='fnv1a32-mod-256', count=4),
+                    relations=dict(band=dict(algorithm='fnv1a32-mod-256', count=2, entityCount=4,
+                        prefix='api/v1/catalog/songs/relations/band/', valueMode='records')))
+        catalog = dict(server='jp', sourceId=ident['sourceId'],
+                       resources={'songs': spec, 'song-meta': {'count': 4}, 'bands': {'count': 1}})
+        meta = {k: {'3': dict(chart=dict(n=4, nps=5, metaStatus='available', difficultyEstimate=estimate))}
+                for k in [*songs, '100004']}
+        calls, fault = [], 'timeout'
+        now = [1.]
+        def fetch(url, limit, timeout, *, music):
+            name = urlsplit(url).path.split('/')[-1]
+            calls.append(name)
+            headers = {'x-haneoka-release-id': ident['releaseId'], 'x-haneoka-source-id': ident['sourceId']}
+            if name in ('0', '1'):
+                self.assertEqual(parse_qs(urlsplit(url).query), {'release': [ident['releaseId']]})
+                value = {k: v for k, v in songs.items() if v['bandId'] == int(name)}
+                if name == '1':
+                    if fault == 'timeout':
+                        raise TimeoutError
+                    if fault == 'hidden':
+                        value['100004'] = {'musicId': 100004}
+                    if fault == 'missing':
+                        value.clear()
+                    if fault == 'source':
+                        headers['x-haneoka-source-id'] = 'stale'
+            else:
+                value = {'release': ident, 'catalog': catalog, 'songs': songs,
+                         'bands': {'1': dict(bandId=1, bandName=['A'])}, 'song-meta': meta}[name]
+            return source.encoded(value), headers
+
+        with patch('ournotes_bot.sources.haneoka.song_metrics.public_get', side_effect=fetch):
+            metrics = SongMetricsRepository(monotonic=lambda: now[0])
+            with self.assertRaises(MetaError) as failed:
+                metrics.current('jp', fc_only=True)
+            self.assertEqual(failed.exception.status, 'source_unavailable')
+            self.assertFalse(metrics._cache)
+            fault = None
+            fc = metrics.current('jp', fc_only=True)
+            self.assertEqual(calls.count('0'), 1)
+            self.assertEqual(calls.count('1'), 2)
+            self.assertNotIn('song-meta', calls)
+            self.assertTrue(fc.fc_only)
+            self.assertEqual(fc.songs[0].references[3].fc, (26.8, '低'))
+            calls.clear()
+            self.assertEqual(metrics.current('jp', fc_only=True).songs, fc.songs)
+            self.assertCountEqual(calls, ['release', 'catalog', 'songs'])
+            full = metrics.current('jp')
+            self.assertFalse(full.fc_only)
+            self.assertIn('song-meta', calls)
+            self.assertEqual(dict(full.songs[0].charts[3])['nps'], 5)
+            now[0] += 121
+            for fault in ('source', 'hidden', 'missing'):
+                with self.assertRaises(MetaError) as failed:
+                    metrics.current('jp', fc_only=True)
+                self.assertEqual(failed.exception.status, 'source_incomplete')
+            fault = None
+            del songs['100001']
+            self.assertEqual(len(metrics.current('jp', fc_only=True).songs), 2)
+            ident['releaseId'] = 'r-' + 'b' * 20
+            estimate['quality']['canonicalJudgedCount'] = 3
+            self.assertFalse(metrics.current('jp', fc_only=True).fc_only)
+            self.assertEqual(calls.count('song-meta'), 2)
 
     def test_cold_song_metrics_verify_visible_index_before_filtering_storage_metadata(self):
         from ournotes_bot.sources.haneoka.song_metrics import SongMetricsRepository

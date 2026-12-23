@@ -168,8 +168,9 @@ ON 规则先查 knowledge_search，截断或跨条目引用用 knowledge_read �
 
 
 KNOWLEDGE_EVIDENCE_REPLY = (
-    '资料有出入时，先核对区服、版本和语言。仍有分歧，首句就点明争议，分别说明各出处的说法和能确认的部分。'
-    '缺少直接证据就说明实际机制未核实，不凭多数说法或译文差异猜测哪种更可信、是否误译或各服是否相同。'
+    '两服玩法基本一致。已确认共通的规则直接回答，按需解释译文差异。单服依据不推广到另一服。'
+    '资料有出入时核对区服、版本和语言。仍有分歧时，首句点明争议，分述各方依据。'
+    '只对缺证项说明实际机制未核实，不凭多数说法或译文差异猜测误译或服间差异。'
 )
 
 
@@ -4131,7 +4132,7 @@ class ChatAgent:
                                               server=scope.server)
                     notes = {}
                     if scope.server=='common':
-                        notes['server_note']='仅查两服均适用的规则。某项细则未写明适用另一服时，保留该服的缺口。'
+                        notes['server_note']='本次仅查两服共用资料，单服细则不外推。'
                     if gaps:
                         notes.update(unmatched_conditions=gaps,
                                      coverage_note='这些条件未在本次正文中直接找到。按条件补查或说明缺口，不用其他区服、赛季或相似道具代答。')

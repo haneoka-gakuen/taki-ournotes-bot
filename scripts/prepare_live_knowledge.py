@@ -16,7 +16,8 @@ from ournotes_bot.sources.knowledge_files import eligible, parse_document, scan_
 
 DATA = ROOT / 'docs/knowledge'
 GRADES = {'5': 'PERFECT', '4': 'GREAT', '3': 'GOOD', '2': 'BAD', '1': 'MISS', '6': 'JUST'}
-ENGINE_NOTE = 'https://github.com/haneoka-gakuen/taki-ournotes-bot/blob/00864d0d10ea7ed2496c20d154cb6dbbd40832fa/docs/knowledge/live-engine.md'
+ENGINE_REVISION = '00864d0d10ea7ed2496c20d154cb6dbbd40832fa'
+ENGINE_NOTE = 'https://github.com/haneoka-gakuen/taki-ournotes-bot/blob/{revision}/docs/knowledge/live-engine.md'
 
 
 def table_article(table, locator, slug, title, keywords, body, analysis=None):
@@ -106,8 +107,11 @@ def render(article, data):
     if not sources:
         raise ValueError('Missing source')
     if section := article.get('analysis'):
+        revision = article.get('analysis_revision', ENGINE_REVISION)
+        if not isinstance(revision, str) or len(revision) != 40 or any(c not in '0123456789abcdef' for c in revision):
+            raise ValueError('Pin the reviewed analysis to a full commit')
         sources.append(dict(source_id='engine', accessed_at='2026-12-23', kind='reviewed_analysis',
-                            uri=f'{ENGINE_NOTE}#{section}', locator=f'配队引擎复算 · {section}，非官方判定说明'))
+                            uri=f'{ENGINE_NOTE.format(revision=revision)}#{section}', locator=f'配队引擎复算 · {section}，非官方判定说明'))
     scope = '客户端 ' + '、'.join(versions[s] for s in servers) + '。资源版本号与客户端版本号分开。'
     meta = dict(schema='taki-knowledge/1', id=article['id'], title=article['title'],
                 keywords=article['keywords'], aliases=[], game=GAME,

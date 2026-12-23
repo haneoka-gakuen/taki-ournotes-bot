@@ -6087,6 +6087,33 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn('星灯加分', json.dumps(lookup['data'], ensure_ascii=False))
             self.assertIn('#505', corrected['parts'][0]['text'])
 
+    async def test_confirmed_shared_rule_survives_translation_discrepancy(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        rule = '两服已确认演出券都保留七天。英文帮助旧译为三天。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('ticket-rule', '演出券期限', rule, ('jp', 'intl')),
+            ('ticket-detail', '演出券期限', '日服专属兑换奖励。', ('jp',)),
+        ])
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('search', 'knowledge_search', json.dumps(
+                dict(server='common', version=None, date=None, query='演出券期限'))),)),
+            self.result('已查到资料。'),
+        ]
+        plan, attempts = await self.prepare_native('/聊 日服和国际服演出券期限一样吗，英文写三天？')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(len(attempts), 2)
+        messages = bodies[-1]['messages']
+        output = json.loads(next(m['content'] for m in messages if m['role'] == 'tool'))
+        self.assertIn(rule, output['data'])
+        self.assertNotIn('日服专属', output['data'])
+        self.assertIn('单服细则不外推', output['server_note'])
+        system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        self.assertIn('已确认共通的规则直接回答', system)
+        self.assertIn('按需解释译文差异', system)
+        self.event(plan, 'intent'); self.event(plan, 'ack')
+
     async def test_rule_conflict_guidance_follows_evidence_once(self):
         from ournotes_bot.domain.model_calls import ToolCall
         self.backend.knowledge, _ = self._autonomy_knowledge([

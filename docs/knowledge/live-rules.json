@@ -301,20 +301,26 @@
     },
     {
       "id": "live-luck",
-      "title": "日服与国际服 LUCK 同分怎么排",
+      "title": "日服与国际服 LUCK 区间排名和同分判定",
       "keywords": [
         "LUCK排名",
         "幸运点",
         "排名规则",
         "幸运排名",
         "LUCK同分",
-        "幸运区排名"
+        "幸运区排名",
+        "LUCK点数",
+        "LUCK pt",
+        "LUCK平局",
+        "LUCK英文帮助"
       ],
-      "body": "日服日文与国际服中文、日文帮助一致。LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。国际服英文帮助 120008 排名首项写成最终激奏分，与同页玩法和 120005 的点数说明有出入。英文表述待核实，不能据此认定两服实际规则不同。",
+      "body": "日服和国际服的激奏 LUCK 区间实际排名规则相同。先比本区间最终 LUCK pt，点数相同才比区间得分，再相同看区间 PERFECT 数，三项全同则并列。国际服英文帮助 120008 把第一项写成最终激奏分，这是译文出入。两服局内教程（含国际服英文教程）和帮助 120005 都说明比点数。教程还说明名次影响得分加成。两服实际排序已由维护者确认，与日文、中文、韩文排名说明和配队引擎复算一致。",
       "region": "all",
       "locators": {
-        "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
-      }
+        "MasterText": "tutorial_live_gekisou_review_luck_summary_message, Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
+      },
+      "analysis": "luck",
+      "analysis_revision": "dd513b26087b50d28d9ef24049e4dce72d189432"
     },
     {
       "id": "live-reward",

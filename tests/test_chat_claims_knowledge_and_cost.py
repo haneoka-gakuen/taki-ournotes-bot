@@ -160,6 +160,37 @@ class LiveKnowledgeTests(unittest.TestCase):
                 note = Path(__file__).resolve().parents[1] / 'docs/knowledge/live-engine.md'
                 self.assertIn('## ' + section, note.read_text(encoding='utf8').lower().splitlines())
 
+    def test_luck_ranking_is_resolved_for_both_servers_with_distinct_sources(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for server, version, question, rewrite in (
+            ('jp', '1.3.0', '日服LUCK同点先看分还是P数？', None),
+            ('intl', '1.3.1', '国际服到底比激奏分还是点数？', 'LUCK 英文帮助 最终激奏分 中文 点数 实际排名'),
+            ('common', None, '那日服跟国际服实际一样吗？', '日服与国际服 LUCK 区间排名 实装 排序 中英文帮助'),
+            ('common', None, '日服和国际服 LUCK 同分怎么判？我看英文写的是比激奏分？', None),
+            ('common', None, '那80个P和85个P谁赢？连P数也一样呢？', 'LUCK 点数和区间得分都一样 PERFECT 数 并列'),
+        ):
+            with self.subTest(question=question):
+                scope = KnowledgeScope(server=server, version=version)
+                first = self.lookup(question, scope, rewrite=rewrite)[0]
+                self.assertEqual(first.doc_id, 'live-luck')
+                text = first.text.split('\n\n', 1)[1]
+                self.assertIn('实际排名规则相同', text.split('。', 1)[0])
+                order = ['最终 LUCK pt', '区间得分', '区间 PERFECT 数', '并列']
+                self.assertEqual(sorted(order, key=text.index), order)
+                self.assertIn('英文教程', text)
+                self.assertIn('最终激奏分', text)
+                self.assertNotRegex(text, '待核实|无法确认|不能据此|实测证明')
+                refs = [r for r in first.source_refs if r.kind == 'official_game_text']
+                self.assertEqual(len(refs), 2)
+                for ref in refs:
+                    self.assertIn('tutorial_live_gekisou_review_luck_summary_message', ref.locator)
+                    self.assertIn('120005', ref.locator)
+                    self.assertIn('120008', ref.locator)
+                    self.assertIn('[source:'+ref.source_id+']', text)
+                analysis, = [r for r in first.source_refs if r.kind == 'reviewed_analysis']
+                self.assertRegex(analysis.uri, r'/blob/[0-9a-f]{40}/docs/knowledge/live-engine\.md#luck$')
+
     def test_draft_player_questions_return_scoped_source_and_answer_together(self):
         from ournotes_bot.domain.knowledge import KnowledgeScope
 
@@ -197,8 +228,8 @@ class LiveKnowledgeTests(unittest.TestCase):
             ('jp', 'COMBO区间断了之前还算吗', 'live-gekiso-combo', '最大连击'),
             ('jp', '日服luck平局怎么比', 'live-luck', '最终'),
             ('intl', '国际服luck平局怎么比', 'live-luck', '英文'),
-            ('common', '日服和国际服LUCK区间同分怎么判，英文有区别吗', 'live-luck', '最终激奏分', 'LUCK pt', '待核实'),
-            ('common', '国际服和日服luck同分规则一样吗', 'live-luck', '英文', '待核实'),
+            ('common', '日服和国际服LUCK区间同分怎么判，英文有区别吗', 'live-luck', '最终激奏分', 'LUCK pt', '实际排名规则相同'),
+            ('common', '国际服和日服luck同分规则一样吗', 'live-luck', '英文', '实际排名规则相同'),
             ('jp', '激奏有人点直接开始怎么抽歌', 'live-gekiso', '其他玩家', '全员'),
             ('jp', 'RUSH续抽概率多少', 'live-rush', '概率'),
             ('intl', '激奏奖励看个人还是全队', 'live-reward', '全员'),

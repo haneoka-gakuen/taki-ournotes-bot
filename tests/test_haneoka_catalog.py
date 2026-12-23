@@ -1643,6 +1643,69 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(snap.catalog["categories"]["gekisou"], ["not_applicable"])
         self.assertEqual(len(snap.characters), 5)
 
+    @staticmethod
+    def _complete_ex_snap(snaps):
+        snap = next(c for c in snaps if c.id == 61)
+        # The reduced fixture stores only the last skill level and the first rank.
+        levels = [[{"zh": s.description.replace(value, str(n))} for n in range(1, 5)]
+                  + [{"zh": s.description}] for s, value in zip(snap.skills, ("3.00", "550"))]
+        limits = [dict(snap.catalog["level_limits"][0], _rank=i) for i in range(1, 6)]
+        return replace(snap, catalog={**snap.catalog, "acquisition": "gift", "skill_levels": levels,
+                                      "level_limits": limits})
+
+    def test_mixed_detail_uses_each_members_band_and_rejects_inconsistent_links(self):
+        from ournotes_bot.rendering.support_detail_html import build_support_detail
+
+        snap = self._complete_ex_snap(self.records()[2])
+        cast = snap.catalog["people"]
+        extra = dict(cast[4], id=25, name={"zh": "同团成员", "ja": "追加"})
+        for count in range(2, 6):
+            people = [*reversed(cast[5-count:]), extra]
+            bands = list(range(5, 5-count, -1))
+            meta = dict(snap.catalog, people=people, band_ids=bands, character_ids=[p["id"] for p in people])
+            for locale in ("zh", "ja", "en"):
+                with self.subTest(count=count, locale=locale):
+                    model = build_support_detail(replace(snap, catalog=meta), lambda _: b"art", locale).model
+                    self.assertEqual(model["bandId"], 0)
+                    self.assertEqual([g["bandId"] for g in model["lineup"]], bands)
+                    self.assertEqual(model["lineup"][0]["members"], [model["members"][0], model["members"][-1]])
+                    self.assertEqual([n for g in model["lineup"][1:] for n in g["members"]], model["members"][1:-1])
+        bad = (dict(band_ids=[1, 2]), dict(character_ids=[]), dict(character_links_complete=False),
+               dict(detail_stale=True), dict(people=[dict(cast[0], band=6), *cast[1:]], band_ids=[6, 2, 3, 4, 5]),
+               dict(people=[*cast, cast[0]], character_ids=[*snap.catalog["character_ids"], cast[0]["id"]]))
+        for change in bad:
+            card = replace(snap, catalog={**snap.catalog, **change})
+            self.assertIsNone(build_support_detail(card, lambda _: self.fail("unexpected asset request")))
+
+    def test_mixed_detail_keeps_conditional_skills_and_separates_event_targets(self):
+        from ournotes_bot.rendering.support_detail_html import _bonus_event, _tier_rows
+
+        terms = [f"演出技能延长{i}秒\n若为「Ave Mujica」成员，则延长{i+1}秒" for i in range(1, 6)]
+        rows = _tier_rows(terms, [4, 2])
+        self.assertEqual([r["label"] for r in rows], ["通常", "Ave Mujica成员"])
+        self.assertEqual(rows[1]["values"][-1], "6秒")
+        self.assertIsNone(_tier_rows(terms, [4, 1]))
+        self.assertIsNone(_tier_rows([t + "若为「MyGO!!!!!」成员，则延长8秒" for t in terms], [1, 2]))
+
+        card = self._complete_ex_snap(self.records()[2])
+        release = card.catalog["release"]
+        curve = (5, 10, 15, 20, 25)
+
+        def effect(team):
+            url = f"https://haneoka.org/assets/jp/Assets/AddressableResources/Band/{team}/band_logo.png?release={release}"
+            return SimpleNamespace(bonus_constraint=3, reference=None if team else (3, card.id),
+                                   simple_target=True, bonus_attribute=None, bonus_band_names=bool(team),
+                                   image_url=url, bonus_tiers=(("徽章加成", curve), ("战力加成", curve)))
+
+        section = SimpleNamespace(name="加成", facts=[effect(b) for b in (0, 1, 2, 3)])
+        record = SimpleNamespace(id=1, title="活动", release=release, details=[section])
+        rows = _bonus_event(card, [2, 1], record, "event.png")["bonuses"]
+        self.assertEqual(rows[0][0], "本卡专属")
+        self.assertEqual([r[0]["name"] for r in rows[1:]], ["MyGO!!!!!", "Ave Mujica"])
+        self.assertEqual([r[0]["label"] for r in rows[1:]], ["乐队", "乐队"])
+        self.assertEqual([r[-1] for r in rows], ["+25%"] * 3)
+        self.assertEqual(_bonus_event(card, [2], record, "event.png")["bonuses"][0][-1], "+50%")
+
     def test_detail_ids_preserve_skill_kinds_and_ex_slot_order(self):
         from ournotes_bot.domain.skill_facts import skill_ids
         from ournotes_bot.rendering.support_detail_html import build_support_detail
@@ -1653,14 +1716,8 @@ class CatalogTests(unittest.TestCase):
         for title in ("队长技能 ID 54", "LIVE技能 ID 3", "击奏技能 ID 3"):
             self.assertIn(title, detail_text(member))
 
-        snap = next(c for c in snaps if c.id == 61)
+        snap = self._complete_ex_snap(snaps)
         evidence = snap.catalog["skill_evidence"]
-        # The reduced fixture stores only the last skill level and the first rank.
-        levels = [[{"zh": s.description.replace(value, str(n))} for n in range(1, 5)]
-                  + [{"zh": s.description}] for s, value in zip(snap.skills, ("3.00", "550"))]
-        limits = [dict(snap.catalog["level_limits"][0], _rank=i) for i in range(1, 6)]
-        snap = replace(snap, catalog={**snap.catalog, "acquisition": "gift", "skill_levels": levels,
-                                      "level_limits": limits})
         for locale in ("zh", "ja", "en"):
             sheet = build_support_detail(snap, lambda _: b"art", locale)
             self.assertEqual([s["skillId"] for s in sheet.model["skills"]], [71, 73])

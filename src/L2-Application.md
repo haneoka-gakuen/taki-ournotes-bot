@@ -8,7 +8,7 @@
 
 原生模型的 transport 阶段、耗时和受限上游请求 ID 由 model_runtime 按 request／attempt 关联到既有诊断库及运行日志；不保存请求/响应正文，不更改模型调用次数与费用收口。字段及阶段边界见[运行说明](../docs/CHAT_AGENT_RUNBOOK.md#模型传输诊断)。
 
-[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 协调最终候选暂存、首回执后的幂等历史投影及撤权清理；不恢复发送或接续资格。存储升级与回退门见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
+[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 协调最终候选暂存、首回执后的幂等历史投影及撤权清理；不恢复发送或接续资格。同一轮已投影历史共用一次知识审核快照，下一轮重新读取。存储升级与回退门见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
 
 ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及审计副本；保留可识别的人类参与消息、有效候选和新投影。来源清理与 schema 4 升级同事务完成，旧版不得绕过这一迁移。
 
@@ -41,6 +41,7 @@ CLI 模式与组合、配置根/数据路径、包身份；为多个系统域提
 
 - [application/reply_preparation.py](ournotes_bot/application/reply_preparation.py)：捕获同次歌曲／谱面资料与原回退文字；结果仅含领域对象、绘图输入及文案，不含 QQ 身份或交付状态。测试见 [test_reply_preparation.py](../tests/test_reply_preparation.py)。
 - [application/replies.py](ournotes_bot/application/replies.py)：共享只读命令识别、完整回复准备、QueryGate、分页和 DeliveryCursor；旧 QQ 导出兼容名称，后端直接调用公开入口，不导入 botpy。图文与备用文字复用同次结果；日志在后端模式隐藏正文。
+- [heap_maintenance.py](ournotes_bot/application/heap_maintenance.py) 在已有维护线程尝试归还 Linux 空闲堆页，记录进程级汇总。
 - [application/backend.py](ournotes_bot/application/backend.py)、[backend_bootstrap.py](ournotes_bot/application/backend_bootstrap.py)：M2/M3 常驻实例、loopback HTTP、代次撤销与卸载 ACK 门禁、接纳高水位、准备到 ACK 的续查租约。[backend_protocol.py](ournotes_bot/application/backend_protocol.py) 校验线协议，[delivery_ledger.py](ournotes_bot/application/delivery_ledger.py) 负责独占 SQLite 意图/回执事实。直查按请求作用域选择[激奏历史库](ournotes_bot/sources/arena_store.py)。[arena_sampling.py](ournotes_bot/application/arena_sampling.py) 由 `runtime_tasks.py` 按独立开关读取四服当季各队公开榜页。总览四页每轮读取，另六页分三轮覆盖。[激奏历史与采样](../docs/CUTOFF_HISTORY.md#激奏榜线采样)默认关闭。详见 [后端协议与阶段边界](../docs/KOISHI_BACKEND_V1.md)。
 
 

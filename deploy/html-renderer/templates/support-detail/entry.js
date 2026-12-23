@@ -28,6 +28,8 @@ function localizeLabels(content, locale) {
       if (key) node.textContent = node.textContent.replace(key, labels[key][locale === 'ja' ? 0 : 1]);
     }
   }
+  // Mixed cards have their own wrapping and type scale in all three languages.
+  if (content.querySelector('main[data-band-id="0"]')) return;
   const css = document.createElement('style');
   css.textContent = [
     'main :is(.game-copy,.skill-copy,.members-line,.names,h1,h3,.print-caption,.relation-caption,.tier-key){overflow-wrap:anywhere!important;white-space:normal!important}',

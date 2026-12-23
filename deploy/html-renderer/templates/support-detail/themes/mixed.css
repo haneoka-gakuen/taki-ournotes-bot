@@ -1,0 +1,131 @@
+@import url("../fontsource/roboto/wght.css");
+@import url("../fontsource/noto-sans-sc/wght.css");
+@import url("../fontsource/noto-sans-jp/wght.css");
+
+:root {
+  --base: #1c1a32;
+  --white: #fcfcfd;
+  --dim: #d0d7ee;
+  --glint: #c3eef7;
+  --rule: #b7c6ee42;
+  --bar: linear-gradient(105deg, #354d8a, #304177 48%, #393962 76%, #44365e);
+  --surface: linear-gradient(102deg, #283459, #242c50 64%, #282947);
+  font: 500 24px/1.35 "Roboto Variable", "Noto Sans SC Variable", "Noto Sans JP Variable", sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--white);
+  background: var(--base);
+}
+:lang(ja) { font-family: "Roboto Variable", "Noto Sans JP Variable", sans-serif }
+html:lang(ja) .print-title p { display: none }
+* { box-sizing: border-box }
+body,figure,h1,h2,h3,p,dl,dt,dd { margin: 0 }
+img { display: block; object-fit: contain }
+main {
+  width: 1160px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background:
+    linear-gradient(0deg, var(--base), transparent 56%),
+    linear-gradient(121deg, transparent 57%, #b4c6ff0f 57.1%, transparent 62%, transparent 80%, #d3ceff0c 80.1%, transparent 88%),
+    radial-gradient(ellipse at 8% 12%, #3a518b, transparent 53%),
+    linear-gradient(118deg, #2e3e71, #272647 61%, #44365e);
+}
+.leaf { min-width: 0; padding: 24px 26px 28px }
+h1,h2,h3,header,.game-copy,.relations { overflow-wrap: anywhere }
+h2,dt { font-size: 28px; font-weight: 760; line-height: 1.3 }
+.left { border-right: 1px solid var(--rule) }
+.lineup { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); margin: 0 -6px 17px }
+.lineup div { text-align: center; font-size: 20px; font-weight: 650; line-height: 1.2; text-wrap: balance }
+.wordmark { margin: 0 auto 7px; width: 85%; height: 48px; filter: drop-shadow(0 0 1px #fff) }
+html:lang(ja) .lineup:not(.stacked) { display: flex }
+html:lang(ja) .lineup div { flex: 1; min-width: 0 }
+html:lang(ja) .lineup [data-band="2"] { flex: 1.5 }
+.lineup.stacked { display: grid; grid-auto-flow: row; row-gap: 8px; margin-inline: 0 }
+.stacked div { display: grid; grid-template-columns: 112px 1fr; align-items: center; gap: 14px; text-align: left }
+.stacked .wordmark { margin: auto; width: 100% }
+.stacked p { display: flex; flex-wrap: wrap; gap: 5px 18px; font-size: 22px }
+.stacked span { max-width: 100% }
+.names { margin-bottom: 16px; text-wrap: balance }
+.names span { display: inline-block }
+.art { position: relative; aspect-ratio: 16/9; box-shadow: 0 6px 20px #12132b80 }
+.art img { position: absolute }
+.scene { inset: 1.75%; width: 96.5%; height: 96.5% }
+.frame { inset: 0; width: 100%; height: 100%; object-fit: fill }
+.attr { top: 6px; left: 6px; width: 42px }
+.rarity { bottom: 6px; right: 6px; width: 56px }
+.hero-print { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 16px 8px }
+.photo-mount { grid-column: 1/-1 }
+h1 { font-size: 43px; font-weight: 850; line-height: 1.2; text-wrap: balance }
+html:lang(en) .hero-print { grid-template-columns: 1fr }
+html:lang(en) .meta { display: flex; justify-content: space-between; align-items: baseline }
+.print-title p { margin-top: 5px; color: var(--dim); font-size: 23px }
+.meta { text-align: right }
+.traits { display: flex; justify-content: flex-end; align-items: baseline; gap: 14px; font-weight: 700 }
+.card-id { font-size: 26px; color: var(--glint) }
+.release-date { display: block; color: var(--dim); margin-top: 7px; font-size: 21px }
+.level-sheet { margin-top: 24px }
+.level-sheet h2 { margin-bottom: 10px }
+.growth { margin-top: 22px }
+
+table { border-spacing: 0; width: 100%; text-align: center; font-size: 24px }
+td,th { padding: 6px 2px; line-height: 1.3 }
+th { font-weight: 600; color: var(--dim) }
+thead { background: var(--surface) }
+thead th { font-size: 22px }
+tbody tr + tr > * { border-top: 1px solid var(--rule) }
+tr > :first-child { text-align: left; padding-left: 10px }
+.stats th:nth-child(2) { color: #ffabbf }
+.stats th:nth-child(3) { color: #99daff }
+.stats th:nth-child(4) { color: #ffdf8f }
+.stats tr:last-child td, .stats tbody tr:last-child th { font-weight: 780; color: var(--white) }
+.levels tr > :first-child { width: 27%; font-size: 21px }
+html:lang(ja) .levels tr > :first-child { width: 31% }
+.levels tr > :last-child,.tier-table .is-max { background: #255161; color: var(--glint); font-weight: 780 }
+
+.right { display: flex; flex-direction: column; background-color: #12132940 }
+.skill-print { flex: 1; display: flex; flex-direction: column }
+.sectionhead h2 { display: flex; align-items: baseline; justify-content: space-between; font-size: 32px; padding: 2px 0 17px; border-bottom: 1px solid var(--rule) }
+.skill-range { color: var(--dim); font-size: 23px; font-weight: 600 }
+article { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 24px; padding: 28px 0 }
+article + article { border-top: 1px solid var(--rule) }
+main[data-has-relations="false"] article:last-child { padding: 50px 0 0; justify-content: space-between }
+.skillhead { display: grid; grid-template-columns: 78px minmax(0,1fr) auto; align-items: center; column-gap: 16px }
+.icon { grid-row: span 2; width: 78px; height: 78px }
+.role,.skillhead .skill-id { font: 650 23px/1.3 "Roboto Variable", "Noto Sans SC Variable", "Noto Sans JP Variable", sans-serif; color: var(--glint) }
+.skillhead .skill-id { grid-row: 1; grid-column: 3; color: var(--dim) }
+h3 { font-weight: 800; line-height: 1.3; font-size: 36px }
+.skillhead h3 { grid-column: 2/-1 }
+.skillhead h3 span { display: inline-block; max-width: 100%; text-wrap: balance }
+.game-copy { font-size: 28px; line-height: 1.55; text-wrap: balance }
+.game-copy .clause { display: block }
+.term { white-space: nowrap }
+.game-copy b { color: var(--glint); font-weight: 800; white-space: nowrap }
+.member-cond { color: var(--dim) }
+.tier-table { font-size: 24px }
+.tier-table.named-effect { table-layout: fixed }
+.tier-table.named-effect tr > :first-child { display: none }
+.tier-table.named-effect td { font-size: 26px }
+.tier-table tr > :first-child { width: 29%; font-size: 22px; overflow-wrap: anywhere; text-wrap: balance }
+.tier-table td { white-space: nowrap; font-weight: 650 }
+.tier-table :is(th,td) { padding-block: 12px }
+.tier-table tbody tr { background: #a4b9ff0d }
+.tier-table tbody .is-max { background: #206269; color: var(--white) }
+.left .relations { margin-top: 28px }
+main > .relations { grid-column: 1/-1; padding: 0 26px 16px }
+main > .relations .events dd, main > .relations .gachas { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 52px; align-items: center }
+main > .relations .gachas dt { grid-column: 1/-1 }
+.relations dt { background: var(--bar); padding: 7px 12px }
+.relations dd { padding: 14px 0 }
+.relations h3 { font-size: 24px }
+.event-top,.ticket-inner,.targets,.targets span,.ticket-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+.event-info,.relation-caption { flex: 1; min-width: 200px }
+.banner,.poolart { width: 210px }
+.game-mark { width: 38px; height: 38px }
+.target-label { display: flex; justify-content: center; align-items: center; gap: 8px }
+.event-meta,.targets { margin-bottom: 6px }
+.relations .levels { font-size: 22px }
+.relations .levels td:first-child { text-align: center; padding-inline: 0 }
+.relations .levels td:not(:first-child) { white-space: nowrap }
+.relations .levels tr:first-child { background: var(--surface) }
+.scope,.ticket-meta,.relation-id,.targets { color: var(--dim); font-size: 21px }
+.scope { margin: 12px 0 }

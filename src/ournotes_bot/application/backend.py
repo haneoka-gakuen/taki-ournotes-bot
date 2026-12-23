@@ -20,6 +20,7 @@ from pathlib import Path
 from dataclasses import dataclass, field, replace, fields, is_dataclass
 
 from aiohttp import web
+from .heap_maintenance import maintain_heap
 from ..commands import split_commands, locale_for
 from ..domain.regions import (CURRENT_REGION, RANKING_HEADS, REGION_ALIASES, REGION_USAGE,
                               Region, effective_region, natural_arguments, preference_argument)
@@ -97,6 +98,7 @@ class Work:
     hermes_native_fallback: bool = False
     hermes_provider_started: bool = False
     named_tls_retried: bool = False
+    hermes_marks: dict = field(default_factory=dict)
     hermes_claim_started: float | None = None
     hermes_claim_finished: float | None = None
     hermes_send_deadline: float | None = None
@@ -1527,7 +1529,9 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                 await asyncio.sleep(1)
                 await finish_thread(backend.operations.flush_notices)
                 ticks+=1
-                if ticks%60==0:await finish_thread(backend.operations.housekeeping)
+                if ticks%60==0:
+                    await finish_thread(backend.operations.housekeeping)
+                    await finish_thread(maintain_heap)
         expiry = asyncio.create_task(reaper())
         backend.reaper_task = expiry
         observation = asyncio.create_task(flush_observation())

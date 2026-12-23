@@ -498,6 +498,11 @@ class ModelRuntime:
                     return await self.agent.run(work, question, user, group, deadline,
                                                 local_activity=local_activity, local_ranking=local_ranking)
                 return await self.routed(work,lambda end:self.agent.run(work,question,user,group,end),deadline)
+            if (work.hermes_pilot and work.proactive is not None and not work.continuation
+                    and work.proactive.refill_recheck):
+                await self.hermes.proactive.wait_for_refill(work.ended, work.content_deadline)
+                require(work.active and not work.ended.is_set() and self.agent.proactive.valid(work),
+                        'proactive_stale')
             execution_seconds, _ = self.agent.turn_timing(work)
             # Only a cited, no-tools closing step may spend the worker setup allowance.
             seconds=min(execution_seconds + self.agent.web_setup_allowance(work),work.content_deadline-time.monotonic(),
@@ -733,6 +738,7 @@ class ModelRuntime:
                           else 'decision' if work.proactive is not None else 'model')
         marks = {}
         work.hermes_claim_started = work.hermes_claim_finished = None
+        work.hermes_marks = marks
         def validate_dispatch():
             self.check(work,deadline,leases)
             if summary_source_ids:

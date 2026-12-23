@@ -16788,6 +16788,29 @@ class NaturalPolicyTests(Fixture, unittest.IsolatedAsyncioTestCase):
         finally:CURRENT_POLICY.reset(token)
 
 
+class HeapMaintenanceTests(unittest.TestCase):
+    def test_only_large_free_heaps_trim_and_missing_symbols_are_optional(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from ournotes_bot.application import heap_maintenance as heap
+        libc = Mock()
+        stats = SimpleNamespace(fordblks=63 << 20, uordblks=80 << 20, hblkhd=0)
+        libc.mallinfo2.return_value = stats
+        libc.malloc_trim.return_value = 1
+        with patch.object(heap.sys, 'platform', 'linux'), patch.object(
+                heap.ctypes, 'CDLL', return_value=libc) as load, patch.object(
+                heap, '_resident_kib', side_effect=[150000, 150000, 85000]):
+            heap.maintain_heap()
+            libc.malloc_trim.assert_not_called()
+            stats.fordblks = 64 << 20
+            with self.assertLogs(heap.logger, level='INFO') as logged:
+                heap.maintain_heap()
+            self.assertIn('rss_after_kib=85000', logged.output[0])
+            load.return_value = SimpleNamespace()
+            heap.maintain_heap()
+            libc.malloc_trim.assert_called_once_with(0)
+
+
 class RuntimeRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_arena_sampling_is_independent_recoverable_and_cancellable(self):
         import threading

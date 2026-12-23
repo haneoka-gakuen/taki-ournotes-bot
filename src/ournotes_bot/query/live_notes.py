@@ -27,9 +27,29 @@ _ALIAS = re.compile('|'.join(
     for alias in sorted(_ALIASES, key=len, reverse=True)))
 
 
+_JOIN = r'\s*(?:和|跟|与|及|、|/|vs)\s*'
+_ENDS = re.compile(rf'(长按|长条)(头|尾|起点|结束)(?:{_JOIN})?(头|尾|起点|结束)')
+_VARIANTS = re.compile(
+    rf'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?{_JOIN}'
+    r'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?'
+)
+
+
+def _shared_note(match):
+    first, left, second, right = match.groups()
+    if bool(left) == bool(right):
+        return match[0]
+    base = left or right
+    regular, critical = ('tap', 'critical tap') if base in ('tap', '单点') else (base, 'critical ' + base)
+    return ' 和 '.join(regular if modifier == '普通' else critical for modifier in (first, second))
+
+
 def timing_titles(text):
     """Use the longest name at each position so Critical Tap does not also select Tap."""
     if not re.search(r'毫秒|(?<![a-z])ms(?![a-z])|窗|判定(?:区间|范围|时间)|'
                      r'(?<![a-z])(?:(?:tap|flick|trace)\s*判定|just(?![a-z]))', text):
         return set()
+    # Resolve shared nouns before dropping unrelated tables from a comparison.
+    text = _ENDS.sub(r'\1\2 和 \1\3', text)
+    text = _VARIANTS.sub(_shared_note, text)
     return {_COMPACT[m[0].replace(' ', '')] for m in _ALIAS.finditer(' '.join(text.split()))}

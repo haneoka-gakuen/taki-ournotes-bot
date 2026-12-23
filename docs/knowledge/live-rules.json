@@ -141,7 +141,8 @@
       "locators": {
         "MasterText": "Help_SubCategory_Description_90002",
         "MasterLiveSettings": "life_base, note_score_life_onus_factor"
-      }
+      },
+      "analysis": "life"
     },
     {
       "id": "live-score",
@@ -163,7 +164,8 @@
       "locators": {
         "MasterText": "Help_SubCategory_Description_90002",
         "MasterLiveNoteParameter": "_noteOperateType=1,20,21,22, _scorePercent"
-      }
+      },
+      "analysis": "score"
     },
     {
       "id": "live-skills",
@@ -207,7 +209,8 @@
       "region": "all",
       "locators": {
         "MasterText": "Skill_Effect_Name_9, Skill_Effect_Name_10, Skill_Effect_Name_11, Skill_Effect_Name_13"
-      }
+      },
+      "analysis": "skills"
     },
     {
       "id": "live-gekiso",
@@ -224,9 +227,10 @@
         "多人",
         "联机",
         "匹配",
-        "选歌"
+        "选歌",
+        "直接开始"
       ],
-      "body": "激奏最多 5 人，随机匹配参考最高分评级，也可以开房。每人选一首候选曲，再从候选里抽歌。全员随机时从全部歌曲抽。每场有 3 个区间，类型可在选曲时查看。JUST 比累计 JUST 数，COMBO 比区间最大连击，LUCK 比幸运点。不能由此认定每首歌三种各出现一次。",
+      "body": "激奏最多 5 人，随机匹配参考最高分评级，也可以开房。每人可选一首候选曲或选「直接开始」。选「直接开始」时从其他玩家的候选曲里随机抽，全员都选「直接开始」时从所有歌曲抽。每场有 3 个区间，类型可在选曲时查看。JUST 比累计 JUST 数，COMBO 比区间最大连击，LUCK 比幸运点。不能由此认定每首歌三种各出现一次。",
       "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_120001, Help_SubCategory_Description_120002, Help_SubCategory_Description_120005, Help_SubCategory_Description_120013"
@@ -296,8 +300,8 @@
       }
     },
     {
-      "id": "live-luck-jp",
-      "title": "LUCK 同分怎么排",
+      "id": "live-luck",
+      "title": "日服与国际服 LUCK 同分怎么排",
       "keywords": [
         "LUCK排名",
         "幸运点",
@@ -306,25 +310,8 @@
         "LUCK同分",
         "幸运区排名"
       ],
-      "body": "LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。",
-      "region": "jp",
-      "locators": {
-        "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
-      }
-    },
-    {
-      "id": "live-luck-intl",
-      "title": "LUCK 同分怎么排",
-      "keywords": [
-        "LUCK排名",
-        "幸运点",
-        "排名规则",
-        "幸运排名",
-        "LUCK同分",
-        "幸运区排名"
-      ],
-      "body": "LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。国际服中文与日文如此表述，英文帮助 120008 排名首项写成最终激奏分，与同页玩法及 120005 的点数说明有出入，英文表述待核实。",
-      "region": "intl",
+      "body": "日服日文与国际服中文、日文帮助一致。LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。国际服英文帮助 120008 排名首项写成最终激奏分，与同页玩法和 120005 的点数说明有出入。英文表述待核实，不能据此认定两服实际规则不同。",
+      "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
       }

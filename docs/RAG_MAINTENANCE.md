@@ -29,7 +29,8 @@
 问「PERFECT 的判定区间多大来着」时，先看普通单点，同时说明其他音符会有差异。追问「国际服呢」「粉键呢」时，分别按新服和新音符重新取证。主表列出的是时间阈值，不能据此断言刚好卡线时的客户端判定。判定转换技能、辅助模式和判定时机偏移各有独立依据。
 
 - [数值表](knowledge/live-tables.json) 保存时间窗、判定权重与扣血、连击档位。按 [公开索引](https://metadata.bdon.moe/index.json) 保存四区文件，目录结构见 [提取脚本](../scripts/build_live_tables.py)。用 `python scripts/build_live_tables.py SNAPSHOT` 重建。核对文件摘要、四区内容、判定名称和辅助等级，分服差异须拆开审查。名称依据 JudgementSprite，音符映射与连击累加是配队引擎解释。判定编号 8 与音符类型 12 保留未知。
-- [解释稿](knowledge/live-rules.json) 的 locators 对应各服游戏帮助、界面文本和主表字段。更新时逐项复核原文与条件，再更新 verified。客户端版本与资源编号分别记录。跨服共用稿按当前规则检索，保留原有显式历史版本过滤。国际服 LUCK 帮助的英文歧义只写入国际服条目。
+- [解释稿](knowledge/live-rules.json) 的 locators 对应各服游戏帮助、界面文本和主表字段。更新时逐项复核原文与条件，再更新 verified。客户端版本与资源编号分别记录。每篇草稿用 `applicability.server_versions` 逐服标明客户端版本，键须与 `servers` 一致。只允许当前稿在 `game_version` 为空时使用。点名版本时，所问各服均须匹配。未指定版本时沿用当前规则。LUCK 的共用对照稿分别标明日服、国际服的文本证据及英文歧义。
+- [引擎复算](knowledge/live-engine.md) 列明音符映射、技能、计分、LIFE 与连击的计算依据。引擎解释单独标注 `reviewed_analysis`。更新时先提交复算说明，再把生成脚本的 `ENGINE_NOTE` 指向该提交，逐个检查链接及例子。
 - 用 `python scripts/prepare_live_knowledge.py BASE NEW > preview.json` 从完整快照生成新目录。核对基线指纹、增量清单和 NEW/advanced 下每篇正文。输出的 delivery 可按原有大包流程校验。目录含完整原库，仅在本地保管。维护者确认之前只预览，不能把草稿当成已批准的模型证据。
 - [回归用例](../tests/test_chat_claims_knowledge_and_cost.py) 逐题检查来源和正文是否在同一段。全库复验时只在隔离进程内将待审稿加入预览索引，另查正式索引仍排除它们。用相同的 4 段预算（两服比较 6 段）、6,000 字符上限分别检查词法和混合检索。实模另记选源、追问的区服、最终答复及未确认项。
 

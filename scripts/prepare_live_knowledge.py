@@ -11,26 +11,17 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 from ournotes_bot.application.library_admin import changes
 from ournotes_bot.domain.knowledge import GAME
+from ournotes_bot.query.live_notes import NOTES, timing_title
 from ournotes_bot.sources.knowledge_files import eligible, parse_document, scan_directory, validate_delivery
 
 DATA = ROOT / 'docs/knowledge'
 GRADES = {'5': 'PERFECT', '4': 'GREAT', '3': 'GOOD', '2': 'BAD', '1': 'MISS', '6': 'JUST'}
-NOTES = {
-    '1': ('普通单点 Tap', ['判定区间', '判定窗口', 'p窗', '普通点击', '判定辅助']),
-    '2': ('Critical Tap 特殊单点', ['重音', '暴击单点']),
-    '5': ('Flick 拨动（含拨动尾）', ['flick判定', '粉键', '划键', '上滑', '甩键']),
-    '10': ('普通长按头', ['长条起点', '长条头', '长按起点']),
-    '11': ('普通长按尾', ['长条尾', '松手', '尾判', '长按结束']),
-    '12': ('未确认名称的类型 12', ['类型12']),
-    '15': ('Critical 长按头', ['特殊长按头']),
-    '21': ('Trace 及部分中间节点', ['trace判定', '滑条中点', '滑键', '中间点']),
-    '22': ('Trace 尾', ['滑条尾', '滑键尾']),
-}
+ENGINE_NOTE = 'https://github.com/haneoka-gakuen/taki-ournotes-bot/blob/00864d0d10ea7ed2496c20d154cb6dbbd40832fa/docs/knowledge/live-engine.md'
 
 
-def table_article(table, locator, slug, title, keywords, body):
+def table_article(table, locator, slug, title, keywords, body, analysis=None):
     return dict(id='on-live-'+slug, title=title, keywords=keywords, body=body,
-                locators={'MasterLive'+table: locator}, region='all')
+                locators={'MasterLive'+table: locator}, region='all', analysis=analysis)
 
 
 def window(pair):
@@ -60,13 +51,17 @@ def tables(data):
                     text = '、'.join(values)
                 scope = '（仅激奏 JUST 区间基础窗）' if grade == '6' else ''
                 lines.append(f'{label}{scope} {text}')
+        missing = [label for grade, label in GRADES.items() if grade not in rows]
+        if missing:
+            lines.append('主表未列' + '、'.join(missing) + '窗口，实际判法未核实。')
         if '8' in rows:
             lines.append('判定8用途未核实。')
         if key == '1':
+            keywords = [*keywords, '判定区间', '判定窗口', 'p窗', '判定辅助']
             lines.append(f"辅助0级普通 Tap 的 PERFECT 共宽 {sum(rows['5'][0])} ms。其他音符要另查。")
         lines.append('音符映射参考引擎。边界等号、设备延迟、缺行判法未核实。')
         yield table_article('JudgementTiming', '_noteJudgementType='+key+' × _assistLevel × _noteSimulateJudgement',
-                            'timing-'+key, name+'的判定时间窗', keywords, '\n'.join(lines))
+                            'timing-'+key, timing_title(name), keywords, '\n'.join(lines), 'timing')
 
     lines = ['每行依次为判定得分权重、基础 LIFE 扣血量。']
     for key, name in GRADES.items():
@@ -89,7 +84,7 @@ def tables(data):
         lines.append(f'{total} 连及以上累计 +{cap*100:g}%。')
     lines.append('激奏连击因子只在对应机制生效时与通常连击项相乘。区间胜负另看排名条件。')
     yield table_article('ComboScoreBonus', '_comboBonusType 0/1 × _requiredComboCount → _bonusFactor',
-                        'combo', 'COMBO 连击加成与分数倍率', ['连击加成', '连击倍率', '多少连', '连击上限'], '\n'.join(lines))
+                        'combo', 'COMBO 连击加成与分数倍率', ['连击加成', '连击倍率', '多少连', '连击上限'], '\n'.join(lines), 'combo')
 
 
 def render(article, data):
@@ -110,11 +105,15 @@ def render(article, data):
                                 uri=uri, kind=kind, locator=locator))
     if not sources:
         raise ValueError('Missing source')
+    if section := article.get('analysis'):
+        sources.append(dict(source_id='engine', accessed_at='2026-12-23', kind='reviewed_analysis',
+                            uri=f'{ENGINE_NOTE}#{section}', locator=f'配队引擎复算 · {section}，非官方判定说明'))
     scope = '客户端 ' + '、'.join(versions[s] for s in servers) + '。资源版本号与客户端版本号分开。'
     meta = dict(schema='taki-knowledge/1', id=article['id'], title=article['title'],
                 keywords=article['keywords'], aliases=[], game=GAME,
                 servers=servers,
                 applicability=dict(mode='current', game_version=None, valid_from=None, valid_to=None,
+                                   server_versions={s: clients['jp' if s == 'jp' else 'en'] for s in servers},
                                    scope_note=scope),
                 sources=sources, evidence_type='reviewed_analysis', review_status='draft',
                 reviewed_by=None, reviewed_at=None, limitations=['主数据、帮助与引擎解释须分开引用。'])

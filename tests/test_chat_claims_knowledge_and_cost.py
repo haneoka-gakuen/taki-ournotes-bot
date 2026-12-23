@@ -61,7 +61,9 @@ class LiveKnowledgeTests(unittest.TestCase):
         ):
             scope = scope_for(question, dict(server=server, version=version, date=None), previous,
                               reset_on_server_change=True)
-            hit = self.lookup('普通Tap的PERFECT判定区间', scope)[0]
+            hits = self.lookup('普通Tap的PERFECT判定区间', scope)
+            self.assertTrue(hits, question)
+            hit = hits[0]
             self.assertEqual(hit.doc_id, 'on-live-timing-1')
             self.assertIn('±50 ms', hit.text)
             self.assertFalse(self.lookup('P判多宽', replace(scope, version='1.3.1' if server == 'jp' else '1.3.0')))
@@ -78,6 +80,9 @@ class LiveKnowledgeTests(unittest.TestCase):
             ('粉键和长条尾perfect判定窗口一样吗', ['5', '11']),
             ('critical tap和普通tap的P窗差几ms', ['1', '2']),
             ('滑条尾的JUST窗口', ['22']),
+            ('长按尾 JUST', ['11']),
+            ('JUST 长条尾', ['11']),
+            ('Trace有just吗', ['21']),
         ):
             with self.subTest(question=question):
                 hits = self.lookup(question, KnowledgeScope())
@@ -100,6 +105,9 @@ class LiveKnowledgeTests(unittest.TestCase):
                 self.assertEqual(len(refs), 1)
                 self.assertIn('[source:' + refs[0].source_id + ']', chunk.text)
                 self.assertIn('live-engine.md#', refs[0].uri)
+                section = refs[0].uri.split('#')[-1]
+                note = Path(__file__).resolve().parents[1] / 'docs/knowledge/live-engine.md'
+                self.assertIn('## ' + section, note.read_text(encoding='utf8').lower().splitlines())
 
     def test_draft_player_questions_return_scoped_source_and_answer_together(self):
         from ournotes_bot.domain.knowledge import KnowledgeScope

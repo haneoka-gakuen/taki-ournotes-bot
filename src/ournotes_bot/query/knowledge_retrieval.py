@@ -12,6 +12,7 @@ import re
 import unicodedata
 
 from ..domain.knowledge import EvidenceChunkV1, KnowledgeError, SemanticEncoder
+from .live_notes import TIMING_TITLES, timing_titles
 
 CHUNK_CHARS = 360
 MAX_CHUNKS = 2_000
@@ -69,6 +70,8 @@ def chat_search_terms(query, *, question=''):
                        '', query, flags=re.I)
     folded = normalized(query)
     extra = [term for pattern, term in _CHAT_TERMS if term not in folded and re.search(pattern, folded)]
+    if not OTHER_RHYTHM_GAME.search(folded) and re.search(r'(?<![a-z])p\s*(?:判(?!断)|窗)', folded):
+        extra.append('PERFECT 判定窗口')
     # Tool rewrites can accidentally drop the game in a comparison.
     # Restore only an explicitly named title, never the rest of the message.
     if question and not OTHER_RHYTHM_GAME.search(folded):
@@ -406,7 +409,7 @@ def add_vectors(rows, encoder: SemanticEncoder, cached):
 _LIVE_TOPICS = (
     (r'判定(?:区间|范围|窗)|(?<![a-z])(?:perfect|great|good|bad|miss|just|p)\s*(?:判定)?窗|'
      r'(?:毫秒|ms).{0,8}(?:算|判)|(?:判定窗|基础窗).{0,8}(?:毫秒|ms)', ('判定时间窗',)),
-    (r'^(?:.{0,4}服\s*)?p\s*窗\s*(?:多少|多大|几|多宽|[?？]|$)|普通\s*tap\s*判定', ('判定区间',)),
+    (r'(?<![a-z])p\s*(?:判(?!断)|窗)|普通\s*tap\s*判定', ('判定区间',)),
     (r'combo\s*区间|连击区间|激奏连击', ('combo区间', '激奏连击')),
     (r'判辅|辅助(?:等级|强度)|固定最大|自动调整辅助|(?:great|good).{0,8}转(?:成|为)?(?:perfect|p)', ('辅助强度',)),
     (r'(?:扣|掉).{0,4}血|(?:perfect|great|good|bad|miss|just).{0,14}(?:多少分|得分权重|分值|倍率)',
@@ -471,10 +474,12 @@ _CHAT_TOPICS = tuple((re.compile(trigger), labels) for trigger, labels in _CHAT_
 _SNAPSHOT_ID = re.compile(r'(?:留影|快照|スナップ|(?<![a-z])snap(?:shot)?)\s*(?:#|编号|id)?\s*(\d{1,6})(?![\d.])')
 
 
-def _topic_hits(text, rows):
+def _topic_hits(text, rows, note_titles):
     subjects = [labels for trigger, labels in _CHAT_TOPICS if trigger.search(text)]
     if not OTHER_RHYTHM_GAME.search(text) and not re.search(r'抽卡|保底|卡池|招募|连抽|邦邦', text):
         subjects.extend(labels for trigger, labels in _LIVE_TOPICS if trigger.search(text))
+        if not subjects or '窗' in text or '毫秒' in text:
+            subjects.extend((normalized(title),) for title in note_titles)
     # Match a season and its ticket together. Loose S1 and S2 mentions
     # also occur in transition notices and do not identify a voucher.
     if re.search(r'[券票]|チケット', text):
@@ -570,8 +575,11 @@ _RHYTHM = {'game-rhythm-' + key: re.compile(pattern) for key, pattern in _RHYTHM
 def rank(query, rows, query_vector, *, distinct_documents=False):
     if distinct_documents:
         text = normalized(query)
-        rows = tuple(row for row in rows if row.chunk.doc_id not in _RHYTHM
-                     or _RHYTHM[row.chunk.doc_id].search(text))
+        note_titles = timing_titles(text) if not OTHER_RHYTHM_GAME.search(text) else set()
+        excluded = TIMING_TITLES - note_titles if note_titles else set()
+        rows = tuple(row for row in rows
+                     if (row.chunk.doc_id not in _RHYTHM or _RHYTHM[row.chunk.doc_id].search(text))
+                     and (not excluded or not row.terms or row.terms[-1] not in excluded))
     if not rows:
         return ()
     query_terms = tokens(query)
@@ -599,7 +607,7 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
             similarity = sum(a*b for a, b in zip(row.vector, query_vector))
             if similarity >= SEMANTIC_FLOOR:
                 semantic[i] = similarity
-    topics = _topic_hits(query_text, rows) if distinct_documents else {}
+    topics = _topic_hits(query_text, rows, note_titles) if distinct_documents else {}
     fused = {}
     for scores in (lexical, semantic):
         ordered = sorted(scores, key=lambda i: (-scores[i], rows[i].chunk.chunk_id))

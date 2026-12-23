@@ -80,8 +80,11 @@ class TemporaryFetchError(ChartDataError):
     """Connection failure or transient HTTP response, never a validation failure."""
 
 
-def _pinned_music(parts):
+def _public_music_path(parts):
     """Only the anonymous music reader may opt into these fixed endpoints."""
+    # The v12 reader independently checks releaseId and sourceId in the body.
+    if not parts.query and re.fullmatch(r"/data/chart-rates/(?:jp|intl)\.json", parts.path):
+        return True
     match = re.fullmatch(r"/api/v1/servers/(?:jp|intl)/(catalog|songs|song-meta|bands)", parts.path)
     if not match:
         return False
@@ -136,8 +139,8 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
     # Keep the canonical .org URL for cache keys and the existing single retry.
     proxy = public_proxy_options() if token is None else {}
     first_url = url
-    pinned = music and _pinned_music(parts)
-    if token is None and not proxy and header_retry and (_prefer_com(parts) or pinned):
+    direct_music = music and _public_music_path(parts)
+    if token is None and not proxy and header_retry and (_prefer_com(parts) or direct_music):
         first_url = parts._replace(netloc="haneoka.com").geturl()
 
     async def read():
@@ -158,8 +161,9 @@ def _response(url, limit, timeout, *, header_retry, error_body, retry_http_500, 
                         # Slow bodies can exhaust the budget even after a fast 200.
                         # Reserve half for fallback, except near the end of a
                         # music page chain where another connection rarely fits.
-                        share = .95 if primary and pinned and timeout < 5 else first_header_share
-                        budget = (aiohttp.ClientTimeout(total=timeout * max(.5, share), ceil_threshold=timeout)
+                        brief = primary and direct_music and timeout < 5
+                        share = .95 if brief else first_header_share
+                        budget = (aiohttp.ClientTimeout(total=timeout * (.95 if brief else .5), ceil_threshold=timeout)
                                   if primary else aiohttp.ClientTimeout(total=timeout))
                         response = await asyncio.wait_for(stack.enter_async_context(session.get(
                             first_url if primary else url, allow_redirects=False, timeout=budget,

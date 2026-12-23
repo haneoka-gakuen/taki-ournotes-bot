@@ -135,6 +135,15 @@ class HaneokaFacilityTests(unittest.TestCase):
                 self.assertEqual(session.url, "https://haneoka.com" + base + path)
                 self.assertFalse(session.options["allow_redirects"])
                 self.assertNotIn("Authorization", session.options["headers"])
+            for server in ('jp', 'intl', 'tw'):
+                path = '/data/chart-rates/' + server + '.json'
+                url = transport.ORIGIN + path
+                transport.public_get(url, 4, 6)
+                self.assertEqual(session.url, url)
+                transport.public_get(url, 4, 6, music=True)
+                self.assertEqual(session.url, url if server == 'tw' else 'https://haneoka.com' + path)
+                transport.public_get(url + '?token=test', 4, 6, music=True)
+                self.assertEqual(session.url, url + '?token=test')
             for path in ("songs", "songs"+version+"&cursor=x", "songs"+version+"&limit=999",
                          "songs"+version+"&limit=100&cursor=x%26token", "cards"+version,
                          "catalog"+version+"&id=1"):

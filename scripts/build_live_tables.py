@@ -79,6 +79,12 @@ def live_values(tables):
     rating = {kind: grid(tables[kind+"HighScoreRating"],
                          (("_grade", range(3)), ("_step", range(6))), "_rating")
               for kind in ("Band", "Total")}
+    for kind in rating:
+        if any(bool(row["_liveMusicRewardIds"]) != (row["_rating"] > 0)
+               for row in tables[kind+"HighScoreRating"]):
+            raise ValueError("Review which rating thresholds grant rewards")
+    if not (sections[0][1][2] > sections[0][3][2] and sections[0][1][3:] == sections[0][3][3:]):
+        raise ValueError("Review the placement example against the game help")
     matching = {}
     for row in tables["GekisouMatchingBucket"]:
         if row["_rangeType"] != row["_phase"]:

@@ -17,7 +17,7 @@ from ournotes_bot.sources.knowledge_files import eligible, parse_document, scan_
 DATA = ROOT / 'docs/knowledge'
 GRADES = {'5': 'PERFECT', '4': 'GREAT', '3': 'GOOD', '2': 'BAD', '1': 'MISS', '6': 'JUST'}
 ENGINE_REVISION = '00864d0d10ea7ed2496c20d154cb6dbbd40832fa'
-VALUES_REVISION = '0e576862fe728f913fdeea57051f16282c638684'
+VALUES_REVISION = 'a07f2f50bcde50e26be210f260415d7b5667fd96'
 ENGINE_NOTE = 'https://github.com/haneoka-gakuen/taki-ournotes-bot/blob/{revision}/docs/knowledge/live-engine.md'
 
 
@@ -141,17 +141,18 @@ def gekiso_tables(data):
     lines = ['按整首歌三个区间的类型组合选行。每行按第1到第5名列区间额外加分百分比。']
     for pattern, label in [('1', '全同（含纯 LUCK）'), ('3', '两种混合'), ('2', '三种各一次')]:
         lines.append(f"{label} +{joined(data['rankPercent'][pattern])}%。")
+    lines.append('种类越多不一定加成越高。第三名从全同改两种混合反而降低，第四、第五名持平。')
     lines.append('引擎按本区间得分乘百分比向下取整，再加回原分。表中 count 表示区间序号。'
                  '加到激奏分，不加幸运点或个人自由演出分。')
     yield table_article(
         'GekisouRankingScoreBonus', '_missionPattern × _count × _rank → _scoreBonusPercent',
         'ranking', '激奏各名次加分和区间排名加成',
         ['纯LUCK', '纯COMBO', '纯JUST', '五人', '第几名', '名次加成', '名次加分', '排名加成',
-         '区间第一', '第一到第五', '三种各一次', '两种混合'], '\n'.join(lines), 'ranking')
+         '激奏类型', '区间类型', '种类越多', '第三名', '区间第一', '第一到第五', '三种各一次', '两种混合'], '\n'.join(lines), 'ranking')
 
 
 def rating_tables(data):
-    lines = ['每组依次为grade 0–2，行内step 0–5。']
+    lines = ['各组grade 0–2，行内step 0–5。0档无奖励。']
     for key, title in [('Band', '乐队'), ('Total', '综合')]:
         lines.append(title)
         lines.extend(joined(data['rating'][key][k]) for k in '012')

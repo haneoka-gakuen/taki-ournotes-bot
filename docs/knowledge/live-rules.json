@@ -368,7 +368,7 @@
     },
     {
       "id": "live-reward",
-      "title": "激奏奖励看个人分还是合计分",
+      "title": "激奏奖励看个人分还是合计分，区间类型越多名次加成越高吗",
       "keywords": [
         "激奏奖励",
         "激奏加成",
@@ -380,13 +380,21 @@
         "激奏分",
         "自由分",
         "两个分数",
-        "分数档位"
+        "分数档位",
+        "激奏类型",
+        "名次加成",
+        "加成越高",
+        "激奏区间类型",
+        "第三名"
       ],
-      "body": "激奏同时算两份分。个人自由演出分不含激奏奖励加成，用于最高分记录和任务。全员合计的激奏分决定奖励档位，门槛随人数变化。区间名次加成作用在区间得分上，歌曲包含的区间类型越多，名次加成越高。总排名第一或区间第一可获得额外奖励栏。",
+      "body": "激奏同时算两份分。个人自由演出分不含激奏奖励加成，用于最高分记录和任务。全员合计的激奏分决定奖励档位，门槛随人数变化。区间名次加成作用在区间得分上，具体比例按整首歌的区间类型组合和本段名次查表。帮助120011概括为种类越多加成越高，但引擎对照主表，第三名从全同改为两种混合反而降低，第四、第五名持平。总排名第一或区间第一可获得额外奖励栏。",
       "region": "all",
       "locators": {
-        "MasterText": "Help_SubCategory_Description_120003, Help_SubCategory_Description_120004, Help_SubCategory_Description_120010, Help_SubCategory_Description_120011"
-      }
+        "MasterText": "Help_SubCategory_Description_120003, Help_SubCategory_Description_120004, Help_SubCategory_Description_120010, Help_SubCategory_Description_120011",
+        "MasterLiveGekisouRankingScoreBonus": "_missionPattern × _count × _rank → _scoreBonusPercent"
+      },
+      "analysis": "ranking",
+      "analysis_revision": "a07f2f50bcde50e26be210f260415d7b5667fd96"
     },
     {
       "id": "live-hsr",
@@ -443,14 +451,17 @@
         "保底概率",
         "预抽",
         "幸运保底",
-        "至少幸运"
+        "至少幸运",
+        "保底SUPER",
+        "保底LUCKY",
+        "保底技能"
       ],
       "region": "all",
       "locators": {
         "MasterText": "Gekisou_Support_Description_66, 71",
         "MasterLiveGekisouLuckBonusLot": "_chanceLotType=0, _lotResult, _weight"
       },
-      "body": "激奏支援66、71在 LUCK 区间开始时有概率发动，限次保底 LUCKY，指定成员可保底 SUPER。按引擎从初始表复算，排除低档权重后整除平分，保底 LUCKY 时剩下三档权重为29/23/47，总计99。保底 SUPER 时为38/62。已预抽的结果不受后来生效的保底影响。具体次数和发动率看卡。",
+      "body": "激奏支援66、71在 LUCK 区间开始时有概率发动，限次保底 LUCKY，指定成员可保底 SUPER。按引擎从初始表复算，排除低档权重后整除平分，保底 LUCKY 时，LUCKY、SUPER、RUSH 权重为29/23/47，总计99。保底 SUPER 时，SUPER、RUSH 权重为38/62，RUSH 占62%。已预抽的结果不受后来生效的保底影响。具体次数和发动率看卡。",
       "analysis": "lottery",
       "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
@@ -462,15 +473,19 @@
         "抽选条累积量",
         "补槽",
         "得分上限",
-        "RUSH加成"
+        "RUSH加成",
+        "支援31",
+        "RUSH技能叠加",
+        "一般加分"
       ],
       "region": "all",
       "locators": {
-        "MasterText": "Gekisou_Skill_Description_7, 14, Gekisou_Support_Description_31, 96"
+        "MasterText": "Gekisou_Skill_Description_7, 14, Gekisou_Support_Description_31, 96",
+        "MasterGekisouSupportSkillEffect": "_gekisouSupportSkillID=31, _id=301–310, _skillEffectType=2000"
       },
-      "body": "激奏技能7提升每个音符的充槽量，14在触发 RUSH 时另给 LUCK pt。激奏支援96在 NO LUCK 后按当前槽上限的一定比例补槽，最多一次。支援31在 RUSH 中另加得分。按引擎复算，补槽取整舍去小数。LUCK 专属演出得分项为100%加生效的该项加成，封顶200%。加幸运点、充槽和演出加分各算各的。",
+      "body": "激奏技能7提升逐音符充槽量，14在触发 RUSH 时另给 LUCK pt。支援96在 NO LUCK 后按当前槽上限的比例补槽，向下取整，最多一次。按引擎，支援31在 RUSH 中进入一般加分项，与 RUSH 自身得分倍率相乘。例如两项各加10%且无其他加成，倍率为1.21。LUCK 专属项封顶200%，不限制乘完一般加分后的总倍率。",
       "analysis": "gauge",
-      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+      "analysis_revision": "a07f2f50bcde50e26be210f260415d7b5667fd96"
     },
     {
       "id": "live-base",

@@ -751,9 +751,11 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
             if id_matches or any(_mentioned(text, name) for name in names):
                 found.add(EntityRef("card", card.id))
     if "support_card" in allowed:
+        numeric_text = (re.sub(r'\d+(?:\.\d+)?(?=\s*(?:[%％]|级|級|秒|格|点|點|次|倍|分|pt))', ' ', text, flags=re.I)
+                        if explicit_card_ids else text)
         for card in repository.support_cards:
-            if any(_mentioned(text, name) for name in
-                   {str(card.id), card.title, *card.localized.get("title", {}).values()}):
+            if _mentioned(numeric_text, str(card.id)) or any(_mentioned(text, name) for name in
+                   {card.title, *card.localized.get("title", {}).values()}):
                 found.add(EntityRef("support_card", card.id))
     if "character" in allowed:
         if intent == "card":

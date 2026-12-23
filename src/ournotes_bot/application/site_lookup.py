@@ -334,7 +334,29 @@ def _describe_cumulative(cum_id, refs):
     return out
 
 
-def _project_skill_mechanics(resolved_skills, refs):
+def _group_skill_effects(effects):
+    if len(effects) < 2 or any(type(row.get('level')) is not int for row in effects):
+        return effects
+    varying = ('level', 'effect_value', 'max_effect_value', 'duration_sec', 'limit_count', 'execute_limit')
+    groups = {}
+    for order, row in enumerate(effects, 1):
+        shared = {key: value for key, value in row.items() if key not in varying}
+        key = json.dumps(shared, sort_keys=True, ensure_ascii=False)
+        groups.setdefault(key, []).append(dict(order=order, **row))
+    if len(groups) == len(effects):
+        return effects
+    result = []
+    for rows in groups.values():
+        if len(rows) == 1:
+            result.append(rows[0])
+            continue
+        shared = {key: value for key, value in rows[0].items()
+                  if key not in ('order', 'level') and all(key in row and row[key] == value for row in rows)}
+        result.append(dict(**shared, per_level=[{k: v for k, v in row.items() if k not in shared} for row in rows]))
+    return result
+
+
+def _project_skill_mechanics(resolved_skills, refs, *, compact=False):
     if not isinstance(resolved_skills, dict) or not resolved_skills:
         return []
     projected = []
@@ -416,7 +438,7 @@ def _project_skill_mechanics(resolved_skills, refs):
                     entry['reset_condition'] = rst_desc
 
                 effects.append(entry)
-            item['effects'] = effects
+            item['effects'] = _group_skill_effects(effects) if compact else effects
             projected.append(item)
     return projected
 
@@ -427,6 +449,36 @@ def _localized_pick(mapping):
     if not isinstance(mapping, dict):
         return ''
     return mapping.get('zh') or mapping.get('ja') or mapping.get('en') or next((v for v in mapping.values() if v), '')
+
+
+def card_skill_fields(card, source_catalog, server, requested, *, compact=False):
+    fields = {}
+    if 'skills' in requested or 'skill_mechanics' in requested:
+        fields['skills_complete'] = card.catalog.get('skill_index_complete', card.catalog.get('detail_loaded', False))
+    if 'skills' in requested:
+        fields['skills'] = [dict(kind=s.kind, name=s.name, description=s.description) for s in card.skills]
+        raw_levels = card.catalog.get('skill_levels')
+        if isinstance(raw_levels, (list, tuple)):
+            levels = []
+            for index, entries in enumerate(raw_levels):
+                if not isinstance(entries, (list, tuple)):
+                    continue
+                entry = {'levels': {str(lv): _localized_pick(val) for lv, val in enumerate(entries, 1)}}
+                if index < len(card.skills):
+                    skill = card.skills[index]
+                    entry.update(kind=skill.kind, name=skill.name)
+                levels.append(entry)
+            if levels:
+                fields['skill_levels'] = levels
+    if 'skill_mechanics' in requested:
+        mechanics = _project_skill_mechanics(card.catalog.get('resolved_skills'),
+                                             _skill_ref_tables(source_catalog, server), compact=compact)
+        if mechanics:
+            fields['skill_mechanics'] = mechanics
+    return fields
+
+
+SKILL_VIEWS = {'none': (), 'text': ('skills',), 'mechanics': ('skill_mechanics',), 'all': ('skills', 'skill_mechanics')}
 
 
 class SiteLookup:
@@ -522,7 +574,9 @@ class SiteLookup:
             require(name=='site_read' and args['handle'] in self.handles,'query_entity_mismatch')
             offset = args.get('offset', 0)
             require(type(offset) is int and offset >= 0, 'invalid_argument')
-            result=self.detail(args['handle'],deadline,offset=offset)
+            skill_view = args.get('skill_view', 'all')
+            require(isinstance(skill_view, str) and skill_view in SKILL_VIEWS, 'invalid_argument')
+            result=self.detail(args['handle'],deadline,offset=offset,skill_view=skill_view)
         require(time.monotonic()<deadline,'execution_timeout')
         remaining = self.max_chars - sum(map(len, self.evidence)) - len(self.evidence)
         text = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
@@ -786,7 +840,7 @@ class SiteLookup:
             self.notice_read_status = 'model_input_too_large'
         return None
 
-    def detail(self,handle,deadline,*,offset=0):
+    def detail(self,handle,deadline,*,offset=0,skill_view='all'):
         resource,row=self.handles[handle]
         server=self.handle_servers.get(handle,'jp')
         source=self.provenance(resource,server=server)
@@ -829,8 +883,8 @@ class SiteLookup:
                         if len(related)>=related_cap:break
                 if len(related)>=related_cap:break
         if resource in ('cards','support_cards'):
-            fields['skills']=[dict(kind=s.kind,name=s.name,description=s.description) for s in row.skills]
-            fields['skills_complete']=row.catalog.get('skill_index_complete',False)
+            fields.update(card_skill_fields(row, self.source_catalog, server, SKILL_VIEWS[skill_view],
+                                            compact=self.rich_details))
             if getattr(row, 'card_type', 0):
                 fields['color'] = dict(id=row.card_type, name=ATTRIBUTE_NAMES.get(row.card_type, ''))
             bands = list(row.catalog.get('bands', ()))
@@ -848,24 +902,6 @@ class SiteLookup:
                 fields['stats_max'] = dict(performance=row.performance, technic=row.technic, visual=row.visual)
             if row.catalog.get('stats_level1') is not None:
                 fields['stats_level1'] = row.catalog['stats_level1']
-            raw_levels = row.catalog.get('skill_levels')
-            if isinstance(raw_levels, (list, tuple)) and raw_levels:
-                skill_levels = []
-                for idx, lv_entries in enumerate(raw_levels):
-                    if not isinstance(lv_entries, (list, tuple)):
-                        continue
-                    smeta = row.skills[idx] if idx < len(row.skills) else None
-                    entry = {'levels': {str(lv): _localized_pick(val) for lv, val in enumerate(lv_entries, 1)}}
-                    if smeta is not None:
-                        entry['kind'] = smeta.kind
-                        entry['name'] = smeta.name
-                    skill_levels.append(entry)
-                if skill_levels:
-                    fields['skill_levels'] = skill_levels
-            mechanics = _project_skill_mechanics(row.catalog.get('resolved_skills'),
-                                                 _skill_ref_tables(self.source_catalog, server))
-            if mechanics:
-                fields['skill_mechanics'] = mechanics
             for cid in row.catalog.get('character_ids',()):
                 if len(related) >= related_cap:
                     break

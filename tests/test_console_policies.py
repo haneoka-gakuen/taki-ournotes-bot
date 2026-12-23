@@ -6619,6 +6619,26 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('测试团', str(row['fields']['skill_mechanics']))
         self.assertFalse(row['missing_fields'])
 
+    async def test_identical_card_text_in_two_regions_retains_both_sources(self):
+        self.skill_cards()
+        bodies = self.capture_native_bodies()
+        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.client.request.side_effect = [
+            self.result(calls=tuple(self.call('site_search', resource='support_cards', server=server, query='合成留影81')
+                                    for server in ('jp', 'intl'))),
+            self.result(calls=tuple(self.call('site_read', handle=handle, skill_view='text')
+                                    for handle in ('item1', 'item2'))),
+            self.result('两个服的技能说明相同。')]
+        with patch('ournotes_bot.application.site_lookup.regional_catalog', side_effect=lambda view: view):
+            plan, _ = await self.prepare_native('/聊 日服和国际服的留影81，技能有区别吗')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        for server, output in zip(('jp', 'intl'), outputs[-2:], strict=True):
+            self.assertEqual(output['data']['server'], server)
+            self.assertEqual(output['data']['entity_ref'], 'support_card:81')
+            self.assertIn('第5级发动50%', str(output['data']['fields']))
+            self.assertNotIn('reused_fields', output['data'])
+
     async def test_mixed_card_budget_keeps_the_calculator_when_only_one_tool_fits(self):
         refs = self.skill_cards()[:1]
         NativeRuntimeTests.reviewed_fixture(self, '红色夹具规则，基础概率为20%。')

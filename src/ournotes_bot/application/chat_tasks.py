@@ -403,9 +403,9 @@ def explicit_entities(repository, text):
     # clauses can each contain an exact match, even for a one-character song.
     boundary = r'(?:[和与與跟、，,。？?；;\n]|比[较較]|[对對]比|[换換]成|改成|\bvs\.?\b)(?![^《》\n]{0,96}》)'
     song_clauses = []
-    paired = re.sub(r'((角色卡|成[员員]卡|卡牌|card)\s*#?\d+\s*(?:和|与|與|跟|、|vs)\s*)'
-                    r'(?=#?\d)(?![^《》\n]{0,96}》)',
-                    r'\1\2', text, flags=re.I)
+    card_kind = rf'(?:{_MEMBER_CUE.pattern}|卡牌|card|(?:{_SUPPORT_CUE.pattern})卡?)'
+    paired = re.sub(rf'(({card_kind})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(?=#?\d)(?![^《》\n]{0,96}》)',
+                    r'\1和\2', text, flags=re.I)
     for part in re.split(boundary, paired, maxsplit=24, flags=re.I)[:24]:
         if not part.strip(): continue
         if support and member:

@@ -745,7 +745,7 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
                         bands.setdefault(band.casefold(), band)
     numeric_text = text
     if explicit_card_ids and intent in ("card", "support_card"):
-        numeric_text = re.sub(r'(?<!\d)\d+(?:\.\d+)?(?=\s*(?:[%％]|级|級|秒|格|点|點|次|倍|pt|分(?=$|[\s，。！？、])))',
+        numeric_text = re.sub(r'(?<!\d)\d+(?:\.\d+)?(?=\s*(?:[%％]|级|級|秒|格|点|點|次|倍|pt|分[钟鐘]|分(?=$|[\s，。！？、])))',
                               ' ', text, flags=re.I)
     if "card" in allowed:
         for card in repository.cards:

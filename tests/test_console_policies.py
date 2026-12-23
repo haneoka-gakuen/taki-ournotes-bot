@@ -6619,6 +6619,57 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('测试团', str(row['fields']['skill_mechanics']))
         self.assertFalse(row['missing_fields'])
 
+    async def test_mixed_card_budget_keeps_the_calculator_when_only_one_tool_fits(self):
+        refs = self.skill_cards()[:1]
+        NativeRuntimeTests.reviewed_fixture(self, '红色夹具规则，基础概率为20%。')
+        runtime = self.backend.model_runtime
+        original = runtime.input_bound
+        def bound(work, messages, tools, **kwargs):
+            if len(tools) > 1 and any(m['role'] == 'tool' and '基础概率' in m['content'] for m in messages):
+                return work.model_snapshot.profile.max_input_tokens
+            return original(work, messages, tools, **kwargs)
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('read_entity_fields', entity_refs=refs, fields=['skills'], difficulty=''),
+                              self.call('knowledge_search', query='红色', server='jp', version=None, date=None))),
+            self.result(calls=(self.call('calculate', code='result = 0.5 * 0.2'),)),
+            self.result('计算结果为10%。')]
+        with patch.object(runtime, 'input_bound', side_effect=bound):
+            plan, _ = await self.prepare_native('/聊 用留影81技能与红色规则计算概率')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual([tool['function']['name'] for tool in bodies[1]['tools']], ['calculate'])
+        last = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertAlmostEqual(last[-1]['result'], 0.1)
+
+    async def test_card_details_cover_only_the_requested_skill_sections_in_this_turn(self):
+        refs = self.skill_cards()[:1]
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('site_search', resource='support_cards', server='jp', query=''),)),
+            self.result(calls=(self.call('site_read', handle='item1', skill_view='text'),
+                               self.task_call(refs, ['summary', 'skills', 'skill_mechanics']))),
+            self.result(calls=(self.call('site_read', handle='item1', skill_view='mechanics'),)),
+            self.result('已核实技能。')]
+        plan, _ = await self.prepare_native('/聊 查留影81技能和触发条件')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        _, text, task, effects = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertEqual([row['complete'] for row in task['data']['coverage']['items']], [True, True, False])
+        self.assertNotIn('skills', effects['data']['fields'])
+        grouped = effects['data']['fields']['skill_mechanics'][0]['effects'][0]
+        self.assertEqual(grouped['condition_summary'], {'band': '测试团'})
+        self.assertEqual([(row['level'], row['effect_value']) for row in grouped['per_level']],
+                         [(1,1), (2,2), (3,3), (4,4), (5,5)])
+        self.assertEqual(self.backend.works[plan['delivery_id']].chat_task.coverage()['status'], 'completed')
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('read_entity_fields', entity_refs=refs,
+                                         fields=['summary','skills','skill_mechanics'], difficulty=''),)),
+            self.result('本轮重新核实了。')]
+        await self.prepare_native('/聊 那一级呢', seq=2)
+        read = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool')
+        self.assertIn('第1级发动10%', str(read['data']['items'][0]['fields']))
+
     async def test_over_budget_rule_is_a_gap_even_when_declared_fields_are_complete(self):
         refs = self.skill_cards()[:1]
         NativeRuntimeTests.reviewed_fixture(self, '红色夹具规则，预算外细节。')

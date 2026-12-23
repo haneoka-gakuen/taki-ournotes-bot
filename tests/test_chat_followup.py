@@ -149,6 +149,18 @@ class ChatTaskContinuityTests(unittest.TestCase):
             timestamp_ms=stamp,
         )
 
+    def test_card_pairs_share_a_type_only_for_joined_ids(self):
+        for question, expected in (
+            ('日服成员卡31和32帮我对比下', ['card:31','card:32']),
+            ('角色卡31、32的技能', ['card:31','card:32']),
+            ('留影31和32都拉满', ['support_card:31','support_card:32']),
+            ('成员卡31和32级技能', ['card:31']),
+            ('留影31和32%加成能叠吗', ['support_card:31']),
+            ('成员卡31和留影32', ['card:31','support_card:32']),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(list(explicit_entities(self.repo, question)), expected)
+
     def test_explicit_entities_recognizes_snapshot_liuying_and_mixed_card_queries(self):
         snap = explicit_entities(self.repo, '快照31的技能是什么')
         self.assertEqual(list(snap), ['support_card:31'])

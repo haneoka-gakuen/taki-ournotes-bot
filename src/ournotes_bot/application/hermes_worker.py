@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import sys
+from time import monotonic_ns
 from threading import Thread
 from weakref import WeakSet
 
@@ -37,6 +38,14 @@ def enforce_loopback(port):
 def exit_on_parent_close():
     os.read(0, 1)
     os._exit(1)
+
+
+def mark_stage(name):
+    # Only monotonic timestamps in the private, disposable worker directory.
+    try:
+        Path(name).write_bytes(str(monotonic_ns()).encode('ascii'))
+    except OSError:
+        pass
 
 
 def main():
@@ -75,6 +84,7 @@ def main():
     else:
         Path('ready').touch()
         request = assignment.get()
+        mark_stage('assigned')
 
     agent = AIAgent(
         base_url=f'http://127.0.0.1:{port}/v1', api_key=boot['key'], provider='custom',
@@ -83,6 +93,8 @@ def main():
         skip_background_review=True, session_db=None, fallback_model={}, cwd=str(Path.cwd()),
         ephemeral_system_prompt=request['instructions'],
     )
+    if assignment is not None:
+        mark_stage('agent_ready')
     result = agent.run_conversation(request['input'], conversation_history=request['history'])
     response = json.loads(result['final_response'])
     (Path.cwd() / 'receipt.json').write_text(json.dumps(response, ensure_ascii=False), encoding='utf-8')

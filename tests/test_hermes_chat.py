@@ -59,6 +59,52 @@ class CompactStandbyTests(unittest.IsolatedAsyncioTestCase):
             ready.set()
             await lane.stop()
 
+    async def test_recheck_waits_only_for_existing_refill_and_preserves_it_on_replacement(self):
+        from time import monotonic
+        from unittest.mock import AsyncMock, Mock
+        from ournotes_bot.application.hermes_standby import StandbyLane
+        ready = asyncio.Event()
+        worker = Mock(alive=True, close=AsyncMock())
+
+        async def prepare():
+            await ready.wait()
+            return worker
+
+        lane = StandbyLane(prepare, 1, compact=True)
+        lane.start()
+        try:
+            ended = asyncio.Event()
+            pending = asyncio.create_task(lane.wait_for_refill(ended, monotonic()+10))
+            await asyncio.sleep(0)
+            self.assertFalse(pending.done())
+            ended.set()
+            await asyncio.wait_for(pending, 1)
+            self.assertEqual(len(lane.initializing), 1)
+            await lane.wait_for_refill(asyncio.Event(), monotonic()-1)
+            self.assertFalse(lane.ready)
+            asyncio.get_running_loop().call_soon(ready.set)
+            await lane.wait_for_refill(asyncio.Event(), monotonic()+1)
+            self.assertEqual(lane.ready, [worker])
+            self.assertEqual(lane.running, 0)
+        finally:
+            ready.set()
+            await lane.stop()
+
+    async def test_worker_stage_marks_are_bounded_and_optional(self):
+        from time import monotonic, monotonic_ns
+        from types import SimpleNamespace
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+        with TemporaryDirectory() as folder:
+            worker = SimpleNamespace(directory=Path(folder))
+            work = SimpleNamespace(hermes_claim_finished=monotonic(), hermes_marks={})
+            (worker.directory/'assigned').write_text(str(monotonic_ns()))
+            (worker.directory/'agent_ready').write_text('incomplete')
+            StandbyWorker.record_stages(worker, work)
+            self.assertEqual(set(work.hermes_marks), {'assigned'})
+            (worker.directory/'agent_ready').write_text(str(monotonic_ns()))
+            StandbyWorker.record_stages(worker, work)
+            self.assertLessEqual(work.hermes_marks['assigned'], work.hermes_marks['agent_ready'])
+
     async def test_replenish_after_active_worker_exits(self):
         from unittest.mock import AsyncMock, Mock
         from ournotes_bot.application.hermes_standby import StandbyLane
@@ -292,6 +338,11 @@ class HermesRouteTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
         direct, permits = await self.prepare_native('/聊 今晚先练哪一段')
         self.assertTrue(direct['send_allowed'], direct)
         self.assertEqual(len(permits), 1)
+        events = self.backend.diagnostics.read(direct['request_id'])['chat_events']
+        timing = next(e['data'] for e in events if e['kind'] == 'attempt_timing')
+        stages = [timing[key] for key in ('claim_done_ms', 'assigned_ms', 'agent_ready_ms',
+                                          'relay_ms', 'permit_wait_ms', 'attempt_done_ms')]
+        self.assertEqual(stages, sorted(stages))
         self.assertTrue(self.backend.works[direct['delivery_id']].hermes_pilot)
         self.assertFalse(self.backend.works[direct['delivery_id']].hermes_native_fallback)
         self.event(direct, 'intent')

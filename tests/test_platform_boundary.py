@@ -633,6 +633,31 @@ class KnowledgeAuthorityTests(unittest.TestCase):
         (self.service.root/'ci-fixture.md').unlink()
         self.assertFalse(backend.valid_evidence((lease,)))
 
+    def test_history_recovery_observes_once_per_pass_and_rechecks_revocations(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from ournotes_bot.application.chat_recovery import ChatRecovery
+        self.write_fixture()
+        self.service.refresh()
+        evidence = self.service.retention_proof([self.retrieve().lease])
+        proof = dict(story=[], knowledge=evidence, proactive=False, vision=None, web=None)
+        rows = [dict(delivery=str(i), part='0', proof=json.dumps(proof)) for i in range(9)]
+        store = Mock()
+        store.db.execute.return_value.fetchall.return_value = rows
+        ledger = Mock()
+        ledger.projection_rows.return_value = []
+        backend = SimpleNamespace(ledger=ledger, knowledge=self.service)
+        recovery = ChatRecovery(SimpleNamespace(store=store, runtime=SimpleNamespace(backend=backend)))
+        with patch.object(self.service, 'observe', wraps=self.service.observe) as observe:
+            self.assertTrue(recovery.recover('receipt'))
+            self.assertEqual(observe.call_count, 1)
+            store.revoke_projection.assert_not_called()
+            (self.service.root/'ci-fixture.md').unlink()
+            self.assertTrue(recovery.recover('receipt'))
+            self.assertEqual(observe.call_count, 2)
+            self.assertEqual(store.revoke_projection.call_count, 9)
+
     def test_batch_compares_complete_members_and_all_scopes(self):
         from dataclasses import replace
         from ournotes_bot.domain.knowledge import KnowledgeScope

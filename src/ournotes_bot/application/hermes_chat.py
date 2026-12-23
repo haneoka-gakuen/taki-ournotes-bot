@@ -91,6 +91,8 @@ class StepWorker:
             return web.Response(status=403)
         if run.provider is not None or run.work.ended.is_set() or run.stopped.is_set():
             return web.Response(status=409)
+        if getattr(run.work, 'hermes_pilot', False):
+            run.work.hermes_marks['relay'] = monotonic()
         run.provider = asyncio.create_task(dispatch())
         try:
             result = await asyncio.shield(run.provider)
@@ -161,6 +163,14 @@ class StandbyWorker(StepWorker):
     def __init__(self, owner):
         super().__init__(owner.python, owner.directory(uuid4().hex), uuid4().hex)
         self.owner = owner
+
+    def record_stages(self, work):
+        for name in ('assigned', 'agent_ready'):
+            with suppress(OSError, ValueError):
+                with (self.directory / name).open('rb') as stream:
+                    stamp = int(stream.read(24)) / 1_000_000_000
+                if work.hermes_claim_finished <= stamp <= monotonic():
+                    work.hermes_marks[name] = stamp
 
     async def close(self):
         try:
@@ -332,7 +342,11 @@ class HermesChat:
             if worker is None and not claim.cancelled() and claim.exception() is None:
                 worker = claim.result()
             if worker is not None:
-                await lane.release(worker)
+                try:
+                    if isinstance(worker, StandbyWorker) and worker.assignment is not None:
+                        worker.record_stages(work)
+                finally:
+                    await lane.release(worker)
 
     async def worker(self, run, directory, key, profile, body, deadline, dispatch):
         worker = StepWorker(self.python, directory, key)

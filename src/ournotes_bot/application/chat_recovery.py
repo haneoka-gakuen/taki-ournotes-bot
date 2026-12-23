@@ -66,17 +66,20 @@ class ChatRecovery:
                 [dict(message_id=mid,timestamp_ms=stamp) for mid,stamp in sources.items()],reply_to,expires))
         return staged
 
-    def valid(self,proof,*,projected=False):
-        try:return self._valid(proof,projected=projected)
+    def valid(self,proof,*,projected=False,history_check=None):
+        try:return self._valid(proof,projected=projected,history_check=history_check)
         except (OSError,ModelError,KnowledgeError,StoryError,ServiceError):return None
 
-    def _valid(self,proof,*,projected):
+    def _valid(self,proof,*,projected,history_check=None):
         # Retain revocation checks for candidates produced by earlier builds.
         if proof.get('quote_preview_reference') and not self.store.detached_quote_valid(
                 proof['scope'],proof['quote_preview_reference']):return False
         if proof['story'] and (self.agent.story is None or not all(self.agent.story.valid(*v) for v in proof['story'])):return False
         knowledge=self.runtime.backend.knowledge
-        if proof['knowledge'] and (knowledge is None or not knowledge.validate_retention(proof['knowledge'])):return False
+        if proof['knowledge']:
+            if knowledge is None:return False
+            check = history_check if projected and history_check is not None else knowledge.validate_retention
+            if not check(proof['knowledge']):return False
         grant = proof.get('addressed_context_grant')
         if grant is not None:
             group_id = proof['scope']['conversation_id']
@@ -112,9 +115,15 @@ class ChatRecovery:
         self.store.sweep()
         ready=True
         scope_key=self.store._scope(scope) if scope else None
+        history_check = None
         for stored in self.store.db.execute('SELECT * FROM chat_projection_history WHERE (? IS NULL OR scope=?)',
                                              (scope_key,scope_key)).fetchall():
-            allowed=self.valid(json.loads(stored['proof']),projected=True)
+            proof = json.loads(stored['proof'])
+            if proof.get('knowledge') and history_check is None:
+                knowledge = self.runtime.backend.knowledge
+                if knowledge is not None:
+                    history_check = knowledge.history_checker()
+            allowed = self.valid(proof, projected=True, history_check=history_check)
             if allowed is None:ready=False
             elif not allowed:
                 self.store.revoke_projection(stored)

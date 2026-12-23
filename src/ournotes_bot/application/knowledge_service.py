@@ -426,35 +426,38 @@ class KnowledgeService:
             self.observe()
             if not self.available:
                 return False
-            today = datetime.fromtimestamp(self.clock(), timezone.utc).date().isoformat()
-            referenced = {}
-            for lease in leases:
-                for chunk in lease.chunks:
-                    pair = self.allowed.get(chunk.doc_id)
-                    if pair is None:
-                        return False
-                    doc, approval = pair
-                    if (chunk.key != approval.key or doc.game != lease.scope.game
-                            or not set(lease.scope.servers) <= set(doc.servers)
-                            or not doc.applicability.matches(lease.scope, today)):
-                        return False
-                    members = referenced.setdefault(chunk.doc_id, {})
-                    if members.setdefault(chunk.chunk_id, chunk) != chunk:
-                        return False
-            for doc_id, members in referenced.items():
-                # Keep only the requested members, never a second full document
-                # or a cache of past approvals. Compare every evidence field.
-                for canonical in split_document(*self.allowed[doc_id]):
-                    expected = members.get(canonical.chunk_id)
-                    if expected is not None:
-                        if expected != canonical:
-                            return False
-                        del members[canonical.chunk_id]
-                        if not members:
-                            break
-                if members:
+            return self._validate_observed(leases, self.allowed)
+
+    def _validate_observed(self, leases, allowed):
+        today = datetime.fromtimestamp(self.clock(), timezone.utc).date().isoformat()
+        referenced = {}
+        for lease in leases:
+            for chunk in lease.chunks:
+                pair = allowed.get(chunk.doc_id)
+                if pair is None:
                     return False
-            return True
+                doc, approval = pair
+                if (chunk.key != approval.key or doc.game != lease.scope.game
+                        or not set(lease.scope.servers) <= set(doc.servers)
+                        or not doc.applicability.matches(lease.scope, today)):
+                    return False
+                members = referenced.setdefault(chunk.doc_id, {})
+                if members.setdefault(chunk.chunk_id, chunk) != chunk:
+                    return False
+        for doc_id, members in referenced.items():
+            # Keep only the requested members, never a second full document
+            # or a cache of past approvals. Compare every evidence field.
+            for canonical in split_document(*allowed[doc_id]):
+                expected = members.get(canonical.chunk_id)
+                if expected is not None:
+                    if expected != canonical:
+                        return False
+                    del members[canonical.chunk_id]
+                    if not members:
+                        break
+            if members:
+                return False
+        return True
 
     @staticmethod
     def retention_proof(leases):
@@ -462,21 +465,40 @@ class KnowledgeService:
         return [dict(scope=asdict(lease.scope),chunks=[dict(doc_id=c.doc_id,chunk_id=c.chunk_id,
                     digest=digest(canonical(asdict(c)))) for c in lease.chunks]) for lease in leases]
 
-    def validate_retention(self,proof):
-        with self.lock:
-            self.observe()
-            if not self.available:raise KnowledgeError('knowledge_retention_unavailable')
-            leases=[]
-            for item in proof:
-                members=[]
-                for expected in item['chunks']:
-                    pair=self.allowed.get(expected['doc_id'])
-                    if pair is None:return False
-                    chunk=next((c for c in split_document(*pair) if c.chunk_id==expected['chunk_id']),None)
-                    if chunk is None or digest(canonical(asdict(chunk)))!=expected['digest']:return False
-                    members.append(chunk)
-                leases.append(EvidenceLease('',KnowledgeScope(**item['scope']),tuple(members)))
-            return self.validate_current(leases)
+    def history_checker(self):
+        """One lazy authority snapshot for an existing history pass only."""
+        observed = False
+        allowed = None
+
+        def check(proof):
+            nonlocal observed, allowed
+            if not observed:
+                with self.lock:
+                    self.observe()
+                    if self.available:
+                        allowed = self.allowed.copy()
+                    observed = True
+            if allowed is None:
+                raise KnowledgeError('knowledge_retention_unavailable')
+            return self._validate_proof(proof, allowed)
+
+        return check
+
+    def validate_retention(self, proof):
+        return self.history_checker()(proof)
+
+    def _validate_proof(self, proof, allowed):
+        leases=[]
+        for item in proof:
+            members=[]
+            for expected in item['chunks']:
+                pair=allowed.get(expected['doc_id'])
+                if pair is None:return False
+                chunk=next((c for c in split_document(*pair) if c.chunk_id==expected['chunk_id']),None)
+                if chunk is None or digest(canonical(asdict(chunk)))!=expected['digest']:return False
+                members.append(chunk)
+            leases.append(EvidenceLease('',KnowledgeScope(**item['scope']),tuple(members)))
+        return self._validate_observed(leases, allowed)
 
     def prepare_evidence(self, lease):
         if not lease.chunks or not self.valid(lease):

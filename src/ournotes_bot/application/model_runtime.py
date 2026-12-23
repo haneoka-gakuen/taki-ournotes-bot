@@ -192,6 +192,7 @@ def combo_comparison(question,lease):
 
 class ModelRuntime:
     def __init__(self,backend,path,*,client=None):
+        self.news = None
         self.backend=backend
         self.client=client or NativeClient(openai_proxy=getattr(backend.settings,'ai_openai_proxy',None))
         from .hermes_chat import HermesChat
@@ -368,6 +369,7 @@ class ModelRuntime:
                 await self.config.refresh_price(self.client)
                 if self.dedicated_proactive():await self.proactive_config.refresh_price(self.client)
                 await asyncio.sleep(3600)
+        if self.news: self.news.start()
         self.task=asyncio.create_task(prices())
         if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
             self.hermes.start_pilot()
@@ -381,12 +383,14 @@ class ModelRuntime:
 
     def request_stop(self):
         if self.task: self.task.cancel()
+        if self.news: self.news.cancel()
         self.admin.request_stop()
 
     async def quiesce(self):
         self.request_stop()
         if self.task:
             await asyncio.gather(self.task,return_exceptions=True)
+        if self.news: await self.news.stop()
         await self.admin.quiesce()
 
     async def close(self):

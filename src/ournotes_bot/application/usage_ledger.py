@@ -132,7 +132,7 @@ class UsageLedger:
     @staticmethod
     def background(request):
         # Internal service jobs include proactive decisions, replies and summaries.
-        return request.startswith(('chat-service/proactive/', 'chat-service/summary/'))
+        return request.startswith(('chat-service/proactive/', 'chat-service/summary/', 'news/'))
 
     def share(self, total, background, *, rate=False):
         if self.proactive_percent is None:

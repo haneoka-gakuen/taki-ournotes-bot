@@ -87,3 +87,5 @@ RANKING_FILES = (
 CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 QUERY_CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 CODE_FILES += ('../domain/calculator.py',)
+CODE_FILES += ('news_service.py','news_store.py','news_settings.py','news_translation.py',
+               'news_delivery.py','news_terms.py','../sources/news_feed.py')

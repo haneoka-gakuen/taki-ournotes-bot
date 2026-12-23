@@ -9,6 +9,7 @@ from ..config import CONFIG_ROOT
 from ..sources.knowledge_embeddings import LocalBgeEncoder
 from .knowledge_service import KnowledgeService
 from .model_runtime import ModelRuntime
+from .news_service import NewsService
 from .notice_gateway import NoticeGateway
 from .notice_reports import NoticeReports, RELEASE_SOURCE
 
@@ -18,6 +19,7 @@ def configure_personal(backend, args, settings):
         Path(args.state_dir)/'knowledge-v1.sqlite3', LocalBgeEncoder(settings.knowledge_model_dir))
     backend.knowledge.observe()
     backend.model_runtime = ModelRuntime(backend, Path(args.state_dir)/'usage-v1.sqlite3')
+    backend.model_runtime.news = NewsService(backend.model_runtime,Path(args.state_dir)/'news-v1.sqlite3')
     if settings.update_notices:
         notice_ai = AIClient(settings.ai_base_url, settings.ai_api_key, settings.ai_model,
                             settings.ai_reasoning_effort, settings.ai_openai_proxy) if settings.ai_api_key else None

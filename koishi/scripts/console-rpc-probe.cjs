@@ -103,7 +103,7 @@ async function main(){
   transport.receiver={client:{epoch:'fixture-epoch',request:async (url,payload)=>{reads++;if(url.startsWith('/v1/admin/model/'))modelRequests.push({url,payload});return url.includes('/notices')||url.includes('/ops/notice-targets/')?noticeFixture:{sections:{}}}},health:()=>({}),activity:()=>({observation_diagnostics:[{at:1,correlation:'fixture-correlation',event_type:'GROUP_MESSAGE_CREATE',trigger:'observation',stage:'backend_response',observed:false}]})};ctx.set('takiTransport',transport)
   const manager=install(ctx,{port:15143,password:'fixture-console-password-000000',directory:dir,identity:{appId:'fixture-app',instanceId:'fixture-instance'}},{commit:'b'.repeat(40)})
   const clients=[]
-  const methods=['overview','requests/list','requests/detail','sources','notices/list','query-metrics','groups/list','groups/update','groups/region','settings/update',
+  const methods=['news/read','news/change','overview','requests/list','requests/detail','sources','notices/list','query-metrics','groups/list','groups/update','groups/region','settings/update',
     'ops/jobs/list','ops/jobs/detail','ops/jobs/start','ops/export','ops/audit','ops/host','ops/notice-target',
     'ops/controls','ops/controls/start','ops/controls/restore','chat/group/settings','chat/group/settings/save',
     'library/status','library/preview','library/compare','library/publish','library/withdraw','chat/status','chat/group/status','chat/group/memory','chat/memory/update','model/proactive/limits/settings','model/proactive/limits/save','model/proactive/settings','model/proactive/save','model/proactive/probe','model/fallback/settings','model/fallback/save','model/web-search/save','model/proactive/web-search/save','model/settings','model/save','model/budget/save','model/probe','model/group','ops/trusted','ops/trusted/prepare','ops/trusted/start']
@@ -123,6 +123,7 @@ async function main(){
       assert.equal((await a.call('taki/login','fixture-console-password-000000')).value,true,'another connection must not consume the administrator login budget')
       assert.equal((await a.call('taki/login','fixture-console-password-000000')).error,'请稍后再登录')
     } finally {Date.now=()=>clock()+offset}
+    for (const name of ['read','change']) assert.equal((await a.call('taki/news/'+name)).error,'owner_required')
     const budget={operation_id:'a'.repeat(32),guard:{backend_epoch:'fixture',revision:'environment'},daily_usd:'1.000001'}
     const proactive={operation_id:'b'.repeat(32),guard:{backend_epoch:'fixture',fingerprint:'c'.repeat(64)}}
     for(const [method,route,payload] of [

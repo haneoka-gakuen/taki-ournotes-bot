@@ -29,7 +29,7 @@ function configuration(env) {
 function install(ctx, config, manifest, assetsDirectory = path.join(__dirname, 'node_modules/taki-console-assets')) {
   const management = new Management(config.directory, config.identity, config.scope, config.assertRecoveryCurrent)
   const readHealth = config.readHealth || require('./health.cjs').healthReader(ctx, manifest, config.identity || {})
-  const methods = ['overview', 'requests/list', 'requests/detail', 'sources', 'notices/list', 'query-metrics', 'groups/list', 'groups/update', 'groups/region', 'settings/update',
+  const methods = ['news/read','news/change','overview', 'requests/list', 'requests/detail', 'sources', 'notices/list', 'query-metrics', 'groups/list', 'groups/update', 'groups/region', 'settings/update',
     'ops/jobs/list','ops/jobs/detail','ops/jobs/start','ops/export','ops/audit','ops/host','ops/notice-target',
     'ops/controls','ops/controls/start','ops/controls/restore',
     'library/status','library/preview','library/compare','library/publish','library/withdraw','chat/status','chat/group/status','chat/group/memory','chat/memory/update','chat/group/settings','chat/group/settings/save','model/budget/save','model/proactive/limits/settings','model/proactive/limits/save','model/proactive/settings','model/proactive/save','model/proactive/probe','model/fallback/settings','model/fallback/save','model/web-search/save','model/proactive/web-search/save','model/settings','model/save','model/probe','model/group','ops/trusted','ops/trusted/prepare','ops/trusted/start']
@@ -172,6 +172,23 @@ function install(ctx, config, manifest, assetsDirectory = path.join(__dirname, '
         gateway_observation: ctx.takiTransport?.receiver?.client.telemetry?.snapshot() || null,
         activity:ctx.takiTransport?.receiver?.activity?.()||null }
     }, { authority: 5 })
+    for (const action of ['read','change']) {
+      listen('taki/news/'+action, async function(value={}) {
+        if(!valid(this)||!owners.has(this))throw Error('owner_required')
+        const client=ctx.takiTransport?.receiver?.client
+        if(!client || client.readiness?.execution_profile==='query-local-v1')throw Error('backend_unavailable')
+        const body={offset:value.offset??0}
+        if(action==='change'){
+          if(!value.change)throw Error('news_input')
+          body.change=value.change
+          body.epoch=client.epoch
+        }
+        const result=await client.request('/v1/admin/news',body,1048576,false,AbortSignal.timeout(2300))
+        if(!valid(this)||!owners.has(this))throw Error('owner_required')
+        result.policies=Object.fromEntries(result.config.groups.map(g=>[g.id,management.noticesAllowed(g.id)]))
+        return result
+      },{authority:5})
+    }
     listen('taki/ops/jobs/list', function() { return readBackend('ops/jobs') }, {authority:5})
     listen('taki/ops/jobs/detail', function(id) {
       if(typeof id!=='string'||!/^[a-f0-9]{32}$/.test(id))throw Error('ops_identity')

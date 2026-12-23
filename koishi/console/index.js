@@ -1,13 +1,14 @@
 import { capabilityView } from './chat.js';
 import { costsView, costAlerts, budgetEditor } from './costs.js';
 import { h, reactive, ref, watch, onMounted, onUnmounted, resolveComponent } from './runtime.js';
+import { newsWorkspace } from './news.js';
 import { sessionState } from './state.js';
 import { button, overviewView, requestsView, groupsView, settingsView } from './views.js';
 import { attentionView, sourcesView, operationsSettings } from './ops.js';
 import { modelOverview, modelSettings, trustedView } from './model.js';
 const navigation=[
   {label:'观测',items:[['overview','总览','home'],['requests','请求记录','list']]},
-  {label:'服务配置',items:[['groups','群管理','groups'],['model','模型配置','model'],['costs','费用与预算','cost']]},
+  {label:'服务配置',items:[['groups','群管理','groups'],['news','资讯中心','list'],['model','模型配置','model'],['costs','费用与预算','cost']]},
   {label:'维护',items:[['sources','数据来源','database'],['operations','运行维护','settings'],['settings','设置','sliders']]},
 ];
 const pages=navigation.flatMap(group=>group.items);
@@ -48,7 +49,7 @@ function clearRecovery(){clearStoredRecovery();recovery.snapshot=null;}
 function releaseState(state){state.suspend();recovery.snapshot=state.captureEdits();storeRecovery(recovery.snapshot);if(recovery.current===state)recovery.current=null;}
 const Page={setup() {
   if(recovery.current)releaseState(recovery.current);
-  const s=sessionState();s.restoreEdits(recovery.snapshot||takeRecovery());recovery.snapshot=null;recovery.current=s;
+  const s=sessionState();s.news=newsWorkspace(s);s.restoreEdits(recovery.snapshot||takeRecovery());recovery.snapshot=null;recovery.current=s;
   const media=window.matchMedia('(max-width: 760px)');
   const password=ref(''),ownerPassword=ref(''),tab=ref('overview'),drawer=ref(false),groupOpen=ref(false),groupPane=ref('proactive'),groupFilter=ref(''),narrow=ref(media.matches),theme=ref(''),storageAvailable=ref(true),recoveryWarning=ref(recoveryReadError),params=reactive({});recoveryReadError=false;
   try{theme.value=localStorage.getItem('taki.console.theme')||'';}catch{}
@@ -92,6 +93,7 @@ const Page={setup() {
         narrow.value&&key==='requests'&&currentRequest&&s.detail.value?'.request-inspector [aria-label="关闭请求详情"]':'.taki-console .page-panel';
       document.querySelector(target)?.focus({preventScroll:true});
     });
+    if(key==='news'){void s.news.load();if(!s.groups.value)void s.load(s.groups,'groups/list');}
     if(key==='sources'&&!s.library.value)void s.refreshLibrary();
     if(key==='requests'){
       if(!s.requests.value)search(false);
@@ -150,12 +152,12 @@ const Page={setup() {
   const stopDetailWatch=watch(s.detail,()=>{if(narrow.value&&tab.value==='requests'&&currentRequest&&s.detail.value&&focusedRequest!==currentRequest){focusedRequest=currentRequest;requestAnimationFrame(()=>document.querySelector('.request-inspector [aria-label="关闭请求详情"]')?.focus());}});
   const syncRecovery=()=>{if(!storeRecovery(s.captureEdits()))storageAvailable.value=false;};
   const stopRecoveryWatch=watch([s.dirty,s.groupDirty,s.modelDirty,s.draft,s.groupDraft,s.modelDraft,s.modelKey,s.modelRole,s.budgetEdit,s.proactiveEdit,s.webEdit,s.chatEdit,s.busy,s.message],syncRecovery,{deep:true,flush:'sync'});
-  const leaving=event => {const stored=storeRecovery(s.captureEdits());if((!stored&&(s.dirty.value||s.groupDirty.value||s.modelDirty.value||s.budgetEdit.value?.dirty||s.proactiveEdit.value?.dirty||s.webEdit.value?.dirty||s.chatEdit.value?.dirty))||s.modelKey.value){event.preventDefault();event.returnValue='';}};
+  const leaving=event => {const stored=storeRecovery(s.captureEdits());if(s.news.dirty()||(!stored&&(s.dirty.value||s.groupDirty.value||s.modelDirty.value||s.budgetEdit.value?.dirty||s.proactiveEdit.value?.dirty||s.webEdit.value?.dirty||s.chatEdit.value?.dirty))||s.modelKey.value){event.preventDefault();event.returnValue='';}};
   onMounted(() => {try{sessionStorage.setItem(storageKey+'-probe','1');sessionStorage.removeItem(storageKey+'-probe');}catch{storageAvailable.value=false;}
     timer=setInterval(() => void poll(),5000);document.addEventListener('visibilitychange',visible);document.addEventListener('keydown',keydown);media.addEventListener('change',mediaChanged);window.addEventListener('beforeunload',leaving);syncRecovery();});
   onUnmounted(() => {clearInterval(timer);stopRecoveryWatch();stopDetailWatch();if(recovery.current===s)releaseState(s);document.removeEventListener('visibilitychange',visible);document.removeEventListener('keydown',keydown);media.removeEventListener('change',mediaChanged);window.removeEventListener('beforeunload',leaving);});
   const hasDraft=key=>({
-    settings:s.dirty.value,model:s.modelDirty.value||s.webEdit.value?.dirty,costs:s.budgetEdit.value?.dirty,
+    news:s.news.dirty(),settings:s.dirty.value,model:s.modelDirty.value||s.webEdit.value?.dirty,costs:s.budgetEdit.value?.dirty,
     groups:s.groupDirty.value||s.chatEdit.value?.dirty||s.proactiveEdit.value?.dirty,
   })[key];
   const message=()=>{const text=s.pageMessages.value[tab.value]||s.message.value;return text&&h('p',{role:'status',class:'page-message'},text);};
@@ -165,6 +167,7 @@ const Page={setup() {
     model:()=>h('div',[h('h1','模型配置'),h('p',{class:'page-intro'},'管理主模型、备用模型和主动接话模型的连接、参数与能力批准。'),modelSettings(s),capabilityView(s.chat.value)]),
     costs:()=>h('div',[costsView(s),budgetEditor(s),costAlerts(s)]),
     requests:()=>requestsView(s,open,params,search,cursor=>{const query={...params,cursor};if(query.attention==='true'){delete query.from;delete query.to;}void s.load(s.requests,'requests/list',query);},id=>{selectTab('groups');openGroup(id);},closeDetail,currentRequest,narrow.value),
+    news:()=>s.news.view(),
     groups:()=>groupsView(s,id=>{params.group_id=id;selectTab('requests');search(false);},openGroup,closeGroup,groupOpen.value,narrow.value,groupPane,groupFilter,message),
     sources:()=>sourcesView(s),
     operations:()=>h('div',[h('h1','运行维护'),h('p',{class:'page-intro'},'查看主机、备份与运行版本，核对维护操作及其回执。'),operationsSettings(s),trustedView(s)]),
@@ -174,7 +177,7 @@ const Page={setup() {
     !s.logged.value?h('div',{class:'login-screen'},[
       h('form',{onSubmit:async e => {e.preventDefault();const login=s.login(password.value,ownerPassword.value);password.value='';ownerPassword.value='';await login;const id=new URL(window.location.href).searchParams.get('request_id');if(s.logged.value&&/^[a-f0-9]{64}$/.test(id||''))open(id);ticks=0;void poll();}},[
         portrait('login-portrait'),h('h1','Taki'),h('label',['管理员密码',h('input',{type:'password',autocomplete:'current-password',value:password.value,onInput:e => password.value=e.target.value})]),
-        h('label',['所有者口令（仅修改群默认服时填写）',h('input',{type:'password',autocomplete:'off',value:ownerPassword.value,onInput:e=>ownerPassword.value=e.target.value})]),
+        h('label',['所有者口令（管理资讯或修改群默认服时填写）',h('input',{type:'password',autocomplete:'off',value:ownerPassword.value,onInput:e=>ownerPassword.value=e.target.value})]),
         h('button',{type:'submit',disabled:s.busy.value},s.busy.value?'正在登录…':'登录'),h('small','请输入为此机器人设置的控制台密码。'),s.message.value&&h('p',{role:'status'},s.message.value)])]):h('div',{class:'console-layout'},[
       drawer.value&&h('button',{class:'drawer-scrim','aria-label':'关闭导航',onClick:closeDrawer}),
       h('aside',{class:['console-sidebar',drawer.value&&'is-open'],role:narrow.value&&drawer.value?'dialog':undefined,'aria-modal':narrow.value&&drawer.value?'true':undefined,'aria-label':narrow.value&&drawer.value?'导航':undefined},[

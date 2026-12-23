@@ -1299,3 +1299,230 @@ class HTTPV2ContractTests(unittest.IsolatedAsyncioTestCase):
         for change in ({'event':'unknown'},{'protocol':{'major':2,'minor':0,'extra':True}},
                        {'result':'unknown'},{'message_id':None},{'allow_context':1},{'extra':True}):
             with self.subTest(change=change),self.assertRaises(ProtocolError):event({**original,**change})
+
+
+class NewsConsoleTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the personal admin state with a real ledger and offline QQ membership."""
+
+    def setUp(self):
+        from ournotes_bot.application.news_service import NewsService
+        from ournotes_bot.application.notice_reports import NoticeStore
+        from ournotes_bot.application.news_settings import DEFAULTS
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.now = 1800000000
+        self.notices = NoticeStore(self.root/'notices.db', 'app')
+        for gid in ('A', 'B', 'C'):
+            self.notices.observe(gid, event='allow')
+        self.backend = SimpleNamespace(
+            app_id='app', instance_id='fixture', notices=SimpleNamespace(store=self.notices),
+            ledger=SimpleNamespace(active=lambda epoch: epoch == 'live'),
+            accepting=lambda: True, closing=False, recovery_revoked=False)
+        self.runtime = SimpleNamespace(backend=self.backend, agent=None)
+        self.service = NewsService(self.runtime, self.root/'news.db')
+        self.addAsyncCleanup(self.service.stop)
+        self.service.handoff = {'A', 'B'}
+        self.store = self.service.store
+        self.store.clock = lambda: self.now
+        self.cfg = dict(DEFAULTS, enabled=True, currency='CNY', accounts=[
+            dict(handle=x, label=x, tags=['band'], enabled=True, minutes=15,
+                 types=['original','repost'], translate=True) for x in ('official', 'actress', 'second')],
+            groups=[dict(id=g, enabled=True, tags=['band'], include=[], exclude=[]) for g in ('A','B')])
+        self.counter = 0
+
+    def save(self, action='save', data=None):
+        self.counter += 1
+        op = dict(id=f'{self.counter:032x}', rev=self.store.settings()[0],
+                  action=action, data=json.loads(json.dumps(data or self.cfg)))
+        self.store.change(op)
+        self.store.change(op)
+        return op
+
+    def post(self, number=11, account=0, days=0, media=()):
+        from ournotes_bot.sources.news_feed import parse_post
+        name = self.cfg['accounts'][account]['handle']
+        item = dict(id=str(number), text='撃奏ライブ ガチャチケット×10 https://t.co/abc',
+                    created_timestamp=self.now-days*86400, author=dict(id='1', screen_name='official'),
+                    media=dict(all=list(media)) if media else {})
+        if account:
+            item['reposted_by'] = dict(id=str(account+1), screen_name=name)
+        return parse_post(item, name, self.now)
+
+    def record(self, *posts):
+        with self.store.db:
+            for item in posts:
+                self.store.record(item, self.now)
+            self.store.db.execute("UPDATE stories SET status='ready',translated='激奏LIVE 招募券×10'")
+
+    def send(self, event='next', **args):
+        from ournotes_bot.application.news_delivery import delivery
+        return delivery(self.service,dict(app='app',epoch='live',event=event,
+            scope=args.pop('scope',dict(kind='all',exclude_group_ids=[])),**args))
+
+    async def test_once_for_two_groups_and_reposts_budget_and_glossary(self):
+        from ournotes_bot.application.chat_agent import ChatAgent
+        from ournotes_bot.application.usage_ledger import UsageLedger
+        from ournotes_bot.application.news_translation import month_cost, validate_translation
+        from ournotes_bot.domain.model_calls import ModelProfile, Price, Usage, AttemptResult, ModelError
+        ledger = UsageLedger(self.root/'usage.db','fixture',clock=lambda:self.now)
+        self.addCleanup(ledger.close)
+        profile = ModelProfile('deepseek','fixture-native','fixture-console','deepseek-chat-v1','fixture/synthetic-only',
+            Price('CNY',1000000,100000,2000000,1000000,'fixture-price',1,True,'registered-default'),'fixture-key')
+        self.runtime.usage = ledger
+        self.runtime.config = SimpleNamespace(snapshot=lambda:SimpleNamespace(profile=profile,fingerprint='a'*64))
+        self.runtime.client = SimpleNamespace(request=AsyncMock(return_value=AttemptResult(
+            'ok',Usage(100,0,10,None,110,'known'),text='激奏LIVE 招募券×10')))
+        agent = object.__new__(ChatAgent)
+        agent.runtime = self.runtime
+        self.runtime.agent = agent
+        self.cfg['groups'][1]['exclude'] = ['official']
+        self.save()
+        with self.store.db:
+            for i in range(3):
+                self.store.record(self.post(account=i), self.now)
+        await self.service.translate()
+        self.runtime.client.request.assert_not_called()
+        self.cfg['monthly'] = 300
+        self.save()
+        await self.service.translate()
+        await self.service.translate()
+        self.runtime.client.request.assert_awaited_once()
+        self.assertGreater(month_cost(ledger,self.now)['CNY'],0)
+        self.assertEqual(len(self.store.status()['history']),3)
+        self.assertEqual(self.store.status()['pending'],2)
+        self.assertNotIn('https://',self.send()['body'])
+        self.assertIn('转推了【official】',self.send(scope=dict(kind='selected',group_ids=['B']))['body'])
+        with self.assertRaises(ModelError):
+            validate_translation('ガチャチケット×10','十连券')
+        with self.assertRaisesRegex(ModelError,'news_budget'):
+            await agent.translate_news('テスト',dict(self.cfg,currency='USD'))
+        self.runtime.client.request.assert_awaited_once()
+
+    async def test_receipts_and_recheck_before_every_part(self):
+        self.save()
+        media = [dict(type='photo',url=f'https://pbs.twimg.com/media/p{i}') for i in range(4)]
+        self.record(self.post(media=media))
+        self.notices.observe('B',event='reject')
+        for i in range(5):
+            item = self.send()
+            self.assertEqual(item['key']['part'],i)
+            if i:
+                self.assertEqual(item['url'],media[i-1]['url'])
+            attempt = self.send('intent',key=item['key'])
+            self.assertFalse(self.send())
+            if i==2:
+                self.send('ack',**attempt,result='failed')
+                self.assertFalse(self.send())
+                self.save('retry',dict(event=item['key']['ref'],group='A'))
+                self.assertEqual(self.send()['key']['part'],2)
+                attempt = self.send('intent',key=self.send()['key'])
+            self.send('ack',**attempt,result='success',receipt=f'm{i}')
+            self.now += 3
+        self.assertFalse(self.send())
+        self.notices.observe('B',event='allow')
+        key = self.send()['key']
+        self.assertEqual(key['gid'],'B')
+        self.cfg['groups'][1]['enabled'] = False
+        self.save()
+        self.assertFalse(self.send('intent',key=key))
+        self.assertFalse(self.send())
+
+    async def test_unknown_receipt_restart_shadow_and_retention(self):
+        self.cfg['groups'].append(dict(self.cfg['groups'][0],id='C'))
+        self.save()
+        self.record(self.post(media=[dict(type='video',url='https://video.twimg.com/v.mp4')]))
+        token = self.send('intent',key=self.send()['key'])
+        self.send('ack',**token,result='success',receipt='text')
+        self.now += 3
+        video = self.send(scope=dict(kind='selected',group_ids=['A']))
+        self.assertEqual(video['kind'],2)
+        self.send('intent',key=video['key'])
+        await self.service.stop()
+        self.service.handoff = {'A','C'}
+        self.store = self.service.store
+        self.store.clock = lambda:self.now
+        self.assertFalse(self.send())
+        self.assertEqual(self.store.status()['review'],1)
+        self.assertEqual(self.store.one("SELECT COUNT(*) FROM outbox WHERE status='preview'")[0],4)
+        self.now += 31*86400
+        self.store.clean()
+        self.assertFalse(self.store.status()['history'])
+        self.assertFalse(self.store.one("SELECT 1 FROM stories"))
+
+    async def test_60_accounts_first_read_gaps_revocation_and_conflict(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        from ournotes_bot.sources.news_feed import FeedError
+        self.cfg['accounts'].extend(dict(self.cfg['accounts'][0],handle='member_'+str(i)) for i in range(57))
+        op = self.save()
+        with self.assertRaisesRegex(ProtocolError,'news_conflict'):
+            self.store.change(dict(op,id='b'*32))
+        self.assertEqual(len(self.store.status()['sources']),60)
+        a = self.cfg['accounts'][0]
+        base = self.post(10)
+        self.store.ingest(a,[base])
+        with self.assertRaisesRegex(ProtocolError,'news_gap'):
+            self.store.ingest(a,[self.post()])
+        self.assertFalse(self.store.status()['history'])
+        self.now += 1000
+        self.store.db.execute("UPDATE sources SET due=? WHERE handle!='official'",(self.now+1,))
+        with patch('ournotes_bot.application.news_service.timeline',side_effect=FeedError('gap')):
+            await self.service.fetch()
+        self.assertEqual(self.store.status()['sources']['official']['anchor'],'10')
+        self.store.ingest(a,[self.post(),base])
+        self.save('remove',dict(event=self.store.status()['history'][0]['id']))
+        self.record(self.post(account=1))
+        self.assertFalse(self.store.status()['history'])
+
+    async def test_sixty_account_polling_and_overlap_between_pages(self):
+        from ournotes_bot.sources.news_feed import FeedError, timeline
+        self.cfg['accounts'].extend(dict(self.cfg['accounts'][0],handle='member_'+str(i)) for i in range(57))
+        self.save()
+
+        async def sample(name, anchor):
+            item = self.post(14 if anchor else 13)
+            item.update(source=name)
+            return [item,dict(item,post=anchor)] if anchor else [item]
+
+        with patch('ournotes_bot.application.news_service.timeline', side_effect=sample) as fetch:
+            for _ in range(60):
+                await self.service.fetch()
+            self.assertFalse(self.store.status()['history'])
+            self.now += 910
+            for _ in range(60):
+                await self.service.fetch()
+            self.assertEqual(fetch.await_count,120)
+        self.assertEqual(self.store.one("SELECT COUNT(*) FROM events")[0],60)
+        self.assertEqual(self.store.one("SELECT COUNT(*) FROM stories")[0],1)
+        self.assertEqual(self.store.status()['pending'],2)
+
+        def item(n):
+            return dict(id=n,text='テスト',author=dict(id=1,screen_name='official'),created_timestamp=1600000000)
+
+        pages = [([item(4),item(3)],'more'),([item(3),item(2),item(1)],None)]
+        with patch('ournotes_bot.sources.news_feed.read_page',side_effect=pages):
+            self.assertEqual([p['post'] for p in await timeline('official','2')],['4','3','2'])
+        with patch('ournotes_bot.sources.news_feed.read_page',side_effect=pages):
+            with self.assertRaisesRegex(FeedError,'gap'):
+                await timeline('official','2',pages=1)
+
+    async def test_backfill_and_no_auto_retry_on_partial_content(self):
+        self.save()
+        self.now += 26*3600
+        for hours in (5,6,24,25):
+            post = self.post(hours)
+            post['published'] = self.now-hours*3600
+            self.record(post)
+        self.record(self.post(26,media=[dict(type='photo',url='https://example.org/x')]))
+        self.assertEqual(self.store.status()['pending'],6)
+        self.assertEqual(self.store.status()['review'],2)
+        self.assertEqual(self.store.status()['history'][0]['reason'],'unsupported_media')
+        first = self.send()
+        self.assertEqual(first['key']['post'],'5')
+        token = self.send('intent',key=first['key'])
+        self.send('ack',**token,result='success',receipt='text')
+        self.now += 30
+        scope = dict(kind='selected',group_ids=['A'])
+        self.assertFalse(self.send(scope=scope))
+        self.now += 30
+        self.assertEqual(self.send(scope=scope)['key']['post'],'6')

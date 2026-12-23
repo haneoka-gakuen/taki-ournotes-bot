@@ -185,7 +185,7 @@ function groupQueryScope(effective) {
   if(effective?.queries!==true)return '范围待确认';
   return effective.haneoka_unpublished===true?'可查未公开':'仅公开';
 }
-const groupPanes=[['proactive','主动接话'],['conversation','交流与记忆'],['policy','查询策略']];
+const groupPanes=[['proactive','主动接话'],['conversation','交流与记忆'],['policy','查询策略'],['news','资讯订阅']];
 export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane,filter,message) {
   const observed=s.groups.value?.sections?.groups,items=observed?.data||[];
   const value=s.groups.value?.policy,edit=s.groupDraft.value,id=s.groupId.value;
@@ -211,6 +211,7 @@ export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane
   const body={
     proactive:()=>proactiveSettings(s,openGroup),
     conversation:()=>groupChatView(s,current?.effective),
+    news:()=>s.news.view(id),
     policy:()=>groupPolicy(s,current,value,edit),
   };
   return h('div',{class:'groups-page'},[
@@ -260,6 +261,7 @@ export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane
           h('div',{class:'filter-tabs','aria-label':'群详情页面',role:'group'},groupPanes.map(([key,text])=>
             h('button',{'aria-pressed':pane.value===key,onClick:e=>{
               if(pane.value!==key&&modal)e.currentTarget.closest('[data-inspector]').scrollTop=0;
+              if(key==='news')void s.news.load();
               pane.value=key;
             }},[text,hasDraft(key)&&h('i',{class:'draft-dot','aria-label':'有未保存修改'})]))),
         ]),

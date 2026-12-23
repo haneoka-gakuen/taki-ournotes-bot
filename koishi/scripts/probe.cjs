@@ -2631,6 +2631,42 @@ async function main() {
       assert.equal(calls,0);assert.equal(worker.changed.size,count);assert.equal(worker.healthy(),true)
     }finally{await worker.close();await ctx.stop()}
   })
+  await run('news: ordered original media, one intent, ambiguous receipt and policy stop',async()=>{
+    const {Notices}=require('../lib'),env=createBot(),acks=[]
+    env.bot.status=1
+    let item,enabled=true,revoke=false,allowed=true
+    env.setHandler(url=>{
+      if(url.endsWith('/files'))return {file_info:'fixture-file'}
+      if(url.endsWith('/messages')){
+        if(item.kind===2)throw Error('timeout')
+        return {id:'message-'+item.key.part}
+      }
+      return {allow_proactive_msg:allowed}
+    })
+    const client={epoch:'fixture',readiness:{notices_enabled:false},
+      async request(url,body){
+        assert.equal(url,'/v1/news/delivery')
+        if(body.event==='next')return item
+        if(body.event==='intent'){if(revoke)enabled=false;return {token:'attempt'}}
+        assert.equal(body.event,'ack');acks.push(body)
+      }}
+    const worker=new Notices(env.ctx,client,identity,Promise.resolve(),()=>enabled)
+    try{
+      for(const part of [0,1,2]){
+        item={key:{gid:'fixture-group',part,post:'11',ref:1,rev:1},body:'测试'}
+        if(part)Object.assign(item,{kind:part,url:part===1?'https://pbs.twimg.com/media/fixture':'https://video.twimg.com/example.mp4'})
+        await worker.pollNews()
+      }
+      assert.deepEqual(acks.map(a=>a.result),['success','success','uncertain'])
+      assert.deepEqual(env.calls.filter(c=>c.url.endsWith('/files')).map(c=>[c.data.file_type,c.data.srv_send_msg]),[[1,false],[2,false]])
+      assert.equal(acks[0].receipt,'message-0')
+      item={key:{gid:'fixture-group',part:0,post:'12',ref:2,rev:1},body:'不应发出'}
+      revoke=true;await worker.pollNews()
+      assert.equal(acks[3].result,'aborted')
+      enabled=true;allowed=false;revoke=false;await worker.pollNews()
+      assert.equal(env.calls.filter(c=>c.url.endsWith('/messages')).length,3)
+    }finally{await worker.close();await env.ctx.stop()}
+  })
   await run('console notice allowlist is sent before backend claims',async()=>{
     const {Notices}=require('../lib'),env=createBot(),calls=[]
     env.bot.status=1

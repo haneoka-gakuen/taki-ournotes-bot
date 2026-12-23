@@ -89,7 +89,7 @@ def coverage(manifests, backup_root, receipt=None):
 def database_inventory(root, identity, backup):
     known=('moenotes-history-v1.sqlite3','haneoka-cutoff-history-v3.sqlite3','deliveries-v1.sqlite3',
            'operations-v1.sqlite3','diagnostics-v1.sqlite3','knowledge-v1.sqlite3','usage-v1.sqlite3',
-           'model-admin-v1.sqlite3','chat-v1.sqlite3','tracker-total-rankings-v2.sqlite3')
+           'model-admin-v1.sqlite3','chat-v1.sqlite3','news-v1.sqlite3','tracker-total-rankings-v2.sqlite3')
     try:
         directory=root/'full-business-backups'/identity
         if directory.is_symlink():return None

@@ -17,7 +17,7 @@ const safeBackendErrors = new Set([
   'ledger_capacity', 'context_capacity', 'epoch_capacity', 'plan_capacity', 'byte_capacity',
   'not_ready', 'inactive_epoch', 'retired_epoch', 'stale_admission', 'request_conflict',
   'message_expired', 'instance_mismatch', 'protocol_version', 'capability_profile',
-  'image_admission',
+  'image_admission', 'news_conflict', 'news_account', 'news_config', 'news_size', 'news_names', 'news_group',
 ])
 
 function responseError(bytes: Buffer, status: number): BackendError {

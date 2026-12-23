@@ -2,7 +2,7 @@
 # Pos: Knowledge source boundary; see ../../L2-Data.md. No source URLs are fetched.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 import hashlib
 import json
@@ -11,7 +11,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 
-from ..domain.knowledge import (GAME, KnowledgeError, Applicability, SourceRef,
+from ..domain.knowledge import (GAME, KnowledgeError, Applicability, RegionalApplicability,
+    JapaneseVersion, InternationalVersion, BothVersions, SourceRef,
     KnowledgeDocument, Approval, Revocation, ApprovalManifest)
 
 MAX_FILE_BYTES = 2_000_000
@@ -129,8 +130,22 @@ def parse_document(text: str, file: str = '') -> KnowledgeDocument:
         string(app['game_version'], 'game_version', maximum=100)
     start, end = optional_date(app['valid_from']), optional_date(app['valid_to'])
     require(not (start and end and start > end), 'applicability_interval')
-    applicability = Applicability(app['mode'], app['game_version'], start, end,
-                                 string(app['scope_note'], 'scope_note'))
+    note = string(app['scope_note'], 'scope_note')
+    if 'server_versions' in app:
+        versions = app['server_versions']
+        require(app['mode'] == 'current' and app['game_version'] is None
+                and isinstance(versions, dict) and set(versions) == set(servers), 'server_versions')
+        for version in versions.values():
+            string(version, 'server_versions', maximum=100)
+        if len(servers) == 2:
+            clients = BothVersions(**versions)
+        elif 'jp' in versions:
+            clients = JapaneseVersion(**versions)
+        else:
+            clients = InternationalVersion(**versions)
+        applicability = RegionalApplicability(app['mode'], None, start, end, note, clients)
+    else:
+        applicability = Applicability(app['mode'], app['game_version'], start, end, note)
     sources = []
     require(isinstance(meta['sources'], list) and len(meta['sources']) <= 64, 'sources')
     for value in meta['sources']:
@@ -285,8 +300,7 @@ def validate_delivery(scan: KnowledgeScan, delivery: dict):
         doc = docs[item['id']]
         require(item['file'] == doc.file and item['content_sha256'] == doc.content_sha256
                 and item['game'] == doc.game and item['servers'] == list(doc.servers)
-                and item['applicability'] == {k: getattr(doc.applicability, k) for k in
-                    ('mode', 'game_version', 'valid_from', 'valid_to', 'scope_note')}
+                and item['applicability'] == asdict(doc.applicability)
                 and item['source_locators'] == [s.locator for s in doc.sources]
                 and item['limitations'] == list(doc.limitations), 'delivery_metadata_mismatch')
         if doc.review_status == 'approved':

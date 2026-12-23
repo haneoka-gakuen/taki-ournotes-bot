@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, unquote, parse_qsl
 from ..config import runtime_data_dir
 from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
 from ..domain.calculator import run_calculation
-from ..domain.knowledge import KnowledgeError
+from ..domain.knowledge import KnowledgeError, KnowledgeScope
 from ..domain.model_calls import ModelError, ToolCall, require
 from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
@@ -39,7 +39,7 @@ from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms
 from ..sources.errors import ChartDataError
 from ..data import DataError
 from .runtime_tasks import finish_thread
-from .site_lookup import SiteLookup
+from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
 from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, can_reuse_web_reply, catalog_profile_question, fixed_role_question, independent_topics,
@@ -158,15 +158,22 @@ SOURCE_SEMANTICS = '''
 图鉴共用，收录不证明某服已实装。玩法机制默认日服；“我玩国际服”只是背景。明确问某服、跨服对比、榜线、活动、卡池或公告时按所问服核对，仅查到另一服时注明缺口。
 按事实选来源，追问沿用对象和来源限制。先查再答，独立工具可并行。现实消息用 web_search 核对发布方原文，缺工具或出处就说缺什么，不用游戏资料代替，不推断断网。site_search/site_read 查 Haneoka 游戏内卡池概率/兑换/SP、卡牌Lv.1-5与skill_mechanics、活动和游戏公告。knowledge_search/knowledge_read 查并续读审核规则。概率、期望、分位数、抽卡规划或数值比较必用 calculate。
 抽卡区分上限内达成率、封顶花费和达成成本；P95 为 null 则说明上限内未达到 95%，不填封顶次数。策略排序只限本次比较。先用 calculate 算出结果。个别参数（如未公布的免费抽或碎片单价）穷尽工具仍缺失时，明确标出该缺项，并按注明清楚的标准假设或区间完成计算，区分事实、计算结果和假设。
-“快照”即留影卡（support_card）。问某主题或乐队快照的微操/触发机制时，先用 site_search(resource="support_cards") 搜主题或乐队，再 site_read 读其 Lv.1-5 技能与 skill_mechanics，配合 knowledge_search/knowledge_read 核对通用机制后讲清原理。
+快照即留影卡（support_card）。按主题或乐队用 site_search 查 support_cards，再 site_read。卡牌先读所需技能等级，触发细节才补 skill_mechanics。复用本轮已读字段，计算前查齐基础规则与技能条件。
 只报告有用的来源、日期、区服和结论；缺哪项说哪项。
 '''
 
 RESEARCH_SEMANTICS = '''
-多项对比或修改用 research_task 记目标和字段；已有 entity_ref 可直接 read_entity_fields（一次两个）。全曲排序用 song_metrics；音符用 notes，游戏内等级用 level 或 play_level。闲聊不建任务。
+多项对比或修改用 research_task 记目标和字段；已知 entity_ref 优先 read_entity_fields（一次两个），国际服卡牌用 site_search/site_read。全曲排序用 song_metrics；音符用 notes，游戏内等级用 level 或 play_level。闲聊不建任务。
 ON 规则先查 knowledge_search，截断或跨条目引用用 knowledge_read 续读。仅当上下文指向本群旧发言或约定时查群记忆。
 多项规则按条件分项提交 research_task(set)，evidence 绑定已读 chunk_id；knowledge=true 且无实体时 entity_refs=[]、entity_ref=""。用户取消用 cancel。
 '''
+
+
+KNOWLEDGE_EVIDENCE_REPLY = (
+    '两服玩法基本一致。已确认共通的规则直接回答，按需解释译文差异。单服依据不推广到另一服。'
+    '资料有出入时核对区服、版本和语言。仍有分歧时，首句点明争议，分述各方依据。'
+    '只对缺证项说明实际机制未核实，不凭多数说法或译文差异猜测误译或服间差异。'
+)
 
 
 WEB_EVIDENCE_REPLY = (
@@ -224,11 +231,12 @@ def guarded_mechanic(question):
     return field.group(), subsystem
 
 
+_JUST_WINDOWS = ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding', 'live-expansion'))
 _JUST_EVIDENCE = {
-    'just_window': ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding')),
+    'just_window': _JUST_WINDOWS,
     'just_score': ('激奏区间怎样比较 JUST 数量 区间得分 PERFECT', ('on-09-score', 'game-gekiso-just-judgment')),
     'just_card': ('扩大判定持续多久 JUST支援5级零秒是不是无效', ('jp110-just-support-levels',)),
-    'just_minimum': ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding')),
+    'just_minimum': _JUST_WINDOWS,
 }
 _REGION_NAME = {'jp':'日服','intl':'国际服','common':'各区服'}
 _TEAM_BUILDER_HELP = 'on-haneoka-team-builder-help'
@@ -422,6 +430,57 @@ class ChapterLookup:
                 'revocation_revision':self.version[1]}
 
 
+def projected_readings(task, name, data, question):
+    readings = dict(task.readings)
+    if name == 'site_read':
+        ref = data.get('entity_ref', '')
+        if ref.startswith(('card:', 'support_card:')):
+            server = data['server']
+            scope = requested_server(chat_query_question(question)) or 'jp'
+            fields = data['fields']
+            complete = {'summary'}
+            if fields.get('skills_complete'):
+                complete.update(key for key in ('skills', 'skill_mechanics') if fields.get(key))
+            if scope == 'common':
+                covered = readings.get(ref, set()) | {f'{key}:{server}' for key in complete}
+                covered.update(key for key in complete if f'{key}:jp' in covered and f'{key}:intl' in covered)
+                readings[ref] = covered
+            elif server == scope:
+                readings[ref] = readings.get(ref, set()) | complete
+    else:
+        for item in data['items']:
+            ref = item['entity_ref']
+            fields = set(item['fields']).intersection(FIELDS) - set(item['missing_fields'])
+            readings[ref] = readings.get(ref, set()).union(
+                key+':'+item['difficulty'] if item.get('difficulty') and key in CHART_FIELDS else key
+                for key in fields)
+        coverage = replace(task, readings=readings).coverage()
+        data['coverage'] = dict(status=coverage['status'], missing=[
+            item['label'] for item in coverage['items'] if not item['complete']])
+    return readings
+
+
+def project_card_evidence(call, output, visible):
+    data = output['data']
+    items = data['items'] if call.name == 'read_entity_fields' else [data]
+    pending = {}
+    for item in items:
+        ref = item.get('entity_ref', '')
+        if not ref.startswith(('card:', 'support_card:')) or not item.get('release'):
+            continue
+        for field in ('skills', 'skill_levels', 'skill_mechanics', 'skill_localized'):
+            if field not in item['fields']:
+                continue
+            key = (ref, item['server'], item['release'], item.get('text_release'), field)
+            value = item['fields'][field]
+            if key in visible and visible[key][1] == value:
+                item.setdefault('reused_fields', {})[field] = visible[key][0]
+                del item['fields'][field]
+            else:
+                pending[key] = (call.id, value)
+    return pending
+
+
 def research_tools():
     refs={'type':'array','items':string(80),'maxItems':2}
     fields={'type':'array','items':{'type':'string','enum':list(FIELDS)},'maxItems':len(FIELDS)}
@@ -434,7 +493,7 @@ def research_tools():
         'research_task':Tool('research_task','建立或更新当前资料任务及对象顺序。entity_refs只用已读取详情或有效任务提供的引用；需求用字段和审核知识表达。cancel结束旧任务。',
             obj({'action':{'type':'string','enum':['set','cancel']},'goal':string(240),'entity_refs':refs,
                  'requirements':{'type':'array','items':requirement,'maxItems':6}},('action','goal','entity_refs','requirements')),'research'),
-        'read_entity_fields':Tool('read_entity_fields','用current_entities或上轮任务中的entity_ref重读最多两个对象。notes为音符数，level和play_level均为游戏内等级。可指定难度，空为全部已收录难度。返回缺项和任务覆盖情况。',
+        'read_entity_fields':Tool('read_entity_fields','读最多两个已知对象。skills 含各级说明，skill_mechanics 查触发条件，skill_localized 查多语原文。notes 音符数，level/play_level 游戏内等级，难度空为全部。',
             obj({'entity_refs':{**refs,'minItems':1},'fields':{**fields,'minItems':1},
                  'difficulty':difficulty},('entity_refs','fields','difficulty')),'research'),
     }
@@ -652,8 +711,9 @@ def chat_tools():
         '仅查 Haneoka 游戏目录和游戏公告（日服与国际服，支持多词、别名和关联，gachas/events 可用 query="当前"/"最近"）。公告默认正文，索引用 index。'))
     site_read=tools['site_read']
     tools['site_read']=replace(site_read,
-        schema=obj({**site_read.schema['properties'],'offset':{'type':'integer','minimum':0,'maximum':100000}},site_read.schema['required']),
-        description='读本轮 handle 完整详情（卡池概率/抽取/点数与SP交换；卡牌/快照 Lv.1-5 技能与 skill_mechanics；长公告用 offset 续读）。')
+        schema=obj({**site_read.schema['properties'],'offset':{'type':'integer','minimum':0,'maximum':100000},
+                    'skill_view':{'type':'string','enum':list(SKILL_VIEWS)}},site_read.schema['required']),
+        description='读本轮 handle。卡牌 skill_view 选 text 各级说明、mechanics 触发条件、none 不读技能，默认 all。卡池含概率/点数/SP，长公告用 offset。')
     tool=tools['knowledge_search']
     tools[tool.name]=replace(tool,schema=obj({**tool.schema['properties'],'query':string(120)},tool.schema['required']),
         description='查已审核 ON 规则。query 留对象与赛季；未指定服 jp，跨服对照 common；追问可用 followup=true。')
@@ -1191,6 +1251,7 @@ class ChatAgent:
                     self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
                     task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
                 task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+                task.input_limited=False
                 self.task_event(work,'cancel')
                 return {'status':'ok','data':{'task':'cancelled'}}
             refs=[*args['entity_refs'],*(ref for item in args['requirements'] for ref in item['entity_refs'])]
@@ -1254,6 +1315,8 @@ class ChatAgent:
                 server=source.get('server',view.metadata.get('catalog_server','jp'))
                 release=source.get('releaseId') or source.get('release') or view.metadata.get('data_version')
                 result.update(server=server,release=release)
+                if identity['kind'] in ('card','support_card'):
+                    result['text_release']=view.metadata.get('text_version')
                 note=f'Haneoka / {_REGION_NAME[server]} / 版本 {release}'
                 if note not in site.source_notes:site.source_notes.append(note)
             items.append(result)
@@ -2299,6 +2362,7 @@ class ChatAgent:
         runtime.check(work,deadline,leases)
         seen={}
         knowledge_results={}
+        visible_card_fields={}
         knowledge_cache={}
         output_ids={}
         operations=0
@@ -2685,6 +2749,7 @@ class ChatAgent:
             runtime.backend.diagnostics.chat_event(request.request_id,'control',runtime.backend.clock(),
                                                   action='public_check',status=public_check.kind)
         web_failure = 'no_evidence'
+        mixed_rules = False
         if topics:
             lines, pending, leases, operations, has_local_answer = await self.prepare_topics(
                 work, topics, registry, site, leases, tool_deadline, deadline, trace_evidence)
@@ -2706,6 +2771,7 @@ class ChatAgent:
             reply_prefix = ''.join(line+'\n' for line in lines)
             messages.append({'role':'user','content':json.dumps({'pending_questions':pending},ensure_ascii=False)})
             lookup = 'web_search' if any('public_check' in item for item in pending) else ''
+            mixed_rules = any('just_evidence' in item for item in pending)
             web_only = all('public_check' in item for item in pending)
             force_final = (all('story_evidence' in item or 'just_evidence' in item for item in pending)
                            or runtime.input_bound(work,messages,initial_tools)>work.model_snapshot.profile.max_input_tokens)
@@ -2916,6 +2982,12 @@ class ChatAgent:
                 return PreparedReply(local_text,parse_origin='policy',processing_route='local',business_status=status,
                                      evidence=leases,evidence_deadline=work.content_deadline if leases else None)
             runtime.check(work, deadline, leases)
+        # Preloaded rules (including one question in a mixed request) bypass
+        # the tool loop. Keep the evidence and closing message adjacent.
+        if work.knowledge_scope_leases or mixed_rules:
+            guided = {**messages[0], 'content':messages[0]['content']+'\n'+KNOWLEDGE_EVIDENCE_REPLY}
+            if runtime.input_bound(work,[guided,*messages[1:]],[] if force_final else initial_tools)<=work.model_snapshot.profile.max_input_tokens:
+                messages[0]=guided
         decision_output_limit = lightweight_profile(work.model_snapshot.profile, False).max_output_tokens if staged else None
         try:
             # A pre-read fact can already be answered. Keep its final permit
@@ -3142,8 +3214,12 @@ class ChatAgent:
                             if (ordinary_text and not (route or mechanic or operations or work.chat_task.goal)
                                     and not any(m.get('images') or m.get('tool_calls') or m['role']=='tool' for m in messages)):
                                 closing = situational_closing(generation,closing)
-                            if web_citations:
-                                guided = {'role':'system','content':closing+'\n'+WEB_EVIDENCE_REPLY}
+                            # The staged reply rebuilds its system context from scratch.
+                            for guide in (WEB_EVIDENCE_REPLY if web_citations else None,
+                                          KNOWLEDGE_EVIDENCE_REPLY if mixed_rules or work.knowledge_scope_leases else None):
+                                if not guide:
+                                    continue
+                                guided = {'role':'system','content':closing+'\n'+guide}
                                 if runtime.input_bound(work,[*generation,guided],[])<=work.model_snapshot.profile.max_input_tokens:
                                     closing=guided['content']
                             generation.append({'role':'system','content':closing})
@@ -3261,6 +3337,7 @@ class ChatAgent:
                 messages.append({'role':'assistant','content':None,'response_items':items,'reasoning_content':result.reasoning_content,
                     'tool_calls':[{'id':call.id,'type':'function','function':{'name':call.name,'arguments':call.arguments}} for call in calls]})
                 had_web_citations=bool(web_citations)
+                had_knowledge=mixed_rules or bool(work.knowledge_scope_leases)
                 # Pre-allocate tool budget slots in call order. Run independent read-only
                 # calls concurrently while preserving strict sequential stops when a batch
                 # contains an invalid/unregistered tool call or updates research_task state.
@@ -3364,28 +3441,10 @@ class ChatAgent:
                     else:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
-                    if task_enabled and call.name in ('site_search','site_read','knowledge_search','knowledge_read',
-                                                      'calculate','web_search','catalog_info','support_card_search',
-                                                      'member_card_search','song_search','chart_get','read_entity_fields'):
-                        if not work.chat_task.last_question:
-                            work.chat_task.last_question = user_question
-                        out_status = output.get('status')
-                        if out_status in ('ok','partial'):
-                            if call.name in ('knowledge_search','knowledge_read'):
-                                work.chat_task.record_read(call.name, str(output.get('document_id') or call.name),
-                                                           server=str((output.get('_knowledge_scope').server if output.get('_knowledge_scope') else '') or ''))
-                            elif call.name == 'calculate':
-                                work.chat_task.record_read('calculate', json.loads(call.arguments).get('description') or 'calc', 'ok')
-                            elif call.name == 'site_search':
-                                data_obj = output.get('data') if isinstance(output.get('data'), dict) else {}
-                                s_args = json.loads(call.arguments)
-                                work.chat_task.record_read('site_search', f"{s_args.get('resource','')}:{s_args.get('query','')}", server=data_obj.get('server','jp'))
-                            elif call.name != 'site_read':
-                                work.chat_task.record_read(call.name, out_status)
-                        elif out_status in ('no_results','missing','budget_exhausted','tool_timeout'):
-                            work.chat_task.record_gap(f'{call.name}:{out_status}')
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
                         pending_knowledge_chunks.clear()
+                        visible_card_fields.clear()
+                    site_reading=output.pop('_site_reading',None)
                     image_input=output.pop('_image_input',None)
                     knowledge_scope=output.pop('_knowledge_scope',None)
                     knowledge_lease=output.pop('_knowledge_lease',None)
@@ -3421,13 +3480,23 @@ class ChatAgent:
                         next_lookup='web_search'
                         output['next_step']=('按所问区服和原版本号查公开更新公告，站内搜索不支持版本筛选。'
                                              '注明公告的完整版本号，不能用新版倒推；缺少对应证据就说未核实。')
-                    tool_message={'role':'tool','tool_call_id':call.id,'content':json.dumps(output,ensure_ascii=False)}
+                    pending_cards = {}
+                    readings = None
+                    if call.name in ('site_read','read_entity_fields') and output['status'] in ('ok','partial'):
+                        readings = projected_readings(work.chat_task, call.name, output['data'], tool_question)
+                        pending_cards = project_card_evidence(call, output, visible_card_fields)
+                    tool_message={'role':'tool','tool_call_id':call.id,'content':json.dumps(output,ensure_ascii=False,separators=(',',':'))}
                     projected=[*messages,tool_message,*([image_input] if image_input else [])]
                     if runtime.input_bound(work,projected,[])>work.model_snapshot.profile.max_input_tokens-1024:
                         output={'status':'budget_exhausted','reason':'tool_result_input_budget','retryable':False}
                         tool_message['content']=json.dumps(output)
                         image_input=None;force_final=True
+                        if task_enabled:
+                            work.chat_task.input_limited = True
                     else:
+                        visible_card_fields.update(pending_cards)
+                        if readings is not None:
+                            work.chat_task.readings = readings
                         if work.knowledge_correction and call.name=='knowledge_search':
                             # The next call reads this topic in its corrected region.
                             # Budget exactly the registry offered for that read.
@@ -3463,7 +3532,18 @@ class ChatAgent:
                                 next_bound=runtime.input_bound(work,projected,[tool.wire() for tool in registry.values()])
                                 if next_bound<=next_limit:
                                     break
-                        if next_bound>next_limit:
+                        if (call_idx == len(calls)-1 and next_bound > next_limit and explicit_text
+                                and not staged and not next_lookup and visible_card_fields
+                                and (work.knowledge_scope_leases or proofs)
+                                and 'calculate' in registry and not focus_knowledge):
+                            for names in (('knowledge_search','knowledge_read','read_entity_fields','site_read','calculate'),
+                                          ('calculate',)):
+                                reduced = {name:registry[name] for name in names if name in registry}
+                                next_bound = runtime.input_bound(work,projected,[tool.wire() for tool in reduced.values()])
+                                if next_bound <= next_limit:
+                                    registry = reduced
+                                    break
+                        if next_bound > next_limit and call_idx == len(calls)-1:
                             force_final=True
                     if call.name in ('story_search','story_read') and output['status'] in (
                             'not_available','source_unavailable','no_results','ok','budget_exhausted'):
@@ -3471,14 +3551,30 @@ class ChatAgent:
                     if proactive_evidence and required and output['status'] in ('budget_exhausted','quota_exceeded'):
                         return skip_proactive_evidence('proactive_evidence_budget_exhausted',
                                                        reason=output.get('reason',output['status']))
-                    if call.name=='read_entity_fields' and output['status'] in ('ok','partial'):
-                        for item in output['data']['items']:
-                            fields=set(item['fields'])-set(item['missing_fields'])
-                            work.chat_task.readings.setdefault(item['entity_ref'],set()).update(
-                                name+':'+item['difficulty'] if item.get('difficulty') and name in CHART_FIELDS else name for name in fields)
-                        coverage=work.chat_task.coverage()
-                        output['data']['coverage']=dict(status=coverage['status'],missing=[item['label'] for item in coverage['items'] if not item['complete']])
-                        tool_message['content']=json.dumps(output,ensure_ascii=False)
+                    if task_enabled and call.name in ('site_search','site_read','knowledge_search','knowledge_read',
+                                                      'calculate','web_search','catalog_info','support_card_search',
+                                                      'member_card_search','song_search','chart_get','read_entity_fields'):
+                        if not work.chat_task.last_question:
+                            work.chat_task.last_question = user_question
+                        out_status = output.get('status')
+                        if out_status in ('ok','partial','already_visible'):
+                            if call.name in ('knowledge_search','knowledge_read'):
+                                work.chat_task.record_read(call.name, str(output.get('document_id') or call.name),
+                                                           server=str((knowledge_scope.server if knowledge_scope else '') or ''))
+                            elif call.name == 'calculate':
+                                work.chat_task.record_read('calculate', json.loads(call.arguments).get('description') or 'calc', 'ok')
+                            elif call.name == 'site_search':
+                                data_obj = output.get('data') if isinstance(output.get('data'), dict) else {}
+                                s_args = json.loads(call.arguments)
+                                work.chat_task.record_read('site_search', f"{s_args.get('resource','')}:{s_args.get('query','')}", server=data_obj.get('server','jp'))
+                            elif call.name == 'site_read':
+                                if site_reading:
+                                    ref, title, server = site_reading
+                                    work.chat_task.record_read('site_read', ref, title, server=server)
+                            else:
+                                work.chat_task.record_read(call.name, out_status)
+                        elif out_status in ('no_results','missing','budget_exhausted','tool_timeout'):
+                            work.chat_task.record_gap(f'{call.name}:{out_status}')
                     if activity_questions and call.name=='catalog_info' and activity_result is None:
                         activity_result=output['status']
                         if not mixed_countdown:
@@ -3553,8 +3649,13 @@ class ChatAgent:
                         runtime.check(work,deadline,leases)
                         return PreparedReply(text,parse_origin='model',processing_route='model',business_status='success',
                                              evidence=leases,evidence_deadline=work.content_deadline)
+                guides=[]
                 if task_enabled and web_citations and not had_web_citations:
-                    guidance={'role':'system','content':WEB_EVIDENCE_REPLY}
+                    guides.append(WEB_EVIDENCE_REPLY)
+                if work.knowledge_scope_leases and not had_knowledge:
+                    guides.append(KNOWLEDGE_EVIDENCE_REPLY)
+                for guide in guides:
+                    guidance={'role':'system','content':guide}
                     next_tools=[] if force_final else [tool.wire() for tool in registry.values()]
                     if runtime.input_bound(work,[*messages,guidance],next_tools)<=work.model_snapshot.profile.max_input_tokens-2048:
                         messages.append(guidance)
@@ -3859,7 +3960,9 @@ class ChatAgent:
                     args={**args,'server':'jp'}
                 context_version=evidence_version(runtime.backend.settings,args['server'])
                 scope=scope_for(scope_question,{'server':args['server'],'version':args.get('version'),'date':args.get('date')},
-                                default_version=context_version)
+                                default_version=context_version,
+                                allow_common=not work.knowledge_scope_ambiguous and
+                                             work.knowledge_scope==KnowledgeScope(server='common'))
                 await finish_thread(knowledge.observe)
                 read=await finish_thread(partial(knowledge.read_document,scope,args['document_id'],
                     section=args.get('section') or None,offset=args.get('offset',0)))
@@ -4008,7 +4111,7 @@ class ChatAgent:
                         rid=row['id'] if isinstance(row,dict) else row.id
                         rtitle=(row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name',''))
                         work.chat_task.record_entity(mapped_kind,rid,rtitle,server=res_server)
-                        work.chat_task.record_read('site_read',entity_ref(mapped_kind,rid),rtitle,server=res_server)
+                        output['_site_reading']=(entity_ref(mapped_kind,rid),rtitle,res_server)
                     kind={'songs':'song','cards':'card','support_cards':'support_card'}.get(resource)
                     if kind:
                         version=catalog_version(site.source_catalog)
@@ -4120,10 +4223,12 @@ class ChatAgent:
                     args={**args,'version':None,'query':(season+' '+(args.get('query') or scope_question))[:500]}
                 # A single-server search cannot prove a comparison. Narrow
                 # explicitly paired questions to documents approved for both.
-                if args['server']!='common' and requested_server(scope_question)=='common':
+                paired = requested_server(scope_question)=='common'
+                if args['server']!='common' and paired:
                     args={**args,'server':'common'}
                 context_version = evidence_version(runtime.backend.settings, args['server'])
                 scope=scope_for(scope_question,args,previous,reset_on_server_change=True,default_version=context_version,
+                                allow_common=not (evidence_route or mechanic_server or args.get('followup') or work.proactive),
                                 pending_server=work.knowledge_target[0] if args.get('followup') and work.knowledge_target else None)
                 def conditions(proofs):
                     if focus or mechanic_server:
@@ -4132,7 +4237,7 @@ class ChatAgent:
                                               server=scope.server)
                     notes = {}
                     if scope.server=='common':
-                        notes['server_note']='仅查两服均适用的规则。某项细则未写明适用另一服时，保留该服的缺口。'
+                        notes['server_note']='本次仅查两服共用资料，单服细则不外推。'
                     if gaps:
                         notes.update(unmatched_conditions=gaps,
                                      coverage_note='这些条件未在本次正文中直接找到。按条件补查或说明缺口，不用其他区服、赛季或相似道具代答。')
@@ -4145,7 +4250,7 @@ class ChatAgent:
                     # Retain adjacent conditions before diversifying by document.
                     # Keep the full budget for comparisons and explicit research.
                     retrieval_options['prioritize_adjacent'] = True
-                    if not (args.get('mode')=='compare' or scope.server=='common'
+                    if not (args.get('mode')=='compare' or paired or (previous and scope.server=='common')
                             or work.chat_task.goal or multiple_questions(scope_question)):
                         retrieval_options['limit'] = 4
                 if scope.server == mechanic_server and not args.get('followup'):

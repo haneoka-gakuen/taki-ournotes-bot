@@ -12,6 +12,7 @@ import re
 import unicodedata
 
 from ..domain.knowledge import EvidenceChunkV1, KnowledgeError, SemanticEncoder
+from .live_notes import TIMING_TITLES, missing_timing_terms, timing_titles
 
 CHUNK_CHARS = 360
 MAX_CHUNKS = 2_000
@@ -69,13 +70,21 @@ def chat_search_terms(query, *, question=''):
                        '', query, flags=re.I)
     folded = normalized(query)
     extra = [term for pattern, term in _CHAT_TERMS if term not in folded and re.search(pattern, folded)]
-    # Tool rewrites can accidentally drop the game in a comparison.
-    # Restore only an explicitly named title, never the rest of the message.
+    if not OTHER_RHYTHM_GAME.search(folded) and re.search(r'(?<![a-z])p\s*(?:判(?!断)|窗)', folded):
+        extra.append('PERFECT 判定窗口')
+    # Restore only omitted comparison subjects, never the whole message.
     if question and not OTHER_RHYTHM_GAME.search(folded):
         original = normalized(question)
-        if (re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original)
-                and not re.search(r'不[要用问問是看]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', original)):
-            extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
+        # A-not-A questions (是不是, 比不比) do not exclude a subject.
+        intent = re.sub(r'([要用问問是看比])不\1', r'\1', original)
+        # Clause-initial 不比 declines comparison. A 不比 B ... 吗 asks for one.
+        if not re.search(r'(?:^|[,。!?;\n])\s*不比|不[要用问問是看]|[别別](?:拿|[说說]|[提比])|排除|只[问問看]', intent):
+            if re.search(r'(?<![a-z])on(?![a-z])|our\s*notes', original):
+                extra.extend(label for pattern, label in _COMPARISONS if pattern.search(original))
+            if original != folded and not OTHER_RHYTHM_GAME.search(original):
+                # Keep coordinated names together through substring deduplication.
+                if missing := missing_timing_terms(folded, original):
+                    extra.append(' 和 '.join(missing))
     if re.search(r'混\s*fr(?![a-z])|混フレ', folded) and 'arcaea' not in folded:
         extra.append('混合声部')
     if '照片' in folded and '留影' not in folded and re.search('乐队|评价|成员卡|育成', folded):
@@ -403,6 +412,22 @@ def add_vectors(rows, encoder: SemanticEncoder, cached):
 # Match the subject of a request to article labels, not merely a number or a
 # repeated acronym in another article. Multiple intents may share one turn.
 # These anchors change ordering only inside the already approved scope.
+_LIVE_TOPICS = (
+    (r'判定(?:区间|范围|窗)|(?<![a-z])(?:perfect|great|good|bad|miss|just|p)\s*(?:判定)?窗|'
+     r'(?:毫秒|ms).{0,8}(?:算|判)|(?:判定窗|基础窗).{0,8}(?:毫秒|ms)', ('判定时间窗',)),
+    (r'(?<![a-z])p\s*(?:判(?!断)|窗)|普通\s*tap\s*判定', ('判定区间',)),
+    (r'combo\s*区间|连击区间|激奏连击', ('combo区间', '激奏连击')),
+    (r'判辅|辅助(?:等级|强度)|固定最大|自动调整辅助|(?:great|good).{0,8}转(?:成|为)?(?:perfect|p)', ('辅助强度',)),
+    (r'(?:扣|掉).{0,4}血|(?:perfect|great|good|bad|miss|just).{0,14}(?:多少分|得分权重|分值|倍率)',
+     ('判定得分与 life',)),
+    (r'\d+\s*连(?=击|加成|分|和\d+连|以后|倍率|断)|(?:连击|combo).{0,8}(?:加成|倍率|加分)', ('连击加成与分数',)),
+    (r'(?:开|用).{0,4}辅助.{0,10}(?:ap|fc|全连|得分|扣分)', ('辅助模式影响',)),
+    (r'判定.{0,8}(?:调|一格)|偏移量|校准', ('判定偏移',)),
+    (r'加分.{0,8}(?:叠加|相加|相乘|加算|乘算|覆盖)', ('技能叠加',)),
+    (r'(?:普通|自由).{0,8}(?:演出|live).{0,10}just|just.{0,10}(?:普通|自由)演出', ('just 在哪里出现',)),
+)
+_LIVE_TOPICS = tuple((re.compile(trigger), labels) for trigger, labels in _LIVE_TOPICS)
+
 _CHAT_TOPICS = (
     (r'挑[战戰].{0,22}跳|跳(?:过|過|了|掉|歌|一下|一首)|扫荡|スキップ|live\s*skip', ('演出跳过', '跳过奖励')),
     (r'平均分|单次最高分|[时時]限.{0,12}最优|保证最优|证明最优|(?:配队|队伍|阵容).{0,20}(?:差|不同|不一样|结果|限时)|'
@@ -455,8 +480,12 @@ _CHAT_TOPICS = tuple((re.compile(trigger), labels) for trigger, labels in _CHAT_
 _SNAPSHOT_ID = re.compile(r'(?:留影|快照|スナップ|(?<![a-z])snap(?:shot)?)\s*(?:#|编号|id)?\s*(\d{1,6})(?![\d.])')
 
 
-def _topic_hits(text, rows):
+def _topic_hits(text, rows, note_titles):
     subjects = [labels for trigger, labels in _CHAT_TOPICS if trigger.search(text)]
+    if not OTHER_RHYTHM_GAME.search(text) and not re.search(r'抽卡|保底|卡池|招募|连抽|邦邦', text):
+        subjects.extend(labels for trigger, labels in _LIVE_TOPICS if trigger.search(text))
+        if not subjects or '窗' in text or '毫秒' in text:
+            subjects.extend((normalized(title),) for title in note_titles)
     # Match a season and its ticket together. Loose S1 and S2 mentions
     # also occur in transition notices and do not identify a voucher.
     if re.search(r'[券票]|チケット', text):
@@ -552,8 +581,11 @@ _RHYTHM = {'game-rhythm-' + key: re.compile(pattern) for key, pattern in _RHYTHM
 def rank(query, rows, query_vector, *, distinct_documents=False):
     if distinct_documents:
         text = normalized(query)
-        rows = tuple(row for row in rows if row.chunk.doc_id not in _RHYTHM
-                     or _RHYTHM[row.chunk.doc_id].search(text))
+        note_titles = timing_titles(text) if not OTHER_RHYTHM_GAME.search(text) else set()
+        excluded = TIMING_TITLES - note_titles if note_titles else set()
+        rows = tuple(row for row in rows
+                     if (row.chunk.doc_id not in _RHYTHM or _RHYTHM[row.chunk.doc_id].search(text))
+                     and (not excluded or not row.terms or row.terms[-1] not in excluded))
     if not rows:
         return ()
     query_terms = tokens(query)
@@ -581,10 +613,17 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
             similarity = sum(a*b for a, b in zip(row.vector, query_vector))
             if similarity >= SEMANTIC_FLOOR:
                 semantic[i] = similarity
-    topics = _topic_hits(query_text, rows) if distinct_documents else {}
+    topics = _topic_hits(query_text, rows, note_titles) if distinct_documents else {}
     fused = {}
+    full_match = None
     for scores in (lexical, semantic):
         ordered = sorted(scores, key=lambda i: (-scores[i], rows[i].chunk.chunk_id))
+        # Fusion can bury the lexical leader below weaker hits on both lists.
+        # Check just its body for all query terms present in the scoped index.
+        if distinct_documents and scores is lexical and semantic and ordered and len(frequency) > 1:
+            body = re.sub(r'^#{1,4} .*$', '', rows[ordered[0]].chunk.text, flags=re.M)
+            if frequency.keys() <= tokens(body).keys():
+                full_match = ordered[0]
         for position, i in enumerate(ordered, 1):
             fused[i] = fused.get(i, 0)+1/(60+position)
     ranked = tuple(rows[i].chunk for i in sorted(fused, key=lambda i: (
@@ -592,6 +631,7 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
         -len(topics[rows[i].chunk.key]) if topics else 0,
         -len(entities & rows[i].passage_terms) if entities else 0,
         -sum(name in rows[i].chunk.text for name in controls) if controls else 0,
+        i != full_match,
         -fused[i], rows[i].chunk.chunk_id)))
     if not distinct_documents:
         return ranked

@@ -521,7 +521,7 @@ class KnowledgeAuthorityTests(unittest.TestCase):
         self.temp.cleanup()
 
     def write_fixture(self, number=1, *, server='jp', version=None, text='隔离测试内容，不代表任何游戏事实。',
-                      doc_id='ci-fixture', valid_to=None, root=None):
+                      doc_id='ci-fixture', valid_to=None, root=None, server_versions=None):
         import json
         from ournotes_bot.sources.knowledge_files import parse_document
         from ournotes_bot.application.knowledge_service import atomic_text
@@ -531,6 +531,8 @@ class KnowledgeAuthorityTests(unittest.TestCase):
             kind='fixture', uri='fixture://local-only', locator='isolated-ci', accessed_at='2026-10-23')],
             evidence_type='reviewed_analysis', review_status='approved', reviewed_by='ISOLATED-FIXTURE',
             reviewed_at='2026-10-23', limitations=['合成测试，非正式百科'])
+        if server_versions is not None:
+            meta['applicability']['server_versions'] = server_versions
         content = '---\n'+json.dumps(meta, ensure_ascii=False)+'\n---\n'+text+'\n'
         doc = parse_document(content)
         approvals = dict(schema='taki-knowledge-approvals/1', revision=number, revoked=[], approved=[dict(
@@ -1019,6 +1021,57 @@ class KnowledgeAuthorityTests(unittest.TestCase):
         self.assertEqual(result.code, 'ok')
         self.assertLessEqual(len(result.lease.chunks), 6)
         self.assertLessEqual(len(evidence_json(result.lease.chunks)), 6000)
+
+    def test_server_versions_follow_search_read_lease_and_delivery(self):
+        from dataclasses import replace
+        import json
+        from ournotes_bot.domain.knowledge import KnowledgeError, KnowledgeScope
+        from ournotes_bot.sources.knowledge_files import scan_directory, validate_delivery
+
+        versions = {'jp': '1.3.0', 'intl': '1.3.1'}
+        self.write_fixture(server=('intl', 'jp'), server_versions=versions)
+        self.service.refresh()
+        self.assertEqual(self.retrieve(server='common').code, 'ok')
+        for server, version in versions.items():
+            scope = KnowledgeScope(server=server, version=version)
+            hit = self.retrieve(server=server, version=version)
+            self.assertEqual(hit.code, 'ok')
+            self.assertEqual(self.service.read_document(scope, 'ci-fixture').lease, hit.lease)
+            document, = json.loads(self.service.prepare_evidence(hit.lease))['documents']
+            self.assertEqual(document['applicability']['server_versions'], versions)
+            self.assertEqual(self.retrieve(server=server, version=version, date='2000-01-01').code, 'missing')
+            for other in {'jp', 'intl', 'common'} - {server}:
+                wrong = replace(scope, server=other)
+                self.assertEqual(self.retrieve(server=other, version=version).code, 'missing')
+                self.assertEqual(self.service.read_document(wrong, 'ci-fixture').code, 'scope_mismatch')
+                self.assertFalse(self.service.valid(replace(hit.lease, scope=wrong)))
+
+        delivery = self.confirmed_fixture_delivery(self.service.root)
+        scan = scan_directory(self.service.root)
+        validate_delivery(scan, json.loads(json.dumps(delivery)))
+        delivery['items'][0]['applicability'].pop('server_versions')
+        with self.assertRaisesRegex(KnowledgeError, 'delivery_metadata_mismatch'):
+            validate_delivery(scan, delivery)
+
+        for revision, server in enumerate(('jp', 'intl'), start=2):
+            self.write_fixture(revision, server=server, server_versions={server: '1.3.1'})
+            self.service.refresh()
+            self.assertFalse(self.service.valid(hit.lease))
+            self.assertEqual(self.retrieve(server=server, version='1.3.1').code, 'ok')
+            self.assertEqual(self.retrieve(server='common', version='1.3.1').code, 'missing')
+            item, = self.confirmed_fixture_delivery(self.service.root)['items']
+            self.assertEqual(item['applicability']['server_versions'], {server: '1.3.1'})
+        self.write_fixture(4, server=('jp', 'intl'), server_versions={'jp': '1.3.1', 'intl': '1.3.1'})
+        self.service.refresh()
+        self.assertEqual(self.retrieve(server='common', version='1.3.1').code, 'ok')
+
+    def test_server_versions_require_exact_coverage_and_no_shared_version(self):
+        from ournotes_bot.domain.knowledge import KnowledgeError
+        for versions in ({}, {'jp': '1', 'intl': '2'}, {'other': '3'}, {'jp': ''}, {'jp': 1}, ['1']):
+            with self.subTest(versions=versions), self.assertRaises(KnowledgeError):
+                self.write_fixture(server_versions=versions)
+        with self.assertRaises(KnowledgeError):
+            self.write_fixture(version='1', server_versions={'jp': '2'})
 
     def test_common_scope_requires_both_servers_and_rechecks_lease(self):
         from dataclasses import replace

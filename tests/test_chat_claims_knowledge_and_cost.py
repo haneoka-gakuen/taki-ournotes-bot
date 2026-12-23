@@ -27,6 +27,317 @@ class KnowledgeTableTests(unittest.TestCase):
                 self.assertEqual(labelled_tables(text), text)
 
 
+class LiveKnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from scripts.prepare_live_knowledge import drafts
+        from ournotes_bot.query import knowledge_retrieval as search
+        from ournotes_bot.sources.knowledge_files import parse_document
+
+        docs = [parse_document(text) for text in drafts()]
+        self.assertTrue(all(doc.review_status == 'draft' for doc in docs))
+        self.assertEqual(len(docs), len({doc.id for doc in docs}))
+        self.rows = search.build_lexical_index([(doc, SimpleNamespace(approval_revision=0)) for doc in docs])
+        self.assertEqual(len(self.rows), len(docs), 'Keep conditions and sources in a single passage')
+
+    def lookup(self, question, scope, *, rewrite=None):
+        from ournotes_bot.query import knowledge_retrieval as search
+
+        pool = tuple(row for row in self.rows if set(scope.servers) <= set(row.chunk.servers)
+                     and row.chunk.applicability.matches(scope, '2026-12-23'))
+        query = search.chat_search_terms(rewrite or question, question=question)
+        ranked = search.rank(query, pool, None, distinct_documents=True)
+        limit = 6 if scope.server == 'common' else 4
+        return search.bounded(search.complete_sections(ranked, pool), limit, prioritize_adjacent=True)
+
+    def test_collection_rejects_missing_or_duplicate_cells_and_nonintegral_rates(self):
+        from scripts.build_live_tables import grid
+        from scripts.prepare_live_knowledge import shares
+
+        axes = (('phase', [1]), ('rank', [1, 2]))
+        row = dict(phase=1, rank=1, value=250)
+        rows = [dict(row, rank=2, value=190), row]
+        self.assertEqual(grid(rows, axes, 'value'), {1: [250, 190]})
+        for invalid in (rows[:1], [*rows, row], [row, dict(row, rank=3)]):
+            with self.assertRaises(ValueError):
+                grid(invalid, axes, 'value')
+        for weights in ([0, 0], [-1, 101], [1, 2]):
+            with self.assertRaises(ValueError):
+                shares(weights)
+
+    def test_numeric_claims_retain_table_and_calculation_sources(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, article, table, facts in (
+            ('LUCK 初始和续抽概率', 'on-live-lottery', 'GekisouLuckBonusLot',
+             ('10%/26%/20%/44%', '90%/70%/50%/30%', '重置')),
+            ('长条的抽选条累积量', 'on-live-gauge', 'GekisouLuckBasePoint',
+             ('50%/30%/20%', 'BAD、MISS 加0', '固定2')),
+            ('教学和正常打歌的抽选条上限', 'live-rush', 'Settings',
+             ('140', '70', '50/35', '旧版', '演出分加10%')),
+            ('激奏名次加成', 'on-live-ranking', 'GekisouRankingScoreBonus',
+             ('区间序号', '向下取整', '个人自由演出分')),
+            ('综合力和单键得分怎么算', 'live-base', 'Settings', ('101.9', '101', '90分')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope(server='common'))
+                self.assertIn(article, [c.doc_id for c in hits])
+                hit = next(c for c in hits if c.doc_id == article)
+                self.assertTrue(all(f in hit.text for f in facts))
+                refs = [r for r in hit.source_refs if 'MasterLive'+table+'.json?' in r.uri]
+                self.assertEqual(len(refs), 2)
+                self.assertTrue(any(r.kind == 'reviewed_analysis' for r in hit.source_refs))
+                self.assertNotIn('{', hit.text)
+
+    def test_rewritten_scoring_questions_find_calculations_in_the_first_batch(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for player, rewrite, expected, fact in (
+            ('日服激奏里的 luck 怎么玩啊？能抽到哪几种，哪个给的点数最多？',
+             '激奏 LUCK 玩法 抽到哪几种 点数', 'live-rush', '0/5/10/10'),
+            ('综合力1019、Lv5、折算数30，普通tap打P，满血开辅助没别的加成，单键90还是91分？',
+             '普通打歌 单键得分公式 综合力1019 Lv5 折算数30 普通tap PERFECT 满血开辅助 取整',
+             'live-base', '再向下取整'),
+        ):
+            with self.subTest(player=player):
+                first = self.lookup(player, KnowledgeScope(server='jp'), rewrite=rewrite)[0]
+                self.assertEqual(first.doc_id, expected)
+                self.assertIn(fact, first.text)
+
+    def test_versions_follow_server_corrections_and_never_cross(self):
+        from ournotes_bot.natural_query.native_tools import scope_for
+
+        previous = None
+        for server, version, question in (
+            ('jp', '1.3.0', '日服1.3.0 普通Tap的PERFECT判定区间多大'),
+            ('intl', '1.3.1', '国际服1.3.1呢？'),
+            ('jp', None, '那日服呢？'),
+        ):
+            scope = scope_for(question, dict(server=server, version=version, date=None), previous,
+                              reset_on_server_change=True)
+            hits = self.lookup('普通Tap的PERFECT判定区间', scope)
+            self.assertTrue(hits, question)
+            hit = hits[0]
+            self.assertEqual(hit.doc_id, 'on-live-timing-1')
+            self.assertIn('±50 ms', hit.text)
+            self.assertFalse(self.lookup('P判多宽', replace(scope, version='1.3.1' if server == 'jp' else '1.3.0')))
+            previous = scope
+
+    def test_named_notes_take_priority_even_when_the_grade_is_missing(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, ids in (
+            ('P判多宽', ['1']),
+            ('长条尾的p判多宽', ['11']),
+            ('长按尾的JUST判定窗口有多大', ['11']),
+            ('普通长按尾能打出just吗', ['11']),
+            ('粉键和长条尾perfect判定窗口一样吗', ['5', '11']),
+            ('critical tap和普通tap的P窗差几ms', ['1', '2']),
+            ('滑条尾的JUST窗口', ['22']),
+            ('长按尾 JUST', ['11']),
+            ('JUST 长条尾', ['11']),
+            ('Trace有just吗', ['21']),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope())
+                expected = {'on-live-timing-' + key for key in ids}
+                self.assertEqual({hit.doc_id for hit in hits[:len(ids)]}, expected)
+                if 'just' in question.lower():
+                    self.assertIn('JUST', hits[0].text)
+                    self.assertIn('未列', hits[0].text)
+                    self.assertFalse(any('±2 ms' in hit.text for hit in hits))
+                if ids == ['11'] and 'p判' in question:
+                    self.assertIn('前84/后66', hits[0].text)
+
+    def test_comparisons_with_a_shared_note_name_keep_both_tables(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, pair in (
+            ('长条头尾的P窗分别是多少', ('10', '11')),
+            ('长按头和尾的判定范围', ('10', '11')),
+            ('长条起点和结束的判定时间', ('10', '11')),
+            ('长按起点和终点的判定范围', ('10', '11')),
+            ('普通单点和critical单点的P窗有区别吗', ('1', '2')),
+            ('长条尾和头的P窗', ('10', '11')),
+            ('长条头尾的JUST窗口一样吗', ('10', '11')),
+            ('普通单点跟critical的判定时间', ('1', '2')),
+            ('普通和critical长按头的P窗', ('10', '15')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope())
+                self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
+
+    def test_rewritten_comparisons_keep_the_players_notes_on_first_search(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, rewrite, pair in (
+            ('普通单点跟critical的P窗差多少？都按5级算。', '普通单点 Critical 辅助5级 PERFECT 判定窗', ('1', '2')),
+            ('Critical Tap 和普通 Tap 的P判差几毫秒', 'Critical Tap P判', ('1', '2')),
+            ('长条头尾的P窗分别是多少', '长按尾 PERFECT 判定范围', ('10', '11')),
+            ('普通和critical长按头的P窗', 'Critical 长按头 判定时间', ('10', '15')),
+            ('粉键和长条尾的判定窗一样吗', '粉键 判定窗口', ('5', '11')),
+            ('普通单点跟critical的P窗是不是一样？', '普通单点 Critical 辅助5级 PERFECT 判定窗', ('1', '2')),
+            ('长条头尾的P窗是不是一样', '长按尾 PERFECT 判定范围', ('10', '11')),
+            ('普通长按头、critical长按头和粉键的P窗分别多少？', '粉键 判定窗', ('10', '15', '5')),
+            ('Trace、Trace尾和粉键的P窗分别多少？', '粉键 判定窗', ('21', '22', '5')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope(server='jp', version='1.3.0'), rewrite=rewrite)
+                self.assertEqual({hit.doc_id for hit in hits[:len(pair)]}, {'on-live-timing-' + k for k in pair})
+
+    def test_search_does_not_copy_unrelated_or_excluded_note_names(self):
+        from ournotes_bot.query.knowledge_retrieval import chat_search_terms
+
+        for question, rewrite in (
+            ('PJSK 普通单点跟critical的P窗差多少', '普通单点 判定窗'),
+            ('普通单点跟critical的P窗差多少', 'PJSK 普通单点 判定窗'),
+            ('别比较普通单点跟critical的P窗，讲普通单点', '普通单点 判定窗'),
+            ('粉键不好划，普通单点的P窗多宽？', '普通单点 判定窗'),
+            ('粉键和长条尾的P窗一样吗？普通单点呢？', '普通单点 判定窗'),
+            ('普通单点跟critical的P窗差多少', '普通单点 断连'),
+            ('普通单点跟critical的P窗差多少', '普通单点 判定窗'.ljust(500)),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(chat_search_terms(rewrite, question=question), chat_search_terms(rewrite))
+
+    def test_engine_explanations_have_their_own_verifiable_reference(self):
+        for row in self.rows:
+            chunk = row.chunk
+            if '引擎' not in chunk.text:
+                continue
+            with self.subTest(article=chunk.doc_id):
+                refs = [s for s in chunk.source_refs if s.kind == 'reviewed_analysis']
+                self.assertEqual(len(refs), 1)
+                self.assertIn('[source:' + refs[0].source_id + ']', chunk.text)
+                self.assertIn('live-engine.md#', refs[0].uri)
+                section = refs[0].uri.split('#')[-1]
+                note = Path(__file__).resolve().parents[1] / 'docs/knowledge/live-engine.md'
+                self.assertIn('## ' + section, note.read_text(encoding='utf8').lower().splitlines())
+
+    def test_luck_ranking_is_resolved_for_both_servers_with_distinct_sources(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for server, version, question, rewrite in (
+            ('jp', '1.3.0', '日服LUCK同点先看分还是P数？', None),
+            ('intl', '1.3.1', '国际服到底比激奏分还是点数？', 'LUCK 英文帮助 最终激奏分 中文 点数 实际排名'),
+            ('common', None, '那日服跟国际服实际一样吗？', '日服与国际服 LUCK 区间排名 实装 排序 中英文帮助'),
+            ('common', None, '日服和国际服 LUCK 同分怎么判？我看英文写的是比激奏分？', None),
+            ('common', None, '那80个P和85个P谁赢？连P数也一样呢？', 'LUCK 点数和区间得分都一样 PERFECT 数 并列'),
+        ):
+            with self.subTest(question=question):
+                scope = KnowledgeScope(server=server, version=version)
+                first = self.lookup(question, scope, rewrite=rewrite)[0]
+                self.assertEqual(first.doc_id, 'live-luck')
+                text = first.text.split('\n\n', 1)[1]
+                self.assertIn('实际排名规则相同', text.split('。', 1)[0])
+                order = ['最终 LUCK pt', '区间得分', '区间 PERFECT 数', '并列']
+                self.assertEqual(sorted(order, key=text.index), order)
+                self.assertIn('英文教程', text)
+                self.assertIn('最终激奏分', text)
+                self.assertNotRegex(text, '待核实|无法确认|不能据此|实测证明')
+                refs = [r for r in first.source_refs if r.kind == 'official_game_text']
+                self.assertEqual(len(refs), 2)
+                for ref in refs:
+                    self.assertIn('tutorial_live_gekisou_review_luck_summary_message', ref.locator)
+                    self.assertIn('120005', ref.locator)
+                    self.assertIn('120008', ref.locator)
+                    self.assertIn('[source:'+ref.source_id+']', text)
+                analysis, = [r for r in first.source_refs if r.kind == 'reviewed_analysis']
+                self.assertRegex(analysis.uri, r'/blob/[0-9a-f]{40}/docs/knowledge/live-engine\.md#luck$')
+
+    def test_draft_player_questions_return_scoped_source_and_answer_together(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for server, question, expected, *facts in (
+            ('jp', 'PERFECT 的判定区间多大来着', 'on-live-timing-1', '±50', '100 ms'),
+            ('intl', '国际服P窗多少', 'on-live-timing-1', '±50'),
+            ('common', '日服和国际服普通tap判定一样吗', 'on-live-timing-1', '±50'),
+            ('jp', '早50ms刚好算P吗', 'on-live-timing-1', '边界'),
+            ('jp', '辅助5级普通单点的good是多少毫秒', 'on-live-timing-1', '±129'),
+            ('jp', 'critical tap的P窗', 'on-live-timing-2', '±92'),
+            ('intl', '粉键判定前后多少ms', 'on-live-timing-5', '前83/后67'),
+            ('jp', 'flick开满辅助perfect窗', 'on-live-timing-5', '前108/后67'),
+            ('jp', '长条头判定范围', 'on-live-timing-10', '±50'),
+            ('jp', '长按松手能晚多少毫秒', 'on-live-timing-11', '前84/后66'),
+            ('jp', '类型12对应哪个音符', 'on-live-timing-12', '未确认'),
+            ('jp', 'critical长按头判定', 'on-live-timing-15', '±92'),
+            ('jp', 'trace判定窗口', 'on-live-timing-21', '±67'),
+            ('intl', '滑条尾判定', 'on-live-timing-22', '±92'),
+            ('jp', '激奏just基础窗口几ms', 'on-live-timing-1', '±2'),
+            ('jp', 'bad和miss分别扣多少血', 'on-live-grades', '扣50', '扣100'),
+            ('intl', 'great和good给多少分', 'on-live-grades', '80%', '50%'),
+            ('jp', 'JUST比P多多少分', 'on-live-grades', '230%'),
+            ('jp', '99连和100连有啥差别', 'on-live-combo', '100 连'),
+            ('intl', '激奏400连加多少', 'on-live-combo', '400 连'),
+            ('jp', '普通combo加成500以后呢', 'on-live-combo', '500 连'),
+            ('jp', '开辅助还能AP吗', 'live-assist', '90%'),
+            ('jp', '粉键必须按箭头划吗', 'live-notes', '任意方向'),
+            ('intl', '判定调一格是几ms', 'live-offset', '没有给出'),
+            ('jp', 'GOOD断连吗', 'live-clear', '续连'),
+            ('jp', '空血之后还能拿分吗', 'live-life', '0.3'),
+            ('jp', '长条中间的点怎么算分', 'live-score', '10%'),
+            ('jp', '加分技能怎么叠加', 'live-stack', '1.30'),
+            ('intl', '队长技能何时发动', 'live-skills', '队长'),
+            ('jp', '普通演出有just吗', 'live-just', '只有激奏'),
+            ('jp', 'COMBO区间断了之前还算吗', 'live-gekiso-combo', '最大连击'),
+            ('jp', '日服luck平局怎么比', 'live-luck', '最终'),
+            ('intl', '国际服luck平局怎么比', 'live-luck', '英文'),
+            ('common', '日服和国际服LUCK区间同分怎么判，英文有区别吗', 'live-luck', '最终激奏分', 'LUCK pt', '实际排名规则相同'),
+            ('common', '国际服和日服luck同分规则一样吗', 'live-luck', '英文', '实际排名规则相同'),
+            ('jp', '激奏有人点直接开始怎么抽歌', 'live-gekiso', '其他玩家', '全员'),
+            ('jp', 'RUSH续抽概率多少', 'on-live-lottery', '90%', '70%', '50%', '30%'),
+            ('common', '日服和国际服LUCK初始抽中rush的概率是44%吗', 'on-live-lottery', '44%', '权重'),
+            ('intl', 'LUCK有保底吗，几次必出rush', 'on-live-lottery', '保底', '必出'),
+            ('jp', '正常打歌要攒多少才抽一次？进 rush 后呢？加的那 10% 是加幸运点还是演出分？',
+             'live-rush', '140', '70', '10%', '演出分'),
+            ('intl', '国际服教学里那50和35是怎么回事', 'live-rush', '教学', '50', '35'),
+            ('jp', 'LUCK里普通tap打P、great、good各涨多少槽', 'on-live-gauge', '7/8/9', '5/6/7', '固定3'),
+            ('intl', 'Trace和长条中间点涨多少抽选条', 'on-live-gauge', '2', '中间点'),
+            ('common', 'SUPER LUCKY跟LUCKY RUSH单次各给多少pt', 'live-rush', '0/5/10/10', '直接'),
+            ('jp', '五人纯LUCK第一到第五的名次加分是多少', 'on-live-ranking', '250/190/160/100/100', '额外'),
+            ('intl', '激奏三种区间都有，排名加成多少', 'on-live-ranking', '370/290/250/170/170'),
+            ('jp', '激奏两种混合区间第一加多少', 'on-live-ranking', '333/222/111/100/100'),
+            ('jp', '打歌基础分公式，谱面等级怎么算', 'live-base', '0.005', '向上取整'),
+            ('intl', '空血后回血技能能救回来吗', 'live-life', '普通回血', '0'),
+            ('jp', 'JUST获得量阶梯奖励怎么算', 'live-count', '1/1/2/2/2/3'),
+            ('intl', '激奏COMBO按哪一帧算倍率', 'live-gekiso-combo', '40 ms'),
+            ('jp', '综合HSR和乐队评级的最高奖励档分别是多少', 'on-live-rating', '646000', '129200'),
+            ('jp', 'RUSH和支援31各加10%是1.2倍吗', 'live-luck-buffs', '1.21', '相乘'),
+            ('jp', '激奏LUCK保底后，有多少概率抽中RUSH？', 'live-luck-support', '29/23/47', '38/62'),
+            ('intl', '有保底的情况下rush几率多少', 'live-luck-support', '29/23/47', '38/62'),
+            ('jp', '连续几次没出会保底吗 LUCK RUSH', 'on-live-lottery', '必出'),
+            ('jp', 'LUCK保底SUPER时出RUSH概率是多少', 'live-luck-support', '38/62', '初始表'),
+            ('intl', 'HSR的0档也有奖励吗', 'on-live-rating', '0档无奖励'),
+            ('jp', '激奏类型越多第三名的奖励加成越高吗？', 'on-live-ranking', '反而降低', '第四、第五名持平'),
+            ('common', '激奏区间类型越多名次加成一定越高吗，第三名呢？', 'live-reward', '120011', '反而降低'),
+            ('intl', '激奏匹配范围按评级分几档', 'on-live-match', '115499', '重叠'),
+            ('intl', '激奏奖励看个人还是全队', 'live-reward', '全员'),
+            ('jp', 'HSR怎么算', 'live-hsr', '舍入'),
+            ('intl', '竞技场能刷rating吗', 'live-hsr-modes', '不计入'),
+            ('common', '两服High Score Rating公式一样吗', 'live-hsr', '舍入'),
+            ('jp', '激奏每场一定有三种区间吗', 'live-gekiso', '三种'),
+            ('jp', '判辅会把great变成p吗', 'live-assist-level', '限次'),
+            ('intl', '自动调整辅助要连续20个P吗', 'live-assist-level', '未核实'),
+            ('jp', 'GOOD判定会断连吗', 'live-clear', '续连'),
+            ('jp', 'BAD判定会断连吗', 'live-clear', '清空连击'),
+            ('jp', 'great判定可以转成perfect吗', 'live-assist-level', '限次'),
+            ('jp', 'JUST判定比PERFECT高吗', 'live-just', '更严格'),
+            ('jp', 'MISS判定会掉多少血', 'on-live-grades', '扣100'),
+            ('jp', 'P窗粉键多大', 'on-live-timing-5', '前83/后67'),
+            ('jp', 'P窗critical tap怎么看', 'on-live-timing-2', '±67'),
+        ):
+            with self.subTest(question=question):
+                scope = KnowledgeScope(server=server)
+                hits = self.lookup(question, scope)
+                self.assertIn(expected, [chunk.doc_id for chunk in hits])
+                found = next(chunk for chunk in hits if chunk.doc_id == expected)
+                self.assertTrue(all(fact in found.text for fact in facts))
+                for region in scope.servers:
+                    path = '/jp/' if region == 'jp' else '/en/'
+                    self.assertTrue(any(path in ref.uri and ref.locator for ref in found.source_refs))
+                self.assertFalse(found.applicability.matches(KnowledgeScope(server=server, version='0.1'), '2026-12-23'))
+
+
 class KnowledgeApplicabilityTests(unittest.TestCase):
     def test_agent_aliases_are_bounded_and_do_not_conflate_pickup_or_personal_photos(self):
         from ournotes_bot.query.knowledge_retrieval import chat_search_terms
@@ -120,6 +431,10 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
         self.assertIn('maimai', chat_search_terms('国际服激奏舞台 AP', question='舞萌人刚来 ON，激奏舞台会掉 AP？'))
         self.assertEqual(chat_search_terms('激奏舞台 AP', question='别拿舞萌比，只问 ON 激奏的 AP'), '激奏舞台 AP')
         self.assertEqual(len(rank('AP', rows, (1.0,))), 4)
+        for question in ('ON判定比不比PJSK严格？两边GOOD都断连吗？',
+                         'ON 的 GOOD 不比 PJSK 宽松吗？两边都会断连？'):
+            self.assertIn('PJSK', chat_search_terms('ON GOOD 断连', question=question))
+        self.assertNotIn('PJSK', chat_search_terms('ON GOOD 断连', question='不比PJSK，ON GOOD断连吗？'))
         rewritten = 'ON 队长第六次开 LIVE 技'
         self.assertEqual(chat_search_terms(rewritten, question='玩啤酒烧烤转来ON，队长有第六次吗？'),
                          rewritten+' PJSK')
@@ -165,6 +480,28 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
         self.assertEqual(chat_evidence_gaps(question, [vague]), ['比例', '价格', '次数'])
         self.assertEqual(chat_evidence_gaps(question, [exact]), [])
         self.assertFalse(chat_evidence_gaps('好几次都找不到配队入口', [vague]))
+
+    def test_hybrid_chat_preserves_full_passage_match_against_partial_neighbors(self):
+        from types import SimpleNamespace
+        from ournotes_bot.query.knowledge_retrieval import IndexRow, rank
+
+        def article(key, title, text, similarity):
+            chunk = SimpleNamespace(key=key, doc_id=key, chunk_id=key, text=text)
+            return IndexRow(chunk, title+' '+text, (title,), (similarity,))
+
+        for query, partial in (
+            ('LUCK 英文帮助 最终激奏分 中文 点数 实际排名', 'LUCK 激奏 排名'),
+            ('演出券 领取 期限 更正', '演出券 领取'),
+        ):
+            with self.subTest(query=query):
+                neighbors = [article(str(i), '相关资料', partial, .95) for i in range(5)]
+                full = article('full', '对照', query.replace('实际排名', '实际 排名'), .01)
+                rows = [full, *neighbors]
+                self.assertEqual(rank(query, rows, None)[0], full.chunk)
+                self.assertNotEqual(rank(query, rows, (1.,))[0], full.chunk)
+                self.assertEqual(rank(query, rows, (1.,), distinct_documents=True)[0], full.chunk)
+                labels = article('labels', query, partial, .01)
+                self.assertNotEqual(rank(query, [labels, *neighbors], (1.,), distinct_documents=True)[0], labels.chunk)
 
     def test_chat_compaction_keeps_new_terms_corrections_and_semantic_match(self):
         from types import SimpleNamespace

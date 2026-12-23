@@ -11,10 +11,12 @@ from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
 from ..query.song_analysis_intent import Deck, SongAnalysis
 from ..query.song_selection import SongSelection
 from ..structured_query import QuerySpec, resolve_query
+from .site_lookup import card_skill_fields
 
 
 CHART_FIELDS = ('notes', 'level', 'play_level')
-FIELDS = ('summary', 'skills', 'attributes', 'color', 'missions', *CHART_FIELDS, 'difficulties')
+_SKILL_FIELDS = ('skills', 'skill_mechanics', 'skill_localized')
+FIELDS = ('summary', *_SKILL_FIELDS, 'attributes', 'color', 'missions', *CHART_FIELDS, 'difficulties')
 RESOURCES = {'song': 'songs', 'card': 'cards', 'support_card': 'support_cards'}
 CATALOG_ENTITY_KINDS = frozenset({'song', 'card', 'support_card', 'gacha', 'event', 'character'})
 _MAX_DISCOVERED_ENTITIES = 12
@@ -55,6 +57,7 @@ class ResearchTask:
     discovered_entities: dict[str, dict] = field(default_factory=dict)
     read_items: list[dict] = field(default_factory=list)
     open_gaps: list[str] = field(default_factory=list)
+    input_limited: bool = False
     catalog_version: str = ''
 
     def has_findings(self) -> bool:
@@ -174,6 +177,8 @@ class ResearchTask:
             rows.append(dict(label=item['label'], complete=not missing, missing=missing))
         status = ('completed' if self.analysis or rows and all(row['complete'] for row in rows) else
                   'partial' if self.readings or self.knowledge_chunks else 'waiting')
+        if self.input_limited and status == 'completed':
+            status = 'partial'
         return dict(status=status, items=rows)
 
     def context(self):
@@ -332,6 +337,7 @@ class TaskContexts:
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
+        task.input_limited = False
         for item in task.requirements:
             item.pop('evidence', None)
         if transition == 'switch':
@@ -446,7 +452,12 @@ def explicit_entities(repository, text):
     # clauses can each contain an exact match, even for a one-character song.
     boundary = r'(?:[和与與跟、，,。？?；;\n]|比[较較]|[对對]比|[换換]成|改成|\bvs\.?\b)(?![^《》\n]{0,96}》)'
     song_clauses = []
-    for part in re.split(boundary, text, maxsplit=24, flags=re.I)[:24]:
+    card_kind = rf'(?:{_MEMBER_CUE.pattern}|卡牌|card|(?:{_SUPPORT_CUE.pattern})卡?)'
+    paired = re.sub(
+        rf'(({card_kind})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(#?\d+)(?:\s*[号號]\s*({card_kind}))?'
+        r'(?![^《》\n]{0,96}》)',
+        lambda m: m[1] + '和' + (m[4] or m[2]) + m[3], text, flags=re.I)
+    for part in re.split(boundary, paired, maxsplit=24, flags=re.I)[:24]:
         if not part.strip(): continue
         if support and member:
             part_support = bool(_SUPPORT_CUE.search(part))
@@ -500,14 +511,26 @@ def read_entity_fields(repository, identity, fields, difficulty=''):
                 scale = 100 if kind == 'support_card' else 1
                 values['attributes'] = dict(performance=card.performance / scale, technic=card.technic / scale,
                     visual=card.visual / scale, unit='percent' if scale == 100 else 'points', state='满级基础值')
-            if card.skills:
-                values['skills'] = [dict(kind=s.kind, name=s.name, description=s.description,
-                    localized=s.localized, levels=card.catalog.get('skill_levels', [])[index]
-                    if index < len(card.catalog.get('skill_levels', [])) else []) for index, s in enumerate(card.skills)]
-                if not card.catalog.get('skill_index_complete', card.catalog.get('detail_loaded', False)): incomplete.add('skills')
+            source = repository.capture_catalog() if 'skill_mechanics' in fields else None
+            values.update(card_skill_fields(card, source, card.catalog.get('server', 'jp'), fields, compact=True))
+            if 'skill_localized' in fields and card.skills:
+                levels = card.catalog.get('skill_levels') or []
+                localized = []
+                for index, skill in enumerate(card.skills):
+                    entries = levels[index] if index < len(levels) else []
+                    if skill.localized or any(isinstance(v, dict) and v for v in entries):
+                        localized.append(dict(kind=skill.kind, name=skill.name, localized=skill.localized, levels=entries))
+                if localized:
+                    values['skill_localized'] = localized
+                if len(localized) != len(card.skills):
+                    incomplete.add('skill_localized')
+            if not card.skills:
+                values.pop('skills', None)
+            if not card.catalog.get('skill_index_complete', card.catalog.get('detail_loaded', False)):
+                incomplete.update(_SKILL_FIELDS)
     else:
         for name in dict.fromkeys('level' if f == 'play_level' else f for f in fields):
-            if name in ('skills', 'attributes'): continue
+            if name in _SKILL_FIELDS or name == 'attributes': continue
             spec = QuerySpec('song', EntityRef('song', ident)) if name == 'summary' else QuerySpec(
                 'chart', difficulty=difficulty, display_name=str(ident), field=name)
             result = resolve_query(spec, repository)
@@ -531,6 +554,8 @@ def read_entity_fields(repository, identity, fields, difficulty=''):
             elif name == 'difficulties': values[name] = [chart.difficulty for chart in song.charts]
             elif song.traits: values[name] = getattr(song.traits, name)
     selected = {name: values[name] for name in fields if name in values}
+    if 'skills' in selected:
+        selected.update({name: values[name] for name in ('skills_complete', 'skill_levels') if name in values})
     missing = [name for name in fields if name not in selected or name in incomplete]
     result = dict(entity_ref=entity_ref(kind, ident), fields=selected, missing_fields=missing,
                   difficulty=difficulty,status='ok' if not missing else 'partial' if selected else 'not_available')

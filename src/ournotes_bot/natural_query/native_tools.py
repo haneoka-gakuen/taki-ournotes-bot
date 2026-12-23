@@ -259,8 +259,14 @@ def scope_mentions(question):
     return dates,versions
 
 
-def scope_for(question,args,previous=None,*,reset_on_server_change=False,pending_server=None,default_version=None):
-    server=requested_server(question) or pending_server or (previous.server if previous else 'jp')
+def scope_for(question,args,previous=None,*,reset_on_server_change=False,pending_server=None,
+              default_version=None,allow_common=False):
+    # Chat may restrict an unscoped lookup to evidence approved for both servers.
+    # Never replace a requested or inherited region, or infer a common version.
+    server=requested_server(question) or pending_server or (previous.server if previous else None)
+    if not server:
+        common = allow_common and args['server']=='common' and args['version'] is None and args['date'] is None
+        server='common' if common else 'jp'
     # Losing a previously earned score is a question about existing progress.
     # Keep every other historical qualifier, including a second one in the same turn.
     history_text = re.sub(r'以前(?=(?:打[出到]来?|拿到|取得)?的\s*(?:ap\+?|fc|全[连連]|成[绩績])'

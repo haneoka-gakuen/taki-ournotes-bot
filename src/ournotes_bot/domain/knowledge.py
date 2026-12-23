@@ -45,12 +45,15 @@ class Applicability:
     valid_to: str | None
     scope_note: str
 
+    def matches_version(self, scope: KnowledgeScope) -> bool:
+        return self.game_version == scope.version
+
     def matches(self, scope: KnowledgeScope, today: str) -> bool:
         # Null is unknown, not a wildcard over explicitly requested versions
         # or past/future dates. A closed date range can identify historical
         # applicability without inferring a version from the question.
         dated = bool(scope.date and self.valid_from and self.valid_to)
-        versioned = bool(scope.version and self.game_version == scope.version)
+        versioned = scope.version is not None and self.matches_version(scope)
         if scope.version is not None and not versioned:
             return False
         if self.game_version is not None and scope.version is None and not dated:
@@ -63,6 +66,31 @@ class Applicability:
             return True
         day = scope.date or today
         return not (self.valid_from and day < self.valid_from or self.valid_to and day > self.valid_to)
+
+
+@dataclass(frozen=True)
+class JapaneseVersion:
+    jp: str
+
+
+@dataclass(frozen=True)
+class InternationalVersion:
+    intl: str
+
+
+@dataclass(frozen=True)
+class BothVersions:
+    jp: str
+    intl: str
+
+
+@dataclass(frozen=True)
+class RegionalApplicability(Applicability):
+    """Keep only declared servers in asdict and legacy evidence digests unchanged."""
+    server_versions: JapaneseVersion | InternationalVersion | BothVersions
+
+    def matches_version(self, scope: KnowledgeScope) -> bool:
+        return all(getattr(self.server_versions, server, None) == scope.version for server in scope.servers)
 
 
 @dataclass(frozen=True)

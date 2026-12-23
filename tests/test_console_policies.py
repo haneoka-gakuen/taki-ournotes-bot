@@ -6413,6 +6413,40 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.repo.song_metrics.current.call_count, 2)
         self.client.request.assert_not_called()
 
+    async def test_song_selection_practice_reply_checks_real_index_and_avoids_chart_fetch(self):
+        import tempfile
+        from ournotes_bot.application.song_practice_index import publish
+        from ournotes_bot.query.song_practice import index_path
+
+        self.analysis_catalog()
+        question = '推荐一下怎么练习短纵连和长纵连，并且给出几个推荐谱面'
+        async def ask(body, seq):
+            plan, attempts = await self.prepare_native(body, seq=seq)
+            self.assertFalse(attempts, plan)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            return plan['parts'][0]['text']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', OURNOTES_RUNTIME_DATA_DIR=tmp), \
+                patch('ournotes_bot.sources.haneoka.chart_data.public_get') as fetch:
+            initial = await ask('/聊 ' + question, 1)
+            self.assertIn('HARD', initial)
+            self.assertNotIn('合成', initial)
+            self.repo.song_metrics.current.assert_not_called()
+            missing = await ask('/聊 EX 24～29', 2)
+            self.assertIn('0/2', missing)
+            self.assertNotIn('合成', missing)
+            path = index_path('jp', 'fixture-release', 'fixture-source', 'EXPERT')
+            publish(path, {str(100001 + i): dict(score=1000+i, level=28, notes=950-i*100,
+                        sha256='a' * 64, runs=[dict(start=1200, end=1200+(n-1)*100, count=n,
+                        shortest=100, longest=100, left=6, right=18, mixed=False)])
+                        for i, n in enumerate((3, 5))})
+            answer = await ask('/聊 再试一次', 3)
+            for term in ('2/2', '短纵《合成晴空》', '长纵《合成星河》', '1.200～1.600', '5 下', '100 毫秒'):
+                self.assertIn(term, answer)
+            self.assertEqual(await ask('/查 EX 24～29 ' + question, 4), answer)
+            fetch.assert_not_called()
+            self.client.request.assert_not_called()
+
     async def test_song_selection_rollover_and_query_parity(self):
         self.analysis_catalog()
         query = '日服 五团 EX 24～29 级有哪些 FC 诈称谱？'

@@ -87,7 +87,7 @@ def practice_answer(question: str, repository, *, server: str, difficulty: str,
         if band_ids and not set(band_ids).intersection(song.band_ids or ()):
             continue
         chart = dict(song.charts[index])
-        level = chart.get('level')
+        level = chart.get('play_level', chart.get('level'))
         if level is None:
             unknown += 1
             continue
@@ -116,4 +116,5 @@ def practice_answer(question: str, repository, *, server: str, difficulty: str,
         lines.append('按谱面横向 24 格估算，普通点击 2～4 下算短纵，5 下起算长纵。')
     for kind, picks in choices.items():
         lines.append(min(picks)[2] if picks else f'已核对的谱面里暂未确认{kind}片段。')
+    lines.append(f'Haneoka · {source.release_id}')
     return '\n'.join(lines)

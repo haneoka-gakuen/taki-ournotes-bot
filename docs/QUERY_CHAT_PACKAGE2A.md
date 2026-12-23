@@ -46,6 +46,8 @@
 
 运维可分别设置 `OURNOTES_SONG_SELECTION=0` 和 `OURNOTES_SONG_PRACTICE=0` 关闭这两条新路径，保留原有查歌及单级分析。工具事件分别记执行状态和模型上下文中的状态。`included` 仅代表当时写入上下文，不证明模型已读取或平台已送达。
 
+索引生成、分批重试和逐键复核见[纵连练习片段验证](validation/song-practice.md)。
+
 ## 合同与来源
 
 纯类型和白名单位于 `domain/meta_query.py`。`MetaQuerySpec` v1 只允许 song、jp/intl、规范难度、注册字段及匹配的运算符：最多 8 个 AND 条件、3 项排序（含最后的数字歌曲 ID 升序）、1–50 条结果。`from_dict` 拒绝未知键及错误类型；`execute_many` 最多 4 个规范查询，供后续工具接口复用。

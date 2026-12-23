@@ -40,12 +40,12 @@ class LiveKnowledgeTests(unittest.TestCase):
         self.rows = search.build_lexical_index([(doc, SimpleNamespace(approval_revision=0)) for doc in docs])
         self.assertEqual(len(self.rows), len(docs), 'Keep conditions and sources in a single passage')
 
-    def lookup(self, question, scope):
+    def lookup(self, question, scope, *, rewrite=None):
         from ournotes_bot.query import knowledge_retrieval as search
 
         pool = tuple(row for row in self.rows if set(scope.servers) <= set(row.chunk.servers)
                      and row.chunk.applicability.matches(scope, '2026-12-23'))
-        query = search.chat_search_terms(question, question=question)
+        query = search.chat_search_terms(rewrite or question, question=question)
         ranked = search.rank(query, pool, None, distinct_documents=True)
         limit = 6 if scope.server == 'common' else 4
         return search.bounded(search.complete_sections(ranked, pool), limit, prioritize_adjacent=True)
@@ -112,6 +112,35 @@ class LiveKnowledgeTests(unittest.TestCase):
             with self.subTest(question=question):
                 hits = self.lookup(question, KnowledgeScope())
                 self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
+
+    def test_rewritten_comparisons_keep_the_players_note_pair_on_first_search(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, rewrite, pair in (
+            ('普通单点跟critical的P窗差多少？都按5级算。', '普通单点 Critical 辅助5级 PERFECT 判定窗', ('1', '2')),
+            ('Critical Tap 和普通 Tap 的P判差几毫秒', 'Critical Tap P判', ('1', '2')),
+            ('长条头尾的P窗分别是多少', '长按尾 PERFECT 判定范围', ('10', '11')),
+            ('普通和critical长按头的P窗', 'Critical 长按头 判定时间', ('10', '15')),
+            ('粉键和长条尾的判定窗一样吗', '粉键 判定窗口', ('5', '11')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope(server='jp', version='1.3.0'), rewrite=rewrite)
+                self.assertEqual({hit.doc_id for hit in hits[:2]}, {'on-live-timing-' + k for k in pair})
+
+    def test_search_does_not_copy_unrelated_or_excluded_note_names(self):
+        from ournotes_bot.query.knowledge_retrieval import chat_search_terms
+
+        for question, rewrite in (
+            ('PJSK 普通单点跟critical的P窗差多少', '普通单点 判定窗'),
+            ('普通单点跟critical的P窗差多少', 'PJSK 普通单点 判定窗'),
+            ('别比较普通单点跟critical的P窗，讲普通单点', '普通单点 判定窗'),
+            ('粉键不好划，普通单点的P窗多宽？', '普通单点 判定窗'),
+            ('粉键和长条尾的P窗一样吗？普通单点呢？', '普通单点 判定窗'),
+            ('普通单点跟critical的P窗差多少', '普通单点 断连'),
+            ('普通单点跟critical的P窗差多少', '普通单点 判定窗'.ljust(500)),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(chat_search_terms(rewrite, question=question), chat_search_terms(rewrite))
 
     def test_engine_explanations_have_their_own_verifiable_reference(self):
         for row in self.rows:
@@ -333,6 +362,28 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
         self.assertEqual(chat_evidence_gaps(question, [vague]), ['比例', '价格', '次数'])
         self.assertEqual(chat_evidence_gaps(question, [exact]), [])
         self.assertFalse(chat_evidence_gaps('好几次都找不到配队入口', [vague]))
+
+    def test_hybrid_chat_preserves_full_passage_match_against_partial_neighbors(self):
+        from types import SimpleNamespace
+        from ournotes_bot.query.knowledge_retrieval import IndexRow, rank
+
+        def article(key, title, text, similarity):
+            chunk = SimpleNamespace(key=key, doc_id=key, chunk_id=key, text=text)
+            return IndexRow(chunk, title+' '+text, (title,), (similarity,))
+
+        for query, partial in (
+            ('LUCK 英文帮助 最终激奏分 中文 点数 实际排名', 'LUCK 激奏 排名'),
+            ('演出券 领取 期限 更正', '演出券 领取'),
+        ):
+            with self.subTest(query=query):
+                neighbors = [article(str(i), '相关资料', partial, .95) for i in range(5)]
+                full = article('full', '对照', query.replace('实际排名', '实际 排名'), .01)
+                rows = [full, *neighbors]
+                self.assertEqual(rank(query, rows, None)[0], full.chunk)
+                self.assertNotEqual(rank(query, rows, (1.,))[0], full.chunk)
+                self.assertEqual(rank(query, rows, (1.,), distinct_documents=True)[0], full.chunk)
+                labels = article('labels', query, partial, .01)
+                self.assertNotEqual(rank(query, [labels, *neighbors], (1.,), distinct_documents=True)[0], labels.chunk)
 
     def test_chat_compaction_keeps_new_terms_corrections_and_semantic_match(self):
         from types import SimpleNamespace

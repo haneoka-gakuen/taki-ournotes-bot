@@ -6085,6 +6085,37 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn('星灯加分', json.dumps(lookup['data'], ensure_ascii=False))
             self.assertIn('#505', corrected['parts'][0]['text'])
 
+    async def test_rule_conflict_guidance_follows_evidence_once(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('ticket-help', '演出券期限', '## 期限\n日文帮助写演出券保留七天。', ('jp', 'intl')),
+            ('ticket-detail', '英文帮助', '## 期限\n英文帮助写演出券保留三天。', ('intl',)),
+        ])
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('search', 'knowledge_search', json.dumps(
+                dict(server='intl', version=None, date=None, query='演出券期限'))),)),
+            self.result(calls=(ToolCall('read', 'knowledge_read', json.dumps(
+                dict(server='intl', document_id='ticket-detail', section='期限'))),)),
+            self.result('两份帮助给出的期限有出入。'),
+        ]
+        plan, attempts = await self.prepare_native('/聊 国际服演出券期限按哪份帮助算？')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(len(attempts), 3)
+        # Inspect the model input after both search and continuation, without
+        # trusting the scripted reply or converting the documents to instructions.
+        for step, body in enumerate(bodies):
+            system = '\n'.join(m['content'] for m in body['messages'] if m['role'] == 'system')
+            self.assertEqual(system.count('资料有出入'), int(step > 0))
+            if step:
+                self.assertIn('实际机制未核实', system)
+                self.assertIn('不凭多数说法', system)
+                self.assertIn('首句', system)
+        results = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertIn('保留七天', str(results[0]['data']))
+        self.assertIn('保留三天', str(results[1]['data']))
+        self.event(plan, 'intent'); self.event(plan, 'ack')
+
     async def test_knowledge_read_scope_revocation_and_onestep_followup(self):
         from ournotes_bot.domain.model_calls import ToolCall
         service, root = self._autonomy_knowledge([
@@ -7324,6 +7355,79 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             output = json.loads(next(msg['content'] for msg in bodies[-1]['messages'] if msg['role']=='tool'))
             self.assertEqual(output['unmatched_conditions'],['S3'])
             self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_unscoped_common_search_keeps_common_proofs_through_read_and_followup(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+        from ournotes_bot.application.knowledge_service import atomic_text
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        service = self.backend.knowledge = fixture.service
+        text = '普通加分和判定加分技能叠加。判辅降一级 连续20个PERFECT GREAT 清零。'
+        _, approved = fixture.write_fixture(server=('jp','intl'), doc_id='both', text=text)
+        _, single = fixture.write_fixture(doc_id='jp-only', text=text)
+        approved['approved'].extend(single['approved'])
+        atomic_text(service.root/'approvals.json', json.dumps(approved))
+        service.refresh()
+        bodies = self.capture_native_bodies()
+        cases = (
+            ('加分技能咋叠的？20%普通加分和10%判定加分一起开，怎么算？有出处吗？', '普通加分和判定加分技能叠加', 'calculation'),
+            ('判辅降一级要连续20个P吗，中间出个G会清零不？', '判辅降一级 连续20个PERFECT GREAT 清零', 'explain'),
+            ('那降级的条件呢？', '判辅降一级', 'explain'),
+            ('技能加分怎么叠？', '技能叠加', 'explain'),
+        )
+        for seq, (question, query, mode) in enumerate(cases, 1):
+            search = self.call('knowledge_search', query=query, mode=mode, server='common', date=None,
+                               version=None, followup=seq==3)
+            calls = [self.result(calls=(search,))]
+            if seq == 1:
+                calls.append(self.result(calls=(self.call('knowledge_read', server='common', document_id='jp-only'),)))
+            self.client.request.side_effect = [*calls, self.result('按通用资料解释。')]
+            with patch.object(service, 'retrieve', wraps=service.retrieve) as retrieve:
+                plan, attempts = await self.prepare_native('/聊 '+question, seq=seq)
+            outputs = [json.loads(row['content']) for row in bodies[-1]['messages'] if row['role']=='tool']
+            self.assertEqual(outputs[0]['status'], 'ok', outputs)
+            self.assertEqual(len(attempts), len(calls)+1)
+            self.assertEqual(retrieve.call_count, 1)
+            self.assertEqual(retrieve.call_args.args[1].server, 'common')
+            self.assertEqual(retrieve.call_args.kwargs.get('limit', 6), 4 if seq == 4 else 6)
+            self.assertEqual([d['doc_id'] for d in json.loads(outputs[0]['data'])['documents']], ['both'])
+            self.assertIn('两服', outputs[0]['server_note'])
+            if seq == 1:
+                self.assertEqual(outputs[1]['status'], 'scope_mismatch')
+            self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_empty_common_search_needs_a_separate_jp_request_for_single_server_evidence(self):
+        NativeRuntimeTests.reviewed_fixture(self)
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_search', server=server, date=None, version=None, query='红色'),))
+            for server in ('common','jp')
+        ] + [self.result('只有日服夹具。')]
+        plan, _ = await self.prepare_native('/聊 红色规则是什么？')
+        outputs = [json.loads(row['content']) for row in bodies[-1]['messages'] if row['role']=='tool']
+        self.assertEqual([row['status'] for row in outputs], ['missing','ok'])
+        self.assertNotIn('红色夹具标记', str(outputs[0]))
+        self.assertIn('红色夹具标记', json.loads(outputs[1]['data'])['passages'][0]['text'])
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_common_search_cannot_override_requested_server_or_version_or_date(self):
+        from ournotes_bot.natural_query.native_tools import scope_for
+        from ournotes_bot.domain.model_calls import ModelError
+        args = dict(server='common', date=None, version=None)
+        with self.assertRaisesRegex(ModelError, 'query_server_mismatch'):
+            scope_for('加分技能怎么算？', args)
+        bodies = self.capture_native_bodies()
+        service = self.backend.knowledge = Mock()
+        for seq, question in enumerate(('日服','国际服','版本 1.3.0','2026-01-03'), 1):
+            self.client.request.side_effect = [self.result(calls=(self.call('knowledge_search', **args),)),
+                                                self.result('缺少资料。')]
+            plan, _ = await self.prepare_native('/聊 '+question+'加分技能怎么算？', seq=seq)
+            result = json.loads(next(m['content'] for m in bodies[-1]['messages'] if m['role']=='tool'))
+            self.assertIn(result['status'], ('query_server_mismatch','query_version_mismatch','query_date_mismatch'))
+            self.event(plan,'intent'); self.event(plan,'ack')
+        service.retrieve.assert_not_called()
+        service.retrieve_scopes.assert_not_called()
 
     async def test_knowledge_background_defaults_jp_but_explicit_region_stays_intl(self):
         from types import SimpleNamespace

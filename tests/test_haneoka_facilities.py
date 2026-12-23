@@ -119,6 +119,38 @@ class Session(Response):
 
 
 class HaneokaFacilityTests(unittest.TestCase):
+    def test_only_opted_in_pinned_guest_music_can_use_the_alternate_origin(self):
+        version = "?release=r-" + "a" * 20
+        base = "/api/v1/servers/intl/"
+        session = Session()
+        with patch("aiohttp.ClientSession", return_value=session), transport.public_http_scope(), \
+                patch.dict(os.environ, {"OURNOTES_PUBLIC_HTTP_PROXY": ""}):
+            for path in ("catalog"+version, "bands"+version, "song-meta"+version,
+                         "songs"+version, "songs"+version+"&limit=100&cursor=x_b-1",
+                         "songs"+version+"&id=10&id=20"):
+                url = transport.ORIGIN + base + path
+                transport.public_get(url, 4, 3)
+                self.assertEqual(session.url, url)
+                transport.public_get(url, 4, 3, music=True)
+                self.assertEqual(session.url, "https://haneoka.com" + base + path)
+                self.assertFalse(session.options["allow_redirects"])
+                self.assertNotIn("Authorization", session.options["headers"])
+            for server in ('jp', 'intl', 'tw'):
+                path = '/data/chart-rates/' + server + '.json'
+                url = transport.ORIGIN + path
+                transport.public_get(url, 4, 6)
+                self.assertEqual(session.url, url)
+                transport.public_get(url, 4, 6, music=True)
+                self.assertEqual(session.url, url if server == 'tw' else 'https://haneoka.com' + path)
+                transport.public_get(url + '?token=test', 4, 6, music=True)
+                self.assertEqual(session.url, url + '?token=test')
+            for path in ("songs", "songs"+version+"&cursor=x", "songs"+version+"&limit=999",
+                         "songs"+version+"&limit=100&cursor=x%26token", "cards"+version,
+                         "catalog"+version+"&id=1"):
+                url = transport.ORIGIN + base + path
+                transport.public_get(url, 4, 3, music=True)
+                self.assertEqual(session.url, url)
+
     def test_direct_chart_routes_keep_server_and_release_on_connection_fallback(self):
         version = "?release=r-" + "a" * 20
         for server in ("jp", "intl"):

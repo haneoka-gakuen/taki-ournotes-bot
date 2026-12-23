@@ -24,13 +24,14 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from ..natural_query.native_tools import TOOLS, Tool, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from ..natural_query.native_tools import TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from ..natural_query.query_validation import EntityEvidence
 from ..query.activity_query import execute_activity
 from ..query.continuation import catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
 from ..query.info_query import available as info_available, text_value
 from ..query.song_metrics import analysis_request, execute_chat_ranking, parse_chat_ranking_question
+from .song_scope import run_song_query, song_scope_reply
 from ..query.song_analysis import AnalysisAnswer
 from ..query.song_analysis_intent import analysis_topic, parse_analysis, tool_analysis
 from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen_episode_query
@@ -48,6 +49,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
                          read_entity_fields, task_transition)
 from .chat_store import ChatStore
+from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
 from .story_service import StoryService
 from .chat_jobs import (ChatServices,ServiceBudget,ServiceError,lightweight_profile,maximum_cost_micro,
@@ -1928,6 +1930,12 @@ class ChatAgent:
             if work.proactive.followup is not None:
                 work.knowledge_scope_at_start=self.knowledge_scopes.get((self.context.scope(work.request),work.request.user_id))
             history=self.proactive.history(work)
+        if (work.proactive is None and not standalone and not work.missing_anchor
+                and not (request.attachments or work.chat_additions or work.chat_addition_images or quote_images
+                         or image_focus or quote_prefix or transition or request.quote_hint == 'image')):
+            selection = await song_scope_reply(self, work, user_question, history, preview, valid_source, deadline)
+            if selection is not None:
+                return selection
         if (work.proactive is None and (has_quote or deadline_followup(user_question))
                 and not quote_prefix and request.quote_hint != 'image'
                 and not (request.attachments or quote_images or work.chat_additions or work.chat_addition_images)):
@@ -2717,9 +2725,8 @@ class ChatAgent:
         if local_ranking is not None:
             if proactive_evidence and not self.proactive.controller.take_tool(work.proactive, budget.tool_calls):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted')
-            repository = await runtime.current_repository()
-            runtime.check(work, deadline, leases)
-            result = await runtime.backend.gate.run(execute_chat_ranking, local_ranking, repository)
+            result = await run_song_query(runtime, work, deadline, leases, execute_chat_ranking,
+                                          local_ranking, catalog=bool(analysis))
             runtime.check(work, deadline, leases)
             if isinstance(result, PreparedReply):
                 return skip_proactive_evidence('source_unavailable') if proactive_evidence else result
@@ -3259,16 +3266,28 @@ class ChatAgent:
                 # contains an invalid/unregistered tool call or updates research_task state.
                 runtime.check(work, deadline, leases)
                 batch_slots = []
-                batch_started = []
-                for call in calls:
-                    tool_started = time.monotonic()
-                    batch_started.append(tool_started)
-                    if (force_final or operations>=budget.tool_calls or tool_started>=tool_deadline
-                            or staged and work.model_attempts>=budget.model_calls-2
-                            or work.proactive is not None and not self.proactive.controller.take_tool(work.proactive,budget.tool_calls)):
+                traces = []
+                for ordinal, call in enumerate(calls, tool_events+1):
+                    scope = ('topic' if topics else 'resolved' if call.name == 'song_metrics'
+                             and meta_question != question else 'current')
+                    trace = ToolTrace(call.name if call.name in registry else 'unregistered',
+                                      call.name in active_registry, ordinal, scope)
+                    traces.append(trace)
+                    if force_final:
+                        trace.reason = 'closing'
+                    elif operations >= budget.tool_calls:
+                        trace.reason = 'tool_call_limit'
+                    elif trace.queued >= tool_deadline:
+                        trace.reason = 'tool_deadline'
+                    elif staged and work.model_attempts >= budget.model_calls-2:
+                        trace.reason = 'model_call_limit'
+                    elif work.proactive is not None and not self.proactive.controller.take_tool(work.proactive,budget.tool_calls):
+                        trace.reason = 'proactive_limit'
+                    if trace.reason:
                         batch_slots.append(('exhausted', None))
                     elif (chapter_lookup and call.name=='story_search' and call.name in active_registry
                           and operations+2>budget.tool_calls):
+                        trace.reason = 'chapter_read_requires_slot'
                         batch_slots.append(('chapter_slot', None))
                     else:
                         operations+=1
@@ -3297,6 +3316,14 @@ class ChatAgent:
                         activity_day=queried_day,
                     )
                 executed_results = {}
+                async def _execute_traced(idx, current_leases, kwargs):
+                    trace = traces[idx]
+                    trace.started = time.monotonic()
+                    response = await self.execute(work, calls[idx], tool_question, site, current_leases,
+                                                  tool_deadline, deadline, tool_trace=trace, **kwargs)
+                    trace.ended = time.monotonic()
+                    return response
+
                 if can_parallel:
                     site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
                     web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
@@ -3307,8 +3334,7 @@ class ChatAgent:
                     common_exec_kwargs = _exec_kwargs()
 
                     async def _run_one(idx):
-                        c = batch_slots[idx][1]
-                        out, new_l = await self.execute(work,c,tool_question,site,base_leases,tool_deadline,deadline,**common_exec_kwargs)
+                        out, new_l = await _execute_traced(idx, base_leases, common_exec_kwargs)
                         executed_results[idx] = (out, tuple(item for item in new_l if item not in base_leases))
 
                     async def _run_serial(indices):
@@ -3322,7 +3348,7 @@ class ChatAgent:
                     if ks_indices: coros.append(_run_serial(ks_indices))
                     await asyncio.gather(*coros)
                 for call_idx, call in enumerate(calls):
-                    tool_started = batch_started[call_idx]
+                    trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
                     slot_kind, _ = batch_slots[call_idx]
                     if slot_kind == 'exhausted':
@@ -3336,7 +3362,8 @@ class ChatAgent:
                         if added_leases:
                             leases = (*leases, *(item for item in added_leases if item not in leases))
                     else:
-                        output,leases=await self.execute(work,call,tool_question,site,leases,tool_deadline,deadline,**_exec_kwargs())
+                        output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
+                    executed_output = output
                     if task_enabled and call.name in ('site_search','site_read','knowledge_search','knowledge_read',
                                                       'calculate','web_search','catalog_info','support_card_search',
                                                       'member_card_search','song_search','chart_get','read_entity_fields'):
@@ -3493,24 +3520,21 @@ class ChatAgent:
                             and output.get('reason')!='chapter_read_requires_slot'):
                         force_final=True
                     for ref in output.get('evidence_refs',[]):web_citations[ref['url']]=ref
-                    provenance=output.get('data') if isinstance(output.get('data'),dict) else {}
                     tool_events+=1
                     if retain_turn:
-                        self.audit(self.store.event,work.delivery,'tool/'+str(tool_events),'tool',{'name':call.name if call.name in registry else 'unregistered','status':output['status'],
-                            'elapsed_ms':round((time.monotonic()-tool_started)*1000),
-                            'source':{key:provenance[key] for key in ('source','server','release','text_release','observed_at','source_revision')
-                                      if key in provenance}})
+                        self.audit(self.store.event, work.delivery, 'tool/'+str(tool_events), 'tool',
+                                   trace.event(executed_output, output))
                     if call.name in ('knowledge_search','knowledge_read','calculate','site_search','site_read','read_entity_fields','song_analysis','story_search','story_read') or (
                             activity_questions and call.name=='catalog_info'):
                         fallback=call.name in ('site_search','site_read') and any(key[0]=='knowledge_search' for key,value in seen.values())
-                        data=dict(action=call.name,status=output['status'],elapsed_ms=round((time.monotonic()-tool_started)*1000),
+                        data=dict(action=call.name,status=output['status'],elapsed_ms=round((time.monotonic()-trace.queued)*1000),
                                   research_fallback=fallback,task_missing=sum(not item['complete'] for item in work.chat_task.coverage()['items']))
                         if proactive_evidence:
                             data['evidence_route']=route
                         if retain_turn:
                             self.audit(self.store.event,work.delivery,'research/'+str(tool_events),'research',data)
                         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'research',self.runtime.backend.clock(),**data)
-                    self.proactive.trace(work,'tool',name=call.name if call.name in registry else 'unregistered',status=output['status'])
+                    self.proactive.trace(work,'tool',name=trace.name,status=output['status'])
                     messages.append(tool_message)
                     if chapter_lookup and call.name=='story_search' and output['status']=='ok':
                         pending_chapter_handles.update((row['handle'],row['source_kind']) for row in output['items'])
@@ -3805,7 +3829,7 @@ class ChatAgent:
                 lines.append(f'[活动公告详情]({source_url})')
         return '\n'.join(lines), 'success'
 
-    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None):
+    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None):
         runtime=self.runtime
         try:
             tool,args=validate_call(call,self.tools if registry is None else registry)
@@ -3926,12 +3950,17 @@ class ChatAgent:
             elif tool.kind=='web':
                 require(web is not None and runtime.capabilities_for(work).web(work.model_snapshot)==web,'chat_capability_revoked')
                 if getattr(work,'web_rounds_used',0)>=self.budget_for(work).web_rounds:
+                    if tool_trace is not None:
+                        tool_trace.reason = 'web_round_limit'
                     runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
                         status='web_round_limit',model_attempts=work.model_attempts)
                     return {'status':'budget_exhausted','retryable':False},leases
                 work.web_capability=web
                 final_slots=2 if evidence_route!='public_lookup' and work.proactive is not None and work.model_snapshot.profile.wire_profile=='openai-responses-v1' else 1
-                if work.model_attempts>=self.budget_for(work).model_calls-final_slots:return {'status':'budget_exhausted','retryable':False},leases
+                if work.model_attempts>=self.budget_for(work).model_calls-final_slots:
+                    if tool_trace is not None:
+                        tool_trace.reason = 'model_call_limit'
+                    return {'status':'budget_exhausted','retryable':False},leases
                 names=[row.display_name for row in self.context.scopes.get(self.context.scope(work.request),()) if row.role=='user' and len(row.display_name)>=2]
                 isolated = evidence_route=='public_lookup' or private_context(work.request.body)
                 query=public_search_query(args['query'].strip(),(work.request.user_id,work.request.conversation_id,
@@ -4203,6 +4232,8 @@ class ChatAgent:
                 if isinstance(output,PreparedReply):
                     output={'status':output.business_status or 'not_available','retryable':True}
                 elif tool.kind=='meta':
+                    if tool_trace is not None:
+                        tool_trace.metrics(output.results)
                     statuses={result.meta.status for result in output.results}
                     output={'status':next(iter(statuses)) if len(statuses)==1 else 'partial',
                             'data':list(output.texts)}
@@ -4219,6 +4250,8 @@ class ChatAgent:
             if tool.kind=='research' and str(exc) in ('query_entity_mismatch','tool_arguments_invalid'):
                 return {'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'},leases
             if tool.kind=='meta' and str(exc) in ('invalid_argument','unsupported_field'):
+                if tool_trace is not None and isinstance(exc, MetaGroundingError):
+                    tool_trace.reason = exc.reason
                 return {'status':str(exc),'retryable':str(exc)=='invalid_argument',
                         'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'},leases
             if tool.kind in ('song.search','chart.get') and str(exc)=='invalid_argument':
@@ -4295,6 +4328,8 @@ class ChatAgent:
                 self.context.delivered(work.request,message_id,text)
             if (getattr(work,'chat_task',None) is not None and event_ok and (work.proactive is None or
                     getattr(work,'continuation',False) and audit_ok and self.proactive.valid(work,sending=True))):
+                if work.chat_task.selection:
+                    work.chat_task.selection_ack_ms = int(self.runtime.backend.clock()*1000)
                 self.tasks.commit(work.request,work.chat_task,message_id)
             # A recovered delivery projection already recorded this ACK. Either
             # path must still match the saved message and its source on reuse.

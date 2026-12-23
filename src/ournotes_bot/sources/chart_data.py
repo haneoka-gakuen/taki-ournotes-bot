@@ -34,6 +34,7 @@ class ChartData:
     source_id: str = ""
     cache_state: str = ""
     server: str = "jp"
+    raw_sha256: str = ""
 
     def notice(self, locale: str) -> str:
         if self.source != "haneoka":

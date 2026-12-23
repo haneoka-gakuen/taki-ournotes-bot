@@ -21,7 +21,7 @@ from ..natural_query.on_query import public_information_command
 from ..natural_query.query_validation import OutcomeCode
 from ..natural_query.native_tools import TOOLS, validate_call, execute, scope_for
 from ..sources.model_provider import NativeClient, request_body
-from .query_runtime import QueryRuntime, check_query_work, confirmed_page
+from .query_runtime import QueryRuntime, check_query_work, confirmed_page, run_local_parser
 from ..sources.errors import ChartDataError
 from .site_lookup import SiteLookup
 from .model_config import ModelConfiguration
@@ -445,7 +445,7 @@ class ModelRuntime:
                     or getattr(self.backend.settings,'chat_engine','legacy')=='agent' and replies.is_ai_request(content)):
                 # Revalidate current business data before parsing entities/executing.
                 repository=await self.current_repository(work, content=content)
-                outcome=await self.backend.gate.run(self.backend.parser.prepare_native_local,content,repository)
+                outcome=await run_local_parser(self.backend, work, content, repository)
                 if isinstance(outcome,replies.PreparedReply): return outcome
                 if not isinstance(outcome,DeferredModel):
                     return await self.backend.gate.run(partial(replies.prepare_reply,log_content=False,outcome=outcome),content,repository,self.backend.parser)

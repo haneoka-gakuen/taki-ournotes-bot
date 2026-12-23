@@ -1,0 +1,402 @@
+{
+  "verified": {
+    "en": "8208b89770ecd5f6aa312f91eaca2f18",
+    "jp": "1.3.0.300/301dbd50cf01a9a120894b6d432f47a8",
+    "kr": "fe388b6601591652ba2e3be1be75ef70",
+    "tw": "c203427fb96b0f5909913ec1234a3978"
+  },
+  "articles": [
+    {
+      "id": "live-notes",
+      "title": "音符怎么打",
+      "keywords": [
+        "音符",
+        "键型",
+        "滑条",
+        "蓝键",
+        "白键",
+        "滑键",
+        "粉键",
+        "粉条",
+        "箭头",
+        "反向",
+        "方向",
+        "长按",
+        "长条",
+        "蛇",
+        "绿条",
+        "Trace",
+        "Slide",
+        "Flick",
+        "Tap"
+      ],
+      "body": "Tap 到线时点按，Slide 从头到尾按住跟着移动。Flick 的箭头只作提示，往任意方向划都能判定。Trace 经过判定线时保持按住即可，起点和终点都不用特意踩点再点一次。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90003"
+      }
+    },
+    {
+      "id": "live-offset",
+      "title": "判定偏移怎么调",
+      "keywords": [
+        "偏移",
+        "延迟",
+        "校准",
+        "判定调整",
+        "判定时机",
+        "offset",
+        "快慢"
+      ],
+      "body": "判定时机可调 −3.00 到 +3.00，步长有 1、0.1、0.01。调负会让判定位置提前，调正会推后。这个设置调的是位置，帮助没有给出每格对应多少毫秒，也不能用它推算判定窗口宽度。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_210003"
+      }
+    },
+    {
+      "id": "live-assist",
+      "title": "辅助模式影响得分和成绩吗",
+      "keywords": [
+        "辅助模式",
+        "assist",
+        "自动划",
+        "自动滑",
+        "辅助全连",
+        "辅助AP",
+        "辅助扣分",
+        "辅助分数"
+      ],
+      "body": "辅助模式让判定和滑条跟随更容易，Flick 也能点按。得分系数为 90%，全连记为 ASSIST FULL COMBO，不能取得 ALL PERFECT。判定表里的辅助等级和技能的判定辅助要分开看，不能据此断言开启模式就固定使用某一级窗口。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90011, Faq_Detail_19, Skill_Effect_Name_20",
+        "MasterLiveSettings": "assist_score_percent"
+      }
+    },
+    {
+      "id": "live-assist-level",
+      "title": "判辅是扩大时间窗还是把 GREAT 转成 PERFECT",
+      "region": "all",
+      "keywords": [
+        "判辅",
+        "判定辅助",
+        "自动调整",
+        "固定最大",
+        "辅助等级",
+        "辅助强度",
+        "转P",
+        "判定转换"
+      ],
+      "body": "辅助模式可选自动调整或固定最大。自动时打得更准会减弱辅助，固定最大则一直保持最强。主表辅助槽上限100，GREAT、GOOD、BAD、MISS 分别配置25、60、80、100点，降级的 PERFECT 计数为20。是否必须连续、何时清空未核实。时间窗随音符和等级查表。判定转换是另一种技能效果，例如激奏支援说明56在 COMBO 区间可限次把 GREAT 转成 PERFECT，指定成员对 GOOD 也生效。",
+      "locators": {
+        "MasterText": "ui_option_basic_live_assist_info_message3, Gekisou_Support_Description_56",
+        "MasterLiveSettings": "assist_gauge_point_max, assist_{great,good,bad,miss}_point, assist_level_down_perfect_count"
+      }
+    },
+    {
+      "id": "live-clear",
+      "title": "GOOD 断连吗，JUST 影响 AP 吗",
+      "keywords": [
+        "断连",
+        "断combo",
+        "断连击",
+        "全连",
+        "FC",
+        "AP",
+        "全P",
+        "ALLPERFECT",
+        "FULLCOMBO",
+        "续连",
+        "爆G"
+      ],
+      "body": "通常判定从高到低为 PERFECT、GREAT、GOOD、BAD、MISS。GOOD 及以上续连，BAD 或 MISS 清空连击。关闭辅助模式并通关时，全曲 GOOD 及以上是 FC，全曲 PERFECT 是 AP，激奏中的 JUST 也符合 AP 条件。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90002, Help_SubCategory_Description_90011"
+      }
+    },
+    {
+      "id": "live-life",
+      "title": "LIFE 归零还能继续吗",
+      "keywords": [
+        "血量",
+        "初始血",
+        "初始生命",
+        "空血",
+        "死亡",
+        "暴毙",
+        "死了",
+        "掉光",
+        "没血",
+        "归零",
+        "通关",
+        "过关",
+        "残血",
+        "救血",
+        "LIFE"
+      ],
+      "body": "基础 LIFE 为 1000。结束时至少剩 1 点才算通关，归零仍可打到曲终，帮助说明这种情况不算通关。主表的零血计分系数是 0.3，按配队引擎复算，按音符结算时的 LIFE 应用，不会把此前累计的总分打三折。仅凭这些资料无法确定某个回血技能能否把零血救回。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90002",
+        "MasterLiveSettings": "life_base, note_score_life_onus_factor"
+      }
+    },
+    {
+      "id": "live-score",
+      "title": "每个音符分值都一样吗",
+      "keywords": [
+        "计分",
+        "算分",
+        "分数公式",
+        "单键分",
+        "单键得分",
+        "音符权重",
+        "中间点",
+        "长条中间",
+        "分值",
+        "按键分"
+      ],
+      "body": "游戏帮助确认操作精度和编队能力会影响分数。音符权重和判定权重分别计算。普通 Tap 和普通长条头尾的音符权重是 100%，长条中间点是 10%。按配队引擎复算，基础分还要考虑难度与整谱折算，再计连击、技能等倍率并逐音符取整。不能把一个判定的权重当作整首歌的得分比例。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90002",
+        "MasterLiveNoteParameter": "_noteOperateType=1,20,21,22, _scorePercent"
+      }
+    },
+    {
+      "id": "live-skills",
+      "title": "队长技能、演出技能和激奏技能何时发动",
+      "keywords": [
+        "队长技",
+        "技能发动",
+        "发动次数",
+        "开几次",
+        "触发顺序",
+        "留影支援",
+        "激奏技能",
+        "演出技能",
+        "主唱"
+      ],
+      "body": "队长技能只由队长发动。每首歌编队里每名成员的演出技能各发动一次，帮助未指定固定顺序。激奏技能只在对应激奏区间发动。留影的演出支援辅助演出技能，激奏支援则须在对应区间满足条件。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_50002, Help_SubCategory_Description_60002, Help_SubCategory_Description_120012"
+      }
+    },
+    {
+      "id": "live-stack",
+      "title": "两个加分技能能叠加吗",
+      "keywords": [
+        "技能叠加",
+        "叠加",
+        "同时开",
+        "同时触发",
+        "叠乘",
+        "相乘",
+        "相加",
+        "加算",
+        "乘算",
+        "覆盖",
+        "分卡",
+        "加分技能",
+        "判定加分"
+      ],
+      "body": "主表把一般加分、累积加分、连击加成和指定判定加分列为不同效果。按配队引擎的计分模型，同一音符上生效的一般加分与符合条件的指定判定加分相加，连击倍率另乘。例如一般加分 20% 和符合条件的判定加分 10% 同时生效时，这部分为 1.30 倍。这个例子不能推到所有技能，具体卡还要看条件、持续时间和上限。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Skill_Effect_Name_9, Skill_Effect_Name_10, Skill_Effect_Name_11, Skill_Effect_Name_13"
+      }
+    },
+    {
+      "id": "live-gekiso",
+      "title": "激奏有几个区间",
+      "keywords": [
+        "激奏怎么玩",
+        "击奏",
+        "撃奏",
+        "激奏机制",
+        "区间种类",
+        "激奏区间",
+        "几个区间",
+        "GEKISO",
+        "多人",
+        "联机",
+        "匹配",
+        "选歌"
+      ],
+      "body": "激奏最多 5 人，随机匹配参考最高分评级，也可以开房。每人选一首候选曲，再从候选里抽歌。全员随机时从全部歌曲抽。每场有 3 个区间，类型可在选曲时查看。JUST 比累计 JUST 数，COMBO 比区间最大连击，LUCK 比幸运点。不能由此认定每首歌三种各出现一次。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120001, Help_SubCategory_Description_120002, Help_SubCategory_Description_120005, Help_SubCategory_Description_120013"
+      }
+    },
+    {
+      "id": "live-just",
+      "title": "JUST 在哪里出现，怎么排名",
+      "keywords": [
+        "JUST",
+        "J判",
+        "准度区",
+        "精度区",
+        "J区",
+        "判定比P高",
+        "JUST排名"
+      ],
+      "body": "只有激奏的 JUST 区间才会增加比 PERFECT 更严格、得分更高的 JUST 判定。排名依次比较区间累计 JUST 数、区间得分、区间 PERFECT 数，三项都相同才并列。激奏技能和留影支援可能影响结果，不能把最终 JUST 数直接当作手打命中次数。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120006, tutorial_live_gekisou_review_just_summary_message, Skill_Effect_Name_39"
+      }
+    },
+    {
+      "id": "live-gekiso-combo",
+      "title": "激奏 COMBO 会带入前面的连击吗",
+      "keywords": [
+        "激奏combo",
+        "连击区",
+        "连击段",
+        "C区",
+        "最大连击",
+        "区间连击",
+        "带入",
+        "继承连击",
+        "激奏连击",
+        "combo区间"
+      ],
+      "body": "激奏 COMBO 排名只看区间内的最大连击，不带入进区前的连击。中途断连不会抹掉此前在这段打出的最大值。最大连击相同再比较区间得分、区间 PERFECT 数，仍相同就并列。连击区还会提供额外的连击加成。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120007, tutorial_live_gekisou_review_combo_summary_message"
+      }
+    },
+    {
+      "id": "live-rush",
+      "title": "LUCK 抽选和 RUSH 如何运作",
+      "keywords": [
+        "LUCK",
+        "RUSH",
+        "幸运区",
+        "幸运段",
+        "运气区",
+        "L区",
+        "抽奖",
+        "抽选条",
+        "概率",
+        "保底",
+        "连抽",
+        "幸运槽"
+      ],
+      "body": "LUCK 区间接音符积攒抽选条，满槽抽一次。点数从高到低为 LUCKY RUSH、SUPER LUCKY、LUCKY、NO LUCK。正常抽选条上限 140，进入 RUSH 后降到 70，RUSH 加分配置为 10%。RUSH 有机会持续，帮助没有给出固定续抽概率或必出次数。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120008, Help_SubCategory_Description_120009",
+        "MasterLiveSettings": "gekisou_luck_gauge_max, gekisou_luck_gauge_max_rush, gekisou_luck_rush_score_bonus_percent"
+      }
+    },
+    {
+      "id": "live-luck-jp",
+      "title": "LUCK 同分怎么排",
+      "keywords": [
+        "LUCK排名",
+        "幸运点",
+        "排名规则",
+        "幸运排名",
+        "LUCK同分",
+        "幸运区排名"
+      ],
+      "body": "LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。",
+      "region": "jp",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
+      }
+    },
+    {
+      "id": "live-luck-intl",
+      "title": "LUCK 同分怎么排",
+      "keywords": [
+        "LUCK排名",
+        "幸运点",
+        "排名规则",
+        "幸运排名",
+        "LUCK同分",
+        "幸运区排名"
+      ],
+      "body": "LUCK 区间先比最终 LUCK pt，再比区间得分、区间 PERFECT 数，仍相同就并列。国际服中文与日文如此表述，英文帮助 120008 排名首项写成最终激奏分，与同页玩法及 120005 的点数说明有出入，英文表述待核实。",
+      "region": "intl",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
+      }
+    },
+    {
+      "id": "live-reward",
+      "title": "激奏奖励看个人分还是合计分",
+      "keywords": [
+        "激奏奖励",
+        "激奏加成",
+        "额外奖励",
+        "区间第一",
+        "排名加成",
+        "总分",
+        "合计分",
+        "激奏分",
+        "自由分",
+        "两个分数",
+        "分数档位"
+      ],
+      "body": "激奏同时算两份分。个人自由演出分不含激奏奖励加成，用于最高分记录和任务。全员合计的激奏分决定奖励档位，门槛随人数变化。区间名次加成作用在区间得分上，歌曲包含的区间类型越多，名次加成越高。总排名第一或区间第一可获得额外奖励栏。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_120003, Help_SubCategory_Description_120004, Help_SubCategory_Description_120010, Help_SubCategory_Description_120011"
+      }
+    },
+    {
+      "id": "live-hsr",
+      "title": "HSR（High Score Rating）怎么算",
+      "keywords": [
+        "HSR",
+        "HighScoreRating",
+        "High",
+        "Score",
+        "Rating",
+        "最高分评级",
+        "最高分評級",
+        "乐曲评分",
+        "歌曲评级",
+        "乐队评级",
+        "高分评级",
+        "打歌分",
+        "匹配分"
+      ],
+      "body": "日文帮助说明，每支乐队按乐曲属性分别取最高乐曲评分再相加。国际服中文和英文帮助也写了按属性相加，但省略了“最高”这一限定。该评级影响激奏匹配和奖励。综合评级界面另有取前若干谱面的说明，单凭帮助无法确认具体取曲范围、单曲分数换算公式或舍入规则。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90007, ui_live_dialog_high_score_rating_tab1_1_0"
+      }
+    },
+    {
+      "id": "live-hsr-modes",
+      "title": "打激奏能刷 HSR 吗",
+      "keywords": [
+        "HSR",
+        "最高分评级",
+        "HighScoreRating",
+        "高分评级",
+        "激奏舞台",
+        "竞技场",
+        "Arena",
+        "挑战演出",
+        "挑战live",
+        "刷分",
+        "更新评级",
+        "计入评级"
+      ],
+      "body": "普通激奏演出可以更新 High Score Rating，按个人自由演出分记录，要排除激奏区间的额外加分。激奏舞台（GEKISO Arena）和挑战演出不计入最高分评级。",
+      "region": "all",
+      "locators": {
+        "MasterText": "Help_SubCategory_Description_90007, Help_SubCategory_Description_120003, ui_arena_live_result_no_high_score_rating, ui_challenge_live_result_no_high_score_rating"
+      }
+    }
+  ]
+}

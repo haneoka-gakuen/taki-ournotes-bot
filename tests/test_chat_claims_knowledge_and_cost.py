@@ -50,6 +50,60 @@ class LiveKnowledgeTests(unittest.TestCase):
         limit = 6 if scope.server == 'common' else 4
         return search.bounded(search.complete_sections(ranked, pool), limit, prioritize_adjacent=True)
 
+    def test_collection_rejects_missing_or_duplicate_cells_and_nonintegral_rates(self):
+        from scripts.build_live_tables import grid
+        from scripts.prepare_live_knowledge import shares
+
+        axes = (('phase', [1]), ('rank', [1, 2]))
+        row = dict(phase=1, rank=1, value=250)
+        rows = [dict(row, rank=2, value=190), row]
+        self.assertEqual(grid(rows, axes, 'value'), {1: [250, 190]})
+        for invalid in (rows[:1], [*rows, row], [row, dict(row, rank=3)]):
+            with self.assertRaises(ValueError):
+                grid(invalid, axes, 'value')
+        for weights in ([0, 0], [-1, 101], [1, 2]):
+            with self.assertRaises(ValueError):
+                shares(weights)
+
+    def test_numeric_claims_retain_table_and_calculation_sources(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for question, article, table, facts in (
+            ('LUCK 初始和续抽概率', 'on-live-lottery', 'GekisouLuckBonusLot',
+             ('10%/26%/20%/44%', '90%/70%/50%/30%', '重置')),
+            ('长条的抽选条累积量', 'on-live-gauge', 'GekisouLuckBasePoint',
+             ('50%/30%/20%', 'BAD、MISS 加0', '固定2')),
+            ('教学和正常打歌的抽选条上限', 'live-rush', 'Settings',
+             ('140', '70', '50/35', '旧版', '演出分加10%')),
+            ('激奏名次加成', 'on-live-ranking', 'GekisouRankingScoreBonus',
+             ('区间序号', '向下取整', '个人自由演出分')),
+            ('综合力和单键得分怎么算', 'live-base', 'Settings', ('101.9', '101', '90分')),
+        ):
+            with self.subTest(question=question):
+                hits = self.lookup(question, KnowledgeScope(server='common'))
+                self.assertIn(article, [c.doc_id for c in hits])
+                hit = next(c for c in hits if c.doc_id == article)
+                self.assertTrue(all(f in hit.text for f in facts))
+                refs = [r for r in hit.source_refs if 'MasterLive'+table+'.json?' in r.uri]
+                self.assertEqual(len(refs), 2)
+                self.assertTrue(any(r.kind == 'reviewed_analysis' for r in hit.source_refs))
+                self.assertNotIn('{', hit.text)
+
+    def test_rewritten_scoring_questions_find_calculations_in_the_first_batch(self):
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        for player, rewrite, expected, fact in (
+            ('日服激奏里的 luck 怎么玩啊？能抽到哪几种，哪个给的点数最多？',
+             '激奏 LUCK 玩法 抽到哪几种 点数', 'live-rush', '0/5/10/10'),
+            ('综合力1019、Lv5、折算数30，普通tap打P，满血开辅助没别的加成，单键90还是91分？',
+             '普通打歌 单键得分公式 综合力1019 Lv5 折算数30 普通tap PERFECT 满血开辅助 取整',
+             'live-base', '再向下取整'),
+        ):
+            with self.subTest(player=player):
+                first = self.lookup(player, KnowledgeScope(server='jp'), rewrite=rewrite)[0]
+                self.assertEqual(first.doc_id, expected)
+                self.assertIn(fact, first.text)
+
     def test_versions_follow_server_corrections_and_never_cross(self):
         from ournotes_bot.natural_query.native_tools import scope_for
 
@@ -231,7 +285,24 @@ class LiveKnowledgeTests(unittest.TestCase):
             ('common', '日服和国际服LUCK区间同分怎么判，英文有区别吗', 'live-luck', '最终激奏分', 'LUCK pt', '实际排名规则相同'),
             ('common', '国际服和日服luck同分规则一样吗', 'live-luck', '英文', '实际排名规则相同'),
             ('jp', '激奏有人点直接开始怎么抽歌', 'live-gekiso', '其他玩家', '全员'),
-            ('jp', 'RUSH续抽概率多少', 'live-rush', '概率'),
+            ('jp', 'RUSH续抽概率多少', 'on-live-lottery', '90%', '70%', '50%', '30%'),
+            ('common', '日服和国际服LUCK初始抽中rush的概率是44%吗', 'on-live-lottery', '44%', '权重'),
+            ('intl', 'LUCK有保底吗，几次必出rush', 'on-live-lottery', '保底', '必出'),
+            ('jp', '正常打歌要攒多少才抽一次？进 rush 后呢？加的那 10% 是加幸运点还是演出分？',
+             'live-rush', '140', '70', '10%', '演出分'),
+            ('intl', '国际服教学里那50和35是怎么回事', 'live-rush', '教学', '50', '35'),
+            ('jp', 'LUCK里普通tap打P、great、good各涨多少槽', 'on-live-gauge', '7/8/9', '5/6/7', '固定3'),
+            ('intl', 'Trace和长条中间点涨多少抽选条', 'on-live-gauge', '2', '中间点'),
+            ('common', 'SUPER LUCKY跟LUCKY RUSH单次各给多少pt', 'live-rush', '0/5/10/10', '直接'),
+            ('jp', '五人纯LUCK第一到第五的名次加分是多少', 'on-live-ranking', '250/190/160/100/100', '额外'),
+            ('intl', '激奏三种区间都有，排名加成多少', 'on-live-ranking', '370/290/250/170/170'),
+            ('jp', '激奏两种混合区间第一加多少', 'on-live-ranking', '333/222/111/100/100'),
+            ('jp', '打歌基础分公式，谱面等级怎么算', 'live-base', '0.005', '向上取整'),
+            ('intl', '空血后回血技能能救回来吗', 'live-life', '普通回血', '0'),
+            ('jp', 'JUST获得量阶梯奖励怎么算', 'live-count', '1/1/2/2/2/3'),
+            ('intl', '激奏COMBO按哪一帧算倍率', 'live-gekiso-combo', '40 ms'),
+            ('jp', '综合HSR和乐队评级的最高奖励档分别是多少', 'on-live-rating', '646000', '129200'),
+            ('intl', '激奏匹配范围按评级分几档', 'on-live-match', '115499', '重叠'),
             ('intl', '激奏奖励看个人还是全队', 'live-reward', '全员'),
             ('jp', 'HSR怎么算', 'live-hsr', '舍入'),
             ('intl', '竞技场能刷rating吗', 'live-hsr-modes', '不计入'),

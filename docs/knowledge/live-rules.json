@@ -67,7 +67,7 @@
         "辅助扣分",
         "辅助分数"
       ],
-      "body": "辅助模式让判定和滑条跟随更容易，Flick 也能点按。得分系数为 90%，全连记为 ASSIST FULL COMBO，不能取得 ALL PERFECT。判定表里的辅助等级和技能的判定辅助要分开看，不能据此断言开启模式就固定使用某一级窗口。",
+      "body": "辅助模式让判定和滑条跟随更容易，Flick 也能点按。得分系数为 {assist_score_percent}%，全连记为 ASSIST FULL COMBO，不能取得 ALL PERFECT。判定表里的辅助等级和技能的判定辅助要分开看，不能据此断言开启模式就固定使用某一级窗口。",
       "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_90011, Faq_Detail_19, Skill_Effect_Name_20",
@@ -88,7 +88,7 @@
         "转P",
         "判定转换"
       ],
-      "body": "辅助模式可选自动调整或固定最大。自动时打得更准会减弱辅助，固定最大则一直保持最强。主表辅助槽上限100，GREAT、GOOD、BAD、MISS 分别配置25、60、80、100点，降级的 PERFECT 计数为20。是否必须连续、何时清空未核实。时间窗随音符和等级查表。判定转换是另一种技能效果，例如激奏支援说明56在 COMBO 区间可限次把 GREAT 转成 PERFECT，指定成员对 GOOD 也生效。",
+      "body": "辅助模式可选自动调整或固定最大。自动时打得更准会减弱辅助，固定最大则一直保持最强。主表辅助槽上限{assist_gauge_point_max}，GREAT、GOOD、BAD、MISS 分别配置{assist_great_point}、{assist_good_point}、{assist_bad_point}、{assist_miss_point}点，降级的 PERFECT 计数为{assist_level_down_perfect_count}。是否必须连续、何时清空未核实。时间窗随音符和等级查表。判定转换是另一种技能效果，例如激奏支援说明56在 COMBO 区间可限次把 GREAT 转成 PERFECT，指定成员对 GOOD 也生效。",
       "locators": {
         "MasterText": "ui_option_basic_live_assist_info_message3, Gekisou_Support_Description_56",
         "MasterLiveSettings": "assist_gauge_point_max, assist_{great,good,bad,miss}_point, assist_level_down_perfect_count"
@@ -134,15 +134,20 @@
         "过关",
         "残血",
         "救血",
-        "LIFE"
+        "LIFE",
+        "回血技能",
+        "奶卡",
+        "超量回血",
+        "救回"
       ],
-      "body": "基础 LIFE 为 1000。结束时至少剩 1 点才算通关，归零仍可打到曲终，帮助说明这种情况不算通关。主表的零血计分系数是 0.3，按配队引擎复算，按音符结算时的 LIFE 应用，不会把此前累计的总分打三折。仅凭这些资料无法确定某个回血技能能否把零血救回。",
+      "body": "基础 LIFE 为 {life_base}，结束时至少剩 1 点才算通关。归零仍可打到曲终。引擎按音符结算时的 LIFE 应用零血系数 {note_score_life_onus_factor}，此前分数不变。按旧版记录和引擎的普通回血规则，0血时回血无效。有血时允许超量的恢复上限是最大值的2倍，已超当前上限不会因回血倒扣。特殊复活另查。",
       "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_90002",
         "MasterLiveSettings": "life_base, note_score_life_onus_factor"
       },
-      "analysis": "life"
+      "analysis": "recovery",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
     {
       "id": "live-score",
@@ -157,15 +162,18 @@
         "中间点",
         "长条中间",
         "分值",
-        "按键分"
+        "按键分",
+        "音符分数",
+        "Trace权重"
       ],
-      "body": "游戏帮助确认操作精度和编队能力会影响分数。音符权重和判定权重分别计算。普通 Tap 和普通长条头尾的音符权重是 100%，长条中间点是 10%。按配队引擎复算，基础分还要考虑难度与整谱折算，再计连击、技能等倍率并逐音符取整。不能把一个判定的权重当作整首歌的得分比例。",
+      "body": "音符权重和判定权重分别算。按引擎对照操作编号，普通 Tap、普通长条头尾和普通拨动的音符权重为{tap}%，普通长条中间点和 Trace 节点为{tick}%。例如同条件下，长条中间点 PERFECT 的取整前基础分是普通单点 PERFECT 的十分之一。这里的操作编号和判定窗口的类型编号不同。",
       "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_90002",
-        "MasterLiveNoteParameter": "_noteOperateType=1,20,21,22, _scorePercent"
+        "MasterLiveNoteParameter": "_noteOperateType=1,20–22,40–42,60–63,120 → _scorePercent"
       },
-      "analysis": "score"
+      "analysis": "calculation",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
     {
       "id": "live-skills",
@@ -205,12 +213,14 @@
         "加分技能",
         "判定加分"
       ],
-      "body": "主表把一般加分、累积加分、连击加成和指定判定加分列为不同效果。按配队引擎的计分模型，同一音符上生效的一般加分与符合条件的指定判定加分相加，连击倍率另乘。例如一般加分 20% 和符合条件的判定加分 10% 同时生效时，这部分为 1.30 倍。这个例子不能推到所有技能，具体卡还要看条件、持续时间和上限。",
+      "body": "引擎按同一音符上已生效的一般加分和符合条件的判定加分相加。只指定 PERFECT 的加分不能套给 JUST。连击技能加在普通连击项内，激奏连击倍率另乘。例如一般加分20%和判定加分10%给1.30倍，普通100连加10%再加20%连击技能也得1.30倍，两项相乘为1.69倍。触发条件、时间和上限看卡。",
       "region": "all",
       "locators": {
-        "MasterText": "Skill_Effect_Name_9, Skill_Effect_Name_10, Skill_Effect_Name_11, Skill_Effect_Name_13"
+        "MasterText": "Skill_Effect_Name_9, Skill_Effect_Name_10, Skill_Effect_Name_11, Skill_Effect_Name_13",
+        "MasterLiveComboScoreBonus": "_comboBonusType=0, _requiredComboCount ≤ 100"
       },
-      "analysis": "skills"
+      "analysis": "calculation",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
     {
       "id": "live-gekiso",
@@ -228,7 +238,9 @@
         "联机",
         "匹配",
         "选歌",
-        "直接开始"
+        "直接开始",
+        "三种区间",
+        "区间组合"
       ],
       "body": "激奏最多 5 人，随机匹配参考最高分评级，也可以开房。每人可选一首候选曲或选「直接开始」。选「直接开始」时从其他玩家的候选曲里随机抽，全员都选「直接开始」时从所有歌曲抽。每场有 3 个区间，类型可在选曲时查看。JUST 比累计 JUST 数，COMBO 比区间最大连击，LUCK 比幸运点。不能由此认定每首歌三种各出现一次。",
       "region": "all",
@@ -267,17 +279,24 @@
         "带入",
         "继承连击",
         "激奏连击",
-        "combo区间"
+        "combo区间",
+        "计分帧",
+        "双押",
+        "连击获得量",
+        "门槛",
+        "激奏COMBO倍率"
       ],
-      "body": "激奏 COMBO 排名只看区间内的最大连击，不带入进区前的连击。中途断连不会抹掉此前在这段打出的最大值。最大连击相同再比较区间得分、区间 PERFECT 数，仍相同就并列。连击区还会提供额外的连击加成。",
+      "body": "激奏 COMBO 排名只看区间内的最大连击，不带入进区前的连击。中途断连不会抹掉此前在这段打出的最大值。最大连击相同再比较区间得分、区间 PERFECT 数，仍相同就并列。按引擎复算，GOOD及以上每次增加1加当前激奏连击获得量增量之和，向下取整。无保护的 BAD、MISS 断连。计分时激奏连击倍率取前一 40 ms 计分帧末记录，1000 ms 查到960 ms，1001 ms 查到1000 ms。新跨过门槛的激奏连击获得量技能从达标音符谱面时间后1 ms生效，同刻双押不吃这次新增量。",
       "region": "all",
       "locators": {
-        "MasterText": "Help_SubCategory_Description_120007, tutorial_live_gekisou_review_combo_summary_message"
-      }
+        "MasterText": "Help_SubCategory_Description_120007, tutorial_live_gekisou_review_combo_summary_message, Gekisou_Skill_Description_4, 12, 13"
+      },
+      "analysis": "counts",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
     {
       "id": "live-rush",
-      "title": "LUCK 抽选和 RUSH 如何运作",
+      "title": "激奏 LUCK 玩法、四种抽选结果的点数和 RUSH 门槛",
       "keywords": [
         "LUCK",
         "RUSH",
@@ -290,14 +309,36 @@
         "概率",
         "保底",
         "连抽",
-        "幸运槽"
+        "幸运槽",
+        "攒多少",
+        "抽一次",
+        "满槽",
+        "上限",
+        "教学",
+        "新手教程",
+        "直接给点",
+        "单次pt",
+        "演出分",
+        "四种",
+        "攒多少抽一次",
+        "教学门槛",
+        "抽选条上限",
+        "抽选结果",
+        "获得点数",
+        "幸运条",
+        "幸运点数",
+        "LUCK玩法",
+        "抽到",
+        "哪几种"
       ],
-      "body": "LUCK 区间接音符积攒抽选条，满槽抽一次。点数从高到低为 LUCKY RUSH、SUPER LUCKY、LUCKY、NO LUCK。正常抽选条上限 140，进入 RUSH 后降到 70，RUSH 加分配置为 10%。RUSH 有机会持续，帮助没有给出固定续抽概率或必出次数。",
+      "body": "LUCK 区间接音符攒幸运条，满槽抽一次，平时上限{gekisou_luck_gauge_max}，RUSH 中{gekisou_luck_gauge_max_rush}，教学另用{tutorial_gekisou_luck_gauge_max}/{tutorial_gekisou_luck_gauge_max_rush}。正常加槽溢出保留余量。RUSH 给演出分加{gekisou_luck_rush_score_bonus_percent}%，连中不重复叠加。按旧版客户端和引擎复算，NO LUCK、LUCKY、SUPER LUCKY、LUCKY RUSH 单次直接给的点数依次为 0/5/10/10 pt。帮助120008把 RUSH 排在 SUPER 之上，没列数值。两者直接给点相同，RUSH 另有降门槛、加分和续抽效果。",
       "region": "all",
       "locators": {
         "MasterText": "Help_SubCategory_Description_120008, Help_SubCategory_Description_120009",
-        "MasterLiveSettings": "gekisou_luck_gauge_max, gekisou_luck_gauge_max_rush, gekisou_luck_rush_score_bonus_percent"
-      }
+        "MasterLiveSettings": "gekisou_luck_gauge_max{,_rush}, tutorial_gekisou_luck_gauge_max{,_rush}, gekisou_luck_rush_score_bonus_percent"
+      },
+      "analysis": "lottery",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     },
     {
       "id": "live-luck",
@@ -312,9 +353,12 @@
         "LUCK点数",
         "LUCK pt",
         "LUCK平局",
-        "LUCK英文帮助"
+        "LUCK英文帮助",
+        "同点",
+        "LUCK同点",
+        "P数"
       ],
-      "body": "日服和国际服的激奏 LUCK 区间实际排名规则相同。先比本区间最终 LUCK pt，点数相同才比区间得分，再相同看区间 PERFECT 数，三项全同则并列。国际服英文帮助 120008 把第一项写成最终激奏分，这是译文出入。两服局内教程（含国际服英文教程）和帮助 120005 都说明比点数。教程还说明名次影响得分加成。两服实际排序已由维护者确认，与日文、中文、韩文排名说明和配队引擎复算一致。",
+      "body": "日服和国际服的激奏 LUCK 区间实际排名规则相同。先比本区间最终 LUCK pt，点数相同才比区间得分，再相同看区间 PERFECT 数（P数），三项全同则并列。国际服英文帮助 120008 把第一项写成最终激奏分，这是译文出入。两服局内教程（含国际服英文教程）和帮助 120005 都说明比点数。教程还说明名次影响得分加成。两服实际排序已由维护者确认，与日文、中文、韩文排名说明和配队引擎复算一致。",
       "region": "all",
       "locators": {
         "MasterText": "tutorial_live_gekisou_review_luck_summary_message, Help_SubCategory_Description_120005, Help_SubCategory_Description_120008"
@@ -390,6 +434,122 @@
       "locators": {
         "MasterText": "Help_SubCategory_Description_90007, Help_SubCategory_Description_120003, ui_arena_live_result_no_high_score_rating, ui_challenge_live_result_no_high_score_rating"
       }
+    },
+    {
+      "id": "live-luck-support",
+      "title": "LUCK 抽选保底技能会改变哪些概率",
+      "keywords": [
+        "保底",
+        "保底概率",
+        "预抽",
+        "幸运保底",
+        "至少幸运"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterText": "Gekisou_Support_Description_66, 71",
+        "MasterLiveGekisouLuckBonusLot": "_chanceLotType=0, _lotResult, _weight"
+      },
+      "body": "激奏支援66、71在 LUCK 区间开始时有概率发动，限次保底 LUCKY，指定成员可保底 SUPER。按引擎从初始表复算，排除低档权重后整除平分，保底 LUCKY 时剩下三档权重为29/23/47，总计99。保底 SUPER 时为38/62。已预抽的结果不受后来生效的保底影响。具体次数和发动率看卡。",
+      "analysis": "lottery",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+    },
+    {
+      "id": "live-luck-buffs",
+      "title": "LUCK 技能的充槽、加点和得分效果",
+      "keywords": [
+        "充槽加成",
+        "抽选条累积量",
+        "补槽",
+        "得分上限",
+        "RUSH加成"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterText": "Gekisou_Skill_Description_7, 14, Gekisou_Support_Description_31, 96"
+      },
+      "body": "激奏技能7提升每个音符的充槽量，14在触发 RUSH 时另给 LUCK pt。激奏支援96在 NO LUCK 后按当前槽上限的一定比例补槽，最多一次。支援31在 RUSH 中另加得分。按引擎复算，补槽取整舍去小数。LUCK 专属演出得分项为100%加生效的该项加成，封顶200%。加幸运点、充槽和演出加分各算各的。",
+      "analysis": "gauge",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+    },
+    {
+      "id": "live-base",
+      "title": "打歌基础分公式与两次取整",
+      "keywords": [
+        "算分",
+        "基础分",
+        "计分公式",
+        "谱面等级",
+        "单键分",
+        "综合力",
+        "折算数",
+        "难度系数",
+        "取整",
+        "顺序",
+        "单键得分公式",
+        "分数取整"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterLiveSettings": "note_score_adjustment_factor, assist_score_percent, note_score_life_onus_factor"
+      },
+      "body": "按引擎复算，无额外活动修正时，难度系数＝1＋(整数谱面等级−5)×0.005。整谱计分节点的音符权重相加后向上取整为折算数，3个100%加4个10%折成4。单键先算 {note_score_adjustment_factor}×综合力×难度系数×音符权重×判定权重×连击项×加分技能项×LUCK得分项÷折算数，向下取整。再乘 LIFE 和辅助系数，再向下取整。例如普通 Tap 判 PERFECT，101.9先取101，开辅助且有血得90分。",
+      "analysis": "calculation",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+    },
+    {
+      "id": "live-conversion",
+      "title": "判定转换技能什么时候扣次数",
+      "keywords": [
+        "判定转换",
+        "次数",
+        "消耗",
+        "GREAT转P"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterText": "Support_Skill_Description_33, 34"
+      },
+      "body": "普通演出支援33、34在该成员演出技能期间限次将 GREAT 转成 PERFECT，指定成员也能转 GOOD。引擎按首次成功转换消耗一次，没命中条件不扣次数。若只转 GREAT 且只剩1次，先打 GOOD 再打两个 GREAT，最终为 GOOD、PERFECT、GREAT。",
+      "analysis": "support",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+    },
+    {
+      "id": "live-expansion",
+      "title": "JUST 判定范围扩大技能如何叠加",
+      "keywords": [
+        "JUST扩窗",
+        "判定扩大",
+        "判定范围扩大",
+        "扩大比例",
+        "叠加扩窗"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterText": "Gekisou_Support_Description_46–55",
+        "MasterLiveJudgementTiming": "_noteJudgementType=1, _noteSimulateJudgement=6,1"
+      },
+      "body": "JUST 区间的扩窗支援按引擎对有基础窗的音符分前后两侧算。每次用基础单侧宽度乘提升比例，取最近整数，恰好半毫秒取相邻偶数。增量加在当前宽度上，受该侧 MISS 阈值限制。例如同一音符两次各扩大50%，每次都按原始基础窗计算增量。能否同时生效看具体卡。不能给未列 JUST 窗的长按尾直接套用。",
+      "analysis": "support",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
+    },
+    {
+      "id": "live-count",
+      "title": "激奏 JUST 获得量与阶梯奖励",
+      "keywords": [
+        "JUST获得量",
+        "累计JUST",
+        "阶梯奖励",
+        "叠层",
+        "J数"
+      ],
+      "region": "all",
+      "locators": {
+        "MasterText": "Gekisou_Skill_Description_1, 10, 11"
+      },
+      "body": "按引擎复算，命中 JUST 时，把1加当前普通 JUST 获得量增量之和向下取整得 d。分档基数先加 d，再按新基数算阶梯奖励，本次共加 d 加阶梯奖励。奖励本身不滚回基数。假设每满3次获得量再加1、至少能叠两档且无其他加成，前6次命中依次加 1/1/2/2/2/3，累计11，基数仍是6。具体档数看技能。",
+      "analysis": "counts",
+      "analysis_revision": "0e576862fe728f913fdeea57051f16282c638684"
     }
   ]
 }

@@ -28,9 +28,10 @@
 
 问「PERFECT 的判定区间多大来着」时，先看普通单点，同时说明其他音符会有差异。追问「国际服呢」「粉键呢」时，分别按新服和新音符重新取证。主表列出的是时间阈值，不能据此断言刚好卡线时的客户端判定。判定转换技能、辅助模式和判定时机偏移各有独立依据。
 
-- [数值表](knowledge/live-tables.json) 保存时间窗、判定权重与扣血、连击档位。按 [公开索引](https://metadata.bdon.moe/index.json) 保存四区文件，目录结构见 [提取脚本](../scripts/build_live_tables.py)。用 `python scripts/build_live_tables.py SNAPSHOT` 重建。核对文件摘要、四区内容、判定名称和辅助等级，分服差异须拆开审查。名称依据 JudgementSprite，音符映射与连击累加是配队引擎解释。判定编号 8 与音符类型 12 保留未知。
-- [解释稿](knowledge/live-rules.json) 的 locators 对应各服游戏帮助、界面文本和主表字段。更新时逐项复核原文与条件，再更新 verified。客户端版本与资源编号分别记录。每篇草稿用 `applicability.server_versions` 逐服标明客户端版本，键须与 `servers` 一致。只允许当前稿在 `game_version` 为空时使用。点名版本时，所问各服均须匹配。未指定版本时沿用当前规则。LUCK 的共用稿对照局内教程、激奏类型说明和排名说明，保留英文帮助第一项的译文出入。
-- [引擎复算](knowledge/live-engine.md) 列明音符映射、技能、计分、LIFE、连击和 LUCK 排名的计算依据。引擎解释单独标注 `reviewed_analysis`。更新时先提交复算说明，再把对应解释稿的 `analysis_revision` 指向该提交的完整哈希。未指定时使用生成脚本的 `ENGINE_REVISION`。逐个检查链接及例子，避免无关稿件跟着变动。
+- [数值表](knowledge/live-tables.json) 保存时间窗、判定权重与扣血、连击档位、计分设置、音符权重、LUCK、区间名次加成、HSR 奖励与匹配范围。按 [公开索引](https://metadata.bdon.moe/index.json) 保存四区文件，目录结构见 [提取脚本](../scripts/build_live_tables.py)。用 `python scripts/build_live_tables.py SNAPSHOT` 重建。核对文件摘要、四区内容、判定名称和辅助等级，分服差异须拆开审查。名称依据 JudgementSprite，音符映射与连击累加是配队引擎解释。判定编号 8 与音符类型 12 保留未知。
+- [解释稿](knowledge/live-rules.json) 的 locators 对应各服游戏帮助、界面文本和主表字段。更新时逐项复核原文与条件，再更新 verified。正文中的花括号取自数值表的 settings，tap、tick 来自 notePercent 的操作分组。客户端版本与资源编号分别记录。每篇草稿用 `applicability.server_versions` 逐服标明客户端版本，键须与 `servers` 一致。只允许当前稿在 `game_version` 为空时使用。点名版本时，所问各服均须匹配。未指定版本时沿用当前规则。LUCK 的共用稿对照局内教程、激奏类型说明和排名说明，保留英文帮助第一项的译文出入。
+- [引擎复算](knowledge/live-engine.md) 列明音符映射、技能、计分、LIFE、连击和 LUCK 排名的计算依据。引擎解释单独标注 `reviewed_analysis`。更新时先提交复算说明，再把对应解释稿的 `analysis_revision` 指向该提交的完整哈希。生成稿中的激奏计算引用 `VALUES_REVISION`，其余未指定时用 `ENGINE_REVISION`。逐个检查链接及例子，避免无关稿件跟着变动。
+- 复核 LUCK 时分别问普通与教学上限、单键充槽、单抽直接给点、连续 RUSH 权重、技能保底和演出得分。区分旧版客户端计算记录、现版四区配置、引擎复算和帮助原文。名次加分按三段的组合选行。HSR 奖励门槛不能当成单曲评级公式。
 - 用 `python scripts/prepare_live_knowledge.py BASE NEW > preview.json` 从完整快照生成新目录。核对基线指纹、增量清单和 NEW/advanced 下每篇正文。输出的 delivery 可按原有大包流程校验。目录含完整原库，仅在本地保管。维护者确认之前只预览，不能把草稿当成已批准的模型证据。
 - [回归用例](../tests/test_chat_claims_knowledge_and_cost.py) 逐题检查来源和正文是否在同一段。全库复验时只在隔离进程内将待审稿加入预览索引，另查正式索引仍排除它们。用相同的 4 段预算（两服比较 6 段）、6,000 字符上限分别检查词法和混合检索。实模另记选源、追问的区服、最终答复及未确认项。
 

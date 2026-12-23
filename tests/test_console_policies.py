@@ -4490,6 +4490,27 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([doc['doc_id'] for doc in data['documents']],[doc_id])
                 self.assertEqual([chunk['text'].rstrip() for chunk in data['passages']],[passage])
 
+    async def test_just_window_reads_the_approved_shared_rule_in_the_requested_version(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        passage = '合成扩窗规则。两个JUST扩窗按基础窗分别取整后叠加。'
+        fixture.write_fixture(doc_id='live-expansion', server=('jp', 'intl'),
+                              server_versions={'jp': '1.3.0', 'intl': '1.3.1'}, text=passage)
+        fixture.service.refresh()
+        self.backend.knowledge = fixture.service
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('已回答本题。')
+        plan, attempts = await self.prepare_native('/聊 国际服 1.3.1 JUST 扩窗怎么叠？')
+        self.assertEqual(len(attempts), 1)
+        evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
+        self.assertEqual(evidence['status'], 'ok')
+        data = json.loads(evidence['data'])
+        self.assertEqual([p['text'].rstrip() for p in data['passages']], [passage])
+        self.event(plan, 'intent'); self.event(plan, 'ack')
+
     async def test_just_scope_reads_the_explicit_date_and_version_without_substitution(self):
         from ournotes_bot.domain.knowledge import KnowledgeScope
         from test_platform_boundary import KnowledgeAuthorityTests
@@ -16058,7 +16079,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     def test_public_checks_follow_fact_and_speaker_not_catalog_membership(self):
         from ournotes_bot.application.chat_topics import addressed_public_check as check
-        for text in ('星云巡演几点开演？', '蓝港国际展览哪天开票？', '查一下北站末班车时间',
+        for text in ('演出几点开场？', '星云巡演的演出分几场？', '星云巡演几点开演？', '蓝港国际展览哪天开票？', '查一下北站末班车时间',
                      '帮我上网查明天博物馆几点开门', '帮我核实一下灯塔节是否延期', '向出版社核对新书发售日期',
                      '雾都电视台的首播时间改了吗？', '这次海星GO几点开演？',
                      '友邻线下活动票价公布了吗', '帮我查一下现在的新闻', '离星云演唱会还有多久？'):
@@ -16067,6 +16088,8 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(check(text, [], 'a', 'current').kind, 'availability', text)
         for text in ('你会去看演出吗？', '你觉得这次演出好看吗？', '我刚从场馆回来，累死了',
                      '日服挑战演出怎么跳过？', '游戏里 MyGO 自由演出是几点？', '演出得分是怎么计算的？',
+                     '正常打歌要攒多少才抽一次？进 rush 后呢？加的那 10% 是加幸运点还是演出分？',
+                     '演出分数怎么算？', '加的是演出分还是奖励？',
                      '群里说好看完公演在哪等？', '我和朋友的演出票放哪儿了？', '上次说的暗号是什么？',
                      '活动门票怎么拿？', '刚才我引用的消息是什么？'):
             self.assertFalse(check(text, [], 'a', 'current').kind, text)

@@ -229,11 +229,12 @@ def guarded_mechanic(question):
     return field.group(), subsystem
 
 
+_JUST_WINDOWS = ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding', 'live-expansion'))
 _JUST_EVIDENCE = {
-    'just_window': ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding')),
+    'just_window': _JUST_WINDOWS,
     'just_score': ('激奏区间怎样比较 JUST 数量 区间得分 PERFECT', ('on-09-score', 'game-gekiso-just-judgment')),
     'just_card': ('扩大判定持续多久 JUST支援5级零秒是不是无效', ('jp110-just-support-levels',)),
-    'just_minimum': ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding')),
+    'just_minimum': _JUST_WINDOWS,
 }
 _REGION_NAME = {'jp':'日服','intl':'国际服','common':'各区服'}
 _TEAM_BUILDER_HELP = 'on-haneoka-team-builder-help'

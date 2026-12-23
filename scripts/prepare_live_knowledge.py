@@ -17,6 +17,7 @@ from ournotes_bot.sources.knowledge_files import eligible, parse_document, scan_
 DATA = ROOT / 'docs/knowledge'
 GRADES = {'5': 'PERFECT', '4': 'GREAT', '3': 'GOOD', '2': 'BAD', '1': 'MISS', '6': 'JUST'}
 ENGINE_REVISION = '00864d0d10ea7ed2496c20d154cb6dbbd40832fa'
+VALUES_REVISION = '0e576862fe728f913fdeea57051f16282c638684'
 ENGINE_NOTE = 'https://github.com/haneoka-gakuen/taki-ournotes-bot/blob/{revision}/docs/knowledge/live-engine.md'
 
 
@@ -88,6 +89,88 @@ def tables(data):
                         'combo', 'COMBO 连击加成与分数倍率', ['连击加成', '连击倍率', '多少连', '连击上限'], '\n'.join(lines), 'combo')
 
 
+    for article in gekiso_tables(data):
+        article['analysis_revision'] = VALUES_REVISION
+        yield article
+    yield from rating_tables(data)
+
+
+def joined(numbers):
+    return '/'.join(map(str, numbers))
+
+
+def shares(weights):
+    total = sum(weights)
+    if min(weights) < 0 or total <= 0 or any(w*100 % total for w in weights):
+        raise ValueError('Review lottery weights')
+    return '/'.join(f'{w*100//total}%' for w in weights)
+
+
+def gekiso_tables(data):
+    gauge = data['gauge']
+    if set(gauge) != {'0/3', '0/4', '0/5', '1/5'}:
+        raise ValueError('Review note categories for LUCK')
+
+    def distribution(key):
+        points = sorted(gauge[key], key=int)
+        weights = [gauge[key][p] for p in points]
+        rates = shares(weights)
+        return '固定'+points[0] if len(points) == 1 else f'{joined(points)}（{rates}）'
+
+    yield table_article(
+        'GekisouLuckBasePoint', '_noteCategory × _noteSimulateJudgement → _basePoint, _weight',
+        'gauge', 'LUCK 每个音符涨多少抽选条',
+        ['充槽', '涨槽', '攒槽', '加槽', '攒条', '抽选条累积量', '幸运槽', '每个键', '长条中间点'],
+        '按引擎复算，普通 Tap、普通长条头尾和普通拨动每次加的槽量按权重抽取。'
+        f"PERFECT（P）{distribution('0/5')}，GREAT（G）{distribution('0/4')}，GOOD{distribution('0/3')}，BAD、MISS 加0。"
+        f"普通长条中间点和 Trace 有效子节点{distribution('1/5')}，特殊操作另算。"
+        '有充槽加成时，基础值乘（1＋加成）向下取整，如7加20%得8。槽量不能直接算作 LUCK pt。', 'gauge')
+
+    lots = data['lotWeights']
+    if set(lots) != set('01234') or any(row[:2] != [0, 0] for k, row in lots.items() if k != '0'):
+        raise ValueError('Review RUSH continuation')
+    continuation = '/'.join(shares(lots[k]).split('/')[-1] for k in '4321')
+    yield table_article(
+        'GekisouLuckBonusLot', '_chanceLotType 0/4/3/2/1 × _lotResult 0–3 → _weight',
+        'lottery', 'LUCK 初始概率和 RUSH 续抽概率',
+        ['初始概率', '抽中', '续抽', '连中', '连抽', '概率', '续杯', '权重', '必出', '几率', '连出'],
+        '无技能修正时，按引擎和主表权重计算。初始 NO LUCK、LUCKY、SUPER LUCKY、LUCKY RUSH '
+        f"依次为 {shares(lots['0'])}。已连续中 RUSH 1/2/3/至少4次时，下一抽续中概率依次为 {continuation}，"
+        '其余全是 SUPER。抽到非 RUSH 就重置。连中次数不等于累计抽数。没有固定几抽必出 RUSH 的保底，限次保底技能另算。', 'lottery')
+
+    lines = ['按整首歌三个区间的类型组合选行。每行按第1到第5名列区间额外加分百分比。']
+    for pattern, label in [('1', '全同（含纯 LUCK）'), ('3', '两种混合'), ('2', '三种各一次')]:
+        lines.append(f"{label} +{joined(data['rankPercent'][pattern])}%。")
+    lines.append('引擎按本区间得分乘百分比向下取整，再加回原分。表中 count 表示区间序号。'
+                 '加到激奏分，不加幸运点或个人自由演出分。')
+    yield table_article(
+        'GekisouRankingScoreBonus', '_missionPattern × _count × _rank → _scoreBonusPercent',
+        'ranking', '激奏各名次加分和区间排名加成',
+        ['纯LUCK', '纯COMBO', '纯JUST', '五人', '第几名', '名次加成', '名次加分', '排名加成',
+         '区间第一', '第一到第五', '三种各一次', '两种混合'], '\n'.join(lines), 'ranking')
+
+
+def rating_tables(data):
+    lines = ['每组依次为grade 0–2，行内step 0–5。']
+    for key, title in [('Band', '乐队'), ('Total', '综合')]:
+        lines.append(title)
+        lines.extend(joined(data['rating'][key][k]) for k in '012')
+    lines.append('奖励门槛不能推出评分上限或公式。')
+    locator = '_grade × _step → _rating, _liveMusicRewardIds'
+    rating = table_article('BandHighScoreRating', locator, 'rating', 'HSR 乐队和综合奖励档',
+                           ['评级门槛', '评级档位', '最高奖励档', '综合评级', '乐队评级奖励'], '\n'.join(lines))
+    rating['locators']['MasterLiveTotalHighScoreRating'] = locator
+    yield rating
+
+    lines = ['激奏匹配参考最高分评级。主表按阶段列出匹配范围，区间有重叠。']
+    for phase, ranges in data['matching'].items():
+        lines.append(f"阶段{phase} " + '、'.join(f'{low}–{high}' for low, high in ranges))
+    lines.append('仅凭配置不能确定等待多久扩大范围、具体选哪个区间或对手是谁。')
+    yield table_article('GekisouMatchingBucket', '_phase, _rangeType → _min, _max',
+                        'match', '激奏匹配范围和评级分档', ['匹配范围', '匹配分段', '匹配区间', '匹配池', '匹配机制'],
+                        '\n'.join(lines))
+
+
 def render(article, data):
     region = article['region']
     clients = data['clients']
@@ -130,7 +213,15 @@ def drafts():
     rules = json.loads((DATA / 'live-rules.json').read_bytes())
     if rules['verified'] != data['verified']:
         raise ValueError('Review game help and settings against the new snapshot')
-    for article in [*tables(data), *rules['articles']]:
+    for article in tables(data):
+        yield render(article, data)
+    weights = data['notePercent']
+    for group in [('1', '20', '22', '40', '41', '42'), ('21', '60', '61', '62', '63', '120')]:
+        if len({weights[k] for k in group}) != 1:
+            raise ValueError('Review grouped note weights')
+    values = dict(data['settings'], tap=weights['1'], tick=weights['21'])
+    for article in rules['articles']:
+        article['body'] = article['body'].format_map(values)
         yield render(article, data)
 
 

@@ -133,7 +133,7 @@ def gekiso_tables(data):
     yield table_article(
         'GekisouLuckBonusLot', '_chanceLotType 0/4/3/2/1 × _lotResult 0–3 → _weight',
         'lottery', 'LUCK 初始概率和 RUSH 续抽概率',
-        ['初始概率', '抽中', '续抽', '连中', '连抽', '概率', '续杯', '权重', '必出', '几率', '连出'],
+        ['初始概率', '抽中', '续抽', '连中', '连抽', '概率', '续杯', '权重', '自然保底', '几次没出', '必出', '几率', '连出'],
         '无技能修正时，按引擎和主表权重计算。初始 NO LUCK、LUCKY、SUPER LUCKY、LUCKY RUSH '
         f"依次为 {shares(lots['0'])}。已连续中 RUSH 1/2/3/至少4次时，下一抽续中概率依次为 {continuation}，"
         '其余全是 SUPER。抽到非 RUSH 就重置。连中次数不等于累计抽数。没有固定几抽必出 RUSH 的保底，限次保底技能另算。', 'lottery')

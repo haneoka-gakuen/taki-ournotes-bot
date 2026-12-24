@@ -224,7 +224,8 @@ class ArchitectureTests(unittest.TestCase):
         with self.subTest(access="protocol"):
             self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.chat_agent",
                                          "ournotes_bot.application.backend_protocol", "_decode"), self.check()[0])
-        self.write("query.new", "class C:\n def m(self): return load('ournotes_bot.ai_client')\n"
+        self.write("query.new", "class C:\n from json import loads as load\n"
+                   " def m(self): return load('ournotes_bot.ai_client')\n"
                    "from importlib import import_module as load")
         with self.subTest(access="dynamic"):
             self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
@@ -242,6 +243,31 @@ class ArchitectureTests(unittest.TestCase):
                                              "ournotes_bot.application." + service, "_decode"), self.check()[0])
         self.write("application.helper", "from .backend_protocol import decode")
         self.assertEqual(self.check(), (set(), set()))
+
+    def test_recovery_is_an_entry_even_behind_personal_services(self):
+        self.write("application.recovery_entry", "from .backend_bootstrap import build_backend")
+        self.write("main", "from .application.recovery_entry import recover")
+        self.write("application.backend", "async def chat_status(request):\n from .chat_admin import status")
+        self.write("application.chat_agent", "from .story_service import read")
+        self.assertEqual(self.check(), (set(), set()))
+        for source in ("query.new", "application.query_runtime", "application.story_service",
+                       "application.chat_admin", "application.helper"):
+            for suffix in ("", ".child"):
+                with self.subTest(source=source, suffix=suffix):
+                    self.write(source, f"from ournotes_bot.application.recovery_entry{suffix} import recover")
+                    self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
+                    self.write(source, "")
+
+    def test_shared_services_keep_their_internal_private_dependencies(self):
+        self.write("application.chat_agent", "from .helper import decode")
+        self.write("application.helper.__init__", "from .impl import _run as decode")
+        self.write("application.helper.impl", "from ..backend_protocol import decode\nfrom ..story_service import read")
+        self.write("application.backend_protocol", "from .replies import _fmt")
+        self.assertEqual(self.check(), (set(), set()))
+        for service in ("backend_protocol", "story_service"):
+            with self.subTest(service=service):
+                self.write("application.helper.impl", f"from ..{service} import _decode as decode")
+                self.assertEqual({v.symbol for v in self.check()[0]}, {"_decode"})
 
     def test_dotted_private_access_and_dynamic_fromlist(self):
         self.write("application.backend_protocol", "")

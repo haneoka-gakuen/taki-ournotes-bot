@@ -93,6 +93,11 @@ def query_entry(name: str) -> bool:
                                     "backend", "backend_bootstrap"})
 
 
+def service_boundary(name: str) -> bool:
+    """Public interfaces keep their own internals when called by chat helpers."""
+    return not chat_core(name) and (query_entry(name) or personal(name) or app_module(name) in SHARED_HOSTS)
+
+
 def personal_wiring(module: str, tree: ast.Module) -> dict[ast.stmt, set[tuple[str, str]]]:
     """Only these guarded imports belong to the personal side of a shared root."""
     wiring = {}
@@ -317,10 +322,8 @@ def violations(edges: set[Edge]) -> set[Violation]:
             fail("core-no-qq")
         if source not in {"platforms", "bootstrap"} and target == "bootstrap":
             fail("no-bootstrap-backedge")
-        if (under(edge.target, APP + "backend_bootstrap") and source != "bootstrap"
-                and edge.source != APP + "recovery_entry"):
-            fail("no-bootstrap-backedge")
-        if edge.target == APP + "recovery_entry" and (edge.source in hosts or edge.source in chat):
+        if (source != "bootstrap" and edge.source != APP + "recovery_entry"
+                and (under(edge.target, APP + "backend_bootstrap") or under(edge.target, APP + "recovery_entry"))):
             fail("no-bootstrap-backedge")
         if source == "pure" and (under(edge.target, PACKAGE) and target != "pure"
                                  or not under(edge.target, PACKAGE)
@@ -357,8 +360,9 @@ def violations(edges: set[Edge]) -> set[Violation]:
         # concrete transport borrowing and legacy facade borrowing are debt.
         cross = source != target or source in {"sources", "query-entry"} and edge.source != edge.target
         if source == target == "application":
-            cross = (chat_core(edge.source) != chat_core(edge.target)
-                     or edge.source in chat and not chat_core(edge.target) and edge.source != edge.target
+            helper_to_service = (src != dst and edge.source in chat and not service_boundary(edge.source)
+                                 and service_boundary(edge.target))
+            cross = (chat_core(edge.source) != chat_core(edge.target) or helper_to_service
                      or (src == "chat_jobs") != (dst == "chat_jobs")
                      or (src == "model_runtime") != (dst == "model_runtime"))
         if edge.symbol.startswith("_") and cross and under(edge.target, PACKAGE):

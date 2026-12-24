@@ -159,8 +159,8 @@ def scoped_references(tree, bindings):
     """Resolve imports per lexical scope, including globals imported after a def."""
     functions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
-    def scope(body, aliases, enclosing=None):
-        deferred = []
+    def scope(body, aliases, methods=None):
+        deferred = [] if methods is None else methods
 
         def visit(node):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -181,14 +181,17 @@ def scoped_references(tree, bindings):
                 for child in ast.iter_child_nodes(node):
                     if not isinstance(child, ast.stmt) and child is not node.body:
                         yield from visit(child)
+                if not isinstance(node, ast.Lambda):
+                    aliases.pop(node.name, None)
                 deferred.append(node)
             elif isinstance(node, ast.ClassDef):
                 for child in ast.iter_child_nodes(node):
                     if not isinstance(child, ast.stmt):
                         yield from visit(child)
-                # Methods do not close over the class namespace.
-                outer = aliases if enclosing is None else enclosing
-                yield from scope(node.body, outer.copy(), outer)
+                # Class statements run now. Methods share the enclosing function
+                # or module's deferred queue, including its later imports.
+                yield from scope(node.body, aliases.copy(), deferred)
+                aliases.pop(node.name, None)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 aliases.pop(node.id, None)
             else:
@@ -199,8 +202,10 @@ def scoped_references(tree, bindings):
 
         for stmt in body:
             yield from visit(stmt)
+        if methods is not None:
+            return
         for fn in deferred:
-            local = (aliases if enclosing is None else enclosing).copy()
+            local = aliases.copy()
             for arg in ast.iter_child_nodes(fn.args):
                 if isinstance(arg, ast.arg):
                     local.pop(arg.arg, None)
@@ -312,8 +317,10 @@ def violations(edges: set[Edge]) -> set[Violation]:
             fail("core-no-qq")
         if source not in {"platforms", "bootstrap"} and target == "bootstrap":
             fail("no-bootstrap-backedge")
-        if (edge.target == APP + "backend_bootstrap" and source != "bootstrap"
+        if (under(edge.target, APP + "backend_bootstrap") and source != "bootstrap"
                 and edge.source != APP + "recovery_entry"):
+            fail("no-bootstrap-backedge")
+        if edge.target == APP + "recovery_entry" and (edge.source in hosts or edge.source in chat):
             fail("no-bootstrap-backedge")
         if source == "pure" and (under(edge.target, PACKAGE) and target != "pure"
                                  or not under(edge.target, PACKAGE)
@@ -351,6 +358,7 @@ def violations(edges: set[Edge]) -> set[Violation]:
         cross = source != target or source in {"sources", "query-entry"} and edge.source != edge.target
         if source == target == "application":
             cross = (chat_core(edge.source) != chat_core(edge.target)
+                     or edge.source in chat and not chat_core(edge.target) and edge.source != edge.target
                      or (src == "chat_jobs") != (dst == "chat_jobs")
                      or (src == "model_runtime") != (dst == "model_runtime"))
         if edge.symbol.startswith("_") and cross and under(edge.target, PACKAGE):

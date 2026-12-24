@@ -168,7 +168,11 @@ class ArchitectureTests(unittest.TestCase):
                 self.write(name, "")
         self.write("application.backend", "from .backend_bootstrap import build_backend")
         self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
+        self.write("application.backend", "from .recovery_entry import recover")
+        self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
         self.write("application.backend", "")
+        self.write("application.recovery_entry", "from .backend_bootstrap import build_backend")
+        self.assertEqual(self.check(), (set(), set()))
         self.write("application.delivery_ledger", "from .bridge import run")
         self.write("application.bridge", "from .chat_agent import ChatAgent")
         self.assertIn("host-no-chat-core", {v.rule for v in self.check()[0]})
@@ -211,6 +215,33 @@ class ArchitectureTests(unittest.TestCase):
         self.write("query.new", "from importlib import import_module as load\n"
                    "items = [load for load in []]\nload('ournotes_bot.ai_client')")
         self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+
+    def test_method_sees_late_globals_but_not_class_aliases(self):
+        self.write("application.backend_protocol", "")
+        self.write("application.chat_topics", "")
+        self.write("application.chat_agent", "class C:\n from . import chat_topics as mod\n"
+                   " def m(self): return mod._decode()\nfrom . import backend_protocol as mod")
+        with self.subTest(access="protocol"):
+            self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.chat_agent",
+                                         "ournotes_bot.application.backend_protocol", "_decode"), self.check()[0])
+        self.write("query.new", "class C:\n def m(self): return load('ournotes_bot.ai_client')\n"
+                   "from importlib import import_module as load")
+        with self.subTest(access="dynamic"):
+            self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+        self.write("query.new", "")
+        self.write("application.chat_agent", "class C:\n from . import backend_protocol as mod\n"
+                   " def m(self): return mod._normalize()\nfrom . import chat_topics as mod")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_chat_helper_cannot_reexport_private_service_symbols(self):
+        self.write("application.chat_agent", "from .helper import decode")
+        for service in ("backend_protocol", "story_service"):
+            with self.subTest(service=service):
+                self.write("application.helper", f"from .{service} import _decode as decode")
+                self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.helper",
+                                             "ournotes_bot.application." + service, "_decode"), self.check()[0])
+        self.write("application.helper", "from .backend_protocol import decode")
+        self.assertEqual(self.check(), (set(), set()))
 
     def test_dotted_private_access_and_dynamic_fromlist(self):
         self.write("application.backend_protocol", "")

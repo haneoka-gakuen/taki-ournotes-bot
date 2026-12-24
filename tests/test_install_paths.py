@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -76,6 +78,67 @@ class InstallPathTests(unittest.TestCase):
             settings = Settings.from_env()
             self.assertEqual(settings.knowledge_dir, (Path(directory)/'knowledge/on').resolve())
             self.assertEqual(settings.knowledge_model_dir, (Path(directory)/'models/bge').resolve())
+
+
+    def test_query_font_pack_pins_match_both_renderers(self):
+        from ournotes_bot.rendering import query_fonts
+        renderer = Path(__file__).resolve().parents[1] / "deploy/html-renderer/server.cjs"
+        source = renderer.read_text(encoding="utf-8")
+        for name, digest in query_fonts._DIGESTS.items():
+            self.assertIn(f"'{name}':'{digest}'", source)
+
+
+class QueryFontTests(unittest.TestCase):
+    def setUp(self):
+        from ournotes_bot.rendering import haneoka_theme as theme, query_fonts as fonts
+        self.fonts, self.theme = fonts, theme
+        for cache in (fonts._pack, fonts._face, theme._lines):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory())
+        self.root = Path(directory)
+        stack.enter_context(patch.dict(os.environ, OURNOTES_QUERY_FONT_DIR=directory))
+        face = (theme.ASSETS / "Roboto.ttf").read_bytes()
+        data = {"regular.ttf": face, "bold.ttf": face, "extra.otf": face,
+                "coverage.json": b'{"query":"abc123","extra.otf":"xyz123"}'}
+        for name, content in data.items():
+            (self.root / name).write_bytes(content)
+        stack.enter_context(patch.object(fonts, "_DIGESTS", {
+            name: sha256(content).hexdigest() for name, content in data.items()}))
+
+    def test_rejects_whole_pack_when_only_bold_is_corrupt(self):
+        (self.root / "bold.ttf").write_bytes(b"corrupt")
+        with self.assertLogs(self.fonts.__name__, "WARNING"):
+            self.assertFalse(self.fonts.enabled())
+        self.assertIs(self.theme.font(23), self.theme._packaged(23, False, False))
+
+    def test_missing_glyph_uses_same_fallback_for_width_box_and_pixels(self):
+        font = self.theme.font(24, True)
+        self.assertIsInstance(font, self.fonts._QueryFont)
+        self.assertIs(font, self.theme.font(24, True))
+        self.assertEqual(Path(font.path).name, "bold.ttf")
+        self.assertEqual(Path(font._face("xyz").path).name, "extra.otf")
+        sample = "a①中"
+        fallback = self.theme._packaged(24, True, False)
+        self.assertEqual(font.getlength(sample), fallback.getlength(sample))
+        self.assertEqual(font.getbbox(sample), fallback.getbbox(sample))
+        self.assertEqual(bytes(font.getmask(sample)), bytes(fallback.getmask(sample)))
+
+    def test_theme_isolated_even_when_rendering_fails(self):
+        @self.fonts.themed_detail
+        def detail():
+            self.assertIs(self.theme.font(23), self.theme._packaged(23, False, False))
+            self.theme.lines("abc", 40, 23)
+            raise RuntimeError("stop")
+
+        query = self.theme.font(23)
+        self.theme.lines("abc", 40, 23)
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            detail()
+        self.assertIs(query, self.theme.font(23))
+        self.assertEqual(self.theme._lines.cache_info().misses, 2)
 
 
 if __name__ == "__main__":

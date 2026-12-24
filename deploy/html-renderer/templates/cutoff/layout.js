@@ -15,6 +15,10 @@ function time(ms,type='short'){
 }
 function place(p,r,withTie){
  const rank=r.rank
+ if(r.suffix){
+   const tie=withTie&&rank!==p?'<small>并列</small>':''
+   return '<span class="slot" data-position="'+p+'"><b class="rank-ring" data-digits="'+String(rank).length+'">'+rank+'<sub>'+r.suffix+'</sub></b>'+tie+'</span>'
+ }
  const medal=[null,'ImageRanking1st','ImageRanking2ng','ImageRanking3rd'][rank]
  const icon=medal?'<img alt="第 '+rank+' 名" class="medal" src="assets/'+medal+'.png">':''
  const tie=withTie&&rank!=null&&rank!==p?'<small>并列</small>':''

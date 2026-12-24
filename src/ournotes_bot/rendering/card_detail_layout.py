@@ -5,6 +5,7 @@
 # Effects: Serial preparation before Canvas; shared and candidate-page artwork ownership.
 import re
 from contextlib import ExitStack, contextmanager
+from .query_fonts import themed_detail
 from .labels import label as ui_label
 from datetime import datetime
 from PIL import ImageOps
@@ -36,6 +37,7 @@ def table_rows(descriptions):
     return [('',descriptions)]
 
 
+@themed_detail
 def render(card,locale='zh',*,load,notice=''):
     support=isinstance(card,SupportCard)
     logos=card.catalog.get('band_logos',[])

@@ -71,6 +71,46 @@ async function writeFrame(socket, buffer) {
   socket.write(length)
   if (!socket.write(buffer)) await once(socket, 'drain')
 }
+// Optional private cache. The browser never receives a local file path.
+const queryTemplates = new Set(['song','chart','event','gacha','stage','arena-rank','cutoff',
+  'member-list','support-list','character'])
+const queryFontDigests = {
+  'bold.ttf':'a9c94bf11b8bafeb1a6d43bb2224bdcdf0c7f26d1358d886f086857dd5bb4459',
+  'coverage.json':'5a58fbe9b94247289b955398ade8fe3317767633959d2738c17642fccc4c8741',
+  'NotoSansJP-Regular.otf':'dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073',
+  'Pretendard-SemiBold.otf':'c89bc43027dc7cde5726e96223376f8eec09302b2fc1f8147fd5b57cfc376118',
+  'regular.ttf':'23d28bb72407dd4670b9e8e3ff9835f932873af523cd629cc117239d21ab5396',
+}
+function queryFonts(dir) {
+  if (!dir) return null
+  const files = new Map()
+  try {
+    check(path.isAbsolute(dir), 'font-dir')
+    for (const [name, expected] of Object.entries(queryFontDigests)) {
+      const file = path.join(dir, name)
+      const stat = fs.lstatSync(file)
+      check(stat.isFile() && stat.size <= 8_000_000, 'font-size')
+      const body = fs.readFileSync(file)
+      check(require('node:crypto').createHash('sha256').update(body).digest('hex') === expected, 'font-id')
+      if (name !== 'coverage.json') files.set(name, body)
+    }
+    return files
+  } catch {
+    console.warn('query fonts unavailable; using template fonts')
+    return null
+  }
+}
+const fonts = queryFonts(process.env.OURNOTES_QUERY_FONT_DIR)
+const queryStyle = `<style>
+@font-face{font-family:"Taki Query";font-weight:100 549;src:url(./regular.ttf) format("truetype")}
+@font-face{font-family:"Taki Query";font-weight:550 900;src:url(./bold.ttf) format("truetype")}
+@font-face{font-family:"Taki JP";font-weight:100 900;src:url(./NotoSansJP-Regular.otf) format("opentype")}
+@font-face{font-family:"Taki KR";font-weight:100 900;src:url(./Pretendard-SemiBold.otf) format("opentype")}
+body,body *,body ::before,body ::after{
+  font-family:"Taki Query","Taki JP","Taki KR","Roboto Variable",Roboto,"Noto Sans SC Variable",Noto,sans-serif!important
+}
+</style>`
+
 async function localFile(route, sheet, failed) {
   const request = route.request()
   const url = new URL(request.url())
@@ -80,13 +120,23 @@ async function localFile(route, sheet, failed) {
   if (picture) return route.fulfill({ ...picture, headers: { 'Cache-Control': 'no-store' } })
   if (!name.startsWith('/' + sheet.template + '/') || name.includes('\\') ||
       name.includes('\0') || name.split('/').some(x => x === '..' || x === '.')) return route.abort()
+  const useFonts = fonts && queryTemplates.has(sheet.template) &&
+    !(sheet.template === 'character' && sheet.model.view === 'profile')
+  if (useFonts) {
+    const body = fonts.get(name.slice(sheet.template.length + 2))
+    if (body) return route.fulfill({body, contentType:mime.get(path.extname(name))})
+  }
   const ext = path.extname(name).toLowerCase()
   const contentType = mime.get(ext)
   if (!contentType) return route.abort()
   for (const root of [ROOT, ART]) {
     const file = path.join(root, name)
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) continue
-    return route.fulfill({path: file, contentType, headers: {
+    // Install before template scripts measure text, including canvas and SVG labels.
+    const source = useFonts && ext === '.html'
+      ? {body: fs.readFileSync(file, 'utf8').replace('</title>', '</title>' + queryStyle)}
+      : {path:file}
+    return route.fulfill({...source, contentType, headers: {
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
       ...(ext === '.html' ? {'Content-Security-Policy':restricted} : {}),
     }})

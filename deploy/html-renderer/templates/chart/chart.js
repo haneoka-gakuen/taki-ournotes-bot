@@ -2,7 +2,7 @@
 const el = id => document.getElementById(id);
 const {song,info,options:sample}=window.__TAKI__;
 const audit = {notes:[], columns:[], spans:[], ties:[], times:[], cuts:[], texts:[]};
-const face = '"Roboto Variable","Noto Sans SC Variable",sans-serif';
+const face = '"Taki Query","Taki JP","Taki KR","Roboto Variable","Noto Sans SC Variable",sans-serif';
 const color = name => getComputedStyle(document.documentElement).getPropertyValue('--'+name).trim();
 const lane = color('lane'), base = color('base'), ink = color('paper');
 const edge = color('edge');

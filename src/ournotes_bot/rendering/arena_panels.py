@@ -10,7 +10,7 @@ from math import ceil
 
 from ..domain.ranking_changes import DAY, HOUR, hourly_gains
 from ..domain.regions import REGIONS
-from .night_board import INK, MUTED, number, stamp
+from .night_board import INK, MUTED, number, rank_suffix, stamp
 from .ranking_html_assets import region_hours
 
 BAND_COLORS = ('#5ac7f3', '#ff83ab', '#fea090', '#bba8ff', '#6ee5af')
@@ -107,7 +107,7 @@ def _five(sheet):
         for cell in values:
             cell.pop('bars', None)
         change = any(c.get('change') for c in values)
-        rows.append(dict(position=position, cells=values, change=change, meter=bool(gains),
+        rows.append(dict(position=position, suffix=rank_suffix(position), cells=values, change=change, meter=bool(gains),
                          height=108 + 48 * change + 57 * bool(gains)))
     times = [('赛季截止', stamp(sheet.end, sheet.region))]
     if prior:
@@ -190,7 +190,7 @@ def _race(sheet):
             label = ('并列 ' if tied else '') + number(r.net_rank)
             values.extend((_change(r.net), _cell(label, RISE if r.net_rank == 1 else INK)))
         values.append(_change(None if r.position == result.target else r.gap))
-        rows.append(dict(position=r.position, rank=r.rank, cells=values,
+        rows.append(dict(position=r.position, rank=r.rank, suffix=rank_suffix(r.rank), cells=values,
                          new=r.entry == 'new' and bool(r.name), player=names))
     if timed:
         times = [('竞速时段', _span((result.start_ms, result.end_ms), sheet.region, seconds=True))]
@@ -198,8 +198,9 @@ def _race(sheet):
         times = [('观测', stamp(result.end_ms, sheet.region, '%m/%d %H:%M:%S'))]
     if gains:
         times.append(('净增最高', _delta(max(gains)) + ' AP'))
+    tied_badge = any(row['suffix'] and row['rank'] != row['position'] for row in rows)
     return dict(panel='race', title='前十竞速', times=times, target=result.target,
-                rows=rows, columns=columns, rowHeight=129)
+                rows=rows, columns=columns, rowHeight=144 if tied_badge else 129)
 
 
 def _duration(elapsed):

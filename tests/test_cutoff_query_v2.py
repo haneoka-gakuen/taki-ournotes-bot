@@ -645,6 +645,20 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertIn('T1 / T2 / T3 / T10 / T100', rendered)
 
 
+class RankingOrdinalTests(unittest.TestCase):
+    def test_native_ring_range_and_ordinal_exceptions(self):
+        from ournotes_bot.rendering.night_board import rank_suffix
+
+        for rank in (None, 0, 1, 2, 3, 101, 1000):
+            self.assertEqual(rank_suffix(rank), '')
+        for rank in range(4, 101):
+            suffix = 'th'
+            for ending, special in enumerate(('st', 'nd', 'rd'), 1):
+                if rank in range(20 + ending, 100, 10):
+                    suffix = special
+            self.assertEqual(rank_suffix(rank), suffix, rank)
+
+
 class RankingProfileTests(unittest.TestCase):
     def setUp(self):
         from ournotes_bot.rendering import ranking_profiles

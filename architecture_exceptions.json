@@ -1,6 +1,11 @@
 {
   "schema": 1,
   "debts": {
+    "backend-client-error": {"reason": "共享后端在许可不可用或过期时抛出 AIClientError。", "owner": "后端维护者", "remove_when": "改由个人运行时映射通用异常或将异常迁至公共契约后，删除该符号导入。"},
+    "legacy-query-error": {"reason": "本地解析器与旧模型分支共用 AIClientError，处理超时和请求失败。", "owner": "Query 维护者", "remove_when": "异常契约迁出 ai_client 或旧模型分支退出后，删除该异常导入。"},
+    "legacy-query-invalid": {"reason": "旧查询分支单独处理 AIInvalidResponse，区分返回格式错误。", "owner": "Query 维护者", "remove_when": "无效响应改用独立契约或旧分支退出后，删除该异常导入。"},
+    "legacy-query-response": {"reason": "查询编排仍使用 ModelResponse 作为注入请求的结果类型。", "owner": "Query 维护者", "remove_when": "返回值改为公共契约或移除旧模型请求后，删除该类型导入。"},
+    "proactive-limit-parser": {"reason": "管理端读取主动接话额度时沿用 chat_jobs._limits 校验配置。", "owner": "模型管理与群服务维护者", "remove_when": "两端改用同一个公开的额度校验入口并验证配置读写后，移除私有引用。"},
     "records": {"reason": "既有领域记录定义在带来源组合的 data 门面中。", "owner": "Data 维护者", "remove_when": "实际迁出单份领域类型时，来源改用纯契约并删除对应边。"},
     "query-entry": {"reason": "既有查询借用 commands 的分页、匹配或 structured_query 的结果入口。", "owner": "Query 维护者", "remove_when": "触及该能力时提取纯分页/匹配/结果契约，调用方迁移后删除边；分数表切片已取消。"},
     "source-facts": {"reason": "现有查询直接消费来源 DTO、歌曲属性或历史读取；编排尚未分离。", "owner": "Query / Data 维护者", "remove_when": "该能力迁至规范化快照与应用编排时移除具体来源导入。"},
@@ -10,6 +15,11 @@
     "source-shared": {"reason": "来源适配器借用现有谱面解析、榜线缓存条目、数值/玩家校验及网络槽。", "owner": "Data 维护者", "remove_when": "触及谱面/榜线适配时提取实际共用契约与校验，旧缓存语义验证后删边。"}
   },
   "exceptions": [
+    ["query-client-type", "application.backend", "ai_client", "AIClientError", "backend-client-error"],
+    ["query-client-type", "natural_query.query_agent", "ai_client", "AIClientError", "legacy-query-error"],
+    ["query-client-type", "natural_query.query_agent", "ai_client", "AIInvalidResponse", "legacy-query-invalid"],
+    ["query-client-type", "natural_query.query_agent", "ai_client", "ModelResponse", "legacy-query-response"],
+    ["private-boundary", "application.model_admin", "application.chat_jobs", "_limits", "proactive-limit-parser"],
     ["source-direction", "sources.chart_data", "data", "", "records"],
     ["source-direction", "sources.haneoka.catalog", "data", "", "records"],
     ["source-direction", "sources.haneoka.catalog_records", "data", "", "records"],

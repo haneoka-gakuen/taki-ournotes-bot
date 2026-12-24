@@ -1,5 +1,27 @@
 # 对话 Agent：组合实际结构
 
+<a id="chat-imports"></a>
+
+## 聊天执行与纯查询的依赖边界
+
+从 [backend_bootstrap.py](../src/ournotes_bot/application/backend_bootstrap.py) 选择组合入口。个人入口经 `personal_runtime` 和 `model_runtime` 装配聊天。纯查询入口 `build_query_backend()` 选用本地解析器和 `QueryRuntime`。同一应用目录里有不同职责，按调用方向判断能否增加依赖。
+
+| 调用方 | 可以使用 | 需要阻止 |
+| --- | --- | --- |
+| 聊天决策、任务、主动回复、Hermes 适配和后续的 `agent` 子包 | 公开协议、答复类型、受控工具和服务接口 | 反向导入后端实现、装配、投递或费用账本、模型提供方，跨边界使用私有符号 |
+| 后端和共享协议 | 公共请求校验、投递与许可调度 | 直接装入聊天执行器。模型和聊天实例由个人组合入口装配 |
+| 纯查询、命令、自然查询解析和答复准备 | 查询契约、只读数据、共享附件元数据 | 直接或经辅助模块加载个人运行时、聊天执行器、媒体下载或模型客户端 |
+
+两个入口共用后端。检查器沿辅助模块和包初始化文件追踪导入。只有 `_build_backend` 中 `if query_only` 的个人分支可以装配 `AIQueryParser` 和 `configure_personal`。后端的主动接话额度、观察和聊天状态路由在处理请求时才分别导入 `ServiceError` 或 `status`。移到文件顶层会影响纯查询进程。调整这些分支或路由时，同步核对检查器中的 `personal_wiring` 和两种入口的装配测试。
+
+附件元数据由 [domain/chat_images.py](../src/ournotes_bot/domain/chat_images.py) 校验，协议可以解析当前附件和引用附件。媒体下载在 `sources.chat_images`。共享的 `domain.model_calls` 是值契约，`application.model_execution` 提供许可和调度。判断是否启动模型还要检查实际入口、模型许可和请求次数。
+
+[检查器](../scripts/check_architecture.py) 扫描静态依赖，包括函数内、类型检查和可解析的动态导入。[例外清单](../architecture_exceptions.json) 分别登记了共享后端对 `ai_client` 的一个异常、解析器的两种异常和一个结果类型，以及模型管理对群服务配置的私有校验。每条都有退出条件，不能以模块或目录通配代替精确例外。迁移后随代码删除对应记录。
+
+在仓库根执行 `python -B scripts/check_architecture.py` 和 `python -B -m unittest discover -s tests -p test_architecture.py`。再用独立进程核对 [PlatformBoundaryTests](../tests/test_platform_boundary.py) 的纯查询导入，以及 [QueryCompositionTests](../tests/test_console_policies.py) 的真实装配和本地请求。静态检查无法证明注入对象的运行时行为。
+
+## 消息路由与执行
+
 `Backend.submit` 在启用 Agent 时将 `/聊` 与点名非业务普通文本交给聊天，保留完整多行；`/查`（兼容 `/问`、`/ask`）固定走本地优先查询，查询模型不开放社交回复工具；查询限制由当前子命令传入执行器，不从整条批量原文再次推断。已识别的直接业务命令、明确翻页／选择及未知斜杠插件命令保持原入口。网关另可把已许可的非点名群消息送入有界观察；后端仅在群服务与平台能力证据均有效时接纳候选，默认关闭，见 [F1](CHAT_AGENT_F1.md)。
 
 `Backend.prepare` 通过当前群的弱引用锁串行提交聊天，锁持有到交付结束；不同群与直接查询仍可独立处理。捕获配置、校验身份、调度器排队后，`ModelRuntime.prepare_chat` 委托 `ChatAgent.run`。新循环使用 `domain/chat.py` 的人格和预算，不读取 legacy 话题卡。每次 `ModelRuntime.attempt` 沿用 UsageLedger 的 reserve/start/settle 与 ModelPermissions；提供方错误或取消仍有独立用量状态，未知 usage 不计作已知零费用。

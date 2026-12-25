@@ -89,7 +89,6 @@ main.standings.dense{
 }
 .dense .entry {padding-block:10px}
 .dense .rail {font-size:37px; line-height:1.18}
-.dense .rail .medal {width:71px; height:71px}
 .dense .record {grid-template-rows:42px 34px 34px 34px; row-gap:2px}
 .dense .record .name {font-size:36px}
 .dense .record .pid {font-size:26px}
@@ -142,3 +141,10 @@ main.arena .entry {--line:222px}
 .ap-plot h2 {display:flex; justify-content:space-between; align-items:center; padding-inline:14px; font-size:50px}
 .ap-plot h2 span {font-size:40px; color:var(--soft); font-weight:465}
 .ap-plot svg {width:100%; display:block; font-size:33px; fill:#cfd9ef}
+.rail .slot :is(.medal,.rank-ring) {width:100px; height:100px; flex:none}
+.rank-ring {
+  display:grid; place-items:center; grid-template-columns:100%; white-space:nowrap;
+  color:#fcfcfd; font-size:42px; font-weight:600; line-height:1; letter-spacing:0;
+}
+.rank-ring > img {grid-area:1/1; width:100px; height:100px}
+.rank-ring > span {grid-area:1/1; display:flex; justify-content:safe center; width:74px}

@@ -76,7 +76,8 @@ def _label(locale: str, key: str) -> str:
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    return _cached_font(size, tuple(FONT_PATHS))
+    from .rendering.query_fonts import query_face
+    return query_face(_cached_font(size, tuple(FONT_PATHS)))
 
 
 @lru_cache(maxsize=64)

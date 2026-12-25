@@ -35,8 +35,8 @@ main.av-sheet .notice { margin:12px 47px 0; font-size:46px; line-height:1.3; col
 .av-current { background:#213e4b; box-shadow:inset 6px 0 #8be6d7 }
 .av-position { color:#e3e9fd; font-size:44px; font-weight:620; flex-direction:column; letter-spacing:-1px }
 .av-position .av-tier { text-align:center }
-.av-position span:not(.av-tier) { font-size:30px; font-weight:500 }
-.av-position img.medal { width:85px; height:85px; object-fit:contain; margin:0; position:static }
+.av-position > span:not(.av-tier) { font-size:30px; font-weight:500 }
+.av-position img.medal { object-fit:contain; margin:0; position:static }
 .av-score { padding:0 8px }
 .av-fit { display:block; width:100%; white-space:nowrap }
 .av-ap, .av-net { text-align:center }
@@ -68,3 +68,12 @@ main.av-sheet .notice { margin:12px 47px 0; font-size:46px; line-height:1.3; col
 .av-plot { display:block; width:1680px; height:494px }
 .av-plot path { fill:none; stroke:#414260; stroke-width:2 }
 .av-plot text { fill:#d3dbf1; font-size:33px }
+
+.av-position:has(.rank-ring) > span {line-height:1; white-space:nowrap}
+.av-position :is(.medal,.rank-ring) {width:100px; height:100px; flex:none}
+.rank-ring {
+  display:grid; place-items:center; grid-template-columns:100%; white-space:nowrap;
+  color:#fcfcfd; font-size:42px; font-weight:600; line-height:1; letter-spacing:0;
+}
+.rank-ring > img {grid-area:1/1; width:100px; height:100px}
+.rank-ring > span {grid-area:1/1; display:flex; justify-content:safe center; width:74px}

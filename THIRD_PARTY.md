@@ -63,6 +63,8 @@ Lv.5：61队长为蓝色成员表演+102%、夢限大みゅーたいぷ成员表
 
 ## 统一美工素材
 
+可选查询字体缓存由使用方单独提供，不包含在本项目中。游戏字形图集、衍生缓存的处理与使用范围须另行核实。补字使用的 Noto Sans JP 和 Pretendard 应保留各自的版权与许可文件。
+
 Noto Sans SC 与 Roboto 字体以 SIL Open Font License 1.1 分发，许可证在 `rendering/assets/*-OFL.txt`。仅字体随包分发；字体来源分别为 Google Fonts 的 ofl/notosanssc 与 ofl/roboto。
 
 游戏稀有度、觉醒图标固定于 Haneoka JP release `r-d9e6e6e773a4bd9e090b`；原 note atlas/config 来自公开 `haneoka-gakuen/cassiopeia-plugin-our-notes` 提交 `cb2b6e470b6e99f30bfa81a88520cbd1c26055dd` 的 `src/assets/note-skins/skin001.*`。该上游代码为 MPL-2.0，不能据此推定游戏素材授权。项目仅保存 URL／校验和，运行时下载，不将游戏图片、atlas 或上游配置加入发行包。未设置 HTML 服务时使用的 Pillow 音符绘制器为独立实现。

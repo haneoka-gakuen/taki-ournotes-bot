@@ -399,9 +399,12 @@ def _row(c, page, board, art, card_face, x, y, width, height, index, limits, dec
     arena = page['arena']
     change = not arena and (row.get('entry') or rank is not None and row.get('previous') is not None)
     c.place(x + (76 if arena else 61), cy - (26 if change else 0), position, rank, INK, width=106,
-            size=37 if dense else 40, medal=70 if dense or height < 156 else 84 if arena else 78)
+            size=37 if dense else 40)
     if not arena:
-        _movement(c, row, x + 61, cy + (40 if dense else 45))
+        shift = 40 if dense else 45
+        if rank is not None and 1 <= rank <= 100:
+            shift = 60 if rank != position else 48
+        _movement(c, row, x + 61, cy + shift)
 
     # Reserve the same columns across a board. Missing portraits or slots never
     # shift a player's score or another member's deck into a different position.
@@ -475,7 +478,16 @@ def paint(sheet, card_face):
     boards = page['boards']
     if not any(row.get('cards') or row.get('thumbnail') or any(v is not None for v in row.get('gains') or ())
                for board in boards for row in board['rows']):
-        row_height = 174 if page['arena'] else 128
+        extra = any(row.get('rank') and row['rank'] <= 100 and
+                    (row['rank'] != row['position'] or row.get('entry') or row.get('previous') is not None)
+                    for board in boards for row in board['rows'])
+        row_height = 174 if page['arena'] or extra else 128
+    # A tied badge, tie caption and movement arrow share the same vertical rail.
+    if not page['arena'] and any(
+            row.get('rank') and row['rank'] <= 100 and row['rank'] != row['position'] and
+            (row.get('entry') or row.get('previous') is not None)
+            for board in boards for row in board['rows']):
+        row_height = max(row_height, 194)
     for index in range(0, len(boards), columns):
         group = boards[index:index + columns]
         if index:

@@ -1,7 +1,7 @@
 'use strict'
 // The model already contains the measured AP buckets, ties and elapsed times.
 // Work only with the requested sheet. No client-side ranking or recapture.
-function drawArenaPanel(d, main) {
+async function drawArenaPanel(d, main) {
   const logo = band => '<img src="' + safe(d.logoPrefix) + band + '.png" alt="">'
   const header = '<div class="av-head"><div class="av-title">' +
     (d.band ? logo(d.band) : '') + '<strong>' + safe(d.title) + '</strong>' +
@@ -10,8 +10,12 @@ function drawArenaPanel(d, main) {
       d.times.map(([label, value]) => '<span>' + safe(label) + '<b>' + safe(value) + '</b></span>').join('') +
       '</div>' : '') + '</div>'
 
-  function position(tier, rank) {
+  function position(tier, rank, suffix) {
     const tied = rank != null && rank !== tier
+    if (suffix) {
+      const ring = '<b class="rank-ring"><img src="assets/ImageRankingOther.png" alt=""><span class="av-fit">' + rank + suffix + '</span></b>'
+      return '<div class="av-position">' + ring + (tied ? '<span>并列</span>' : '') + '</div>'
+    }
     const badge = !tied && rank >= 1 && rank <= 3
     return '<div class="av-position">' + (badge ? rankSymbol(rank) : '<span class="av-tier av-fit">T' + tier + '</span>') +
       (tied ? '<span>并列 ' + rank + '</span>' : '') + '</div>'
@@ -44,7 +48,7 @@ function drawArenaPanel(d, main) {
         (row.meter ? '<div class="av-bars">' + meter(cell) + '</div>' : '') + '</div>').join('')
       return (i % 20 === 0 ? columns : '') +
         '<div class="av-band-row av-data' + shade(row, i) + '" style="height:' + row.height +
-        'px">' + position(row.position, row.position) + values + '</div>'
+        'px">' + position(row.position, row.position, row.suffix) + values + '</div>'
     }).join('')
   }
 
@@ -58,7 +62,7 @@ function drawArenaPanel(d, main) {
     const widths = d.columns.map(([, width]) => width + 'px').join(' ')
     const rows = d.rows.map((row, i) => {
       const cells = row.cells.map((cell, j) => {
-        if (d.panel === 'race' && !j) return position(row.position, row.rank)
+        if (d.panel === 'race' && !j) return position(row.position, row.rank, row.suffix)
         if (row.player && j === 1) {
           return '<div class="av-player">' + playerFace(row) + '<div><span dir="auto">' +
             safe(cell.text) + '</span>' + (row.new ? '<b>新进前十</b>' : '') + '</div></div>'
@@ -100,6 +104,7 @@ function drawArenaPanel(d, main) {
   main.className = 'av-sheet av-' + d.panel
   main.innerHTML = header + (d.panel === 'five' ? overview() : table() + plot(d.plot))
   // AP digit counts and names vary. Measure after loading the same fonts used by the sheet.
+  await document.fonts.ready
   const shrink = []
   for (const el of main.querySelectorAll('.av-fit')) {
     if (el.scrollWidth > el.clientWidth && el.clientWidth) {

@@ -5,6 +5,7 @@ from itertools import groupby
 
 from PIL import Image, ImageDraw, ImageOps
 
+from .query_fonts import themed_detail
 from .haneoka_theme import font, lines
 from .image_output import encode_image
 from .night_assets import icon
@@ -195,6 +196,7 @@ def _quote(person):
     return result
 
 
+@themed_detail
 def _profile(p, load):
     color = _color(p)
     name = p.name.split(' / ')[-1]

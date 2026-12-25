@@ -23,6 +23,14 @@ MEDALS = ('ImageRanking1st', 'ImageRanking2ng', 'ImageRanking3rd')
 WIDTH = 1200
 
 
+def rank_suffix(rank):
+    if rank is None or not 4 <= rank <= 100:
+        return ''
+    if 11 <= rank <= 13:
+        return 'th'
+    return {1: 'st', 2: 'nd', 3: 'rd'}.get(rank % 10, 'th')
+
+
 def tones(positions):
     fixed = dict(zip((1, 2, 3, 10, 50, 100, 200, 500, 1000), PALETTE))
     chosen = {p: fixed[p] for p in positions if p in fixed}
@@ -130,26 +138,41 @@ class Sheet:
         self.image.paste(sprite, self.xy(cx-w/2, cy-h/2), sprite)
         return True
 
-    def place(self, cx, cy, p, rank, color, *, width=140, size=40, medal=78, inline=False):
+    def place(self, cx, cy, p, rank, color, *, width=140, size=40):
+        suffix = rank_suffix(rank)
         podium = rank in (1, 2, 3)
-        if podium:
-            name = MEDALS[rank-1]
-            if p != rank and not inline:
-                medal = round(medal * .82)
-                size = round(size * .8)
-            center = cy if p == rank or inline else cy-size/2
-            if not self.mark('arena-rank/assets/' + name + '.png', cx, center, medal, medal):
+        tied = rank is not None and rank != p
+        if podium or suffix:
+            side = min(width, 100)
+            center = cy - 18 if tied else cy
+            name = MEDALS[rank-1] if podium else 'ImageRankingOther'
+            if self.mark('arena-rank/assets/' + name + '.png', cx, center, side, side):
+                if suffix:
+                    self._ordinal(cx, center, rank, suffix, side)
+                if tied:
+                    self.text(cx, cy + side / 2, f'T{p}' if podium else '并列',
+                              round(size * .8), color, True, 'center', width)
+                return
+            if podium:
                 self.text(cx, center, f'第{rank}名', size, color, True, 'center', width)
-            if p == rank:
+                if tied:
+                    self.text(cx, cy + side / 2, f'T{p}', round(size * .8), color, True, 'center', width)
                 return
-            if inline:
-                self.text(cx-medal/2-26, cy, f'T{p}', size, color, True, 'right', width)
-                return
-            cy += medal / 2
-        tied = not podium and rank is not None and rank != p
         self.text(cx, cy - (size*.42 if tied else 0), f'T{p}', size, color, True, 'center', width)
         if tied:
             self.text(cx, cy+size*.64, f'并列 {rank}', int(size*.8), color, False, 'center', width)
+
+    def _ordinal(self, cx, cy, rank, suffix, side):
+        left, top = self.xy(cx - side / 2, cy - side / 2)
+        diameter = self.px(side)
+        face = font(self.px(side * .42), True, True)
+        mask = Image.new('L', (diameter * 2, diameter))
+        ImageDraw.Draw(mask).text((diameter, diameter // 2), f'{rank}{suffix}', 255, face, anchor='mm')
+        mask = mask.crop(mask.getbbox())
+        mask.thumbnail((self.px(side * .70), diameter), Image.Resampling.LANCZOS)
+        x = left + (diameter - mask.width) // 2
+        y = top + (diameter - mask.height) // 2
+        self.image.paste(INK, (x, y), mask)
 
     def heading(self, y, title, right='', unit='', *, size=45, inset=52):
         x = inset

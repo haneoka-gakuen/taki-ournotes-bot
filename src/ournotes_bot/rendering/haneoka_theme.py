@@ -14,6 +14,8 @@ from io import BytesIO
 
 from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont, ImageOps
 
+from . import query_fonts
+
 ASSETS = Path(__file__).with_name('assets')
 BG, INK, MUTED, ACCENT = '#fcf8fd', '#1b1b1f', '#46464f', '#555994'
 LINE, SURFACE, SOFT = '#c7c5d0', '#f0edf1', '#e0e0ff'
@@ -21,17 +23,25 @@ DIFFICULTIES = {'EASY': ('#def0df','#407f52'), 'NORMAL': ('#dcf2fa','#25768e'),
                 'HARD': ('#fff0d7','#a36920'), 'EXPERT': ('#ffe0ec','#bb4f81')}
 
 
-@lru_cache(maxsize=128)
 def font(size, bold=False, numeric=False):
+    return query_fonts.query_face(_packaged(size, bold, numeric), bold)
+
+
+@lru_cache(maxsize=128)
+def _packaged(size, bold, numeric):
     result = ImageFont.truetype(str(ASSETS/('Roboto.ttf' if numeric else 'NotoSansSC.ttf')), size)
     axes = result.get_variation_axes()
     result.set_variation_by_axes([(600 if bold else 400) if a['name']==b'Weight' else a['default'] for a in axes])
     return result
 
 
-@lru_cache(maxsize=4096)
 def lines(text, width, size, bold=False):
-    """Wrap all content; numeric tokens stay together when they fit."""
+    return _lines(text, width, size, bold, query_fonts.enabled())
+
+
+@lru_cache(maxsize=4096)
+def _lines(text, width, size, bold, use_query_face):
+    """Keep themed and query line breaks separate even for otherwise identical input."""
     def measure(value):
         return font(size,bold,value.isascii()).getlength(value)
     result = []

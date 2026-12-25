@@ -10,6 +10,12 @@
 - 线上曲封、卡图、头像和活动图等按次传入。页面中的 `https://taki.invalid` 只作本地资源标识。浏览器只处理当前模板、其静态目录和本次的 `/live/` 图片。
 - 原画、固定彩蛋和已发布的一图流直接读取图片。独立的自然语言统计图仍由原入口处理。
 
+## 可选查询字体
+
+获得使用许可后，可额外挂载[查询字体缓存](../../docs/IMAGE_OUTPUT.md#查询字体)。例如为容器添加 `--mount type=bind,src=/srv/taki/query-fonts,dst=/opt/query-fonts,readonly -e OURNOTES_QUERY_FONT_DIR=/opt/query-fonts`，Python 侧设置为宿主机实际路径。目录包含 `regular.ttf`、`bold.ttf`、`coverage.json`、`NotoSansJP-Regular.otf`、`Pretendard-SemiBold.otf` 和对应许可文件。只有摘要固定的字库可供常规模板在本次绘制时使用。
+
+榜线素材包须在 `cutoff/assets/` 和 `arena-rank/assets/` 同时提供 `ImageRankingOther.png`。它与字体开关独立。更新时按 `assets.sha256` 核验，同时为 Pillow 准备同一份图标。
+
 ## 更新谱面音符
 
 `templates/chart/sprites.js` 和外部素材 `assets/chart/notes.png` 须成对更新。只换模板会导致旧图集坐标失效。默认使用皮肤 1，在 384 像素的 24 格谱道上按 110% 绘制，双倍采样。镜像与自动位置在出图时计算。

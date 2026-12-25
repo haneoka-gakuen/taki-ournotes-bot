@@ -645,6 +645,62 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertIn('T1 / T2 / T3 / T10 / T100', rendered)
 
 
+class RankingOrdinalTests(unittest.TestCase):
+    def test_race_tied_first_medal_fits_under_the_column_headers(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ournotes_bot.domain.arena_history import ArenaResult, ArenaRow
+        from ournotes_bot.rendering import night_board
+        from ournotes_bot.rendering.arena_panels import arena_panel
+
+        rows = tuple(ArenaRow(p, rank, '玩家', 100, 1000, 'value', 0, 0, 0)
+                     for p, rank in ((1, 1), (2, 1), (3, 3), (4, 4)))
+        race = ArenaResult('race', 'jp', 1, 5, 'success', rows, end_ms=1000)
+        panel = arena_panel(SimpleNamespace(standings=race, region='jp', season=5, players=()))
+        sheet = night_board.Sheet(panel['rowHeight'])
+        self.addCleanup(sheet.image.close)
+        with patch.object(sheet, 'mark', return_value=True) as medal:
+            sheet.place(80, sheet.image.height / 2, 2, 1, night_board.INK)
+        _, _, cy, _, height = medal.call_args.args
+        self.assertGreaterEqual(cy - height / 2, 0)
+
+    def test_rank_ink_stays_inside_the_ring_with_clearance(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from ournotes_bot.rendering import night_board
+
+        # The original ring's inner radius is about 41.5 px in its 100 px box.
+        sheet = night_board.Sheet(1200, width=1200)
+        self.addCleanup(sheet.image.close)
+        with Image.new('RGBA', (100, 100)) as blank, patch.object(night_board, 'icon', return_value=blank):
+            for i, rank in enumerate(range(4, 101)):
+                cx, cy = 60 + 120 * (i % 10), 60 + 120 * (i // 10)
+                sheet.place(cx, cy, rank, rank, night_board.INK)
+                tile = sheet.image.crop((cx-50, cy-50, cx+50, cy+50)).getchannel('R')
+                ink = [(x, y) for x in range(100) for y in range(100) if tile.getpixel((x, y)) >= 165]
+                self.assertTrue(ink, rank)
+                self.assertLessEqual(max((x-49.5)**2 + (y-49.5)**2 for x, y in ink), 38**2, rank)
+                if rank in (20, 22, 23):
+                    left, right = min(x for x, y in ink), max(x for x, y in ink)
+                    third = (right - left) / 3
+                    digits = [y for x, y in ink if x < left + third]
+                    suffix = [y for x, y in ink if x > right - third]
+                    self.assertAlmostEqual(min(digits), min(suffix), delta=3, msg=rank)
+                    self.assertAlmostEqual(max(digits), max(suffix), delta=3, msg=rank)
+
+    def test_native_ring_range_and_ordinal_exceptions(self):
+        from ournotes_bot.rendering.night_board import rank_suffix
+
+        for rank in (None, 0, 1, 2, 3, 101, 1000):
+            self.assertEqual(rank_suffix(rank), '')
+        for rank in range(4, 101):
+            suffix = 'th'
+            for ending, special in enumerate(('st', 'nd', 'rd'), 1):
+                if rank in range(20 + ending, 100, 10):
+                    suffix = special
+            self.assertEqual(rank_suffix(rank), suffix, rank)
+
+
 class RankingProfileTests(unittest.TestCase):
     def setUp(self):
         from ournotes_bot.rendering import ranking_profiles

@@ -57,7 +57,7 @@ def _five(c, model, region, y):
         height = row['height']
         _shade(c, row, i, model['target'], y, height)
         p = row['position']
-        c.place(100, y + height / 2, p, p, INK, size=44, medal=85)
+        c.place(100, y + height / 2, p, p, INK, size=44)
         for j, cell in enumerate(row['cells']):
             cx = 328 + j * 296
             c.text(cx, y + 52, cell['text'], 56, cell['color'], True, 'center', 280)
@@ -117,7 +117,7 @@ def _table(c, model, y, portrait, players, art):
         x, cy = 20, y + height / 2
         for j, (cell, (_, width)) in enumerate(zip(row['cells'], model['columns'])):
             if race and not j:
-                c.place(x + width / 2, cy, row['position'], row['rank'], INK, width=width - 18, medal=84)
+                c.place(x + width / 2, cy, row['position'], row['rank'], INK, width=width - 18)
             elif j == 1 and names:
                 player = players.get(row['position'])
                 with_face = player and art.get((player.avatar, (260, 260))) is not None

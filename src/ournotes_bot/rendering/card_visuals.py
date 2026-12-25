@@ -7,6 +7,7 @@
 """ON catalog layouts. Neutral frame fallback; never claim a hand-drawn native frame."""
 from PIL import Image, ImageOps
 
+from .query_fonts import themed_detail
 from ..data import SupportCard
 
 from ..visuals import INK, SURFACE, _ScaledDraw
@@ -62,6 +63,7 @@ def grid(cards, query, locale="zh", footer="", support=False):
     return render_list(cards, query, locale, footer)
 
 
+@themed_detail
 def detail(card, locale="zh"):
     if isinstance(card, SupportCard):
         from .support_visuals import render_detail

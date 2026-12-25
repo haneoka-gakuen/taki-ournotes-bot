@@ -11,6 +11,7 @@ from PIL import Image
 from ..domain.regions import REGIONS
 from .catalog_layout import card_level
 from .html_sheet import HtmlSheet
+from .night_board import rank_suffix
 from .ranking_profiles import profile_budget, roster_profiles
 from .ranking_html_assets import RARITY, attach, region_hours, resolve
 
@@ -180,7 +181,8 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
         for p, detail in zip(ranks, group):
             score = board.score(p)
             rank = board.display_ranks[p - 1] if p <= len(board.display_ranks) else None
-            rows.append(dict(position=p, rank=rank, profileId=board.player_id(p), name=board.player_name(p) or "",
+            rows.append(dict(position=p, rank=rank, suffix=rank_suffix(rank),
+                             profileId=board.player_id(p), name=board.player_name(p) or "",
                              score=_exact(score), abnormal=bool(not total and score is not None
                                                                 and score > answer.score_display_limit),
                              gap=_exact(answer.gap(board, p)), thumbnail=profiles.get((board.player_id(p), _thumbnails(detail))),
@@ -251,7 +253,8 @@ def build_arena_roster(view, load, load_profile):
                 extra["favorite"] = dict(art=art.get(player.avatar), rarity=RARITY.get(player.rarity),
                                          icon=art.get(player.attribute))
         gap, gains = changes[p]
-        rows.append(dict(position=p, rank=row.rank, profileId=player.profile_id if player else None,
+        rows.append(dict(position=p, rank=row.rank, suffix=rank_suffix(row.rank),
+                         profileId=player.profile_id if player else None,
                          name=row.name or "", score=_exact(row.ap), gap=_exact(gap), abnormal=False,
                          thumbnail=profiles.get((player.profile_id, player.thumbnails)) if player else None,
                          previous=None, best=None, entry="", gains=[_exact(v) for v in gains], **extra))

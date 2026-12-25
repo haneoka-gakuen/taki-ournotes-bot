@@ -113,7 +113,7 @@ function markTable(d){
 function splitTag(name,width){
   // Reserve a slot for each grapheme and keep complete Unicode sequences together.
   const ctx=document.createElement('canvas').getContext('2d')
-  ctx.font='620 16.5px Roboto,Noto,sans-serif'
+  ctx.font=plotFont
   const lines=[]
   let part=''
   for(const {segment} of new Intl.Segmenter('zh',{granularity:'grapheme'}).segment(String(name))){
@@ -386,10 +386,11 @@ function race(d){
     dateEnds:long?null:t=>clock(t,d.zone,'date'),axis:timeTicks(plot.start,plot.end,d.zone),caption})
 }
 
+const plotFont='620 16.5px "Taki Query","Taki JP","Taki KR",Roboto,Noto,sans-serif'
 window.takiReady=(async()=>{
-  await Promise.all([document.fonts.load('620 16.5px Roboto'),document.fonts.load('620 16.5px Noto')])
+  await document.fonts.load(plotFont, '名次 123')
   const d=window.__TAKI__, main=document.querySelector('main')
-  if (d.panel) drawArenaPanel(d, main)
+  if (d.panel) await drawArenaPanel(d, main)
   else main.innerHTML=draw(d)
   for (const text of d.notes || []){
     const note=document.createElement('p')

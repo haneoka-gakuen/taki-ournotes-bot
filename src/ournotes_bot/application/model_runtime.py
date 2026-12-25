@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from fractions import Fraction
 from functools import partial
 import json
 import logging
@@ -598,8 +597,18 @@ class ModelRuntime:
             require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
                     'image_count_exceeded')
             image_tokens=image_count*vision.max_image_tokens
-        if body is None or image_count:
+        if body is None:
             body=bound_body(profile,[{key:value for key,value in message.items() if key not in ('images','image_detail')} for message in messages],tools)
+        elif image_count:
+            # Keep the final schema and tool choices. Only image data has a separate token bound.
+            inputs = []
+            for item in body['input']:
+                if item.get('role') == 'user' and isinstance(item.get('content'), list):
+                    parts = [{k: v for k, v in part.items() if k != 'image_url'}
+                             if part.get('type') == 'input_image' else part for part in item['content']]
+                    item = {**item, 'content': parts}
+                inputs.append(item)
+            body = {**body, 'input': inputs}
         return len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode())+4096+image_tokens
 
     def lightweight_request(self,work,messages,generation,*,check_bound=True):
@@ -661,6 +670,15 @@ class ModelRuntime:
         flexible=(getattr(work,'chat',False) and work.proactive is None and service_policy is None
                   and billing_request_id is None and max_output_tokens is None
                   and profile.wire_profile=='openai-responses-v1')
+        charge_id = billing_request_id or work.service_request_id or work.request.request_id
+        if reservation is not None:
+            require(web is None, 'invalid_reservation')
+            held_input, held_output = self.usage.reply_limits(reservation, charge_id, user, group, profile)
+            if not flexible and not light:
+                # A spare decision hold can fund compaction, but not a full generation.
+                require(max_output_tokens is None or type(max_output_tokens) is int and max_output_tokens == held_output,
+                        'invalid_reservation')
+                max_output_tokens = held_output
         if flexible and require_tool and len(tools)==1 and tools[0]['function']['name']=='web_search':
             max_output_tokens=min(1024,profile.max_output_tokens)
         if light:
@@ -698,41 +716,29 @@ class ModelRuntime:
                 # the wire check above and reserve the profile's full input
                 # allowance, then settle with the provider's reported usage.
                 bound=profile.max_input_tokens
-        attempt=reservation or uuid.uuid4().hex
-        billing_request_id=billing_request_id or work.service_request_id or work.request.request_id
+        attempt=reservation if reservation is not None else uuid.uuid4().hex
         if reservation is None:
             try:
-                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
-                             max_output_tokens=max_output_tokens)
+                self.reserve(work,attempt,user,group,bound,billing_request_id=charge_id,action_budget=action_budget,
+                             max_output_tokens=profile.max_output_tokens)
             except ModelError as exc:
                 # Only a pre-admission denial can narrow the output. Hosted context and
                 # all allowed search fees remain reserved, including on unknown usage.
                 limit=self.closing_output(profile)
                 if (not flexible or limit>=profile.max_output_tokens
                         or str(exc) not in ('quota_exceeded','primary_budget_exceeded')):raise
-                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
-                             max_output_tokens=limit)
                 profile=replace(profile,max_output_tokens=limit)
+                self.reserve(work,attempt,user,group,bound,billing_request_id=charge_id,action_budget=action_budget,
+                             max_output_tokens=profile.max_output_tokens)
                 body['max_output_tokens']=limit
+        elif flexible:
+            require(not tools, 'invalid_reservation')
+            limit=self.usage.fit_reply(attempt,profile,bound)
+            profile=replace(profile,max_output_tokens=limit)
+            body['max_output_tokens']=limit
         else:
-            held=self.usage.get(attempt)
-            require(held['request_id']==billing_request_id and held['state']=='reserved','invalid_reservation')
-            if flexible:
-                require(not tools and not action_budget and held['user_key']==user and held['group_key']==group,
-                        'invalid_reservation')
-                limit=self.usage.fit_reply(attempt,profile,bound)
-                profile=replace(profile,max_output_tokens=limit)
-                body['max_output_tokens']=limit
-            elif light or max_output_tokens is not None:
-                limits=self.usage.db.execute(
-                    'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?',(attempt,)).fetchone()
-                output_key=next(key for key in ('max_output_tokens','max_completion_tokens','max_tokens') if key in body)
-                require(limits is not None
-                        and (not light or tuple(limits)==(profile.max_input_tokens,profile.max_output_tokens))
-                        and bound<=limits['input_bound'] and body[output_key]<=limits['output_bound']
-                        and held['config_version']==profile.config_version
-                        and Fraction(held['reserved'])>=profile.reserve(bound,body[output_key]),
-                        'invalid_reservation')
+            require(bound <= held_input and profile.max_output_tokens == held_output
+                    and (not light or held_input == profile.max_input_tokens), 'invalid_reservation')
         started=False;began=time.monotonic();kind='generation' if not tools else 'routing';transport={}
         work.model_stage=('generation' if getattr(work,'proactive_generation',False)
                           else 'decision' if work.proactive is not None else 'model')
@@ -741,6 +747,11 @@ class ModelRuntime:
         work.hermes_marks = marks
         def validate_dispatch():
             self.check(work,deadline,leases)
+            output_key = ('max_output_tokens' if profile.wire_profile == 'openai-responses-v1'
+                          else 'max_completion_tokens' if profile.provider == 'openai' else 'max_tokens')
+            require(type(body.get(output_key)) is int and body[output_key] == profile.max_output_tokens
+                    and body.get('max_tool_calls') == (web_calls if web is not None else None),
+                    'invalid_reservation')
             if summary_source_ids:
                 sources=self.agent.store.read(work.request.scope,summary_source_ids)['messages']
                 require(len(sources)==len(summary_source_ids),'chat_memory_deleted')
@@ -756,7 +767,7 @@ class ModelRuntime:
             require(time.monotonic()<permitted_until,'permission_expired')
             try:
                 self.usage.start(attempt,profile,admit_rollover=self.proactive_charge_check(
-                    work,billing_request_id,replacing_attempt=attempt))
+                    work,charge_id,replacing_attempt=attempt))
             except ServiceError as exc:
                 self.proactive_charge_denied(work,exc)
             started=True

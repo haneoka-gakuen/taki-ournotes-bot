@@ -646,6 +646,23 @@ class CutoffQueryV2Tests(unittest.TestCase):
 
 
 class RankingOrdinalTests(unittest.TestCase):
+    def test_rank_ink_stays_inside_the_ring_with_clearance(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from ournotes_bot.rendering import night_board
+
+        # The original ring's inner radius is about 41.5 px in its 100 px box.
+        sheet = night_board.Sheet(1200, width=1200)
+        self.addCleanup(sheet.image.close)
+        with Image.new('RGBA', (100, 100)) as blank, patch.object(night_board, 'icon', return_value=blank):
+            for i, rank in enumerate(range(4, 101)):
+                cx, cy = 60 + 120 * (i % 10), 60 + 120 * (i // 10)
+                sheet.place(cx, cy, rank, rank, night_board.INK)
+                tile = sheet.image.crop((cx-50, cy-50, cx+50, cy+50)).getchannel('R')
+                ink = [(x, y) for x in range(100) for y in range(100) if tile.getpixel((x, y)) >= 165]
+                self.assertTrue(ink, rank)
+                self.assertLessEqual(max((x-49.5)**2 + (y-49.5)**2 for x, y in ink), 38**2, rank)
+
     def test_native_ring_range_and_ordinal_exceptions(self):
         from ournotes_bot.rendering.night_board import rank_suffix
 

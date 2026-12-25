@@ -7803,6 +7803,101 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('100001',json.dumps(research));self.assertIn('Haneoka',plan['parts'][0]['text'])
         self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_knowledge_baseline_and_region_correction_match_across_entries(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+        from ournotes_bot.application.knowledge_service import atomic_text
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        service = self.backend.knowledge = fixture.service
+        self.backend.settings = replace(self.backend.settings, knowledge_chat_version_jp='1.3.0',
+                                        knowledge_chat_version_intl='1.3.1')
+        _, shared = fixture.write_fixture(doc_id='blue', server=('jp', 'intl'), version='1.3.0',
+                                          text='蓝牌的领取条件为持有签条。')
+        _, other = fixture.write_fixture(doc_id='stamp', server='intl', version='1.3.1',
+                                         text='蓝牌的领取条件为提交印章。')
+        shared['approved'].extend(other['approved'])
+        atomic_text(service.root / 'approvals.json', json.dumps(shared))
+        self.assertEqual(service.refresh()['code'], 'ready')
+        bodies = self.capture_native_bodies()
+        for idx, entry in enumerate(('/聊', '/查', '/问', '/ask')):
+            self.current_user = f'player-{idx}'
+            for turn, (question, server, expected, excluded) in enumerate((
+                    ('日服蓝牌的领取条件是什么？', 'jp', '持有签条', '提交印章'),
+                    ('说错了，我玩国际服', 'intl', '提交印章', '持有签条'))):
+                with self.subTest(entry=entry, turn=turn):
+                    def lookup():
+                        return self.result(calls=(self.call('knowledge_search', server=server,
+                                                            version=None, date=None, followup=bool(turn)),))
+
+                    steps = [lookup()]
+                    if turn and entry == '/聊':
+                        steps.append(lookup())
+                    self.client.request.side_effect = [*steps, self.result(expected)]
+                    plan, attempts = await self.prepare_native(entry + ' ' + question, seq=2*idx + turn + 1)
+                    self.assertEqual(plan['parts'][0]['business_status'], 'success')
+                    self.assertEqual(len(attempts), len(steps) + 1)
+                    evidence = next(m['content'] for m in reversed(bodies[-1]['messages']) if m['role'] == 'tool')
+                    self.assertIn(expected, evidence)
+                    self.assertNotIn(excluded, evidence)
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+
+    async def test_knowledge_baseline_never_overrides_explicit_scope(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        service = self.backend.knowledge = fixture.service
+        fixture.write_fixture(version='1.3.0', text='蓝牌的领取条件为持有签条。')
+        self.assertEqual(service.refresh()['code'], 'ready')
+        self.backend.settings = replace(self.backend.settings, knowledge_chat_version='1.3.0')
+        for seq, (qualifier, version, date) in enumerate((('v1.4.0', '1.4.0', None),
+                                                          ('2000-01-01', None, '2000-01-01')), 1):
+            self.client.request.side_effect = [self.result(calls=(
+                self.call('knowledge_search', server='jp', version=version, date=date),))]
+            plan, attempts = await self.prepare_native('/问 日服 ' + qualifier + ' 蓝牌的领取条件是什么？', seq=seq)
+            self.assertEqual(plan['parts'][0]['business_status'], 'knowledge_missing')
+            self.assertEqual(len(attempts), 1)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+
+    async def test_query_simplification_keeps_both_groups_and_rechecks_their_approval(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+        from ournotes_bot.application.knowledge_service import atomic_text
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        service = self.backend.knowledge = fixture.service
+        self.backend.settings = replace(self.backend.settings, knowledge_chat_version='1.3.0')
+        _, general = fixture.write_fixture(doc_id='blue', text='蓝牌在大厅领取。')
+        _, specific = fixture.write_fixture(doc_id='stamp', version='1.3.0', text='蓝牌需要持有签条。')
+        general['approved'].extend(specific['approved'])
+        atomic_text(service.root / 'approvals.json', json.dumps(general))
+        self.assertEqual(service.refresh()['code'], 'ready')
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_search', server='jp', version=None, date=None),)),
+            self.result('请带签条去大厅。'),
+            self.result(calls=(self.call('visible_result'),)),
+            self.result('带签条，到大厅。'),
+        ]
+        for seq, question in enumerate(('日服蓝牌的领取地点和条件？', '说简单点'), 1):
+            plan, attempts = await self.prepare_native('/问 ' + question, seq=seq)
+            self.assertEqual(len(attempts), 2)
+            evidence = next(m['content'] for m in reversed(bodies[-1]['messages']) if m['role'] == 'tool')
+            self.assertIn('大厅领取', evidence)
+            self.assertIn('持有签条', evidence)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+        context = next(iter(self.backend.conversations.anchors.values())).context
+        self.assertTrue(service.validate_current(context.evidence))
+        (service.root / 'stamp.md').unlink()
+        self.assertFalse(service.validate_current(context.evidence))
+
     async def test_agent_versioned_groups_preserve_the_best_hit_and_separate_proofs(self):
         from test_platform_boundary import KnowledgeAuthorityTests
         from ournotes_bot.application.knowledge_service import atomic_text

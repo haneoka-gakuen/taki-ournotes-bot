@@ -178,7 +178,6 @@ class PreparedReply:
     pages: tuple[PreparedReply, ...] = ()
     complete_text: bool = False
     context: QueryContext | DeliveryCursor | None = None
-    budget_label: str = "查榜线"
     fallback_texts: tuple[str, ...] = ()
     business_status: str | None = None
     command_index: int | None = None

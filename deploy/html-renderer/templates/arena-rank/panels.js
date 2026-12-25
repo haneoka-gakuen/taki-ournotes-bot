@@ -1,7 +1,7 @@
 'use strict'
 // The model already contains the measured AP buckets, ties and elapsed times.
 // Work only with the requested sheet. No client-side ranking or recapture.
-function drawArenaPanel(d, main) {
+async function drawArenaPanel(d, main) {
   const logo = band => '<img src="' + safe(d.logoPrefix) + band + '.png" alt="">'
   const header = '<div class="av-head"><div class="av-title">' +
     (d.band ? logo(d.band) : '') + '<strong>' + safe(d.title) + '</strong>' +
@@ -13,7 +13,7 @@ function drawArenaPanel(d, main) {
   function position(tier, rank, suffix) {
     const tied = rank != null && rank !== tier
     if (suffix) {
-      const ring = '<b class="rank-ring" data-digits="' + String(rank).length + '">' + rank + '<sub>' + suffix + '</sub></b>'
+      const ring = '<b class="rank-ring"><img src="assets/ImageRankingOther.png" alt=""><span class="av-fit">' + rank + suffix + '</span></b>'
       return '<div class="av-position">' + ring + (tied ? '<span>并列</span>' : '') + '</div>'
     }
     const badge = !tied && rank >= 1 && rank <= 3
@@ -104,6 +104,7 @@ function drawArenaPanel(d, main) {
   main.className = 'av-sheet av-' + d.panel
   main.innerHTML = header + (d.panel === 'five' ? overview() : table() + plot(d.plot))
   // AP digit counts and names vary. Measure after loading the same fonts used by the sheet.
+  await document.fonts.ready
   const shrink = []
   for (const el of main.querySelectorAll('.av-fit')) {
     if (el.scrollWidth > el.clientWidth && el.clientWidth) {

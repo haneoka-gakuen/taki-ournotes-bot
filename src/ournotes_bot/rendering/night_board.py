@@ -163,12 +163,16 @@ class Sheet:
             self.text(cx, cy+size*.64, f'并列 {rank}', int(size*.8), color, False, 'center', width)
 
     def _ordinal(self, cx, cy, rank, suffix, side):
-        digits = str(rank)
-        number_size = round(side * (.32 if rank == 100 else .42))
-        suffix_size = round(side * (.23 if rank == 100 else .25))
-        split = cx + (measure(digits, number_size, True) - measure(suffix, suffix_size, True)) / 2
-        self.text(split - 1, cy, digits, number_size, INK, True, 'right')
-        self.text(split + 1, cy + (number_size - suffix_size)*.33, suffix, suffix_size, INK, True)
+        left, top = self.xy(cx - side / 2, cy - side / 2)
+        diameter = self.px(side)
+        face = font(self.px(side * .42), True, True)
+        mask = Image.new('L', (diameter * 2, diameter))
+        ImageDraw.Draw(mask).text((diameter, diameter // 2), f'{rank}{suffix}', 255, face, anchor='mm')
+        mask = mask.crop(mask.getbbox())
+        mask.thumbnail((self.px(side * .70), diameter), Image.Resampling.LANCZOS)
+        x = left + (diameter - mask.width) // 2
+        y = top + (diameter - mask.height) // 2
+        self.image.paste(INK, (x, y), mask)
 
     def heading(self, y, title, right='', unit='', *, size=45, inset=52):
         x = inset

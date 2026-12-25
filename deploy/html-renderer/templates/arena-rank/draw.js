@@ -390,7 +390,7 @@ const plotFont='620 16.5px "Taki Query","Taki JP","Taki KR",Roboto,Noto,sans-ser
 window.takiReady=(async()=>{
   await document.fonts.load(plotFont, '名次 123')
   const d=window.__TAKI__, main=document.querySelector('main')
-  if (d.panel) drawArenaPanel(d, main)
+  if (d.panel) await drawArenaPanel(d, main)
   else main.innerHTML=draw(d)
   for (const text of d.notes || []){
     const note=document.createElement('p')

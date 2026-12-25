@@ -198,7 +198,7 @@ def _race(sheet):
         times = [('观测', stamp(result.end_ms, sheet.region, '%m/%d %H:%M:%S'))]
     if gains:
         times.append(('净增最高', _delta(max(gains)) + ' AP'))
-    tied_badge = any(row['suffix'] and row['rank'] != row['position'] for row in rows)
+    tied_badge = any(r.rank is not None and 1 <= r.rank <= 100 and r.rank != r.position for r in people)
     return dict(panel='race', title='前十竞速', times=times, target=result.target,
                 rows=rows, columns=columns, rowHeight=144 if tied_badge else 129)
 

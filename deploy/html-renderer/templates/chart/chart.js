@@ -612,7 +612,9 @@ async function render(){
   }));
   // The old 1x atlas has a different layout. Never return a chart with missing notes.
   if(images.notes.naturalWidth!==4096||images.notes.naturalHeight!==1884)throw new Error('Incompatible chart atlas');
-  await Promise.all(['激奏镜像技能每段秒',song.title,'12345','COMBO','Note BPM S #'].map(s=>document.fonts.load('700 30px '+face,s)));
+  const samples = ['激奏镜像技能每段秒',song.title,'12345','COMBO','Note BPM S #'];
+  await Promise.all([400,700].flatMap(weight =>
+    samples.map(text => document.fonts.load(weight+' 30px '+face, text))));
   await document.fonts.ready;
   el('sheet').style.width=(itemWidth+sideWidth)/3+'px';
 

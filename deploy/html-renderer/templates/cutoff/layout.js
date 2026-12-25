@@ -17,7 +17,7 @@ function place(p,r,withTie){
  const rank=r.rank
  if(r.suffix){
    const tie=withTie&&rank!==p?'<small>并列</small>':''
-   return '<span class="slot" data-position="'+p+'"><b class="rank-ring" data-digits="'+String(rank).length+'">'+rank+'<sub>'+r.suffix+'</sub></b>'+tie+'</span>'
+   return '<span class="slot" data-position="'+p+'"><b class="rank-ring"><img src="assets/ImageRankingOther.png" alt=""><span>'+rank+r.suffix+'</span></b>'+tie+'</span>'
  }
  const medal=[null,'ImageRanking1st','ImageRanking2ng','ImageRanking3rd'][rank]
  const icon=medal?'<img alt="第 '+rank+' 名" class="medal" src="assets/'+medal+'.png">':''
@@ -178,7 +178,7 @@ async function renderRanking(main){
  main.innerHTML=(page.arena?arenaHeader():header())+page.boards.map(board).join('')+
     (page.plots||[]).map(apPlot).join('')+page.notes.map(t=>'<p class="notice">'+esc(t)+'</p>').join('')
  await document.fonts.ready
- const nodes=[...main.querySelectorAll('.name,.pid,.traits,.local,.score,.gap,h2,.rail .slot,.move')]
+ const nodes=[...main.querySelectorAll('.name,.pid,.traits,.local,.score,.gap,h2,.rail .slot,.rank-ring > span,.move')]
  // One read pass followed by one write pass, even for a complete 400-player sheet.
  const fits=nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>[n,parseFloat(getComputedStyle(n).fontSize)*n.clientWidth/n.scrollWidth])
  for(const [n,k] of fits)n.style.fontSize=Math.max(22,k-.5)+'px'

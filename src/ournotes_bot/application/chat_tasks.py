@@ -62,10 +62,12 @@ _MEASURES = ('加成', '倍率', '数值')
 
 
 _REGION = re.compile('日服|国际服')
+_REVISION = (r'(?:实际(?:是|为)|应为|更正(?:为|后|说明)|'
+             r'(?:新旧版|旧版|新版|目前|现在|现|原来|原值)?(?:已|已经|重新)?(?:调整|改|更正)为)')
 _RETRACTED = re.compile(
     r'错误(?:示例|说法|案例)|(?:说法|示例|描述|数据|结论|示范|信息)(?:是|为)?(?:不正确|错误|有误|不实|不成立|已作废)|'
     r'(?:旧版|原来).{0,100}新版(?:尚未|未|暂未)|(?:旧版|现已|已|重新)(?:调整|更正|改)为|'
-    r'并非(?:正式|实际|现行|正确|当前)|\d[^,，]*[,，]\s*(?:实际(?:是|为)|应为|更正为)')
+    r'并非(?:正式|实际|现行|正确|当前)|\d[^,，]*[,，]\s*' + _REVISION)
 
 
 def _clause_regions(clause, prefix):
@@ -107,6 +109,10 @@ def _field_clauses(sentence, label):
             yield from (part.strip() for part in _NAMED_LIST.split(clause))
 
 
+def _claim_body(clause):
+    return re.split('[:：]', clause)[-1].strip()
+
+
 def _has_amount(label, clause):
     # A count of fields, a duration and a combined total are not a
     # per-field amount. Bind a measurement to its name or modifier.
@@ -114,7 +120,9 @@ def _has_amount(label, clause):
         return True
     if re.search(r'并非|不是|不为|合计|总计|共计', clause):
         return False
-    reverse = re.match(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(.+)$', clause)
+    # A heading or object may precede a value-first claim. The predicate
+    # must still identify the entire field name, never an adjacent number.
+    reverse = re.match(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(.+)$', _claim_body(clause))
     if reverse:
         name = re.sub(r'\s+', '', label)
         return re.sub(r'\s+', '', reverse[1]) in (name, name[:-2] + '的' + name[-2:])
@@ -164,7 +172,7 @@ def _label_supported(label, sentence, clause, server, regions):
             clause = expanded
     # Ignore cross-references, catalogue IDs, and counts in list headings.
     clause = re.sub(r'第\s*\d+\s*[页章节]', '', clause)
-    values = clause.rsplit(':', 1)[-1]
+    values = _claim_body(clause)
     numbers = [m for m in _NUMBER.finditer(values)
                if values[m.end():].strip() != label and m.group() not in label]
     if re.search(r'(?:共|计)\s*\d+\s*[种项个类条]', clause):
@@ -251,7 +259,7 @@ def _entity_clause(clause, entity, label):
 _SCOPE_LINE = re.compile(
     r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
     r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
-_CORRECTION = re.compile(r'^(?:实际(?:是|为)|更正(?:为|后|说明)|应为|已改为|现改为|以上有误|此说法有误|并非)')
+_CORRECTION = re.compile(r'^(?:以上有误|此说法有误|并非|' + _REVISION + ')')
 _POST_LIMIT = re.compile(r'^(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|[^，,]{1,20}除外)')
 
 
@@ -307,7 +315,7 @@ def _fact_sentences(body, label, *, original=False):
     # an adjacent restriction must be quoted together with its claim.
     previous = ''
     for sentence in _scoped_sentences(body.strip() if original else _normalize_label(body), label):
-        tail = sentence.rsplit('：', 1)[-1].strip()
+        tail = _claim_body(sentence)
         if previous and _CORRECTION.match(tail):
             previous = ''
         elif previous and _POST_LIMIT.match(tail):

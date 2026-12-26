@@ -7340,6 +7340,22 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('12%', _reply_excerpt('## 国际服\n## 日服\n'+fact, 'JUST 加成', None, 'jp'))
         self.assertIn('12%', _reply_excerpt('### 双服共用\n'+fact, '两服 JUST 加成', None, 'common'))
 
+    def test_correction_and_reverse_order_hold_under_scope_headings(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        for prefix, server, label in (('', 'jp', 'JUST 加成'), ('### 日服\n', 'jp', 'JUST 加成'),
+                                      ('以下仅国际服生效。', 'intl', 'JUST 加成'),
+                                      ('### 双服共用\n', 'common', '两服 JUST 加成')):
+            for body in ('红色演出 JUST 加成为 12%', '12% 是 JUST 的加成'):
+                with self.subTest(prefix=prefix, body=body):
+                    self.assertIn('12%', _reply_excerpt(prefix+body+'。', label, None, server))
+                    for end in ('。旧版已改为15%。', '，已调整为15%。', '。\n现已改为15%。', '。实际为15%。'):
+                        self.assertFalse(knowledge_passage_supports(prefix+body+end, label, server=server))
+                        self.assertFalse(_reply_excerpt(prefix+body+end, label, None, server))
+        for bad in ('12% 是 COMBO 的加成。', '12% 是旧版数据，红色演出 JUST 加成待调整。'):
+            self.assertFalse(_reply_excerpt('### 日服\n'+bad, 'JUST 加成', None, 'jp'))
+        self.assertFalse(_reply_excerpt('### 国际服\n12% 是 JUST 的加成。', 'JUST 加成', None, 'jp'))
+
     def test_missing_subjects_must_come_from_the_question(self):
         from ournotes_bot.application.chat_tasks import _missing_names
 

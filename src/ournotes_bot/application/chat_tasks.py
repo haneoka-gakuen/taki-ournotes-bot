@@ -33,7 +33,8 @@ _MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 
 _RANKING = re.compile(r'榜单|排行榜|曲榜|排名|名次|档线|第\s*\d+\s*名|\b(?:rank|top)\s*\d*', re.I)
 _UNRESOLVED = re.compile(
-    r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知)|没有(?:公布|说明|给出|提供|记录)|'
+    r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知|录入|收录)|没有(?:公布|说明|给出|提供|记录)|'
+    r'暂缺|待补充|待更新|如下|无记录|请见|见下文|'
     r'尚无|暂无|不详|不明|(?:暂不|尚待|等待)公布|待(?:定|确认|核实)|无数据|请参见|详见|目录|发布于|更新于')
 _NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
 _PREDICATE = re.compile(r'(?:为|是|位于|(?<!正)在|设在|需(?:要)?|须|[仅只](?:在|能|可|限)|凭|通过|没有|不限|不得|不可|不能|未开放|直接|[:])\s*[^\W_][^\s]')
@@ -91,11 +92,15 @@ def _ascii_match(token, text):
     return bool(re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', text))
 
 
-def _cjk_covered(span, text):
+def _cjk_covered(span, text, *, heading=False):
     # Adjacent pairs anchor every significant character, allowing insertions
     # like “补给每次消耗” for “补给消耗” without a bag-of-characters match.
     if span in text:
         return True
+    # Keep field and subject in order even when separated by modifiers.
+    ordered = iter(text)
+    if not heading and not all(c in '的与及' or c in ordered for c in span):
+        return False
     pairs = [span[i:i+2] in text for i in range(len(span)-1)]
     return all(c in '的与及' or i and pairs[i-1] or i < len(pairs) and pairs[i]
                for i, c in enumerate(span))
@@ -105,8 +110,12 @@ def _label_supported(label, sentence, clause, server):
     # Names and numbers must be local. Do not borrow a neighbour's score.
     if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
         return False
-    if _RANKING.search(clause) and not _RANKING.search(label):
-        return False
+    # Keep an increase bound to the quantity whose value changed.
+    for term, alias in (('得分', '加分'), ('速度', '加速')):
+        if alias in label and term in clause:
+            expanded = re.sub(term + r'(?=(?:倍率|系数)?(?:提高|增加|提升))', term + alias, clause)
+            sentence = sentence.replace(clause, expanded)
+            clause = expanded
     # Ignore cross-references, catalogue IDs, and counts in list headings.
     clause = re.sub(r'第\s*\d+\s*[页章节]', '', clause)
     values = clause.rsplit(':', 1)[-1]
@@ -137,34 +146,68 @@ def _label_supported(label, sentence, clause, server):
         if text.endswith(suffix) and suffix not in clause and re.search(cue, clause):
             text = text[:-len(suffix)]
             break
-    # “加速/加分” may be expressed as “速度/得分提高”. Keep the
-    # direction and the named field in the same clause.
-    if re.search(r'提高|增加|提升', clause):
-        aliases = re.findall(r'加([\u3400-\u9fff])', text)
-        for name in aliases:
-            if name in clause:
-                clause += ' 加' + name
-                sentence += ' 加' + name
     runs = _CJK.findall(text)
     if not runs and not re.search(r'[a-z]', text):
         return False
     for span in runs:
         if _cjk_covered(span, clause):
             continue
-        if len(span) < 3 or _UNRESOLVED.search(sentence) or not _cjk_covered(span, sentence):
+        if len(span) < 3:
             return False
+        prefix = sentence.partition(clause)[0]
         subject, sep, _ = sentence.partition('为')
         # Only a continuation may inherit a missing subject. A new named
         # object in a sibling clause must supply its own field and value.
         compact = re.sub('[的与及]', '', span)
-        starts_with_field = any(clause.startswith(compact[i:]) for i in range(1, len(compact)-1))
-        continuing = starts_with_field or clause.startswith(('期间', '单次', '每次', '单日', '每日', '且', '并', '其', '该'))
+        starts_with_field = len(clause) >= 2 and clause[:2] in compact[1:]
+        continuing = starts_with_field or clause.startswith(('期间', '单次', '每次', '单日', '每日', '且', '并'))
         field_here = span[-2:] in clause and continuing
         header = (sep and ',' not in subject and '日服' not in subject and '国际服' not in subject
                   and '日服' in sentence and '国际服' in sentence and span[-2:] in subject and span[:2] in clause)
-        if not (field_here or header):
+        if header and _cjk_covered(span, sentence, heading=True):
+            continue
+        if not field_here or _UNRESOLVED.search(prefix) or not _cjk_covered(span, prefix + clause):
             return False
     return True
+
+
+_ENTITY_TYPES = {
+    'song': r'曲目|歌曲|乐曲|song',
+    'card': r'角色卡|成[员員]卡|卡牌|card',
+    'support_card': r'留影|快照|支援卡|snap|support_card',
+}
+
+
+def _entity_clause(clause, entity):
+    """Require an explicit name or a typed identifier, never a bare value."""
+    title = _normalize_label(str(entity.get('name') or ''))
+    if title and not title.isdecimal() and (not title.isascii() and title in clause or _ascii_match(title, clause)):
+        return clause
+    kind = _ENTITY_TYPES.get(entity.get('kind'))
+    ident = str(entity.get('id') or '')
+    if kind and ident:
+        match = re.search(rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*'
+                          rf'{re.escape(ident)}(?![a-z0-9])', clause)
+        if match:
+            # Don't treat the identifier itself as the value of a field.
+            return clause[:match.start()] + ' ' + clause[match.end():]
+    return ''
+
+
+def _fact_sentences(body, label):
+    # A ranking heading describes the entire list, including subsequent
+    # lines. Blank lines and Markdown headings start a new block.
+    ranking = False
+    wants_ranking = bool(_RANKING.search(label))
+    for line in _normalize_label(body).splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            ranking = False
+        if not wants_ranking and _RANKING.search(line) and not re.search(r'[。;!]', line):
+            ranking = True
+        if not ranking:
+            for sentence in re.split(r'[。;!]+', line):
+                if sentence and (wants_ranking or not _RANKING.search(sentence)):
+                    yield sentence
 
 
 def knowledge_passage_supports(body, label, entity=None, server=''):
@@ -172,14 +215,13 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     label = _normalize_label(label)
     if not label or not body:
         return False
-    for sentence in re.split(r'[。;!\n]+', _normalize_label(body)):
+    if server == 'common' and entity:
+        server = entity.get('server') or server
+    for sentence in _fact_sentences(body, label):
         for clause in _field_clauses(sentence, label):
             if entity:
-                name = _normalize_label(str(entity.get('name') or ''))
-                ident = str(entity.get('id') or '')
-                if not (name and name in clause or ident and _ascii_match(ident, clause)):
-                    continue
-            if _label_supported(label, sentence, clause, server):
+                clause = _entity_clause(clause, entity)
+            if clause and _label_supported(label, sentence, clause, server):
                 return True
     return False
 
@@ -189,6 +231,8 @@ def _server_matches(server, label, entity):
         return False
     jp = '日服' in label
     intl = '国际服' in label
+    if (jp and intl) or '两服' in label or '双服' in label:
+        return server == 'common'
     if jp != intl:
         return server in ('common', 'jp' if jp else 'intl')
     return True
@@ -278,18 +322,21 @@ class ResearchTask:
         ref = entity_ref(kind, ident)
         clean_title = _compact_text(title, _MAX_LABEL_CHARS)
         clean_server = _compact_text(server, 16)
+        previous = self.entities.get(ref, {})
+        if previous.get('server') and previous['server'] != clean_server:
+            self.verified_knowledge = {row for row in self.verified_knowledge if row[1] != ref}
         self.discovered_entities.pop(ref, None)
         self.discovered_entities[ref] = dict(kind=kind, id=ident, title=clean_title, server=clean_server)
         while len(self.discovered_entities) > _MAX_DISCOVERED_ENTITIES:
             self.discovered_entities.pop(next(iter(self.discovered_entities)))
         if kind in RESOURCES:
-            existing = self.entities.get(ref, {})
             self.entities[ref] = {
-                **existing,
+                **previous,
                 'ref': ref,
                 'kind': kind,
                 'id': ident,
-                'name': clean_title or existing.get('name', ''),
+                'server': clean_server,
+                'name': clean_title or previous.get('name', ''),
             }
         return ref
 
@@ -378,6 +425,7 @@ class ResearchTask:
         narrowed = False
         if self.turn_planned:
             proposed, narrowed = _merge_requirements(self.requirements, proposed)
+            narrowed = narrowed or not set(self.targets).issubset(targets)
         if not narrowed:
             self.goal, self.targets = goal, targets
         self.turn_planned = True

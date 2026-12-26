@@ -268,6 +268,14 @@ function fieldProgress(event){
  return [eventText(d.status),`${d.completed} / ${d.total}`,d.task_missing?'待补字段 '+d.task_missing:''].filter(Boolean).join(' · ');
 }
 
+function researchOutcome(data={}){
+ // New events always record task_status. Older events only certify the result.
+ const execution=data.execution_status||(data.task_status?data.status:null);
+ const label=value=>value==='budget_exhausted'?'预算不足':eventText(value)||value;
+ const result=data.status&&execution!==data.status?'工具结果 '+label(data.status):'';
+ return {execution:label(execution),result,skipped:execution==='skipped'};
+}
+
 function executionProgressSummary(detail){
  const events=(detail.chat_events||[]).filter(e=>e.kind==='task'||e.kind==='research');
  if(!events.length)return null;
@@ -276,10 +284,12 @@ function executionProgressSummary(detail){
    ['uncertain','partial'].includes(detail.delivery_state)?'平台回执未齐 '+parts:
    detail.delivery_state==='closed_unsent'?'已结束，未发送':
    detail.delivery_state==='failed'?'发送失败':'尚未确认';
- const research=events.filter(e=>e.kind==='research');
- const states=research.map(({data})=>data.execution_status||data.status);
- const results=[...new Set(states.map(s=>eventText(s)||s))];
- const tools=research.length?`${research.length} 次 · ${results.join(' / ')}`:'没有查询记录';
+ const research=events.filter(e=>e.kind==='research').map(e=>researchOutcome(e.data));
+ const ran=research.filter(r=>r.execution&&!r.skipped);
+ const skipped=research.filter(r=>r.skipped).length;
+ const tools=[ran.length&&`${ran.length} 次`,...new Set(ran.map(r=>r.execution)),
+   skipped&&`未执行 ${skipped} 次`,research.some(r=>!r.execution)&&'执行未核验',
+   ...new Set(research.map(r=>r.result))].filter(Boolean).join(' · ')||'没有查询记录';
  return stats([['送达',delivery],['工具执行',tools],['字段进度',fieldProgress(events.at(-1))]]);
 }
 
@@ -306,7 +316,7 @@ Object.assign(eventValues,{echo:'主动回复重复当前消息，已跳过',lig
  lightweight_initial:'轻量初判',lightweight_one_pass:'轻量一次判断'});
 Object.assign(eventValues,{
  no_task:'未建资料任务',missing:'未找到对应资料',already_visible:'已在上下文中',
- unissued_evidence:'引用未发放',query_server_mismatch:'区服不符',skipped:'未执行',budget_exhausted:'预算不足',
+ unissued_evidence:'引用未发放',query_server_mismatch:'区服不符',skipped:'未执行',
  knowledge_read:'续读知识库',calculate:'数值计算',song_analysis:'乐曲分析',story_search:'剧情搜索',
  story_read:'读取剧情',catalog_info:'活动日程',
 });
@@ -321,9 +331,9 @@ export function chatEventsView(events,{group=false}={}){
    group&&h('p',{class:'field-note'},'查看接话、跳过和资料补查的原因；只保留操作状态，不展示聊天正文。'),
    h('ol',visible.map(event=>{const data=event.data||{},parts=[];
      if(event.kind==='research'){
-       parts.push(eventText(data.action)||data.action,
-         '工具执行 '+(eventText(data.execution_status||data.status)||data.execution_status||data.status));
-       if(data.execution_status)parts.push('工具结果 '+(eventText(data.status)||data.status));
+       const {execution,result}=researchOutcome(data);
+       parts.push(eventText(data.action)||data.action,execution?'工具执行 '+execution:'执行未核验');
+       if(result)parts.push(result);
        parts.push('查询时 '+fieldProgress(event));
      }else if(event.kind==='task'){
        parts.push(eventText(data.action),fieldProgress(event));
@@ -356,7 +366,7 @@ export function chatEventsView(events,{group=false}={}){
      if(data.continuation)parts.push('免 @ 续聊');
      if(data.window_seconds!=null)parts.push(`窗口 ${data.window_seconds} 秒`);
      if(data.research_fallback)parts.push('知识库后继续补查 Haneoka');
-     if(event.kind!=='task'&&data.total!=null)parts.push(`字段进度 ${data.completed||0} / ${data.total}`);
+     if(!['task','research'].includes(event.kind)&&data.total!=null)parts.push(`字段进度 ${data.completed||0} / ${data.total}`);
      if(data.entities!=null)parts.push(`${data.entities} 个对象`);
      if(!['task','research'].includes(event.kind)&&data.task_missing!=null)parts.push(`待补字段 ${data.task_missing}`);
      if(data.elapsed_ms!=null)parts.push(`耗时 ${number(data.elapsed_ms)} ms`);

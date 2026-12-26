@@ -1281,6 +1281,13 @@ class ChatAgent:
         task=work.chat_task
         if name=='research_task':
             if args['action']=='cancel':
+                # A same-turn cancellation must come from the user. The model
+                # cannot clear a plan just because it failed to find evidence.
+                if task.turn_planned and not re.match(
+                        r'^(?:请|帮我)?(?:取消|停止|结束)(?:刚才的?|上一个|之前的?)?(?:资料|研究|查询)?任务',
+                        chat_query_question(work.public_question).strip()):
+                    return {'status':'task_cancel_denied','retryable':False,
+                            'data':'请保留当前任务并说明未核实的部分。'}
                 if not work.quote_turn_only and task.transition!='switch':
                     self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
                     task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
@@ -2910,7 +2917,7 @@ class ChatAgent:
                              elapsed_ms=round((time.monotonic()-started)*1000),
                              **_research_task_fields(work.chat_task))
                 if retain_turn:
-                    self.audit(self.store.event,work.delivery,'research/1','research',trace)
+                    self.audit(self.store.event,work.delivery,'research/host','research',trace)
                 runtime.backend.diagnostics.chat_event(request.request_id,'research',runtime.backend.clock(),**trace)
                 self.proactive.trace(work,'tool',name='knowledge_search',status=result['status'])
                 scoped = tuple(lease for lease in proofs if lease.scope.server==mechanic_server)
@@ -4182,7 +4189,7 @@ class ChatAgent:
                         item=EntityEvidence(kind,row.id,args['handle'],name if len(name)<=256 else '')
                         work.entity_evidence=tuple(dict.fromkeys((*work.entity_evidence,item)))
                         ref=entity_ref(kind,row.id)
-                        identity=dict(ref=ref,kind=kind,id=row.id,name=name)
+                        identity=dict(ref=ref,kind=kind,id=row.id,name=name,server=res_server)
                         work.chat_task.entities[ref]=identity
                         output['data']['entity_ref']=ref
             elif tool.kind=='knowledge':

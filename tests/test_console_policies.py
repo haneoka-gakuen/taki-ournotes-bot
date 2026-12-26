@@ -3470,7 +3470,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn('北京时间 2026 年 12 月 4 日 13:59', reply)
             self.assertIn('https://haneoka.org/jp/ja/announcements/87/', reply)
             events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
-            self.assertIn(dict(action='site_read', status='ok', automatic=True),
+            self.assertIn(dict(action='site_read', status='ok', automatic=True, task_status='no_task'),
                           [event['data'] for event in events if event['kind'] == 'research'])
             self.event(plan, 'intent')
             self.event(plan, 'ack')
@@ -7244,6 +7244,54 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_second_task_set_cannot_silently_drop_other_rules(self):
         await self.check_rule_coverage('红色演出的 JUST 加成为 12%。', [True, False, False], narrow=True)
 
+    async def test_ranking_heading_cannot_certify_later_lines(self):
+        await self.check_rule_coverage('红色资料，排行榜前三\nJUST 加成 12%\nCOMBO 加成 9%\nLUCK 加成 6%',
+                                       [False] * 3)
+
+    async def test_same_turn_cancel_without_user_instruction_keeps_requirements(self):
+        item = dict(label='蓝牌领取条件', knowledge=True, fields=[], entity_refs=[], difficulty='')
+        start = self.call('research_task', action='set', goal='查蓝牌', entity_refs=[], requirements=[item])
+        cancel = self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[])
+        statuses = []
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=(start, cancel))
+            statuses.extend(t['status'] for t in tools)
+            return self.result('还不能确认领取条件。')
+
+        self.client.request.side_effect = respond
+        plan, _ = await self.prepare_native('/聊 红色资料里蓝牌的领取条件是什么？')
+        self.assertIn('task_cancel_denied', statuses)
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        task = [e['data'] for e in events if e['kind'] == 'task']
+        self.assertEqual([t['action'] for t in task], ['set', 'result'])
+        self.assertEqual(task[-1]['task_missing'], 1)
+
+    def test_typed_evidence_and_current_server_follow_the_target(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, knowledge_passage_supports
+
+        task = ResearchTask(knowledge_chunks={'issued'})
+        ref = task.record_entity('card', 10, '蓝牌', server='intl')
+        entity = task.entities[ref]
+        for body in ('其他卡技能加成10%', '留影10 技能加成7%', 'support_card:10 技能加成7%', '角色卡100 技能加成7%'):
+            with self.subTest(body=body):
+                self.assertFalse(knowledge_passage_supports(body, '技能加成', entity))
+        for body in ('蓝牌技能加成10%', '角色卡10 技能加成7%', 'card:10 技能加成7%'):
+            with self.subTest(body=body):
+                self.assertTrue(knowledge_passage_supports(body, '技能加成', entity))
+
+        item = dict(label='技能加成', knowledge=True, fields=[], entity_refs=[ref], difficulty='',
+                    evidence=[dict(entity_ref=ref, chunk_id='issued')])
+        for server, accepted in [('jp', False), ('intl', True), ('common', True)]:
+            proof = SimpleNamespace(scope=SimpleNamespace(server=server),
+                                    chunks=[SimpleNamespace(chunk_id='issued', text='蓝牌技能加成10%')])
+            task.set_requirements('核对加成', [ref], [item], [proof])
+            self.assertEqual(task.coverage()['items'][0]['complete'], accepted, server)
+        task.record_entity('card', 10, '蓝牌', server='jp')
+        self.assertFalse(task.coverage()['items'][0]['complete'])
+
     def test_knowledge_fields_follow_the_object_and_the_value(self):
         from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
 
@@ -7261,6 +7309,13 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('JUST 加成 12%、COMBO 加成 9%、LUCK 加成 6%。', 'COMBO 加成', True),
             ('蓝券兑换消耗未公布，单日上限为3次。', '蓝券兑换消耗与上限', False),
             ('金券和银券中只有银券兑换上限为3次。', '金券兑换上限', False),
+            ('角色技能冷却未公布，其他道具冷却为5秒。', '角色技能冷却', False),
+            ('补给消耗：待补充。', '补给消耗', False),
+            ('补给消耗和活动开始时间为5月。', '活动补给时间', False),
+            ('得分提高10%且基础速度为5。', '加速数值', False),
+            ('速度提高10%。', '加速数值', True),
+            ('曲榜/曲目A得分12000/曲目B得分11000。', '曲目B得分', False),
+            ('排行榜前三\n曲目A得分 12000\n曲目B得分 10000。', '曲目A得分', False),
             ('金券兑换条件是持有积分，银券兑换上限为3次。', '金券兑换上限', False),
             ('金券兑换条件是持有积分，银券兑换上限为3次。', '银券兑换上限', True),
             ('蓝牌的领取地点在大厅，红牌的归还地点为入口。', '蓝牌的归还地点', False),

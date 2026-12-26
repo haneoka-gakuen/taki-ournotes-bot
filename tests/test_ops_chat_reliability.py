@@ -1,4 +1,5 @@
 """Offline failure and recovery checks at the chat backend and storage boundaries."""
+import asyncio
 import json
 import os
 import sqlite3
@@ -10,8 +11,8 @@ from unittest.mock import patch
 
 import test_console_policies as fixtures
 import test_continuation as memory
-from ournotes_bot.application.backend_protocol import Request
-from ournotes_bot.domain.model_calls import AttemptResult, Usage
+from ournotes_bot.application.backend_protocol import PROTOCOL, ProtocolError, Request
+from ournotes_bot.domain.model_calls import AttemptResult, ModelError, ToolCall, Usage
 
 
 class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
@@ -21,6 +22,133 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         case.addAsyncCleanup = self.addAsyncCleanup
         await case.asyncSetUp()
         return case
+
+    async def test_invalid_arguments_do_not_lose_the_next_read(self):
+        for seq, (name, args) in enumerate((
+                ('group_memory_search', dict(query='  ')),
+                ('group_memory_read', dict(message_ids=['bad\nvalue'])),
+                ('knowledge_read', dict(server='jp', document_id='')),
+                ('knowledge_search', dict(server='jp', version=None, date='2026-02-30')),
+                ('knowledge_search', dict(server='jp', version=None, date=None, query='   ')),
+                ('group_memory_search', dict(query='密'*121)),
+        ), 1):
+            with self.subTest(tool=name, seq=seq):
+                case = await self.fixture()
+                case.backend.knowledge, _ = case._autonomy_knowledge([
+                    ('sample-rule', '合成规则', '## 第二节\n合成规则第二节。', ('jp',))])
+                bodies = case.capture_native_bodies()
+                case.client.request.side_effect = [
+                    case.result(calls=(ToolCall('bad', name, json.dumps(args)),
+                                       ToolCall('good', 'catalog_info', '{"kind":"help","query":""}'))),
+                    case.result('可以查看帮助')]
+                question = '2026-02-30 ' if seq == 4 else ''
+                plan, attempts = await case.prepare_native('/聊 '+question+'请查日服规则和帮助', seq=seq)
+                self.assertEqual(len(attempts), 2)
+                outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                self.assertEqual(outputs[0], {'status':'tool_arguments_invalid', 'retryable':True})
+                self.assertEqual(outputs[1]['status'], 'ok')
+                case.event(plan, 'intent')
+                case.event(plan, 'ack')
+
+    async def test_story_fact_uses_the_whole_chat_question_across_300(self):
+        from test_platform_boundary import StoryPublicationTests
+        from ournotes_bot.sources.story_files import source_content_hash
+        fixture = StoryPublicationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        bundle = fixture.bundle(kind='official_summary')
+        scene = bundle['scenes'][0]
+        scene.update(title='立希与海铃', next_scene=None,
+                     utterances=[dict(scene['utterances'][0], text_ja='立希和八幡海铃是同班同学。')])
+        bundle['scenes'] = [scene]
+        bundle['sources'][0]['content_sha256'] = source_content_hash([scene])
+        fixture.publish(bundle)
+        for seq, size in enumerate((300, 301, 500), 1):
+            with self.subTest(size=size):
+                case = await self.fixture()
+                case.backend.model_runtime.agent.story = fixture.service
+                bodies = case.capture_native_bodies()
+                case.client.request.return_value = case.result('资料说她们同班')
+                question = '海希什么关系'.rjust(size, '。')
+                plan, attempts = await case.prepare_native('/聊 '+question, seq=seq)
+                self.assertEqual((plan['parts'][0]['business_status'],len(attempts)), ('success',1))
+                evidence = json.loads(bodies[-1]['messages'][-2]['content'])['story_evidence']
+                self.assertEqual([s['scene_id'] for s in evidence['scenes']], [scene['scene_id']])
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+
+    async def test_parallel_abort_drains_sibling_before_returning(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        started, closed = asyncio.Event(), asyncio.Event()
+        async def execute(work, call, *args, **kwargs):
+            if call.id == 'fail':
+                await started.wait()
+                raise ModelError('story_revoked')
+            started.set()
+            try:
+                await asyncio.sleep(2)
+            finally:
+                closed.set()
+        case.client.request.return_value = case.result(calls=tuple(
+            ToolCall(key, 'site_search' if key=='fail' else 'knowledge_search', '{}')
+            for key in ('fail', 'pending')))
+        with patch.object(agent,'execute',side_effect=execute):
+            plan, attempts = await case.prepare_native('/聊 请查日服规则和帮助')
+        self.assertTrue(started.is_set())
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(attempts), 1)
+        self.assertNotEqual(plan['parts'][0]['business_status'], 'success')
+
+    async def test_recovery_rejects_changed_question_answer_or_receipt(self):
+        for fault in ('question','reply','source','receipt'):
+            with self.subTest(fault=fault):
+                case = await self.fixture()
+                agent = case.backend.model_runtime.agent
+                plan, _ = await case.prepare_native('/聊 合成提问')
+                delivery = plan['delivery_id']
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+                ledger, store = case.backend.ledger, agent.store
+                self.assertTrue(store.projected(delivery,'0'))
+                if fault=='receipt':
+                    with ledger.db:
+                        ledger.db.execute("UPDATE parts SET message='other' WHERE delivery=?", (delivery,))
+                else:
+                    with store.db:
+                        if fault=='source':
+                            store.db.execute('DELETE FROM memory_dependencies')
+                        else:
+                            store.db.execute("UPDATE memory_messages SET text='changed' WHERE role=?",
+                                             ('user' if fault=='question' else 'assistant',))
+                agent.recovery.recover()
+                agent.recovery.recover()
+                self.assertIsNone(store.projected(delivery,'0'))
+                self.assertEqual(ledger.parts(delivery)[0]['receipt'],'success')
+                self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+
+    async def test_revocation_between_projection_and_completion_survives_replay(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 合成撤权')
+        delivery = plan['delivery_id']
+        ledger = case.backend.ledger
+        runtime = case.backend.model_runtime
+        charge = runtime.usage.get(attempts[0])
+        with self.assertRaises(ProtocolError):
+            case.event(plan, 'ack')
+        case.event(plan,'intent')
+        with patch.object(ledger,'projection_done',side_effect=sqlite3.OperationalError('write interrupted')):
+            case.event(plan,'ack')
+        self.assertIsNotNone(runtime.agent.store.projected(delivery,'0'))
+        event = dict(protocol=PROTOCOL, request_id=plan['request_id'], plan_version=1, gateway_epoch='e1',
+                     event='ack', part_id='0', attempt_id='a1', result='success', allow_context=False,
+                     message_id='accepted-'+plan['request_id'][:8])
+        self.assertTrue(case.backend.apply_event(delivery,event)['duplicate'])
+        self.assertTrue(case.event(plan,'ack')['duplicate'])
+        self.assertIsNone(runtime.agent.store.projected(delivery,'0'))
+        self.assertEqual(ledger.projection_rows(delivery)[0]['state'],'blocked')
+        self.assertEqual(ledger.parts(delivery)[0]['receipt'],'success')
+        self.assertEqual(runtime.usage.get(attempts[0]),charge)
 
     async def test_required_ledger_or_final_staging_write_failure_never_exposes_generated_reply(self):
         faults = (

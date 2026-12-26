@@ -7898,6 +7898,34 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         (service.root / 'stamp.md').unlink()
         self.assertFalse(service.validate_current(context.evidence))
 
+    async def test_mapped_rule_checks_target_version_on_search_and_direct_read(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        self.backend.knowledge = fixture.service
+        fixture.write_fixture(server=('jp', 'intl'), server_versions={'jp': '1.3.0', 'intl': '1.3.1'},
+                              text='蓝牌的倍率为 37%。')
+        self.assertEqual(fixture.service.refresh()['code'], 'ready')
+        bodies = self.capture_native_bodies()
+        for seq, (version, expected) in enumerate((('1.3.1', True), ('1.4.0', False)), 1):
+            self.backend.settings = replace(self.backend.settings, knowledge_chat_version_jp='1.3.0',
+                                            knowledge_chat_version_intl=version)
+            self.client.request.side_effect = [
+                self.result(calls=(self.call('knowledge_search', server='common', version=None, date=None),)),
+                self.result(calls=(self.call('knowledge_read', server='common', document_id='ci-fixture'),)),
+                self.result('查完了。'),
+            ]
+            plan, attempts = await self.prepare_native('/聊 日服和国际服蓝牌的倍率是多少？', seq=seq)
+            self.assertEqual(len(attempts), 3)
+            results = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+            self.assertEqual([r['status'] for r in results], ['ok', 'ok'] if expected else ['missing', 'scope_mismatch'])
+            for result in results:
+                self.assertEqual('37%' in str(result), expected)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+
     async def test_agent_versioned_groups_preserve_the_best_hit_and_separate_proofs(self):
         from test_platform_boundary import KnowledgeAuthorityTests
         from ournotes_bot.application.knowledge_service import atomic_text

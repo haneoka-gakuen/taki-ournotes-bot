@@ -124,8 +124,10 @@ def _has_amount(label, clause):
     # must still identify the entire field name, never an adjacent number.
     reverse = re.match(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(.+)$', _claim_body(clause))
     if reverse:
-        name = re.sub(r'\s+', '', label)
-        return re.sub(r'\s+', '', reverse[1]) in (name, name[:-2] + '的' + name[-2:])
+        # Region agreement is checked separately against the whole clause.
+        name = re.sub(r'\s+', '', _REGION.sub('', label))
+        subject = re.sub(r'\s+', '', _REGION.sub('', reverse[1]))
+        return subject in (name, name[:-2] + '的' + name[-2:])
     if re.search(r'为零|无加成', clause):
         return True
     # Prefer the full field name when the same modifier occurs more than once.
@@ -310,12 +312,28 @@ def _scoped_sentences(body, label):
         ranking = not wants_ranking and bool(_RANKING.search(line))
 
 
-def _fact_sentences(body, label, *, original=False):
+def _continuation(sentence, previous, label, server):
+    # Only a scope prefix may be peeled off. In "旧版已改为：15%" or
+    # "仅限：满破的成员" the text before the colon carries the meaning.
+    prefix = re.match(r'^([^:：]+)[:：]\s*(.*)$', sentence)
+    if not prefix or not _SCOPE_LINE.fullmatch(prefix[1]):
+        return sentence
+    scope = set(_REGION.findall(prefix[1]))
+    if len(scope) == 1:
+        target = {'jp': '日服', 'intl': '国际服'}.get(server)
+        requested = {target} if target else set(_REGION.findall(label))
+        prior = set(_REGION.findall(previous))
+        if (requested and scope.isdisjoint(requested)) or (prior and scope.isdisjoint(prior)):
+            return ''
+    return prefix[2]
+
+
+def _fact_sentences(body, label, *, server='', original=False):
     # Read one sentence ahead: a correction invalidates a stale amount and
     # an adjacent restriction must be quoted together with its claim.
     previous = ''
     for sentence in _scoped_sentences(body.strip() if original else _normalize_label(body), label):
-        tail = _claim_body(sentence)
+        tail = _continuation(sentence, previous, label, server) if previous else ''
         if previous and _CORRECTION.match(tail):
             previous = ''
         elif previous and _POST_LIMIT.match(tail):
@@ -356,7 +374,7 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     covered = set()
     if server == 'common' and entity:
         server = entity.get('server') or server
-    for sentence in _fact_sentences(body, label):
+    for sentence in _fact_sentences(body, label, server=server):
         for clause in _field_clauses(sentence, label):
             if entity:
                 clause = _entity_clause(clause, entity, label)
@@ -438,7 +456,7 @@ def _reply_excerpt(body, label, entity, server):
         regions = set(_REGION.findall(label))
         if len(regions) == 1:
             server = 'jp' if '日服' in regions else 'intl'
-    for sentence in _fact_sentences(body, label, original=True):
+    for sentence in _fact_sentences(body, label, server=server, original=True):
         if not knowledge_passage_supports(sentence, label, entity, server):
             continue
         parts = list(re.finditer(r'(?:[^，,]|(?<=\d),(?=\d))+', sentence))

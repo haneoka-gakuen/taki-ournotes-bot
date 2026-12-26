@@ -7356,6 +7356,32 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertFalse(_reply_excerpt('### 日服\n'+bad, 'JUST 加成', None, 'jp'))
         self.assertFalse(_reply_excerpt('### 国际服\n12% 是 JUST 的加成。', 'JUST 加成', None, 'jp'))
 
+    def test_region_labels_and_colons_preserve_the_applicable_correction(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        fact = '红色演出 JUST 加成为 12%。'
+        for region, server, other in (('日服', 'jp', '国际服'), ('国际服', 'intl', '日服')):
+            label = region + ' JUST 加成'
+            for heading in ('### ' + region + '\n', '以下仅' + region + '生效。', '双服共用：'):
+                with self.subTest(heading=heading, label=label):
+                    body = heading + '12% 是 JUST 的加成。'
+                    self.assertTrue(knowledge_passage_supports(body, label, server=server))
+                    self.assertIn('12%', _reply_excerpt(body, label, None, server))
+                    self.assertFalse(_reply_excerpt(heading + '12% 是 COMBO 的加成。', label, None, server))
+                    self.assertFalse(_reply_excerpt(body + '旧版已改为：15%。', label, None, server))
+            for prefix in ('', region + '：', '### ' + region + '\n'):
+                for correction in ('旧版已改为：15%。', '实际为: 15%。', region + '：更正为：15%。'):
+                    with self.subTest(prefix=prefix, correction=correction):
+                        source = prefix + fact + correction
+                        self.assertFalse(knowledge_passage_supports(source, label, server=server))
+                        self.assertFalse(_reply_excerpt(source, label, None, server))
+                source = prefix + fact + '仅限：满破的成员。'
+                self.assertIn('仅限：满破的成员', _reply_excerpt(source, label, None, server))
+            for tail in ('实际为15%。', '仅限满破的成员。'):
+                source = region + '：' + fact + other + '：' + tail
+                self.assertEqual(_reply_excerpt(source, label, None, server), region + '：' + fact[:-1])
+            self.assertFalse(_reply_excerpt(other + '：12% 是 JUST 的加成。', label, None, server))
+
     def test_missing_subjects_must_come_from_the_question(self):
         from ournotes_bot.application.chat_tasks import _missing_names
 

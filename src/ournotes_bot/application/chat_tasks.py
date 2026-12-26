@@ -676,6 +676,18 @@ _REPORTS = ('提示', '说明', '显示', '注明', '标注', '指出', '表明'
 _ASK_PREFIX = re.compile(r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明)+', re.I)
 
 
+def _check_adjacent_subject(previous, field, source):
+    if not re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous):
+        return False
+    if len(source) >= 2 and not _NAMED_LIST.search(source):
+        return True
+    # Keep independently named measures parallel when no object is
+    # given. Repeating the pair must not turn one into the other's owner.
+    if previous.endswith(_MEASURES) and field.endswith(_MEASURES):
+        return False
+    return _PROPERTY.fullmatch(field) is not None
+
+
 def _matches_owner(question, label, claim, context, section):
     """Bind this field to its own subject, including a shared subject in a list."""
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
@@ -716,9 +728,7 @@ def _matches_owner(question, label, claim, context, section):
                 start = item.partition(field)[0].removesuffix('的')
                 if re.fullmatch(r'\w{2,20}', start):
                     subject = start
-                elif (not subject and not start
-                      and (_PROPERTY.fullmatch(field) or (source and not _NAMED_LIST.search(source)))
-                      and re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous)):
+                elif not subject and not start and _check_adjacent_subject(previous, field, source):
                     # Collect all mentioned owners before choosing one.
                     # A second owner can make a field-only label ambiguous.
                     boundary = _PROPERTY.search(previous)

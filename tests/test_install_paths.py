@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -79,6 +81,10 @@ class InstallPathTests(unittest.TestCase):
             self.assertEqual(settings.knowledge_dir, (Path(directory)/'knowledge/on').resolve())
             self.assertEqual(settings.knowledge_model_dir, (Path(directory)/'models/bge').resolve())
 
+
+    def test_renderer_templates_ship_current_controls(self):
+        renderer = Path(__file__).resolve().parents[1] / "deploy/html-renderer"
+        subprocess.run([sys.executable, "-B", "build_controls.py", "--check"], cwd=renderer, check=True)
 
     def test_query_font_pack_pins_match_both_renderers(self):
         from ournotes_bot.rendering import query_fonts

@@ -1,26 +1,8 @@
 'use strict';
 const {groups, locale, notice, missions = {}} = window.__TAKI__;
 
-function missionMark(mission) {
-  const mark = document.createElement('i');
-  mark.className = 'mission';
-  mark.dataset.kind = mission;
-  mark.setAttribute('aria-label', mission);
-  if (missions[mission]) {
-    mark.style.setProperty('--art', 'url(' + missions[mission] + ')');
-  } else {
-    mark.textContent = mission[0];
-  }
-  return mark;
-}
-
 const sheet = document.getElementById('sheet');
-if (window.__TAKI__.dateLabel) {
-  const dates = document.createElement('div');
-  dates.className = 'date-filter';
-  dates.textContent = window.__TAKI__.dateLabel;
-  sheet.append(dates);
-}
+appendFilterDate(sheet, window.__TAKI__.dateLabel);
 const clone = id => document.getElementById(id).content.firstElementChild.cloneNode(true);
 document.documentElement.lang = locale === 'zh' ? 'zh-CN' : locale;
 
@@ -51,7 +33,7 @@ function badge({icon, label, heading, mission, reading:raw}, index) {
     tag.textContent = heading;
     top.append(tag);
   }
-  if (mission) top.append(missionMark(mission));
+  if (mission) top.append(missionMark(mission, missions));
   const reading = skill.querySelector('b');
   if (!index && value.length > 3) skill.classList.add('wide-value');
   if (!unit && value.endsWith('1')) reading.classList.add('ends-one');

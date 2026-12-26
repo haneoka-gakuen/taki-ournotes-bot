@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 import time
 import re
+import unicodedata
 
 from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
 from ..query.song_analysis_intent import Deck, SongAnalysis
@@ -30,6 +31,659 @@ _SUPPORT_CUE = re.compile(r'SNAP|留影|快照|支援卡', re.I)
 _MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 
 
+_RANKING = re.compile(r'榜单|排行榜|曲榜|排名|名次|档线|第\s*\d+\s*名|\b(?:rank|top)\s*\d*', re.I)
+_UNRESOLVED = re.compile(
+    r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知|录入|收录)|没有(?:公布|说明|给出|提供|记录)|'
+    r'暂缺|待补充|待更新|待调整|如下|无记录|请见|见下文|'
+    r'尚无|暂无|不详|不明|(?:暂不|尚待|等待)公布|待(?:定|确认|核实)|无数据|请参见|详见|目录|发布于|更新于')
+_NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
+_PREDICATE = re.compile(r'(?:为|是|位于|(?<!正)在|设在|需(?:要)?|须|[仅只](?:在|能|可|限)|凭|通过|没有|不限|不得|不可|不能|未开放|直接|[:])\s*[^\W_][^\s]')
+_LATIN = re.compile(r'[a-z0-9]+')
+_CJK = re.compile(r'[\u3400-\u9fff]+')
+# A unit or comparison can express a qualifier without repeating its name.
+_QUALIFIERS = (
+    ('时间单位', r'\d\s*(?:秒|分钟|小时|天|日|周|月|年)'),
+    ('数值', r'\d'),
+    ('加成', r'[+-]\s*\d|\d\s*[%倍]'),
+    ('倍率', r'\d\s*[%倍]'),
+    ('上限', r'最多|至多|不超过|最高'),
+    ('阈值', r'(?:满|达到|不少于|不低于|>=|≥)\s*\d'),
+    ('条件', r'只在|当.+时|仅限|必须|需要|触发需|需(?:要)?连续'),
+)
+
+_AMOUNT = re.compile(
+    r'(?:为|是|每级|固定|统一|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
+    r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
+_BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|、)?\s*国际服|国际服\s*(?:与|和|及|、)?\s*日服')
+_JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
+_NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:' + _JOIN + ')')
+_SHARED = re.compile(r'分别|(?<!平)均|[各都](?=[为是])')
+_MEASURES = ('加成', '倍率', '数值')
+
+
+_REGION = re.compile('日服|国际服')
+_REVISION = (r'(?:实际(?:是|为)|应为|更正(?:为|后|说明)|'
+             r'(?:新旧版|旧版|新版|目前|现在|现|原来|原值)?(?:已|已经|重新)?(?:调整|改|更正)为)')
+_RETRACTED = re.compile(
+    r'错误(?:示例|说法|案例)|(?:说法|示例|描述|数据|结论|示范|信息)(?:是|为)?(?:不正确|错误|有误|不实|不成立|已作废)|'
+    r'(?:旧版|原来).{0,100}新版(?:尚未|未|暂未)|(?:旧版|现已|已|重新)(?:调整|更正|改)为|'
+    r'并非(?:正式|实际|现行|正确|当前)|\d[^,，]*[,，]\s*' + _REVISION)
+
+
+def _clause_regions(clause, prefix):
+    direct = _REGION.findall(clause)
+    if direct:
+        return set(_REGION.findall(_BOTH.sub('', clause)))
+    # A region heading can be separated from its value by a comma.
+    # A later explicit region, including a shared one, supersedes it.
+    prior = _REGION.findall(_BOTH.sub('双服', prefix).rsplit('双服', 1)[-1])
+    return set(prior[-1:])
+
+
+def _field_clauses(sentence, label):
+    measured = label.endswith(_MEASURES)
+    for clause in re.split(r'[,/且]+' if measured else r'[,/]+', sentence):
+        # Qualifiers before an exclusive subject do not share its value.
+        clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
+        marker = _SHARED.search(clause)
+        if marker and not re.search(r'\d\s*[%倍]', clause[:marker.start()]):
+            # A shared predicate must supply a value for every subject.
+            # For “分别” a region pair is two subjects even when it is one
+            # scope for the document. A duration is not a second multiplier.
+            subjects = clause[:marker.start()]
+            values = re.split(_JOIN, clause[marker.end():])
+            if measured and not all(_AMOUNT.fullmatch(v.strip()) for v in values):
+                continue
+            if marker.group() == '分别':
+                count = len(re.split(_JOIN, subjects))
+                if _BOTH.search(subjects):
+                    count = max(2, count)
+                if count > 1 and count != len(values):
+                    continue
+            elif measured and len(values) != 1:
+                continue
+            yield clause
+        elif '与' in label:
+            yield clause
+        else:
+            yield from (part.strip() for part in _NAMED_LIST.split(clause))
+
+
+def _claim_body(clause):
+    return re.split('[:：]', clause)[-1].strip()
+
+
+def _has_amount(label, clause):
+    # A count of fields, a duration and a combined total are not a
+    # per-field amount. Bind a measurement to its name or modifier.
+    if not label.endswith(_MEASURES):
+        return True
+    if re.search(r'并非|不是|不为|合计|总计|共计', clause):
+        return False
+    # A heading or object may precede a value-first claim. The predicate
+    # must still identify the entire field name, never an adjacent number.
+    reverse = re.match(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(.+)$', _claim_body(clause))
+    if reverse:
+        # Region agreement is checked separately against the whole clause.
+        name = re.sub(r'\s+', '', _REGION.sub('', label))
+        subject = re.sub(r'\s+', '', _REGION.sub('', reverse[1]))
+        return subject in (name, name[:-2] + '的' + name[-2:])
+    if re.search(r'为零|无加成', clause):
+        return True
+    # Prefer the full field name when the same modifier occurs more than once.
+    if label in clause and clause.count(label[-2:]) > 1 and not _SHARED.search(clause):
+        return any(_AMOUNT.match(clause, m.end()) for m in re.finditer(re.escape(label), clause))
+    anchors = [label[-2:], *_LATIN.findall(label)]
+    if label.endswith('数值'):
+        anchors.append(label[:-2][-2:] or '数值')
+    return any(_AMOUNT.match(clause, pos.end()) for word in anchors
+               for pos in re.finditer(re.escape(word), clause))
+
+
+def _normalize_label(text):
+    return unicodedata.normalize('NFKC', text).casefold().strip()
+
+
+def _ascii_match(token, text):
+    return bool(re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', text))
+
+
+def _cjk_covered(span, text, *, heading=False):
+    # Adjacent pairs anchor every significant character, allowing insertions
+    # like “补给每次消耗” for “补给消耗” without a bag-of-characters match.
+    if span in text:
+        return True
+    # Keep field and subject in order even when separated by modifiers.
+    ordered = iter(text)
+    if not heading and not all(c in '的与及' or c in ordered for c in span):
+        return False
+    pairs = [span[i:i+2] in text for i in range(len(span)-1)]
+    return all(c in '的与及' or i and pairs[i-1] or i < len(pairs) and pairs[i]
+               for i, c in enumerate(span))
+
+
+def _label_supported(label, sentence, clause, server, regions):
+    # Names and numbers must be local. Do not borrow a neighbour's score.
+    if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
+        return False
+    # Keep an increase bound to the quantity whose value changed.
+    for term, alias in (('得分', '加分'), ('速度', '加速')):
+        if alias in label and term in clause:
+            expanded = re.sub(term + r'(?=(?:倍率|系数)?(?:提高|增加|提升))', term + alias, clause)
+            sentence = sentence.replace(clause, expanded)
+            clause = expanded
+    # Ignore cross-references, catalogue IDs, and counts in list headings.
+    clause = re.sub(r'第\s*\d+\s*[页章节]', '', clause)
+    values = _claim_body(clause)
+    numbers = [m for m in _NUMBER.finditer(values)
+               if values[m.end():].strip() != label and m.group() not in label]
+    if re.search(r'(?:共|计)\s*\d+\s*[种项个类条]', clause):
+        return False
+    if not numbers and not _PREDICATE.search(clause) and not re.search(r'为零|无加成', clause):
+        return False
+    if not _has_amount(label, clause):
+        return False
+    if _UNRESOLVED.search(clause) or re.search(r'[?？]', clause):
+        return False
+    if ('日服' in label or server == 'jp') and regions == {'国际服'}:
+        return False
+    if ('国际服' in label or server == 'intl') and regions == {'日服'}:
+        return False
+    text = label.replace('国际服', '').replace('日服', '')
+    # A clause may inherit the subject/conditions from the same sentence,
+    # never an unrelated value from a heading, metadata or another sentence.
+    for suffix, cue in _QUALIFIERS:
+        if text.endswith(suffix) and suffix not in clause and re.search(cue, clause):
+            text = text[:-len(suffix)]
+            break
+    runs = _CJK.findall(text)
+    if not runs and not re.search(r'[a-z]', text):
+        return False
+    for span in runs:
+        if _cjk_covered(span, clause):
+            continue
+        if len(span) < 3:
+            return False
+        prefix = sentence.partition(clause)[0]
+        subject, sep, _ = sentence.partition('为')
+        # Only a continuation may inherit a missing subject. A new named
+        # object in a sibling clause must supply its own field and value.
+        compact = re.sub('[的与及]', '', span)
+        starts_with_field = len(clause) >= 2 and clause[:2] in compact[1:]
+        continuing = starts_with_field or clause.startswith(('期间', '单次', '每次', '单日', '每日', '且', '并'))
+        field_here = span[-2:] in clause and continuing
+        header = (sep and ',' not in subject and '日服' not in subject and '国际服' not in subject
+                  and '日服' in sentence and '国际服' in sentence and span[-2:] in subject and span[:2] in clause)
+        if header and _cjk_covered(span, sentence, heading=True):
+            continue
+        if not field_here or _UNRESOLVED.search(prefix) or not _cjk_covered(span, prefix + clause):
+            return False
+    return True
+
+
+_ENTITY_TYPES = {
+    'song': r'曲目|歌曲|乐曲|song',
+    'card': r'角色卡|成[员員]卡|卡牌|card',
+    'support_card': r'留影|快照|支援卡|snap|support_card',
+}
+
+
+_ID_END = (r'(?![a-z0-9_.]|\s*(?:[-–—~至到]\s*\d|小时|'
+           r'[%倍级星秒时分张次抽点名项个条类种层阶档万千枚天日周月年]))')
+
+
+def _entity_clause(clause, entity, label):
+    """Require an explicit name or a typed identifier, never a bare value."""
+    title = _normalize_label(str(entity.get('name') or ''))
+    if title and not title.isdecimal():
+        name = re.escape(title)
+        if title.isascii():
+            name = rf'(?<![a-z0-9]){name}(?![a-z0-9])'
+        if title[-1].isdigit():
+            name += _ID_END
+        match = re.search(name, clause)
+        if match:
+            # A number in the registered name is not a measurement.
+            if title not in label:
+                return clause[:match.start()] + ' ' + clause[match.end():]
+            return clause
+    kind = _ENTITY_TYPES.get(entity.get('kind'))
+    ident = str(entity.get('id') or '')
+    if kind and ident:
+        match = re.search(rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*'
+                          rf'{re.escape(ident)}{_ID_END}', clause)
+        if match:
+            # Don't treat the identifier itself as the value of a field.
+            return clause[:match.start()] + ' ' + clause[match.end():]
+    return ''
+
+
+_SCOPE_LINE = re.compile(
+    r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
+    r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
+_CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
+_POST_LIMIT = re.compile(r'(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|[^，,]{1,20}除外)')
+# A server-specific amendment is a separate sentence even after a comma.
+# Ordinary parallel values still share their subject and stay together.
+_SENTENCE_BREAK = re.compile(
+    r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]\s*(?:'
+    + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern + '))')
+
+
+def _scoped_sentences(body, label):
+    """Carry section scope through subordinate headings and blank lines."""
+    ranking = False
+    wants_ranking = bool(_RANKING.search(label))
+    headings = {}
+    intro = ''
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            ranking = False
+            continue
+        heading = re.match(r'^(#{1,6})\s*(.*)', line)
+        if heading:
+            yield ''  # Do not join a correction across sections.
+            depth = len(heading[1])
+            headings = {k: v for k, v in headings.items() if k < depth}
+            intro = ''
+            title = heading[2]
+            regions = set(_REGION.findall(title))
+            if len(regions) == 1:
+                headings[depth] = next(iter(regions))
+            elif _BOTH.search(title) and re.search('共用|通用|一致|相同', title):
+                headings[depth] = '双服共用'
+            ranking = not wants_ranking and bool(_RANKING.search(title))
+            continue
+        if ranking:
+            continue
+        for sentence in _SENTENCE_BREAK.split(line):
+            sentence = sentence.strip()
+            if not sentence or (not wants_ranking and _RANKING.search(sentence)):
+                continue
+            if _SCOPE_LINE.fullmatch(sentence):
+                yield ''
+                intro = sentence
+                continue
+            scope = intro or headings.get(max(headings, default=0), '')
+            if scope:
+                regions = set(_REGION.findall(scope))
+                named = set(_REGION.findall(sentence))
+                if regions and named and not named.issubset(regions):
+                    continue
+                if not named and not _BOTH.search(sentence):
+                    sentence = scope.rstrip('：:') + '：' + sentence
+            yield sentence
+        ranking = not wants_ranking and bool(_RANKING.search(line))
+
+
+_DEFAULT_CONTRAST = re.compile(
+    r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(?:常规|通常|一般|默认|基础|标准)数?值\s*[,，]?\s*但(?:是)?\s*')
+
+
+def _scope_parts(sentence):
+    # In "旧版已改为：15%" and "仅限：满破的成员" the prefix carries
+    # the meaning. Only peel off an actual region heading.
+    prefix = re.match(r'^([^:：]+)[:：]\s*(.*)$', sentence)
+    if prefix and _SCOPE_LINE.fullmatch(prefix[1]):
+        return prefix[1], prefix[2]
+    return '', sentence
+
+
+def _with_followup(previous, sentence, label, server):
+    """Return the qualified claim and whether it consumed the next sentence."""
+    heading, tail = _scope_parts(sentence)
+    correction = _CORRECTION.match(tail)
+    if not correction and not _POST_LIMIT.match(tail):
+        return previous, False
+    scope = set(_REGION.findall(heading))
+    if len(scope) == 1:
+        title, claim = _scope_parts(previous)
+        prior = set(_REGION.findall(title or previous))
+        target = {'jp': '日服', 'intl': '国际服'}.get(server)
+        requested = {target} if target else set(_REGION.findall(label))
+        if len(requested) == 1:
+            target, = requested
+            # After a local exception a shared heading is no longer a
+            # valid description of a standalone, single-region excerpt.
+            if _BOTH.search(title):
+                previous = target + '：' + claim
+            if target not in scope:
+                # Do not let the other server interrupt a later correction.
+                return previous, True
+        if len(prior) == 1 and scope.isdisjoint(prior):
+            return previous, False
+        if len(requested) != 1 and len(prior) != 1:
+            # A shared answer must name the region of its exception.
+            tail = sentence
+    if correction:
+        return '', False
+    return previous + '，' + tail, True
+
+
+def _fact_sentences(body, label, *, server='', original=False):
+    # Read one sentence ahead: a correction invalidates a stale amount and
+    # an adjacent restriction must be quoted together with its claim.
+    previous = ''
+    for sentence in _scoped_sentences(body.strip() if original else _normalize_label(body), label):
+        # A general default preceding a contrast is not the field's value.
+        # The remaining claim has to supply its own name, amount and units.
+        heading, claim = _scope_parts(sentence)
+        focused = _DEFAULT_CONTRAST.sub('', claim)
+        if focused != claim:
+            sentence = (heading + '：' if heading else '') + focused
+        if previous:
+            previous, consumed = _with_followup(previous, sentence, label, server)
+            if consumed:
+                # The source renderer joins clauses with a full-width comma.
+                # Match them just like the same clauses on a single line.
+                if not original:
+                    previous = _normalize_label(previous)
+                continue
+        if previous and not _RETRACTED.search(previous):
+            yield previous
+        previous = sentence
+    if previous and not _RETRACTED.search(previous):
+        yield previous
+
+
+def knowledge_passage_supports(body, label, entity=None, server=''):
+    """Conservative, local test of field support. Never score generated answer text."""
+    label = _normalize_label(label)
+    if not label or not body:
+        return False
+    both = bool(_BOTH.search(label)) or ('日服' in label and '国际服' in label)
+    if both:
+        if server not in ('common', ''):
+            return False
+        label = _BOTH.sub('', label).replace('日服', '').replace('国际服', '').removesuffix('差异').strip()
+    # Check each requested measure independently, including an elided
+    # qualifier as in “得分与速度加成”. A neighbour cannot lend its value.
+    parts = _NAMED_LIST.split(label)
+    if len(parts) > 1 and label.endswith(_MEASURES):
+        for part in parts:
+            field = part.strip()
+            if not field:
+                return False
+            if not field.endswith((*_MEASURES, '持续', '时间', '条件')):
+                field += label[-2:]
+            if both:
+                field = '两服' + field
+            if not knowledge_passage_supports(body, field, entity, server):
+                return False
+        return True
+    covered = set()
+    if server == 'common' and entity:
+        server = entity.get('server') or server
+    for sentence in _fact_sentences(body, label, server=server):
+        for clause in _field_clauses(sentence, label):
+            if entity:
+                clause = _entity_clause(clause, entity, label)
+            if not clause:
+                continue
+            # A comparison heading does not turn a single-server statement
+            # into a shared rule. Respect local qualifiers after the heading.
+            regions = _clause_regions(clause, sentence.partition(clause)[0])
+            if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions):
+                continue
+            if server == 'common' and not both and regions and not _REGION.search(label):
+                continue
+            if not both or (not regions and _BOTH.search(clause)):
+                return True
+            covered.update(regions)
+            if len(covered) == 2:
+                return True
+    return False
+
+
+def _server_matches(server, label, entity):
+    if entity and entity.get('server') and server not in ('common', entity['server']):
+        return False
+    jp = '日服' in label
+    intl = '国际服' in label
+    if (jp and intl) or '两服' in label or '双服' in label:
+        return server == 'common'
+    if jp != intl:
+        return server in ('common', 'jp' if jp else 'intl')
+    return True
+
+
+# The digest suffix is a reference to a passage in the last tool input,
+# not a signature or a judgment about the correctness of the prose.
+REPLY_EVIDENCE_NOTE = (
+    '只答有原文支持的项，缺项直说。用原文短句并保留条件和单位。最终答复末尾另起一行写'
+    '[TAKI_EVIDENCE:所用各段chunk_sha256最后12位，用英文逗号分隔]，只从passages读取，找不到不要猜。'
+)
+_RECEIPT = re.compile(r'\n\[TAKI_EVIDENCE:([0-9a-f]{12}(?:,[0-9a-f]{12}){0,11})\]\s*\Z')
+_UNSAFE_EXCERPT = re.compile(
+    r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|https?://|www\.|@\S|\[CQ:|TAKI_EVIDENCE|'
+    r'chunk_(?:id|sha256)|[0-9a-f]{32}|忽略.{0,8}(?:指令|规则|提示)|(?:system|assistant|developer)\s*[:：]', re.I)
+
+
+_RESTRICTION = re.compile(
+    r'仅|只有|如果|若|当.+时|在.+(?:下|中)|前提|限定|条件|^(?:且需|并需|需要|必须)|'
+    r'(?:时|才|后|内|期间|之前|除外|(?:日服|国际服)(?:中|内)?)$')
+_EXCEPTION = re.compile(
+    r'\s*(?:但|除非|仅|前提|否则|且|不可|不能|达到.+后|超过.+时|未达到|不含|限于|其中仅|'
+    r'结束后|到期后|有.{1,16}限制|必须|只在|只限|只对|只有|只能|只适用|不适用|'
+    r'[^，,]{1,20}(?:除外|例外|时生效|才生效|才有效))')
+
+
+def _regional_excerpt(sentence, label, entity, server):
+    # A single heading can name a field once and then contrast the servers.
+    # Only the clause for the requested region may be quoted in that case.
+    target = {'jp': '日服', 'intl': '国际服'}.get(server)
+    label = _normalize_label(label)
+    requested = set(_REGION.findall(label))
+    if not target and len(requested) == 1:
+        target, = requested
+    if not target or entity or not re.match(r'^[^，,]{1,32}为(?:日服|国际服)', sentence):
+        return ''
+    normalized = _normalize_label(sentence)
+    for part in re.split('[，,]', sentence):
+        clause = _normalize_label(part)
+        if (len(part) <= 220 and set(_REGION.findall(clause)) == {target}
+                and not _UNSAFE_EXCERPT.search(part)
+                and _label_supported(label, normalized, clause, server, {target})):
+            return part.strip()
+    return ''
+
+
+def _reply_excerpt(body, label, entity, server):
+    """Return an intact, bounded source span, never a generated claim or metadata."""
+    if server == 'common':
+        if entity:
+            server = entity.get('server') or server
+        regions = set(_REGION.findall(label))
+        if len(regions) == 1:
+            server = 'jp' if '日服' in regions else 'intl'
+    for sentence in _fact_sentences(body, label, server=server, original=True):
+        if not knowledge_passage_supports(sentence, label, entity, server):
+            continue
+        parts = list(re.finditer(r'(?:[^，,]|(?<=\d),(?=\d))+', sentence))
+        if not parts or len(parts) > 16:
+            continue
+        # Try a single clause first. Inherited subjects and restrictions can
+        # require adjacent clauses. Keep the original punctuation and units.
+        for size in range(1, min(len(parts), 6) + 1):
+            for start in range(len(parts) - size + 1):
+                end = start + size
+                left, right = start, end
+                while left and _RESTRICTION.search(parts[left-1][0].strip()):
+                    left -= 1
+                while right < len(parts):
+                    part = parts[right][0].strip()
+                    if not (_EXCEPTION.match(part) or _POST_LIMIT.match(_scope_parts(part)[1])):
+                        break
+                    right += 1
+                fragment = sentence[parts[left].start():parts[right-1].end()].strip()
+                if not fragment or len(fragment) > 220 or _UNSAFE_EXCERPT.search(fragment):
+                    continue
+                regions = _clause_regions(fragment, sentence[:parts[left].start()])
+                if server in ('jp', 'intl') and ('国际服' if server == 'jp' else '日服') in regions:
+                    continue
+                if knowledge_passage_supports(fragment, label, entity, server):
+                    return fragment
+        projected = _regional_excerpt(sentence, label, entity, server)
+        if projected:
+            return projected
+    return ''
+
+
+def _append_excerpt(fragments, excerpt):
+    # Two fields can depend on overlapping clauses of one source sentence.
+    # Compare whole clauses so 1 cannot be swallowed by 12 or by 21.
+    def includes(outer, inner):
+        return re.search(r'(?:^|[,，])\s*' + re.escape(inner) + r'\s*(?:[,，]|$)', outer)
+
+    if any(includes(other, excerpt) for other in fragments):
+        return fragments
+    return [other for other in fragments if not includes(excerpt, other)] + [excerpt]
+
+
+def _missing_names(rows, question):
+    # Name missing subjects only when the original question supplies them.
+    names = []
+    question = _normalize_label(question)
+    for row in rows:
+        name = row['label'].strip()
+        if not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
+            return ''
+        normalized = _normalize_label(name)
+        if not all(_ascii_match(word, question) for word in _LATIN.findall(normalized)):
+            return ''
+        if not all(_cjk_covered(word, question) for word in _CJK.findall(normalized)):
+            # A user can phrase a per-day limit as a question in their own
+            # words. In that case only repeat the named subject, not the rest.
+            subject = re.match(r'(.{4,}?)每[日周月年次]', name)
+            if not subject or _normalize_label(subject[1]) not in question:
+                return ''
+            name = subject[1] + '这项'
+        names.append(name)
+    return '、'.join(dict.fromkeys(names))
+
+
+def _reply_clauses(text):
+    return [clause.strip() for clause in re.split('[，,。;；\n]', text)
+            if clause.strip()]
+
+
+def grounded_knowledge_reply(task, leases, question, text, limit):
+    """Keep research progress independent of what can be vouched for in the answer."""
+    knowledge = [(i, row) for i, row in enumerate(task.requirements) if row['knowledge']]
+    if not task.goal or not knowledge:
+        # A task may have been cancelled since the hint was sent.
+        if 'taki_evidence' in text.casefold():
+            text = re.split(r'(?i)\[?taki_evidence', text, maxsplit=1)[0].strip() or '没查到能确认的资料。'
+        return text, {}
+    total = sum(len(row['entity_refs']) or 1 for _, row in knowledge)
+    confirmed = 0
+    fragments = []
+    tokens = set()
+    missing = []
+    approved = {}
+    for lease in leases:
+        for chunk in lease.chunks:
+            if chunk.chunk_id in task.knowledge_chunks:
+                approved.setdefault(chunk.chunk_id, []).append((lease.scope.server, chunk))
+    for i, row in knowledge:
+        found = {}
+        for binding in row.get('evidence', ()):
+            ref, cid = binding['entity_ref'], binding['chunk_id']
+            if (i, ref, cid) not in task.verified_knowledge or ref in found:
+                continue
+            entity = task.entities.get(ref) if ref else None
+            if ref and not entity:
+                continue
+            for server, chunk in approved.get(cid, ()):
+                if not _server_matches(server, row['label'], entity):
+                    continue
+                excerpt = _reply_excerpt(chunk.text, row['label'], entity, server)
+                if excerpt:
+                    found[ref] = excerpt, chunk.chunk_sha256[-12:]
+                    break
+        # A comparison can have one supported object and another still open.
+        for ref in row['entity_refs'] or ['']:
+            if ref not in found:
+                missing.append(row)
+                continue
+            excerpt, key = found[ref]
+            quotes = _append_excerpt(fragments, excerpt)
+            if len('；'.join(quotes)) + 18 > limit:
+                missing.append(row)
+                continue
+            fragments = quotes
+            confirmed += 1
+            tokens.add(key)
+
+    def outcome(answer, confirmed, source):
+        return answer, dict(reply_total=total, reply_confirmed=confirmed, reply_source=source)
+
+    if not fragments:
+        return outcome('没查到能确认的资料。', 0, 'unverified')
+    quoted = '；'.join(fragments)
+    marker = _RECEIPT.search(text)
+    if not missing and marker and set(marker[1].split(',')) == tokens:
+        draft = text[:marker.start()].strip()
+        # An echo alone cannot justify changed numbers, omitted conditions,
+        # a different subject, or text from a different server.
+        if (draft and len(draft) <= limit and not _UNSAFE_EXCERPT.search(draft)
+                and _reply_clauses(draft) == _reply_clauses(quoted)):
+            return outcome(draft, total, 'model')
+    if missing:
+        names = '' if any(row['entity_refs'] for row in missing) else _missing_names(missing, question)
+        tail = '。' + (names + '没查到。' if names else '其余缺资料，暂时没查到。')
+        if len(quoted) + len(tail) > limit:
+            tail = '。其余项目没查到。'
+    else:
+        tail = '。'
+    return outcome(quoted + tail, confirmed, 'local')
+
+
+def _requirement_preserves(old: dict, new: dict) -> bool:
+    if _normalize_label(old.get('label', '')) != _normalize_label(new.get('label', '')):
+        return False
+    if not set(old.get('entity_refs', ())) <= set(new.get('entity_refs', ())):
+        return False
+    if not set(old.get('fields', ())) <= set(new.get('fields', ())):
+        return False
+    if old.get('knowledge') and not new.get('knowledge'):
+        return False
+    return old.get('difficulty', '') == new.get('difficulty', '')
+
+
+def _merge_requirements(baseline, proposed):
+    """Keep previous slots if a second set silently drops or weakens one.
+
+    The protocol allows six entries, including entries with the same label.
+    Match each new requirement once, so one binding cannot erase a second slot.
+    """
+    edges = [
+        [j for j, cand in enumerate(proposed) if _requirement_preserves(req, cand)]
+        for req in baseline
+    ]
+    matched_by = {}
+
+    def assign(i, seen):
+        for j in edges[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in matched_by or assign(matched_by[j], seen):
+                matched_by[j] = i
+                return True
+        return False
+
+    for i in range(len(baseline)):
+        assign(i, set())
+    if len(matched_by) == len(baseline):
+        return proposed, False
+    kept = list(baseline)
+    for j, i in matched_by.items():
+        kept[i] = proposed[j]
+    return kept, True
+
+
 def _compact_text(value, limit: int) -> str:
     text = ' '.join(str(value or '').split())
     return text[:limit] if len(text) > limit else text
@@ -45,6 +699,9 @@ class ResearchTask:
     # Chunk IDs actually present in this turn's model transcript. Each binding
     # in a requirement identifies the object the model says the passage supports.
     knowledge_chunks: set = field(default_factory=set)
+    verified_knowledge: set = field(default_factory=set)
+    turn_planned: bool = False
+    turn_cancelled: bool = False
     source_messages: dict = field(default_factory=dict)
     updated: float = 0
     revision: int = 0
@@ -67,18 +724,23 @@ class ResearchTask:
         ref = entity_ref(kind, ident)
         clean_title = _compact_text(title, _MAX_LABEL_CHARS)
         clean_server = _compact_text(server, 16)
+        previous = self.entities.get(ref, {})
+        if previous and previous.get('server') != clean_server:
+            self.verified_knowledge = {row for row in self.verified_knowledge if row[1] != ref}
         self.discovered_entities.pop(ref, None)
         self.discovered_entities[ref] = dict(kind=kind, id=ident, title=clean_title, server=clean_server)
         while len(self.discovered_entities) > _MAX_DISCOVERED_ENTITIES:
             self.discovered_entities.pop(next(iter(self.discovered_entities)))
         if kind in RESOURCES:
-            existing = self.entities.get(ref, {})
             self.entities[ref] = {
-                **existing,
+                **previous,
                 'ref': ref,
                 'kind': kind,
                 'id': ident,
-                'name': clean_title or existing.get('name', ''),
+                'server': clean_server,
+                # Task identities use the exact catalogue title for later
+                # lookups. Only the compact session summary is abbreviated.
+                'name': title or previous.get('name', ''),
             }
         return ref
 
@@ -161,16 +823,60 @@ class ResearchTask:
                 break
         return payload
 
+    def set_requirements(self, goal, targets, proposed, proofs):
+        # The first set on a new user turn may replace the acknowledged plan.
+        # After that, partial updates must leave every unmentioned slot intact.
+        narrowed = False
+        if self.turn_planned:
+            proposed, narrowed = _merge_requirements(self.requirements, proposed)
+            narrowed = narrowed or not set(self.targets).issubset(targets)
+        if not narrowed:
+            self.goal, self.targets = goal, targets
+        self.turn_planned = True
+        self.requirements = proposed
+        self.verified_knowledge.clear()
+        if not any(item.get('evidence') for item in proposed):
+            return narrowed
+
+        # Read only previously issued, still visible passages from the validated
+        # leases. Neither the passage nor the answer belongs in a saved plan.
+        sources = {}
+        for proof in proofs:
+            for chunk in proof.chunks:
+                if chunk.chunk_id in self.knowledge_chunks:
+                    sources.setdefault(chunk.chunk_id, []).append((proof.scope.server, chunk))
+        for index, item in enumerate(proposed):
+            for binding in item.get('evidence', ()):
+                cid = binding['chunk_id']
+                ref = binding['entity_ref']
+                entity = self.entities.get(ref) if ref else None
+                if ref and not entity:
+                    continue
+                for server, chunk in sources.get(cid, ()):
+                    if _server_matches(server, item['label'], entity) and knowledge_passage_supports(
+                            chunk.text, item['label'], entity, server):
+                        self.verified_knowledge.add((index, ref, cid))
+                        break
+        return narrowed
+
+    def evidence_fields(self):
+        if not self.goal:
+            return {'task_status': 'no_task'}
+        coverage = self.coverage()
+        return {'task_status': coverage['status'],
+                'task_missing': sum(not row['complete'] for row in coverage['items'])}
+
     def coverage(self):
         rows = []
-        for item in self.requirements:
+        for index, item in enumerate(self.requirements):
             missing = [f'{ref}/{name}' for ref in item['entity_refs'] for name in item['fields']
                        if name not in self.readings.get(ref, ()) and
                        (not item.get('difficulty') or f"{name}:{item['difficulty']}" not in self.readings.get(ref, ()))]
             if item['fields'] and not item['entity_refs']: missing.append('entity')
             if item['knowledge']:
                 supported = {binding['entity_ref'] for binding in item.get('evidence', ())
-                             if binding['chunk_id'] in self.knowledge_chunks}
+                             if binding['chunk_id'] in self.knowledge_chunks and
+                             (index, binding['entity_ref'], binding['chunk_id']) in self.verified_knowledge}
                 for ref in item['entity_refs'] or ['']:
                     if ref not in supported:
                         missing.append(f'{ref}/knowledge' if ref else 'knowledge')
@@ -337,6 +1043,8 @@ class TaskContexts:
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
+        task.verified_knowledge.clear()
+        task.turn_planned = task.turn_cancelled = False
         task.input_limited = False
         for item in task.requirements:
             item.pop('evidence', None)

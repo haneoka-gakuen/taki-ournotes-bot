@@ -256,12 +256,73 @@ export function requestConclusion(detail){
  }
  return '';
 }
+function hasReplyData(event){
+ const d=event.data;
+ return event.kind==='task'&&d?.action==='result'&&
+   ['reply_total','reply_confirmed','reply_source'].some(key=>Object.hasOwn(d,key));
+}
+
+function replyEvidence(event){
+ const d=event.data;
+ if(!hasReplyData(event)||!Object.hasOwn(d,'reply_total')||!Object.hasOwn(d,'reply_confirmed'))return '';
+ const {reply_total:total,reply_confirmed:confirmed,reply_source:source}=d;
+ // Only local replies can certify a subset. Match the diagnostics count limits.
+ if(![d.total,total,confirmed].every(n=>Number.isInteger(n)&&n>0&&n<=1e6)||
+    total>2*d.total||confirmed>total||!['model','local'].includes(source)||
+    (source==='model'&&confirmed!==total))return '未核实';
+ return `${confirmed} / ${total} · ${source==='local'?'按原文整理':'与原文一致'}`;
+}
+
+function fieldProgress(event,showLookup=false){
+ const d=event.data||{};
+ if(event.kind==='research'){
+   if(d.task_status==='no_task')return '未建资料任务';
+   if(!d.task_status||!Number.isInteger(d.task_missing)||d.task_missing<0)return '字段进度未核验';
+   if(showLookup&&d.task_status==='completed')return d.task_missing?'字段进度未核验':'字段已查齐';
+   return [eventText(d.task_status),'待补字段 '+d.task_missing].join(' · ');
+ }
+ if(d.status==='cancelled')return '任务已取消';
+ if(![d.total,d.completed,d.task_missing].every(Number.isInteger)||d.total<=0||d.completed<0||
+    d.task_missing<0||d.completed+d.task_missing!==d.total)return '字段进度未核验';
+ const progress=`${d.completed} / ${d.total}`;
+ const status=showLookup&&d.status==='completed'?'':eventText(d.status);
+ return [status,showLookup?'已查到字段 '+progress:progress,d.task_missing?'待补字段 '+d.task_missing:''].filter(Boolean).join(' · ');
+}
+
+function researchOutcome(data={}){
+ // New events always record task_status. Older events only certify the result.
+ const execution=data.execution_status||(data.task_status?data.status:null);
+ const label=value=>value==='budget_exhausted'?'预算不足':eventText(value)||value;
+ const result=data.status&&execution!==data.status?'工具结果 '+label(data.status):'';
+ return {execution:label(execution),result,skipped:execution==='skipped'};
+}
+
+function executionProgressSummary(detail){
+ const events=(detail.chat_events||[]).filter(e=>e.kind==='task'||e.kind==='research');
+ if(!events.length)return null;
+ const parts=`${detail.confirmed_parts} / ${detail.part_count}`;
+ const delivery=detail.delivery_state==='complete'?'平台已确认 '+parts:
+   ['uncertain','partial'].includes(detail.delivery_state)?'平台回执未齐 '+parts:
+   detail.delivery_state==='closed_unsent'?'已结束，未发送':
+   detail.delivery_state==='failed'?'发送失败':'尚未确认';
+ const research=events.filter(e=>e.kind==='research').map(e=>researchOutcome(e.data));
+ const ran=research.filter(r=>r.execution&&!r.skipped);
+ const skipped=research.filter(r=>r.skipped).length;
+ const tools=[ran.length&&`${ran.length} 次`,...new Set(ran.map(r=>r.execution)),
+   skipped&&`未执行 ${skipped} 次`,research.some(r=>!r.execution)&&'执行未核验',
+   ...new Set(research.map(r=>r.result))].filter(Boolean).join(' · ')||'没有查询记录';
+ const last=events.at(-1),reply=replyEvidence(last);
+ const items=[['送达',delivery],['工具执行',tools],['字段进度',fieldProgress(last,hasReplyData(last))]];
+ if(reply)items.push(['答复依据',reply]);
+ return stats(items);
+}
+
 export function executionView(detail){
  const attempts=detail.model_attempts,spans=detail.spans||[],routes=spans.filter(v=>v.kind==='model_route');
  const {stages,transport}=attemptDetails(detail.chat_events);
  const linked=new Set((attempts||[]).map(a=>a.attempt_id));
  const otherEvents=(detail.chat_events||[]).filter(e=>e.kind!=='transport'||!linked.has(e.data?.attempt_id));
- return h('section',[chatEventsView(otherEvents),h('h3','模型执行详情'),h('p',routes.length?routes.map(v=>reason(v.outcome)).join(' → '):'此记录未采集路由原因；以下按实际调用记录展示。'),
+ return h('section',[executionProgressSummary(detail),chatEventsView(otherEvents),h('h3','模型执行详情'),h('p',routes.length?routes.map(v=>reason(v.outcome)).join(' → '):'此记录未采集路由原因；以下按实际调用记录展示。'),
  attempts==null?h('p','模型账本不可用'):!attempts.length?h('p','没有模型尝试记录；不能据此推断未记录的历史调用。'):h('ol',attempts.map(a=>h('li',[h('strong',[modelStages[stages.get(a.attempt_id)],a.provider+' / '+a.model].filter(Boolean).join(' · ')),h('p',`状态 ${({reserved:'已预留',started:'调用中',settled:'已结算',released:'预留已释放'})[a.state]||a.state} · ${a.error_code||'无错误记录'} · ${a.duration_ms==null?'耗时未采集':a.duration_ms+' ms'}`),h('p',`输入 ${number(a.usage?.input_total)} · 缓存 ${number(a.usage?.input_cached)} · 输出 ${number(a.usage?.output_total)}`),h('p',`${a.price?.currency||''} ${money(a.reference_cost_micro)} · ${a.state==='released'?'未调用，预留已释放':a.state!=='settled'?'尚未结算':a.billing_incomplete?'用量不完整':'用量记录完整'} · ${a.price?.estimated?'登记估算价':'计价快照'}`),h('p',`工具类别：${a.tool_kind||'未采集'} · 预留 ${number(a.reserved_tokens)} 加权 Token`),transportLine(transport.get(a.attempt_id))]))),
  h('h3','处理与发送阶段'),h('ul',spans.filter(v=>v.kind!=='model_route').map(v=>h('li',`${v.kind} · ${v.duration_ms==null?'耗时未采集':v.duration_ms+' ms'} · ${v.outcome||'结果未采集'}`))),h('p',`平台确认 ${detail.confirmed_parts} / ${detail.part_count} 部分；平台回执不代表客户端已读。`)]);
 }
@@ -277,6 +338,16 @@ Object.assign(eventValues,{echo:'主动回复重复当前消息，已跳过',lig
  lightweight_context_required:'需要图片或引用上下文，已跳过轻量接话',
  lightweight_text_after_image:'只取最近一张图之后的文字',
  lightweight_initial:'轻量初判',lightweight_one_pass:'轻量一次判断'});
+Object.assign(eventValues,{
+ no_task:'未建资料任务',missing:'未找到对应资料',already_visible:'已在上下文中',
+ unissued_evidence:'引用未发放',query_server_mismatch:'区服不符',skipped:'未执行',
+ query_date_mismatch:'日期不符',query_version_mismatch:'版本不符',knowledge_scope_ambiguous:'资料范围不明确',
+ query_difficulty_mismatch:'难度不符',query_entity_mismatch:'对象不符',tool_unregistered:'未提供该工具',
+ tool_arguments_invalid:'参数无效',knowledge_context_unavailable:'无法沿用原资料范围',
+ story_scope_mismatch:'剧情范围不符',story_handle_unissued:'未提供剧情候选',invalid_argument:'参数无效',
+ knowledge_read:'续读知识库',calculate:'数值计算',song_analysis:'乐曲分析',story_search:'剧情搜索',
+ story_read:'读取剧情',catalog_info:'活动日程',
+});
 const eventText=value=>eventValues[value];
 eventValues.chat_service_pacing_limit='当前已释放额度不足，剩余额度将分时释放';
 eventValues.chat_service_risk_limit='旧规则下累计风险额度不足';
@@ -284,10 +355,25 @@ eventValues.chat_service_risk_warning='旧规则下累计风险余额偏低';
 export function chatEventsView(events,{group=false}={}){
  const visible=Array.isArray(events)?events.filter(e=>e.kind!=='attempt_stage'):[];
  if(!visible.length)return group?h('p',{class:'empty-copy'},'近期还没有交流判断或资料任务记录。'):null;
+ // The same request may have logged a completed lookup before the final reply.
+ // Only a single request detail can safely group events without request IDs.
+ const replyRequests=new Set(visible.filter(hasReplyData).map(e=>e.request_id).filter(id=>!group||id));
  return h('div',{class:'conversation-events'},[h('h3',group?'近期交流记录':'交流处理记录'),
    group&&h('p',{class:'field-note'},'查看接话、跳过和资料补查的原因；只保留操作状态，不展示聊天正文。'),
    h('ol',visible.map(event=>{const data=event.data||{},parts=[];
-     for(const key of ['name','action','decision','status','reason','source'])if(eventText(data[key]))parts.push(eventText(data[key]));
+     if(event.kind==='research'){
+       const {execution,result,skipped}=researchOutcome(data);
+       const state=skipped?'工具未执行':execution?'工具执行 '+execution:'执行未核验';
+       parts.push(eventText(data.action)||data.action,state);
+       if(result)parts.push(result);
+       parts.push('查询时 '+fieldProgress(event,replyRequests.has(event.request_id)));
+     }else if(event.kind==='task'){
+       parts.push(eventText(data.action),fieldProgress(event,hasReplyData(event)||replyRequests.has(event.request_id)));
+       const reply=replyEvidence(event);
+       if(reply)parts.push(reply==='未核实'?'答复依据未核实':'答复依据 '+reply);
+     }else{
+       for(const key of ['name','action','decision','status','reason','source'])if(eventText(data[key]))parts.push(eventText(data[key]));
+     }
      const closing={closing_time:'已到收尾时间，停止检索',closing_calls:'剩余模型次数留给回答',closing_tools:'工具次数已用完，开始总结',closing_quota:'额度不足，尝试用已有资料回答',web_round_limit:'已达到本轮联网次数上限'};
      if(event.kind==='control'&&closing[data.status])parts.splice(0,parts.length,closing[data.status]);
      if(event.kind==='transport'){
@@ -314,9 +400,9 @@ export function chatEventsView(events,{group=false}={}){
      if(data.continuation)parts.push('免 @ 续聊');
      if(data.window_seconds!=null)parts.push(`窗口 ${data.window_seconds} 秒`);
      if(data.research_fallback)parts.push('知识库后继续补查 Haneoka');
-     if(data.total!=null)parts.push(`字段进度 ${data.completed||0} / ${data.total}`);
+     if(!['task','research'].includes(event.kind)&&data.total!=null)parts.push(`字段进度 ${data.completed||0} / ${data.total}`);
      if(data.entities!=null)parts.push(`${data.entities} 个对象`);
-     if(data.task_missing!=null)parts.push(`待补字段 ${data.task_missing}`);
+     if(!['task','research'].includes(event.kind)&&data.task_missing!=null)parts.push(`待补字段 ${data.task_missing}`);
      if(data.elapsed_ms!=null)parts.push(`耗时 ${number(data.elapsed_ms)} ms`);
      if(data.messages!=null)parts.push(`上下文 ${data.messages} 条`);
      if(data.input_images!=null)parts.push(`输入图片 ${data.input_images} 张`);

@@ -47,7 +47,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
                           private_context, public_source_question, required_card_setup, requires_public_source,
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
-                         read_entity_fields, task_transition)
+                         read_entity_fields, task_transition, grounded_knowledge_reply, REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -428,6 +428,72 @@ class ChapterLookup:
                  for row in result['items']]
         return {'status':result['status'], 'items':items, 'source_revision':self.version[0],
                 'revocation_revision':self.version[1]}
+
+
+_TASK_OBJECT = r'(?:这个|当前的?|本次的?|这轮的?|刚才的?|上一个|之前的?)?(?:资料|研究|查询)?任务'
+_CANCEL_TASK = re.compile(
+    rf'(?:taki|立希)?(?:请|麻烦)?(?:帮我)?(?:'
+    rf'(?:把|将){_TASK_OBJECT}(?:取消|停止|结束)(?:一下)?|'
+    rf'(?:取消|停止|结束)(?:一下)?{_TASK_OBJECT})(?:吧|了)?', re.I)
+_CANCEL_PROHIBITION = re.compile(
+    r'(?:taki|立希)?(?:请|麻烦|你|先|暂时|千万|务必|还是|最好|可)*'
+    r'(?:不要|别了?|切?勿|禁止|不许)[啊呀吧啦]?', re.I)
+
+
+def _requests_task_cancel(question):
+    # Only a complete instruction can cancel a plan. Gameplay questions can
+    # start with the same words, e.g. “取消任务会退还体力吗？”.
+    for sentence in re.split(r'[。；;！!\n]', chat_query_question(question)):
+        sentence = re.sub(r'\s+', '', sentence)
+        if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
+            continue
+        clauses = re.split('[,，]', sentence)
+        for i, part in enumerate(clauses):
+            if not _CANCEL_TASK.fullmatch(part):
+                continue
+            # A detached prohibition can govern the next clause. A negative
+            # substring within a reason (e.g. “特别慢”) cannot.
+            if i and (re.search(r'如果|假如|假设|要是', clauses[i-1])
+                      or _CANCEL_PROHIBITION.fullmatch(clauses[i-1])):
+                continue
+            # A bare verb followed by a description can be the topic of
+            # a gameplay statement. Require a request or a clear next step.
+            if (i + 1 == len(clauses) or re.search(r'请|麻烦|帮我|吧$', part)
+                    or re.match(r'再|然后|接着|接下来|另外|改查|换成', clauses[i+1])):
+                return True
+    return False
+
+
+def _research_task_fields(task):
+    return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
+
+
+def _visible_chunks(messages, issued):
+    """Intersect model-visible tool rows with the trusted lease, never its metadata."""
+    visible = set()
+    for message in messages:
+        if message['role'] != 'tool':
+            continue
+        proofs = issued.get(message.get('tool_call_id'))
+        if not proofs:
+            continue
+        try:
+            output = json.loads(message['content'])
+            if output.get('status') != 'ok':
+                continue
+            data = output['data']
+            packets = [json.loads(data)] if isinstance(data, str) else data
+            if not isinstance(packets, list) or len(packets) != len(proofs):
+                continue
+            for packet, proof in zip(packets, proofs):
+                approved = {chunk.chunk_id: chunk for chunk in proof.chunks}
+                for row in packet['passages']:
+                    chunk = approved.get(row['chunk_id'])
+                    if chunk and row['text'] == chunk.text and row['chunk_sha256'] == chunk.chunk_sha256:
+                        visible.add(chunk.chunk_id)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return visible
 
 
 def projected_readings(task, name, data, question):
@@ -1234,11 +1300,13 @@ class ChatAgent:
             logger.error('Chat audit unavailable operation=%s failures=%s',operation.__name__,self.audit_failures)
             return False
 
-    def task_event(self,work,action):
+    def task_event(self,work,action,**reply):
         coverage=work.chat_task.coverage()
         data=dict(action=action,status='cancelled' if action=='cancel' else coverage['status'],
                   total=len(coverage['items']),completed=sum(item['complete'] for item in coverage['items']),
-                  entities=len(work.chat_task.targets))
+                  entities=len(work.chat_task.targets), **reply)
+        if action != 'cancel':
+            data['task_missing'] = data['total'] - data['completed']
         if not work.quote_turn_only:
             self.audit(self.store.event,work.delivery,'task/'+uuid.uuid4().hex,'task',data)
         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'task',self.runtime.backend.clock(),**data)
@@ -1247,13 +1315,20 @@ class ChatAgent:
         task=work.chat_task
         if name=='research_task':
             if args['action']=='cancel':
+                if not _requests_task_cancel(work.public_question):
+                    return {'status':'task_cancel_denied','retryable':False,
+                            'data':'请保留当前任务并说明未核实的部分。'}
                 if not work.quote_turn_only and task.transition!='switch':
                     self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
                     task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
                 task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+                task.verified_knowledge.clear()
+                task.turn_cancelled = True
                 task.input_limited=False
                 self.task_event(work,'cancel')
                 return {'status':'ok','data':{'task':'cancelled'}}
+            if task.turn_cancelled:
+                return {'status':'task_cancelled','retryable':False}
             refs=[*args['entity_refs'],*(ref for item in args['requirements'] for ref in item['entity_refs'])]
             require(all(ref in task.entities for ref in refs),'query_entity_mismatch')
             require(bool(args['goal'].strip()) and bool(args['requirements']),'tool_arguments_invalid')
@@ -1263,9 +1338,15 @@ class ChatAgent:
                    for item in args['requirements'] for binding in item.get('evidence', ())):
                 return {'status':'unissued_evidence','retryable':True,
                         'data':'每项只能关联本轮已读的 chunk_id 和该项指定的对象。'}
-            task.goal=args['goal'];task.targets=args['entity_refs'];task.requirements=args['requirements']
+            narrowed = task.set_requirements(args['goal'], args['entity_refs'], args['requirements'],
+                                             work.knowledge_scope_leases)
             self.task_event(work,'set')
-            return {'status':'ok','data':task.context()}
+            context = task.context()
+            if narrowed:
+                context['note'] = '同轮不可删减或改名。已保留原要求，请按实际覆盖说明缺口。'
+            if work.proactive is None and task.verified_knowledge:
+                context['note'] += REPLY_EVIDENCE_NOTE
+            return {'status':'ok','data':context}
         require(all(ref in task.entities for ref in args['entity_refs']),'query_entity_mismatch')
         question = chat_query_question(work.public_question)
         server = requested_server(question)
@@ -1707,7 +1788,7 @@ class ChatAgent:
         return True
 
     async def host_knowledge(self, work, question, meta_question, server, route, registry, site, leases,
-                             tool_deadline, deadline, *, just_card='', guarantee=False):
+                             tool_deadline, deadline, *, just_card='', guarantee=False, tool_trace=None):
         """Read the separately scoped claim through the same checked tool as a single ask."""
         dates, versions = scope_mentions(chat_query_question(meta_question))
         args = dict(server=server, date=dates[0] if dates else None, version=versions[0] if versions else None)
@@ -1715,11 +1796,14 @@ class ChatAgent:
         try:
             result, leases = await self.execute(work, call, question, site, leases, tool_deadline, deadline,
                                                 registry=registry, meta_question=meta_question, evidence_route=route,
-                                                just_card=just_card, mechanic_server=server if guarantee else None)
+                                                just_card=just_card, mechanic_server=server if guarantee else None,
+                                                tool_trace=tool_trace)
         except KnowledgeError as exc:
             if str(exc) != 'scope_date':
                 raise
             result = {'status':'query_date_mismatch'}
+            if tool_trace is not None:
+                tool_trace.reject(result['status'])
         scope = result.pop('_knowledge_scope', None)
         single = result.pop('_knowledge_lease', None)
         proofs = (single,) if single is not None else result.pop('_knowledge_leases', ())
@@ -2488,7 +2572,8 @@ class ChatAgent:
             trace_evidence('story_registry','registered')
         story_handles={}
         pending_chapter_handles={}
-        pending_knowledge_chunks=set()
+        issued_knowledge = {}
+        last_binding_coverage = None
         fact_windows=set()
         chapter_lookup=None
         story_tools_prepared=set()
@@ -2860,13 +2945,17 @@ class ChatAgent:
                     trace_evidence('story_registry', 'story_not_configured')
             else:
                 started = time.monotonic()
+                host = ToolTrace('knowledge_search', True, 0, 'host', started=started)
                 result, leases, scope, proofs = await self.host_knowledge(
                     work, question, meta_question, mechanic_server, route, registry, site, leases, tool_deadline,
-                    deadline, just_card=just_card, guarantee=draw_guarantee)
+                    deadline, just_card=just_card, guarantee=draw_guarantee, tool_trace=host)
                 trace = dict(action='knowledge_search',status=result['status'],evidence_route=route,
-                             elapsed_ms=round((time.monotonic()-started)*1000))
+                             elapsed_ms=round((time.monotonic()-started)*1000),
+                             **_research_task_fields(work.chat_task))
+                if host.started is None:
+                    trace['execution_status'] = 'skipped'
                 if retain_turn:
-                    self.audit(self.store.event,work.delivery,'research/1','research',trace)
+                    self.audit(self.store.event,work.delivery,'research/host','research',trace)
                 runtime.backend.diagnostics.chat_event(request.request_id,'research',runtime.backend.clock(),**trace)
                 self.proactive.trace(work,'tool',name='knowledge_search',status=result['status'])
                 scoped = tuple(lease for lease in proofs if lease.scope.server==mechanic_server)
@@ -3162,8 +3251,8 @@ class ChatAgent:
                     work.proactive_generation=False
                 # These tool results were in this model input. Sibling calls in
                 # one assistant response cannot cite each other's future output.
-                work.chat_task.knowledge_chunks.update(pending_knowledge_chunks)
-                pending_knowledge_chunks.clear()
+                if issued_knowledge:
+                    work.chat_task.knowledge_chunks = _visible_chunks(messages, issued_knowledge)
                 for handle, layer in pending_chapter_handles.items():
                     story_handles.setdefault(handle, layer)
                 pending_chapter_handles.clear()
@@ -3192,7 +3281,13 @@ class ChatAgent:
                         return PreparedReply(quote_prefix+f'{region}{subsystem or ""}{field}我不知道。',
                                              business_status='source_unavailable')
                     coverage=work.chat_task.coverage()
-                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked and not final
+                    # A binding result already returned the same per-item gaps. Keep the
+                    # original reminder for unbound answers or unread entity fields.
+                    shown = last_binding_coverage == coverage and all(
+                        gap == 'knowledge' or gap.endswith('/knowledge')
+                        for item in coverage['items'] for gap in item['missing'])
+                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked
+                            and not shown and not final
                             and work.model_attempts<budget.model_calls-(2 if staged else 1)):
                         coverage_checked=True
                         messages.append({'role':'system','content':'收束前实际覆盖检查：'+json.dumps(coverage,ensure_ascii=False)+
@@ -3262,20 +3357,37 @@ class ChatAgent:
                         if work.proactive is not None:
                             return skip_proactive_evidence('unsupported_lookup')
                         text = '光凭这几句，我还不能确认。'
-                    if work.chat_task.goal:
-                        self.task_event(work,'result')
-                    if site.source_notes:
+                    reply = {}
+                    # A detached quotation may create an editing plan without
+                    # querying any knowledge. It still uses normal compaction.
+                    quote_only = (work.quote_turn_only and not work.knowledge_scope_leases
+                                  and not any(key[0] in ('knowledge_search', 'knowledge_read')
+                                              for key, _ in seen.values()))
+                    if (work.chat_task.goal and not quote_only) or 'taki_evidence' in text.casefold():
+                        text, reply = grounded_knowledge_reply(
+                            work.chat_task, work.knowledge_scope_leases, work.public_question,
+                            text, work.text_limit - len(reply_prefix))
+                    if site.source_notes and not reply:
                         # Replace standalone model-written Haneoka labels with the verified footer.
                         text=re.sub(r'(?im)^[ \t]*(?:来源|資料來源|资料来源|source)[：:][ \t]*Haneoka'
                             r'(?:[ \t]*[（(](?:日服|国际服(?:英文)?)[）)]|[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*[（(](?:版本[ \t]*)?[\w.-]+[）)]|[ \t]*(?:角色)?(?:数据|资料|档案))'
                             r'|[ \t]*/[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*/[ \t]*版本[ \t]+[\w.-]+)?)?[ \t]*$', '', text).rstrip()
-                    attribution = site.attribution() if site.source_notes else ''
-                    draft, sources = cited_web_answer(text, web_citations.values())
+                    attribution = site.attribution() if site.source_notes and not reply else ''
+                    draft, sources = (text, ()) if reply else cited_web_answer(text, web_citations.values())
                     text = append_web_sources(reply_prefix + draft + attribution, sources)
                     status = 'success'
-                    if len(chat_text(text)) > work.text_limit:
+                    if reply:
+                        # No subsequent model rewrite may undo the source check.
+                        if len(chat_text(text)) > work.text_limit:
+                            text, status = CHAT_TOO_LONG, 'model_response_too_long'
+                            reply.update(reply_confirmed=0, reply_source='unverified')
+                        if work.proactive is not None:
+                            revised = dict(participation='reply', text=text) if status == 'success' else dict(participation='skip')
+                            decision = self.proactive.parse_decision(work, json.dumps(revised, ensure_ascii=False),
+                                                                      check_recent=check_recent)
+                    elif len(chat_text(text)) > work.text_limit:
                         unused_final = final_attempt if final_attempt != reservation else None
                         text = None if late_web and time.monotonic() >= deadline else await self.compact_answer(
                             work, user_question, draft, reply_prefix, attribution, sources, user, group,
@@ -3287,6 +3399,8 @@ class ChatAgent:
                         elif text is None:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
                     runtime.check(work,reply_deadline,leases)
+                    if work.chat_task.goal:
+                        self.task_event(work,'result',**reply)
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)
                         if decision.text is None:
@@ -3424,6 +3538,7 @@ class ChatAgent:
                     if web_indices: coros.append(_run_serial(web_indices))
                     if ks_indices: coros.append(_run_serial(ks_indices))
                     await asyncio.gather(*coros)
+                last_binding_coverage = None
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
@@ -3442,7 +3557,8 @@ class ChatAgent:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
-                        pending_knowledge_chunks.clear()
+                        issued_knowledge.clear()
+                        knowledge_results.clear()
                         visible_card_fields.clear()
                     site_reading=output.pop('_site_reading',None)
                     image_input=output.pop('_image_input',None)
@@ -3582,8 +3698,8 @@ class ChatAgent:
                     if call.name=='activity_schedule' and output['status'] in ('not_available','no_results','partial','ok'):
                         trace_evidence('catalog_info',output['status'])
                     if call.name in ('knowledge_search','knowledge_read'):
-                        if task_enabled and output['status'] in ('ok','already_visible'):
-                            pending_knowledge_chunks.update(chunk_ids)
+                        if task_enabled and output['status'] == 'ok' and proofs:
+                            issued_knowledge[call.id] = proofs
                         if output['status']=='ok':
                             if evidence_key is not None:
                                 knowledge_results[evidence_key] = call.id
@@ -3620,11 +3736,18 @@ class ChatAgent:
                     if retain_turn:
                         self.audit(self.store.event, work.delivery, 'tool/'+str(tool_events), 'tool',
                                    trace.event(executed_output, output))
+                    if call.name == 'research_task' and output['status'] == 'ok':
+                        sent = output['data']
+                        if any(item.get('evidence') for item in sent.get('requirements', ())):
+                            last_binding_coverage = sent['coverage']
                     if call.name in ('knowledge_search','knowledge_read','calculate','site_search','site_read','read_entity_fields','song_analysis','story_search','story_read') or (
                             activity_questions and call.name=='catalog_info'):
                         fallback=call.name in ('site_search','site_read') and any(key[0]=='knowledge_search' for key,value in seen.values())
                         data=dict(action=call.name,status=output['status'],elapsed_ms=round((time.monotonic()-trace.queued)*1000),
-                                  research_fallback=fallback,task_missing=sum(not item['complete'] for item in work.chat_task.coverage()['items']))
+                                  research_fallback=fallback,**_research_task_fields(work.chat_task))
+                        execution = trace.execution_status(executed_output)
+                        if execution != output['status']:
+                            data['execution_status'] = execution
                         if proactive_evidence:
                             data['evidence_route']=route
                         if retain_turn:
@@ -3749,7 +3872,8 @@ class ChatAgent:
         finally:
             if name == 'site_search' and site.notice_read_status is not None:
                 backend.diagnostics.chat_event(work.request.request_id, 'research', backend.clock(),
-                    action='site_read', status=site.notice_read_status, automatic=True)
+                    action='site_read', status=site.notice_read_status, automatic=True,
+                    **_research_task_fields(getattr(work, 'chat_task', None)))
         if site.expires_at is not None:
             work.content_deadline = min(work.content_deadline, time.monotonic() + site.expires_at - time.time())
         return json.loads(text)
@@ -3774,7 +3898,8 @@ class ChatAgent:
                     raise
                 result = None
             runtime.backend.diagnostics.chat_event(work.request.request_id, 'research', runtime.backend.clock(),
-                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True)
+                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True,
+                **_research_task_fields(getattr(work, 'chat_task', None)))
             status = 'source_unavailable'
             if result is None:
                 text = '日程公告暂时读不到，这个截止时间还没法确认'
@@ -3932,13 +4057,21 @@ class ChatAgent:
 
     async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None):
         runtime=self.runtime
+
+        def rejected(result, reason=None):
+            # Explicitly mark preflight failures. A real lookup can return the
+            # same business error after a read, so its status alone is not proof.
+            if tool_trace is not None:
+                tool_trace.reject(reason or result['status'])
+            return result, leases
+
         try:
             tool,args=validate_call(call,self.tools if registry is None else registry)
         except ModelError as exc:
             # Only model-generated call shape errors are recoverable. Never
             # echo arguments or exception text, and leave host gates fail-closed.
             if str(exc) not in ('tool_unregistered','tool_arguments_invalid'):raise
-            return {'status':str(exc),'retryable':True},leases
+            return rejected({'status':str(exc),'retryable':True})
         try:
             if tool.kind=='research':
                 return await self.research(work,call.name,args,site,deadline,turn_deadline,leases),leases
@@ -3949,8 +4082,11 @@ class ChatAgent:
                 if calc.status!='ok':
                     out['retryable']=True
                 return out,leases
-            if tool.kind=='knowledge_read':
+            if tool.kind in ('knowledge','knowledge_read'):
                 knowledge=runtime.backend.knowledge
+                if knowledge is None and tool_trace is not None:
+                    tool_trace.reject('not_available')
+            if tool.kind=='knowledge_read':
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':args['server']}},leases
@@ -3987,7 +4123,7 @@ class ChatAgent:
                 work.vision_capability=vision
                 if args['message_id'] not in image_handles:raise ImageError('image_not_available')
                 scope=self.image_scope(work.request);mid=args['message_id'];ref=self.images.get(scope,mid)
-                if (scope,mid) in work.image_sources:return {'status':'already_visible','message_id':mid},leases
+                if (scope,mid) in work.image_sources:return rejected({'status':'already_visible','message_id':mid})
                 count=work.detached_quote_image_count+sum(len(self.images.get(key,message).attachments) for key,message in work.image_sources)
                 if count+len(ref.attachments)>3:raise ImageError('image_count_exceeded')
                 loaded=await self.load_images(work,ref.attachments,ref.timestamp_ms,deadline,cached=ref.images)
@@ -4024,18 +4160,20 @@ class ChatAgent:
                         story_handles.update((item['handle'],item['source_kind']) for item in output.get('items',[]))
                     else:
                         output=await finish_thread(chapter_lookup.search,self.story,args)
+                        if output['status']=='story_scope_mismatch' and 'source_revision' not in output:
+                            return rejected(output)
                 else:
                     if fact_windows is not None and args['handle'] not in story_handles:
-                        return {'status':'story_handle_unissued','retryable':True,
-                                'note':'只能从本轮剧情候选或已读场景的 handle 补读。'},leases
+                        return rejected({'status':'story_handle_unissued','retryable':True,
+                                'note':'只能从本轮剧情候选或已读场景的 handle 补读。'})
                     require(args['handle'] in story_handles,'story_handle_unissued')
                     handle = args['handle']
                     chapter_hit = fact_windows is not None and story_handles[handle] is not None
                     before, after = args.get('before',0 if chapter_hit else 1), args.get('after',0 if chapter_hit else 1)
                     if chapter_hit and (before or after):
-                        return {'status':'story_scope_mismatch','note':'补查章节的候选只可读取命中场景。'},leases
+                        return rejected({'status':'story_scope_mismatch','note':'补查章节的候选只可读取命中场景。'})
                     if fact_windows is not None and (handle,before,after) in fact_windows:
-                        return {'status':'already_visible','note':'此场景范围已读，可据已有正文作答或补读缺少的前后文。'},leases
+                        return rejected({'status':'already_visible','note':'此场景范围已读，可据已有正文作答或补读缺少的前后文。'})
                     output=await finish_thread(partial(self.story.read,handle,before=before,after=after))
                     if fact_windows is None:
                         story_handles.update((output[key],None) for key in ('previous_handle','next_handle') if output.get(key))
@@ -4053,17 +4191,13 @@ class ChatAgent:
             elif tool.kind=='web':
                 require(web is not None and runtime.capabilities_for(work).web(work.model_snapshot)==web,'chat_capability_revoked')
                 if getattr(work,'web_rounds_used',0)>=self.budget_for(work).web_rounds:
-                    if tool_trace is not None:
-                        tool_trace.reason = 'web_round_limit'
                     runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
                         status='web_round_limit',model_attempts=work.model_attempts)
-                    return {'status':'budget_exhausted','retryable':False},leases
+                    return rejected({'status':'budget_exhausted','retryable':False}, 'web_round_limit')
                 work.web_capability=web
                 final_slots=2 if evidence_route!='public_lookup' and work.proactive is not None and work.model_snapshot.profile.wire_profile=='openai-responses-v1' else 1
                 if work.model_attempts>=self.budget_for(work).model_calls-final_slots:
-                    if tool_trace is not None:
-                        tool_trace.reason = 'model_call_limit'
-                    return {'status':'budget_exhausted','retryable':False},leases
+                    return rejected({'status':'budget_exhausted','retryable':False}, 'model_call_limit')
                 names=[row.display_name for row in self.context.scopes.get(self.context.scope(work.request),()) if row.role=='user' and len(row.display_name)>=2]
                 isolated = evidence_route=='public_lookup' or private_context(work.request.body)
                 query=public_search_query(args['query'].strip(),(work.request.user_id,work.request.conversation_id,
@@ -4102,28 +4236,26 @@ class ChatAgent:
                 output={'status':'ok','data':evidence}
                 if call.name=='site_read' and output['data'].get('kind')=='detail':
                     resource,row=site.handles[args['handle']]
-                    res_server=output['data'].get('server') or 'jp'
-                    base_res=resource.split(':')[0]
-                    all_kind_map={'songs':'song','cards':'card','support_cards':'support_card',
-                                  'gachas':'gacha','events':'event','characters':'character','notices':'notice'}
-                    mapped_kind=all_kind_map.get(base_res)
-                    if mapped_kind:
-                        rid=row['id'] if isinstance(row,dict) else row.id
-                        rtitle=(row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name',''))
-                        work.chat_task.record_entity(mapped_kind,rid,rtitle,server=res_server)
-                        output['_site_reading']=(entity_ref(mapped_kind,rid),rtitle,res_server)
-                    kind={'songs':'song','cards':'card','support_cards':'support_card'}.get(resource)
+                    server=output['data'].get('server')
+                    require(server in ('jp','intl'),'source_unavailable')
+                    # Only notice handles have a regional suffix. Catalogue
+                    # detail carries its server separately from the resource.
+                    kind={'songs':'song','cards':'card','support_cards':'support_card',
+                          'gachas':'gacha','events':'event','characters':'character',
+                          'notices':'notice'}.get(resource.split(':', 1)[0])
                     if kind:
-                        version=catalog_version(site.source_catalog)
-                        require(not work.entity_source_version or work.entity_source_version==version,'query_source_changed')
-                        work.entity_source_version=version
-                        name=getattr(row,'title','') or getattr(row,'name','')
-                        item=EntityEvidence(kind,row.id,args['handle'],name if len(name)<=256 else '')
-                        work.entity_evidence=tuple(dict.fromkeys((*work.entity_evidence,item)))
-                        ref=entity_ref(kind,row.id)
-                        identity=dict(ref=ref,kind=kind,id=row.id,name=name)
-                        work.chat_task.entities[ref]=identity
-                        output['data']['entity_ref']=ref
+                        rid=row['id'] if isinstance(row,dict) else row.id
+                        title=row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name','')
+                        if kind in RESOURCES:
+                            version=catalog_version(site.source_catalog)
+                            require(not work.entity_source_version or work.entity_source_version==version,'query_source_changed')
+                            work.entity_source_version=version
+                            item=EntityEvidence(kind,rid,args['handle'],title if len(title)<=256 else '')
+                            work.entity_evidence=tuple(dict.fromkeys((*work.entity_evidence,item)))
+                        ref=work.chat_task.record_entity(kind,rid,title,server=server)
+                        output['_site_reading']=(ref,title,server)
+                        if kind in RESOURCES:
+                            output['data']['entity_ref']=ref
             elif tool.kind=='knowledge':
                 source_question = (meta_question or question) if evidence_route in _JUST_EVIDENCE else question
                 scope_question=chat_query_question(source_question)
@@ -4136,7 +4268,6 @@ class ChatAgent:
                     background_only=False
                     args={**args,'followup':True}
                 elif background_only:args={**args,'server':'jp'}
-                knowledge=runtime.backend.knowledge
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':requested_server(scope_question) or 'jp'}},leases
@@ -4158,8 +4289,8 @@ class ChatAgent:
                     group=self.context.scope(work.request)
                     saved=work.knowledge_context or self.knowledge_scopes.get((group,work.request.user_id))
                     if work.knowledge_correction and self.knowledge_scopes.get((group,work.request.user_id))!=work.knowledge_scope_at_start:
-                        return {'status':'knowledge_context_unavailable','retryable':True,
-                                'data':'之前的资料问题已变更，请说明要查的规则。'},leases
+                        return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                'data':'之前的资料问题已变更，请说明要查的规则。'})
                     recent={row.message_id for row in self.context.scopes.get(group,())}
                     pending=saved[3] if saved and len(saved)>3 else None
                     ids=[saved[0],*([pending[1]] if pending else [])] if saved else []
@@ -4171,8 +4302,8 @@ class ChatAgent:
                         topic_id=(saved[4] if len(saved)>4 and saved[4] else found[saved[0]]['reply_to'])
                         topic_rows=self.store.read(work.request.scope,[topic_id])['messages'] if topic_id in recent else []
                         if not topic_rows or topic_rows[0]['role']!='user' or topic_rows[0]['speaker_id']!=work.request.user_id:
-                            return {'status':'knowledge_context_unavailable','retryable':True,
-                                    'data':'上一条资料问题已不可用，请说明要查的规则。'},leases
+                            return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                    'data':'上一条资料问题已不可用，请说明要查的规则。'})
                         rows.extend(topic_rows)
                         work.knowledge_topic_id=topic_id
                         query_limit=500  # KnowledgeService.retrieve accepts at most 500 characters.
@@ -4187,8 +4318,8 @@ class ChatAgent:
                         key=(group,work.request.user_id)
                         if saved is not None and self.knowledge_scopes.get(key)==saved:
                             self.knowledge_scopes.pop(key,None)
-                        return {'status':'knowledge_context_unavailable','retryable':True,
-                                'data':'没有可继承的近期知识范围。若当前问题完整，可独立查询；否则请结合对话自然澄清缺少的条件。'},leases
+                        return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                'data':'没有可继承的近期知识范围。若当前问题完整，可独立查询；否则请结合对话自然澄清缺少的条件。'})
                     if work.knowledge_context is None:
                         scope=saved[1]
                         explicit=requested_server(scope_question)
@@ -4323,8 +4454,8 @@ class ChatAgent:
             elif tool.kind=='activity_schedule':
                 regions = activity_schedule_regions(chat_query_question(meta_question or question), args.get('clause'))
                 if regions is None:
-                    return {'status':'activity_scope_unclear','retryable':True,
-                            'data':'请在 clause 中原样填所问的一个完整子句，保留那句的区服。仍无法区分时再澄清。'},leases
+                    return rejected({'status':'activity_scope_unclear','retryable':True,
+                            'data':'请在 clause 中原样填所问的一个完整子句，保留那句的区服。仍无法区分时再澄清。'})
                 selected = _ACTIVITY_SCHEDULE_FIELDS[args['field']]
                 output = await self.load_activity_evidence(work, tuple((region, selected) for region in regions))
                 output['answer'] = self.calendar_reply(output, '', None)[0]
@@ -4353,25 +4484,28 @@ class ChatAgent:
             # Scope, permission, cancellation and source revocation terminate the
             # host turn. Source availability affects only this tool result.
             if tool.kind=='research' and str(exc) in ('query_entity_mismatch','tool_arguments_invalid'):
-                return {'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'},leases
+                return rejected({'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'})
             if tool.kind=='meta' and str(exc) in ('invalid_argument','unsupported_field'):
-                if tool_trace is not None and isinstance(exc, MetaGroundingError):
-                    tool_trace.reason = exc.reason
-                return {'status':str(exc),'retryable':str(exc)=='invalid_argument',
-                        'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'},leases
+                reason = exc.reason if isinstance(exc, MetaGroundingError) else str(exc)
+                return rejected({'status':str(exc),'retryable':str(exc)=='invalid_argument',
+                        'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'}, reason)
             if tool.kind in ('song.search','chart.get') and str(exc)=='invalid_argument':
-                return {'status':'invalid_argument','retryable':True,
+                return rejected({'status':'invalid_argument','retryable':True,
                         'data':'歌曲或谱面条件与原话不符，未执行查询。区分难易评价和 EASY、HARD 等难度档。'
-                               '保留等级、难度和其他限制，按已查到的资料回答或只追问缺项，别猜曲名和排名。'},leases
+                               '保留等级、难度和其他限制，按已查到的资料回答或只追问缺项，别猜曲名和排名。'})
             if tool.kind in ('field','info') and str(exc) in ('invalid_argument','query_entity_mismatch','tool_arguments_invalid'):
                 schedule_hint = ('问的是《Our Notes》活动日程时，改用 activity_schedule。'
                                  if tool.name=='catalog_info' and registry and _ACTIVITY_SCHEDULE_TOOL.name in registry else '')
-                return {'status':str(exc),'retryable':True,
+                return rejected({'status':str(exc),'retryable':True,
                         'data':'此工具未能对应当前多项条件。'+schedule_hint+
-                               '可用site_search/site_read确认对象，再用research_task和read_entity_fields逐项读取比较。'},leases
+                               '可用site_search/site_read确认对象，再用research_task和read_entity_fields逐项读取比较。'})
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
+            if tool_trace is not None and str(exc) in (
+                    'query_server_mismatch','query_date_mismatch','query_version_mismatch',
+                    'knowledge_scope_ambiguous','query_difficulty_mismatch'):
+                tool_trace.reject(str(exc))
             if str(exc)=='query_server_mismatch':
                 # Reject the mismatched read before IO; let this chat turn ask
                 # for clarification or explain already delivered material.
@@ -4392,7 +4526,9 @@ class ChatAgent:
                         'data':'本轮消息中的谱面难度与调用参数不一致；该查询未执行。可依据其他已核实资料回答，或请用户明确难度。'},leases
             if tool.kind=='web' and work.proactive is None and str(exc)=='primary_budget_exceeded':
                 return {'status':'quota_exceeded','retryable':False},leases
-            if tool.kind=='web' and str(exc) in ('quota_exceeded','provider_unavailable','provider_error','model_incomplete','model_refused','private_search_query'):
+            if tool.kind=='web' and str(exc)=='private_search_query':
+                return rejected({'status':str(exc),'retryable':False})
+            if tool.kind=='web' and str(exc) in ('quota_exceeded','provider_unavailable','provider_error','model_incomplete','model_refused'):
                 return {'status':str(exc),'retryable':False},leases
             if str(exc) not in ('source_unavailable','model_input_too_large'):
                 raise

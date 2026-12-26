@@ -990,6 +990,9 @@ class Backend:
         work = self.works.get(delivery)
         live = self.live(row, payload['gateway_epoch'])
         if kind == 'ack':
+            if work and work.chat and work.active and work.proactive is None and not live:
+                # A revoked direct chat can still receive its first real ACK.
+                payload = {**payload, 'allow_context': False}
             if (work and work.proactive is not None and not live
                     and any(p['id']==part_id and p['receipt'] is None for p in parts)):
                 # Another speaker can prevent a new continuation send while a
@@ -1113,9 +1116,11 @@ class Backend:
             return self.snapshot(row, payload['gateway_epoch'])
         projection=next((p for p in self.ledger.projection_rows(delivery) if p['part']==part_id),None)
         if projection is not None:
-            candidate=self.model_runtime.agent.store.final_candidate(delivery,part_id)
+            store=self.model_runtime.agent.store
+            candidate=store.final_candidate(delivery,part_id)
             require(projection['state']=='candidate' and candidate is not None
-                    and candidate['digest']==projection['digest'] and candidate['expires']>self.model_runtime.agent.store.clock(),
+                    and candidate['digest']==projection['digest'] and candidate['expires']>store.clock()
+                    and store.candidate_matches(candidate),
                     'chat_final_unavailable',409)
         granted = self.ledger.intent(delivery, part_id, payload['attempt_id'])
         if granted == 'granted' and work.proactive is not None:

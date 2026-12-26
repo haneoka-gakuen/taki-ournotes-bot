@@ -127,6 +127,103 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ledger.parts(delivery)[0]['receipt'],'success')
                 self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
 
+    async def test_forget_while_reads_wait_cancels_the_owned_batch(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        ready = asyncio.Event()
+        active = set()
+        async def waiting(work, call, *args, **kwargs):
+            active.add(call.id)
+            if len(active)==2:
+                ready.set()
+            try:
+                await asyncio.sleep(5)
+            finally:
+                active.remove(call.id)
+        case.client.request.return_value = case.result(calls=(
+            ToolCall('a','site_search','{}'), ToolCall('b','knowledge_search','{}')))
+        with patch.object(agent,'execute',side_effect=waiting):
+            prepare = asyncio.create_task(case.prepare_native('/聊 请查日服规则和帮助'))
+            await asyncio.wait_for(ready.wait(), 5)
+            workers = tuple(case.backend.models.tasks)
+            agent.forget(fixtures.Request_scope())
+            with self.assertRaisesRegex(AssertionError, 'native stopped: aborted'):
+                await prepare
+            _, pending = await asyncio.wait(workers, timeout=1)
+            self.assertFalse(pending)
+        self.assertFalse(active)
+        self.assertFalse(agent.store.recent(fixtures.Request_scope()))
+        case.client.request.assert_awaited_once()
+
+    async def test_denied_context_after_ack_also_revokes_inherited_history(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        case.client.request.return_value = case.result('合成标记甲')
+        plan, _ = await case.prepare_native('/聊 合成提问')
+        case.event(plan,'intent')
+        case.event(plan,'ack')
+        case.client.request.return_value = case.result('合成标记乙')
+        second, _ = await case.prepare_native('/聊 然后呢',seq=2)
+        case.event(second,'intent')
+        case.event(second,'ack')
+        event = dict(protocol=PROTOCOL, request_id=plan['request_id'], plan_version=1, gateway_epoch='e1',
+                     event='ack', part_id='0', attempt_id='a1', result='success', allow_context=False,
+                     message_id='accepted-'+plan['request_id'][:8])
+        self.assertTrue(case.backend.apply_event(plan['delivery_id'],event)['duplicate'])
+        agent.recovery.recover()
+        self.assertFalse(any(r['role']=='assistant' for r in agent.store.recent(fixtures.Request_scope())))
+        for item in (plan,second):
+            self.assertFalse(case.backend.lookup(item['request_id'],'e1')['send_allowed'])
+            self.assertEqual(case.backend.ledger.parts(item['delivery_id'])[0]['receipt'],'success')
+
+    async def test_changed_question_before_intent_cannot_authorize_a_send(self):
+        case = await self.fixture()
+        plan, _ = await case.prepare_native('/聊 合成提问')
+        store = case.backend.model_runtime.agent.store
+        with store.db:
+            store.db.execute("UPDATE memory_messages SET text='changed' WHERE role='user'")
+        with self.assertRaises(ProtocolError):
+            case.event(plan,'intent')
+        self.assertFalse(case.backend.ledger.has_unknown(plan['delivery_id']))
+
+    async def test_disabling_chat_after_intent_preserves_receipt_only(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 合成提问')
+        runtime = case.backend.model_runtime
+        charge = runtime.usage.get(attempts[0])
+        case.event(plan,'intent')
+        case.backend.settings = replace(case.backend.settings,chat_engine='legacy')
+        case.event(plan,'ack')
+        case.backend.settings = replace(case.backend.settings,chat_engine='agent')
+        case.event(plan,'ack')
+        self.assertFalse(runtime.agent.store.projected(plan['delivery_id'],'0'))
+        self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+        self.assertEqual(runtime.usage.get(attempts[0]),charge)
+        self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+
+    async def test_withdrawn_ack_cannot_supply_a_prior_research_goal(self):
+        case = await self.fixture()
+        bodies = case.capture_native_bodies()
+        task = dict(action='set',goal='合成目标甲',entity_refs=[], requirements=[
+            dict(label='合成规则',entity_refs=[],fields=[],knowledge=True,difficulty='')])
+        case.client.request.side_effect = [
+            case.result(calls=(ToolCall('t','research_task',json.dumps(task)),)),
+            case.result('资料不足'),case.result('资料不足'),case.result('没有旧话题')]
+        plan,_ = await case.prepare_native('/聊 请研究一下合成规则')
+        case.event(plan,'intent')
+        case.event(plan,'ack')
+        agent = case.backend.model_runtime.agent
+        self.assertTrue(any(t.goal==task['goal'] for t in agent.tasks.tasks.values()))
+        case.backend.apply_event(plan['delivery_id'],dict(protocol=PROTOCOL,request_id=plan['request_id'],
+            plan_version=1,gateway_epoch='e1',event='ack',part_id='0',attempt_id='a1',result='success',
+            allow_context=False,message_id='accepted-'+plan['request_id'][:8]))
+        bodies.clear()
+        case.client.request.side_effect = None
+        case.client.request.return_value = case.result('没有旧话题')
+        await case.prepare_native('/聊 继续',seq=2)
+        self.assertTrue(bodies)
+        self.assertNotIn(task['goal'],str(bodies[0]['messages']))
+
     async def test_revocation_between_projection_and_completion_survives_replay(self):
         case = await self.fixture()
         plan, attempts = await case.prepare_native('/聊 合成撤权')

@@ -35,10 +35,13 @@ class ChatRecovery:
             if 'message_id' in reference:
                 sources[reference['message_id']]=reference['timestamp_ms']
                 if item['role']=='user' and 'message_id' in source:reply_to=source['message_id']
-        for mid in work.memory_sources:
-            rows=self.store.read(work.request.scope,[mid])['messages']
-            if len(rows)!=1:raise ValueError('chat_memory_deleted')
-            sources[mid]=rows[0]['timestamp_ms']
+        # read() also performs retention maintenance. Verify the same IDs in
+        # bounded batches instead of sweeping the whole store for each ID.
+        for offset in range(0,len(work.memory_sources),48):
+            ids=work.memory_sources[offset:offset+48]
+            rows=self.store.read(work.request.scope,ids)['messages']
+            if len(rows)!=len(ids):raise ValueError('chat_memory_deleted')
+            sources.update((row['message_id'],row['timestamp_ms']) for row in rows)
         for scope,mid in work.image_sources:
             sources[mid]=self.agent.images.get(scope,mid).timestamp_ms
         snapshot=work.primary_model_snapshot if work.budget_fallback else work.model_snapshot
@@ -116,24 +119,38 @@ class ChatRecovery:
         ready=True
         scope_key=self.store._scope(scope) if scope else None
         history_check = None
+        receipts=self.ledger.projection_rows(delivery)
+        by_part={(r['delivery'],r['part']):r for r in receipts}
         for stored in self.store.db.execute('SELECT * FROM chat_projection_history WHERE (? IS NULL OR scope=?)',
                                              (scope_key,scope_key)).fetchall():
             proof = json.loads(stored['proof'])
-            if proof.get('knowledge') and history_check is None:
-                knowledge = self.runtime.backend.knowledge
-                if knowledge is not None:
-                    history_check = knowledge.history_checker()
-            allowed = self.valid(proof, projected=True, history_check=history_check)
+            key=(stored['delivery'],stored['part'])
+            receipt=by_part.get(key)
+            # Ledger retention is shorter than chat retention. A present receipt,
+            # including a repeated ACK denying context, must agree with history.
+            conflict=receipt is not None and (receipt['state'] not in ('pending','done')
+                    or receipt['receipt']!='success' or receipt['message']!=stored['message_id']
+                    or receipt['acknowledged']!=stored['created'] or receipt['digest']!=stored['digest'])
+            # Full recovery runs at startup and maintenance. A single ACK
+            # repairs only its own crash gap. Authority is always rechecked.
+            verify=delivery is None and scope is None or receipt is not None and receipt['state']=='pending'
+            if conflict or verify and not self.store.history_matches(stored,proof):
+                allowed=False
+            else:
+                if proof.get('knowledge') and history_check is None:
+                    knowledge = self.runtime.backend.knowledge
+                    if knowledge is not None:
+                        history_check = knowledge.history_checker()
+                allowed = self.valid(proof, projected=True, history_check=history_check)
             if allowed is None:ready=False
             elif not allowed:
                 self.store.revoke_projection(stored)
+                self.agent.discard_revoked_tasks(json.loads(stored['scope']))
                 self.ledger.projection_done(stored['delivery'],stored['part'],'blocked')
-        receipts=self.ledger.projection_rows(delivery)
         if delivery is None:
-            registered={(row['delivery'],row['part']) for row in receipts}
             for row in self.store.db.execute('SELECT * FROM chat_final_candidates WHERE (? IS NULL OR scope=?)',
                                              (scope_key,scope_key)).fetchall():
-                if (row['delivery'],row['part']) in registered:continue
+                if (row['delivery'],row['part']) in by_part:continue
                 allowed=self.valid(json.loads(row['payload'])['proof'])
                 if allowed is None:ready=False
                 elif not allowed:
@@ -143,7 +160,7 @@ class ChatRecovery:
             key=(receipt['delivery'],receipt['part'])
             projected=self.store.projected(*key)
             if projected is not None:
-                if projected['digest']!=receipt['digest']:raise ValueError('chat_projection_conflict')
+                if scope_key is not None and projected['scope']!=scope_key:continue
                 self.ledger.projection_done(*key,'done');continue
             row=self.store.final_candidate(*key)
             if row is not None and scope_key is not None and row['scope']!=scope_key:continue
@@ -154,7 +171,10 @@ class ChatRecovery:
             if row is None:
                 if receipt['state']=='pending':self.ledger.projection_done(*key,'gap')
                 continue
-            if row['digest']!=receipt['digest']:raise ValueError('chat_projection_conflict')
+            if row['digest']!=receipt['digest'] or not self.store.candidate_matches(row) or (receipt['state']=='pending' and
+                    (receipt['receipt']!='success' or not receipt['message'] or receipt['acknowledged'] is None)):
+                with self.store.db:self.store.drop_final(*key)
+                self.ledger.projection_done(*key,'blocked');continue
             allowed=self.valid(json.loads(row['payload'])['proof'])
             if allowed is None:
                 ready=False;continue

@@ -414,11 +414,11 @@ class ChatStore:
     def read(self,scope,message_ids):
         self.sweep();key=self._scope(scope)
         if not isinstance(message_ids,(list,tuple)) or not 1<=len(message_ids)<=48: raise ValueError('chat_memory_limit')
-        rows=[]
-        for mid in dict.fromkeys(message_id(value) for value in message_ids):
-            if not self._visible(key,mid): continue
-            row=self.db.execute('SELECT * FROM memory_messages WHERE scope=? AND message_id=?',(key,mid)).fetchone()
-            if row: rows.append(self._message(row))
+        ids=list(dict.fromkeys(message_id(value) for value in message_ids))
+        found={row['message_id']:row for row in self.db.execute(
+            'SELECT * FROM memory_messages WHERE scope=? AND message_id IN (SELECT value FROM json_each(?))',
+            (key,encoded(ids)))}
+        rows=[self._message(found[mid]) for mid in ids if mid in found and self._visible(key,mid)]
         return {'status':'ok' if rows else 'no_results','messages':rows,'source_kind':'group_dialogue','revision':self.revision}
 
     def search(self,scope,query,*,limit=8,before_ms=None,recall_from=None):
@@ -622,9 +622,35 @@ class ChatStore:
                     self.db.execute('INSERT OR IGNORE INTO chat_service_receipts VALUES (?,?,?)',
                         (row['request_id'],row['scope'],min(self.clock(),row['created']+298)))
 
+    def _binding(self, scope, text, reply_to, mids, *, archived=None):
+        # Some sources (e.g. observations) are deliberately not archived before ACK.
+        # Only require bodies that existed when the answer was staged.
+        ids = sorted(mids)
+        selected = ids if archived is None else archived
+        rows = [tuple(row) for row in self.db.execute(
+            'SELECT message_id,role,speaker_id,timestamp_ms,text,reply_to FROM memory_messages '
+            'WHERE scope=? AND message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id',
+            (scope, encoded(selected)))]
+        digest = hashlib.sha256(encoded([scope,text,reply_to,ids,rows]).encode()).hexdigest()
+        return dict(archived=[row[0] for row in rows], digest=digest)
+
+    def history_matches(self, row, proof):
+        scope, mid = row['scope'], row['message_id']
+        answer = self.db.execute("SELECT text,reply_to FROM memory_messages WHERE scope=? AND message_id=? "
+                                 "AND role='assistant' AND speaker_id='Taki'", (scope,mid)).fetchone()
+        if answer is None or encoded(proof['scope'])!=scope:
+            return False
+        binding = proof.get('binding')
+        if binding is None:
+            return True  # Earlier projections did not retain a body fingerprint.
+        sources = [item[0] for item in self.db.execute(
+            'SELECT source_message_id FROM memory_dependencies WHERE scope=? AND message_id=?',(scope,mid))]
+        return self._binding(scope,*answer,sources,archived=binding['archived'])==binding
+
     def stage_final(self,delivery,part,scope,text,proof,sources,reply_to,expires):
         self.sweep();key=self._scope(scope);now=self.clock()
-        proof=dict(proof,haneoka_unpublished=CURRENT_POLICY.get().haneoka_unpublished)
+        proof=dict(proof,scope=scope,haneoka_unpublished=CURRENT_POLICY.get().haneoka_unpublished)
+        proof['binding']=self._binding(key,text,reply_to,[s['message_id'] for s in sources])
         payload=encoded(dict(text=text,proof=proof,sources=sources,reply_to=reply_to))
         if not text or len(payload.encode())>262144 or not now<expires<=now+86400:raise ValueError('chat_final_candidate')
         if any(self._blocked(key,s['message_id'],s['timestamp_ms']) for s in sources):raise ValueError('chat_memory_deleted')
@@ -678,10 +704,24 @@ class ChatStore:
         self.db.execute('DELETE FROM runs WHERE id=?',(delivery,))
         self.db.execute('DELETE FROM memory_run_sources WHERE run_id=?',(delivery,))
 
+    def candidate_matches(self,row):
+        if hashlib.sha256(row['payload'].encode()).hexdigest()!=row['digest']:
+            return False
+        payload=json.loads(row['payload'])
+        proof=payload['proof']
+        if encoded(proof['scope'])!=row['scope']:
+            return False
+        binding=proof.get('binding')
+        return binding is None or binding==self._binding(row['scope'],payload['text'],payload['reply_to'],
+            [s['message_id'] for s in payload['sources']],archived=binding['archived'])
+
     def project_final(self,row,message,acknowledged):
-        payload=json.loads(row['payload']);scope=row['scope']
-        if hashlib.sha256(row['payload'].encode()).hexdigest()!=row['digest']:raise ValueError('chat_final_digest')
+        scope=row['scope']
         with self.db:
+            if (not self.candidate_matches(row)
+                    or self.db.execute('SELECT 1 FROM memory_messages WHERE scope=? AND message_id=?',(scope,message)).fetchone()):
+                self.drop_final(row['delivery'],row['part']);return False
+            payload=json.loads(row['payload'])
             if row['expires']<=self.clock() or any(not self._visible(scope,s['message_id'])
                     or self._blocked(scope,s['message_id'],s['timestamp_ms']) for s in payload['sources']):
                 self.drop_final(row['delivery'],row['part']);return False

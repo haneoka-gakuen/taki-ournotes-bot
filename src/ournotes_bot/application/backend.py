@@ -886,7 +886,8 @@ class Backend:
     def live(self, row, epoch, *, sending=True):
         if self.recovery_revoked: return False
         work = self.works.get(row['delivery'])
-        if work and work.hermes_send_deadline is not None and time.monotonic()>=work.hermes_send_deadline:
+        # A continuation's send cutoff does not revoke an already granted delivery.
+        if sending and work and work.hermes_send_deadline is not None and time.monotonic()>=work.hermes_send_deadline:
             return False
         if work and not work.chat and not self.contexts.active(work.lease):
             return False

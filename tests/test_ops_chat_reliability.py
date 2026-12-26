@@ -202,6 +202,39 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.usage.get(attempts[0]),charge)
         self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
 
+    async def test_late_continuation_ack_rechecks_retention_after_send_cutoff(self):
+        for revoked in (False, True):
+            with self.subTest(revoked=revoked):
+                case = await self.fixture(fixtures.ChatServiceIntegrationTests)
+                observed = await case.continuation_fixture()
+                case.client.request.return_value = case.result('{"participation":"reply","text":"继续看尾段"}')
+                plan, attempts, _ = await case.candidate(observed)
+                delivery = plan['delivery_id']
+                work = case.backend.works[delivery]
+                self.assertTrue(work.continuation)
+                self.assertEqual(len(attempts), 1)
+                usage = case.backend.model_runtime.usage
+                charge = usage.get(attempts[0])
+                self.assertEqual(case.event(plan, 'intent')['permission'], 'granted')
+
+                # The worker has already handed the reply to the gateway.
+                work.hermes_send_deadline = time.monotonic()
+                self.assertFalse(case.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+                with self.assertRaises(ProtocolError) as denied:
+                    case.event(plan, 'intent')
+                self.assertEqual(denied.exception.code, 'inactive_delivery')
+                if revoked:
+                    case.backend.model_runtime.capabilities.proactive.return_value = False
+                for duplicate in (False, True):
+                    receipt = case.event(plan, 'ack')
+                    self.assertTrue(receipt['recorded'])
+                    self.assertEqual(receipt['duplicate'], duplicate)
+                    self.assertEqual(case.backend.ledger.parts(delivery)[0]['receipt'], 'success')
+                    self.assertEqual(usage.get(attempts[0]), charge)
+                    history = case.agent.store.recent(work.request.scope)
+                    self.assertEqual(sum(row['role']=='assistant' and row['text']=='继续看尾段'
+                                         for row in history), int(not revoked))
+
     async def test_retired_chat_accepts_late_receipt_without_history(self):
         case = await self.fixture()
         plan, attempts = await case.prepare_native('/聊 准备后切换网关')

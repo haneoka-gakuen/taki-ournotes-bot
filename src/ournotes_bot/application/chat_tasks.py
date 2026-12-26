@@ -50,6 +50,38 @@ _QUALIFIERS = (
     ('条件', r'只在|当.+时|仅限|必须|需要|触发需|需(?:要)?连续'),
 )
 
+_AMOUNT = re.compile(
+    r'(?:为|是|每级|固定|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
+    r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
+_NAMED_LIST = re.compile(r'、|(?<=[a-z0-9%])\s*(?:与|和|及)\s*(?=[a-z])')
+
+
+def _field_clauses(sentence, label):
+    for clause in re.split('[,/]+', sentence):
+        # Qualifiers before an exclusive subject do not share its value.
+        clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
+        if '与' in label or re.search(r'分别|均|各[为是]|都[为是]', clause):
+            yield clause
+        else:
+            yield from (part.strip() for part in _NAMED_LIST.split(clause))
+
+
+def _has_amount(label, clause):
+    # A count of fields, a duration and a combined total are not a
+    # per-field amount. Bind a measurement to its name or modifier.
+    if not label.endswith(('加成', '倍率', '数值')):
+        return True
+    if re.search(r'并非|不是|不为|合计|总计|共计', clause):
+        return False
+    if re.search(r'为零|无加成|^\d+(?:\.\d+)?\s*[%倍]\s*[是为]', clause):
+        return True
+    names = _LATIN.findall(label)
+    anchors = [label[-2:], *names]
+    if label.endswith('数值'):
+        anchors.append(label[:-2][-2:] or '数值')
+    return any(_AMOUNT.match(clause, pos.end()) for word in anchors
+               for pos in re.finditer(re.escape(word), clause))
+
 
 def _normalize_label(text):
     return unicodedata.normalize('NFKC', text).casefold().strip()
@@ -80,13 +112,15 @@ def _label_supported(label, sentence, clause, server):
     values = clause.rsplit(':', 1)[-1]
     numbers = [m for m in _NUMBER.finditer(values)
                if values[m.end():].strip() != label and m.group() not in label]
-    if not numbers and not _PREDICATE.search(clause):
+    if re.search(r'(?:共|计)\s*\d+\s*[种项个类条]', clause):
         return False
-    if label.endswith(('加成', '倍率', '数值')) and not numbers and not re.search(r'为零|无加成', values):
+    if not numbers and not _PREDICATE.search(clause) and not re.search(r'为零|无加成', clause):
         return False
-    if '分别' in clause and '、' in clause:
-        subjects = clause.partition('分别')[0].split('、')
-        if len(subjects) != len(numbers):
+    if not _has_amount(label, clause):
+        return False
+    if '分别' in clause:
+        subjects = _NAMED_LIST.split(clause.partition('分别')[0])
+        if len(subjects) > 1 and len(subjects) != len(numbers):
             return False
     if _UNRESOLVED.search(clause) or re.search(r'[?？]', clause):
         return False
@@ -117,7 +151,7 @@ def _label_supported(label, sentence, clause, server):
     for span in runs:
         if _cjk_covered(span, clause):
             continue
-        if len(span) < 3 or not _cjk_covered(span, sentence):
+        if len(span) < 3 or _UNRESOLVED.search(sentence) or not _cjk_covered(span, sentence):
             return False
         subject, sep, _ = sentence.partition('为')
         # Only a continuation may inherit a missing subject. A new named
@@ -139,13 +173,13 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     if not label or not body:
         return False
     for sentence in re.split(r'[。;!\n]+', _normalize_label(body)):
-        for clause in re.split(r'[,/]+', sentence):
+        for clause in _field_clauses(sentence, label):
             if entity:
                 name = _normalize_label(str(entity.get('name') or ''))
                 ident = str(entity.get('id') or '')
                 if not (name and name in clause or ident and _ascii_match(ident, clause)):
                     continue
-            if _label_supported(label, sentence, clause.strip(), server):
+            if _label_supported(label, sentence, clause, server):
                 return True
     return False
 

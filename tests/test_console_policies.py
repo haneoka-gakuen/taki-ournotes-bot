@@ -7248,6 +7248,19 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
 
         cases = [
+            ('JUST 加成、COMBO 加成、LUCK 加成共 3 项。', 'LUCK 加成', False),
+            ('JUST、COMBO、LUCK 三项加成合计 30%。', 'LUCK 加成', False),
+            ('JUST 加成每 10 秒触发。', 'JUST 加成', False),
+            ('JUST 加成见表1。', 'JUST 加成', False),
+            ('JUST 加成不是 12%。', 'JUST 加成', False),
+            ('JUST、COMBO、LUCK 中仅 JUST 加成 12%。', 'COMBO 加成', False),
+            ('JUST、COMBO、LUCK 中仅 JUST 加成 12%。', 'JUST 加成', True),
+            ('JUST 加成 12%、COMBO 加成、LUCK 加成。', 'LUCK 加成', False),
+            ('JUST、COMBO、LUCK 加成均为 12%。', 'LUCK 加成', True),
+            ('JUST 与 COMBO 加成分别是12%。', 'JUST 加成', False),
+            ('JUST 加成 12%、COMBO 加成 9%、LUCK 加成 6%。', 'COMBO 加成', True),
+            ('蓝券兑换消耗未公布，单日上限为3次。', '蓝券兑换消耗与上限', False),
+            ('金券和银券中只有银券兑换上限为3次。', '金券兑换上限', False),
             ('金券兑换条件是持有积分，银券兑换上限为3次。', '金券兑换上限', False),
             ('金券兑换条件是持有积分，银券兑换上限为3次。', '银券兑换上限', True),
             ('蓝牌的领取地点在大厅，红牌的归还地点为入口。', '蓝牌的归还地点', False),

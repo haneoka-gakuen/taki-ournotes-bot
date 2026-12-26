@@ -578,9 +578,11 @@ def search_scenes(bundle:StoryBundle,query,filters=None,*,limit=6,excluded_sourc
     require(all(isinstance(value,str) and 0<len(value)<=100 for value in filters.values()),'story_filter')
     if facts_only:
         question = normalized(query)
-        expanded = _PAIR_NAMES.sub('八幡海鈴 椎名立希', question)
+        # A repeated shorthand describes the same pair. Expand each run once
+        # so a valid short query cannot exhaust the alias budget by repetition.
+        expanded = re.sub(r'(?:海希|希海)(?:\s*(?:海希|希海))*', '八幡海鈴 椎名立希', question)
         trace = [{'from': name, 'to': '八幡海鈴 椎名立希'}
-                 for name in dict.fromkeys(_PAIR_NAMES.findall(query))]
+                 for name in dict.fromkeys(_PAIR_NAMES.findall(question))]
         father_roles = dict.fromkeys(_SAKIKO_FATHER.findall(expanded))
         if father_roles:
             expanded = _SAKIKO_FATHER.sub('豐川清告', expanded)

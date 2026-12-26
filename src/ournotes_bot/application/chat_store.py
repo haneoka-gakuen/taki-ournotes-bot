@@ -375,7 +375,7 @@ class ChatStore:
             if any(source['message_id'] in removed for source in json.loads(row['payload'])['sources']):
                 self.drop_final(row['delivery'],row['part'])
         if removed or summary_ids or run_ids: self._changed()
-        return len(removed)
+        return removed
 
     def sweep(self):
         cutoff=int((self.clock()-RETENTION_SECONDS)*1000)
@@ -742,7 +742,7 @@ class ChatStore:
         return True
 
     def revoke_projection(self,row):
-        with self.db:self._purge(row['scope'],[row['message_id']])
+        with self.db:return self._purge(row['scope'],[row['message_id']])
 
     def close(self):
         self.db.close()

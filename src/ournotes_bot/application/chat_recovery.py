@@ -145,9 +145,9 @@ class ChatRecovery:
                 allowed = self.valid(proof, projected=True, history_check=history_check)
             if allowed is None:ready=False
             elif not allowed:
-                self.store.revoke_projection(stored)
+                removed=self.store.revoke_projection(stored)
                 if self.on_revoke is not None:
-                    self.on_revoke(json.loads(stored['scope']))
+                    self.on_revoke(json.loads(stored['scope']),removed)
                 self.ledger.projection_done(stored['delivery'],stored['part'],'blocked')
         if delivery is None:
             for row in self.store.db.execute('SELECT * FROM chat_final_candidates WHERE (? IS NULL OR scope=?)',

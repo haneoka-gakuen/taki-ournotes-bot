@@ -1246,17 +1246,16 @@ class ChatAgent:
             if work.request.scope==scope:backend.finish(work,'aborted',reason='chat_memory_deleted')
         return result
 
-    def discard_revoked_tasks(self,scope):
+    def discard_revoked_tasks(self,scope,removed):
         # An ACK may revoke an answer after its task was committed. The store
         # also purges replies derived from it, possibly for another speaker.
         group=tuple(scope[key] for key in SCOPE_FIELDS)
         for tasks in (self.tasks.tasks,self.tasks.paused):
             for key,task in list(tasks.items()):
-                if key[0]==group and task.delivery and not self.store.read(scope,[task.delivery])['messages']:
+                if key[0]==group and task.delivery in removed:
                     tasks.pop(key,None)
-        for key,previous in list(self.knowledge_scopes.items()):
-            if key[0]==group and not self.store.read(scope,[previous[0]])['messages']:
-                self.knowledge_scopes.pop(key,None)
+        # Knowledge lookups independently require a visible message and a
+        # current lease. A failed follow-up must leave the previous scope intact.
 
     def audit(self,operation,*args):
         """Visible audit is secondary to usage and durable delivery facts."""
@@ -3439,15 +3438,24 @@ class ChatAgent:
                     site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
                     web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
                     ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'knowledge_search']
-                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices)
+                    story_reads = [idx for idx in run_indices if story_fact and batch_slots[idx][1].name == 'story_read']
+                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices) | set(story_reads)
                     parallel_indices = [idx for idx in run_indices if idx not in serial_sets]
                     base_leases = leases
                     common_exec_kwargs = _exec_kwargs()
+                    # A handle is usable only after the model saw its result.
+                    # Fact windows are shared, so check repeated reads in order.
+                    issued_handles = dict(story_handles)
 
                     async def _run_one(idx):
                         runtime.check(work,deadline,base_leases)
-                        out, new_l = await _execute_traced(idx, base_leases, common_exec_kwargs)
+                        kwargs = common_exec_kwargs
+                        if calls[idx].name in ('story_read','story_search'):
+                            kwargs = dict(kwargs,story_handles=dict(issued_handles))
+                        out, new_l = await _execute_traced(idx, base_leases, kwargs)
                         runtime.check(work,deadline,new_l)
+                        if kwargs is not common_exec_kwargs:
+                            story_handles.update((k,v) for k,v in kwargs['story_handles'].items() if k not in issued_handles)
                         executed_results[idx] = (out, tuple(item for item in new_l if item not in base_leases))
 
                     async def _run_serial(indices):
@@ -3457,6 +3465,7 @@ class ChatAgent:
                     coros = [_run_one(idx) for idx in parallel_indices]
                     if site_indices: coros.append(_run_serial(site_indices))
                     if web_indices: coros.append(_run_serial(web_indices))
+                    if story_reads: coros.append(_run_serial(story_reads))
                     if ks_indices: coros.append(_run_serial(ks_indices))
                     await run_reads(coros, work.ended)
                 for call_idx, call in enumerate(calls):

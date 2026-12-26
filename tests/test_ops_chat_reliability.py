@@ -63,13 +63,14 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         bundle['scenes'] = [scene]
         bundle['sources'][0]['content_sha256'] = source_content_hash([scene])
         fixture.publish(bundle)
-        for seq, size in enumerate((300, 301, 500), 1):
-            with self.subTest(size=size):
+        questions = ['海希什么关系'.rjust(size,'。') for size in (300,301,500)]
+        questions.append('海希'*148+'什么关系')
+        for seq, question in enumerate(questions, 1):
+            with self.subTest(size=len(question),seq=seq):
                 case = await self.fixture()
                 case.backend.model_runtime.agent.story = fixture.service
                 bodies = case.capture_native_bodies()
                 case.client.request.return_value = case.result('资料说她们同班')
-                question = '海希什么关系'.rjust(size, '。')
                 plan, attempts = await case.prepare_native('/聊 '+question, seq=seq)
                 self.assertEqual((plan['parts'][0]['business_status'],len(attempts)), ('success',1))
                 evidence = json.loads(bodies[-1]['messages'][-2]['content'])['story_evidence']
@@ -200,6 +201,51 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
         self.assertEqual(runtime.usage.get(attempts[0]),charge)
         self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+
+    async def test_retired_chat_accepts_late_receipt_without_history(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 准备后切换网关')
+        case.event(plan,'intent')
+        runtime = case.backend.model_runtime
+        cost = runtime.usage.get(attempts[0])
+        await case.backend.register('e2')
+        await asyncio.sleep(0)
+        for _ in range(2):
+            case.event(plan,'ack')
+            self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+            self.assertIsNone(runtime.agent.store.projected(plan['delivery_id'],'0'))
+            self.assertEqual(runtime.usage.get(attempts[0]),cost)
+
+    async def test_replayed_denial_invalidates_completed_and_partial_query_topics(self):
+        for count in (1,2):
+            with self.subTest(parts=count):
+                case = await self.fixture(memory.BackendContinuationTests)
+                if count==2:
+                    case.backend.gate.prepare.return_value=memory.PreparedReply('',pages=tuple(
+                        memory.PreparedReply('页'+str(i),context=case.context()) for i in range(count)),
+                        context=case.context())
+                plan = await case.prepare(case.request('withdrawn',1))
+                self.assertEqual(len(plan['parts']),count)
+                key = case.backend.works[plan['delivery_id']].key
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+                self.assertIn(plan['delivery_id'],case.backend.conversations.snapshots)
+                if count==1:
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                    self.assertNotIn(plan['delivery_id'],case.backend.works)
+                result = case.backend.apply_event(plan['delivery_id'],dict(protocol=PROTOCOL,
+                    request_id=plan['request_id'],gateway_epoch='e1',plan_version=1,event='ack',
+                    part_id=plan['parts'][0]['id'],attempt_id='a1',result='success',
+                    message_id='accepted-'+plan['request_id'][:8],allow_context=False))
+                self.assertTrue(result['duplicate'])
+                self.assertFalse(result['send_allowed'])
+                self.assertIsNone(case.backend.contexts.get(key))
+                self.assertNotIn(plan['delivery_id'],case.backend.conversations.snapshots)
+                self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+                if count==2:
+                    with self.assertRaises(ProtocolError):
+                        case.event({**plan,'parts':[plan['parts'][1]]},'intent')
 
     async def test_withdrawn_ack_cannot_supply_a_prior_research_goal(self):
         case = await self.fixture()

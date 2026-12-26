@@ -440,8 +440,13 @@ _CANCEL_TASK = re.compile(
 def _requests_task_cancel(question):
     # Only a complete instruction can cancel a plan. Gameplay questions can
     # start with the same words, e.g. “取消任务会退还体力吗？”.
-    clauses = re.split(r'[,，。；;！!\n]', chat_query_question(question))
-    return any(_CANCEL_TASK.fullmatch(re.sub(r'\s+', '', clause)) for clause in clauses)
+    for sentence in re.split(r'[。；;！!\n]', chat_query_question(question)):
+        if re.search(r'[?？]|(?:吗|么|呢)\s*$|会不会|是否', sentence):
+            continue
+        clauses = re.split('[,，]', re.sub(r'\s+', '', sentence))
+        if any(_CANCEL_TASK.fullmatch(part) for part in clauses):
+            return True
+    return False
 
 
 def _research_task_fields(task):
@@ -4041,11 +4046,14 @@ class ChatAgent:
                 if calc.status!='ok':
                     out['retryable']=True
                 return out,leases
-            if tool.kind=='knowledge_read':
+            if tool.kind in ('knowledge','knowledge_read'):
                 knowledge=runtime.backend.knowledge
+                if knowledge is None and tool_trace is not None:
+                    tool_trace.reject('not_available')
+            if tool.kind=='knowledge_read':
                 if knowledge is None:
-                    return rejected({'status':'not_available','retryable':False,
-                            'data':{'source':'approved_knowledge','server':args['server']}})
+                    return {'status':'not_available','retryable':False,
+                            'data':{'source':'approved_knowledge','server':args['server']}},leases
                 scope_question=chat_query_question(question)
                 background_only=chat_background_only(question,scope_question)
                 if background_only:
@@ -4116,6 +4124,8 @@ class ChatAgent:
                         story_handles.update((item['handle'],item['source_kind']) for item in output.get('items',[]))
                     else:
                         output=await finish_thread(chapter_lookup.search,self.story,args)
+                        if output['status']=='story_scope_mismatch' and 'source_revision' not in output:
+                            return rejected(output)
                 else:
                     if fact_windows is not None and args['handle'] not in story_handles:
                         return rejected({'status':'story_handle_unissued','retryable':True,
@@ -4222,10 +4232,9 @@ class ChatAgent:
                     background_only=False
                     args={**args,'followup':True}
                 elif background_only:args={**args,'server':'jp'}
-                knowledge=runtime.backend.knowledge
                 if knowledge is None:
-                    return rejected({'status':'not_available','retryable':False,
-                            'data':{'source':'approved_knowledge','server':requested_server(scope_question) or 'jp'}})
+                    return {'status':'not_available','retryable':False,
+                            'data':{'source':'approved_knowledge','server':requested_server(scope_question) or 'jp'}},leases
                 previous=None
                 focus = {}
                 if evidence_route in ('public_lookup', 'team_builder_help'):
@@ -4457,24 +4466,28 @@ class ChatAgent:
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
+            if tool_trace is not None and str(exc) in (
+                    'query_server_mismatch','query_date_mismatch','query_version_mismatch',
+                    'knowledge_scope_ambiguous','query_difficulty_mismatch'):
+                tool_trace.reject(str(exc))
             if str(exc)=='query_server_mismatch':
                 # Reject the mismatched read before IO; let this chat turn ask
                 # for clarification or explain already delivered material.
-                return rejected({'status':'query_server_mismatch','retryable':False,
-                        'data':'工具参数的区服与本轮已确认范围不一致，这次读取没有执行。请依据当前对话说明或向用户澄清，不猜区服、不把它当作用户主动查询失败。'})
+                return {'status':'query_server_mismatch','retryable':False,
+                        'data':'工具参数的区服与本轮已确认范围不一致，这次读取没有执行。请依据当前对话说明或向用户澄清，不猜区服、不把它当作用户主动查询失败。'},leases
             if tool.kind=='site' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 # A site search cannot express an explicit rules date/version.
                 # The scope check has already rejected it, before any site IO.
-                return rejected({'status':str(exc),'retryable':False,
-                        'data':'站内列表不能按指定版本或日期筛选，本次补查未执行。用已核实的同范围资料回答，缺项单独说明。'})
+                return {'status':str(exc),'retryable':False,
+                        'data':'站内列表不能按指定版本或日期筛选，本次补查未执行。用已核实的同范围资料回答，缺项单独说明。'},leases
             if tool.kind=='knowledge' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
-                return rejected({'status':str(exc),'retryable':True,
-                        'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'})
+                return {'status':str(exc),'retryable':True,
+                        'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'},leases
             if tool.kind=='chart.get' and str(exc)=='query_difficulty_mismatch':
                 # Do not execute an ungrounded difficulty, but allow the agent to
                 # answer a follow-up from other evidence or request clarification.
-                return rejected({'status':'query_difficulty_mismatch','retryable':False,
-                        'data':'本轮消息中的谱面难度与调用参数不一致；该查询未执行。可依据其他已核实资料回答，或请用户明确难度。'})
+                return {'status':'query_difficulty_mismatch','retryable':False,
+                        'data':'本轮消息中的谱面难度与调用参数不一致；该查询未执行。可依据其他已核实资料回答，或请用户明确难度。'},leases
             if tool.kind=='web' and work.proactive is None and str(exc)=='primary_budget_exceeded':
                 return {'status':'quota_exceeded','retryable':False},leases
             if tool.kind=='web' and str(exc)=='private_search_query':

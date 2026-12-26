@@ -7307,6 +7307,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         agent = self.backend.model_runtime.agent
         for text, allowed in [
             ('取消任务会退还体力吗？', False), ('结束任务奖励怎么领？', False), ('不要取消任务', False),
+            ('取消任务，会退还体力吗？', False), ('结束任务，会不会掉奖励？', False),
+            ('立希，取消当前任务。再查别的。', True),
             ('帮我取消一下任务', True), ('取消这个任务', True), ('立希，把任务取消吧', True),
             ('查资料。算了，取消当前任务', True), ('取消刚才的资料任务，再确认加成。', True),
         ]:
@@ -8201,6 +8203,43 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(knowledge.retrieve.call_count,seq)
             self.assertEqual(knowledge.retrieve.call_args.args[1].server,server)
             self.event(plan,'intent');self.event(plan,'ack')
+
+    async def test_out_of_scope_chapter_search_does_not_claim_execution(self):
+        from unittest.mock import patch
+        from ournotes_bot.application.chat_agent import ChapterLookup
+        from ournotes_bot.application.chat_tool_trace import ToolTrace
+        from ournotes_bot.natural_query.native_tools import Tool, obj, string
+
+        agent = self.backend.model_runtime.agent
+        lookup = ChapterLookup('场景', frozenset({'fixture'}), frozenset({3}), frozenset(), ('v1', 0))
+        tool = Tool('story_search', '章节查询', obj({'query':string(100)}, ('query',)), 'story')
+        trace = ToolTrace(tool.name, True, 1, 'current', started=1)
+        with patch.object(agent, 'story') as story:
+            result, _ = await agent.execute(None, self.call(tool.name, query='第9章'), '', None, (), 0, 0,
+                                            registry={tool.name:tool}, chapter_lookup=lookup, tool_trace=trace)
+        story.search.assert_not_called()
+        self.assertEqual(result, {'status':'story_scope_mismatch', 'items':[]})
+        self.assertEqual(trace.event(result, result)['execution_status'], 'skipped')
+
+    def test_a_shared_heading_needs_real_values_for_each_named_field_and_server(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
+
+        for body, expected in [
+            ('日服与国际服得分加成分别为10%', False),
+            ('两服对比：日服得分加成10%，国际服未公布', False),
+            ('两服对比：日服得分加成10%，国际服得分加成12%', True),
+            ('日服与国际服得分加成分别为10%和12%', True),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(supports(body, '两服得分加成', server='common'), expected)
+        for body in ('得分加成10%和速度加成均有效', '得分加成与速度加成分别为10%和持续5秒',
+                     '得分加成10%和速度加成分别触发3次和5次'):
+            with self.subTest(body=body):
+                self.assertFalse(supports(body, '速度加成'))
+        self.assertFalse(supports('得分加成10%和速度加成', '得分与速度加成'))
+        self.assertTrue(supports('得分加成10%和速度加成20%', '得分与速度加成'))
+        self.assertFalse(supports('说明。得分加成榜单。\n留影10级得分加成20%。', '留影得分加成'))
+        self.assertFalse(supports('留影10-20级得分加成20%', '得分加成', dict(kind='support_card', id=10)))
 
     async def test_rejected_host_lookup_does_not_count_as_a_retrieval(self):
         from unittest.mock import patch

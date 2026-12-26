@@ -55,15 +55,36 @@ _AMOUNT = re.compile(
     r'(?:为|是|每级|固定|统一|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
     r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
 _BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|、)?\s*国际服|国际服\s*(?:与|和|及|、)?\s*日服')
-_NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:、|以及|(?<![涉以])及(?!时)|与|和(?!声))')
-_SHARED = re.compile(r'分别|均|各[为是]|都[为是]')
+_JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
+_NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:' + _JOIN + ')')
+_SHARED = re.compile(r'分别|(?<!平)均|[各都](?=[为是])')
+_MEASURES = ('加成', '倍率', '数值')
 
 
 def _field_clauses(sentence, label):
-    for clause in re.split('[,/]+', sentence):
+    measured = label.endswith(_MEASURES)
+    for clause in re.split(r'[,/且]+' if measured else r'[,/]+', sentence):
         # Qualifiers before an exclusive subject do not share its value.
         clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
-        if '与' in label or _SHARED.search(clause):
+        marker = _SHARED.search(clause)
+        if marker and not re.search(r'\d\s*[%倍]', clause[:marker.start()]):
+            # A shared predicate must supply a value for every subject.
+            # For “分别” a region pair is two subjects even when it is one
+            # scope for the document. A duration is not a second multiplier.
+            subjects = clause[:marker.start()]
+            values = re.split(_JOIN, clause[marker.end():])
+            if measured and not all(_AMOUNT.fullmatch(v.strip()) for v in values):
+                continue
+            if marker.group() == '分别':
+                count = len(re.split(_JOIN, subjects))
+                if _BOTH.search(subjects):
+                    count = max(2, count)
+                if count > 1 and count != len(values):
+                    continue
+            elif measured and len(values) != 1:
+                continue
+            yield clause
+        elif '与' in label:
             yield clause
         else:
             yield from (part.strip() for part in _NAMED_LIST.split(clause))
@@ -72,7 +93,7 @@ def _field_clauses(sentence, label):
 def _has_amount(label, clause):
     # A count of fields, a duration and a combined total are not a
     # per-field amount. Bind a measurement to its name or modifier.
-    if not label.endswith(('加成', '倍率', '数值')):
+    if not label.endswith(_MEASURES):
         return True
     if re.search(r'并非|不是|不为|合计|总计|共计', clause):
         return False
@@ -110,7 +131,7 @@ def _cjk_covered(span, text, *, heading=False):
                for i, c in enumerate(span))
 
 
-def _label_supported(label, sentence, clause, server):
+def _label_supported(label, sentence, clause, server, regions):
     # Names and numbers must be local. Do not borrow a neighbour's score.
     if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
         return False
@@ -131,16 +152,11 @@ def _label_supported(label, sentence, clause, server):
         return False
     if not _has_amount(label, clause):
         return False
-    if '分别' in clause:
-        subjects, _, amounts = clause.partition('分别')
-        count = len(_NAMED_LIST.split(subjects))
-        if count > 1 and count != len(_NUMBER.findall(amounts)):
-            return False
     if _UNRESOLVED.search(clause) or re.search(r'[?？]', clause):
         return False
-    if ('日服' in label or server == 'jp') and '国际服' in clause and '日服' not in clause:
+    if ('日服' in label or server == 'jp') and regions == {'国际服'}:
         return False
-    if ('国际服' in label or server == 'intl') and '日服' in clause and '国际服' not in clause:
+    if ('国际服' in label or server == 'intl') and regions == {'日服'}:
         return False
     text = label.replace('国际服', '').replace('日服', '')
     # A clause may inherit the subject/conditions from the same sentence,
@@ -181,7 +197,8 @@ _ENTITY_TYPES = {
 }
 
 
-_ID_END = r'(?![a-z0-9_.]|\s*[%倍级星秒分张次抽点名项个条类种])'
+_ID_END = (r'(?![a-z0-9_.]|\s*(?:[-–—~至到]\s*\d|小时|'
+           r'[%倍级星秒时分张次抽点名项个条类种层阶档万千枚天日周月年]))')
 
 
 def _entity_clause(clause, entity, label):
@@ -218,12 +235,13 @@ def _fact_sentences(body, label):
     for line in _normalize_label(body).splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             ranking = False
-        if not wants_ranking and _RANKING.search(line) and not re.search(r'[。;!]', line.rstrip('。;! ')):
-            ranking = True
-        if not ranking:
-            for sentence in re.split(r'[。;!]+', line):
-                if sentence and (wants_ranking or not _RANKING.search(sentence)):
-                    yield sentence
+        if ranking:
+            continue
+        sentences = re.split(r'[。;!]+', line.rstrip().rstrip('。;!').strip())
+        for sentence in sentences:
+            if sentence and (wants_ranking or not _RANKING.search(sentence)):
+                yield sentence
+        ranking = not wants_ranking and bool(_RANKING.search(sentences[-1]))
 
 
 def knowledge_passage_supports(body, label, entity=None, server=''):
@@ -236,6 +254,21 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
         if server not in ('common', ''):
             return False
         label = _BOTH.sub('', label).replace('日服', '').replace('国际服', '').removesuffix('差异').strip()
+    # Check each requested measure independently, including an elided
+    # qualifier as in “得分与速度加成”. A neighbour cannot lend its value.
+    parts = _NAMED_LIST.split(label)
+    if len(parts) > 1 and label.endswith(_MEASURES):
+        for part in parts:
+            field = part.strip()
+            if not field:
+                return False
+            if not field.endswith((*_MEASURES, '持续', '时间', '条件')):
+                field += label[-2:]
+            if both:
+                field = '两服' + field
+            if not knowledge_passage_supports(body, field, entity, server):
+                return False
+        return True
     covered = set()
     if server == 'common' and entity:
         server = entity.get('server') or server
@@ -243,14 +276,16 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
         for clause in _field_clauses(sentence, label):
             if entity:
                 clause = _entity_clause(clause, entity, label)
-            if not clause or not _label_supported(label, sentence, clause, server):
+            if not clause:
                 continue
-            if not both or _BOTH.search(clause):
+            # A comparison heading does not turn a single-server statement
+            # into a shared rule. Respect local qualifiers after the heading.
+            regions = set(re.findall('日服|国际服', _BOTH.sub('', clause)))
+            if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions):
+                continue
+            if not both or (not regions and _BOTH.search(clause)):
                 return True
-            # A common document can contain different, incomplete regional
-            # statements. Both clauses need their own value for this field.
-            if ('日服' in clause) != ('国际服' in clause):
-                covered.add('日服' if '日服' in clause else '国际服')
+            covered.update(regions)
             if len(covered) == 2:
                 return True
     return False

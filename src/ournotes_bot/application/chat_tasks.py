@@ -241,7 +241,8 @@ def _fact_sentences(body, label):
         for sentence in sentences:
             if sentence and (wants_ranking or not _RANKING.search(sentence)):
                 yield sentence
-        ranking = not wants_ranking and bool(_RANKING.search(sentences[-1]))
+        # A caption can follow the ranking title on this same line.
+        ranking = not wants_ranking and bool(_RANKING.search(line))
 
 
 def knowledge_passage_supports(body, label, entity=None, server=''):

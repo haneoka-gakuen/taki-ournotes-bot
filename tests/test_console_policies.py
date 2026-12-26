@@ -7245,6 +7245,19 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         await self.check_rule_coverage('红色演出的 JUST 加成为 12%。', [True, False, False], narrow=True)
 
     async def test_ranking_heading_cannot_certify_later_lines(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
+
+        # A caption after the heading is still part of the same list.
+        self.assertFalse(supports('得分加成榜单。说明。\n得分加成10%', '得分加成'))
+        heading = '本期得分加成榜单。以下是前三条记录。'
+        rows = 'JUST 加成 12%\nCOMBO 加成 9%\nLUCK 加成 6%'
+        for label in ('JUST 加成', 'COMBO 加成', 'LUCK 加成'):
+            with self.subTest(label=label):
+                self.assertFalse(supports(heading + '\n' + rows, label))
+                self.assertTrue(supports(heading + '\n\n' + rows, label))
+                self.assertTrue(supports(heading + '\n# 规则\n' + rows, label))
+        self.assertTrue(supports('本周曲榜为12000。JUST 加成12%。', 'JUST 加成'))
+
         await self.check_rule_coverage('红色资料，排行榜前三\nJUST 加成 12%\nCOMBO 加成 9%\nLUCK 加成 6%',
                                        [False] * 3)
 
@@ -7308,6 +7321,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         for text, allowed in [
             ('取消任务会退还体力吗？', False), ('结束任务奖励怎么领？', False), ('不要取消任务', False),
             ('取消任务，会退还体力吗？', False), ('结束任务，会不会掉奖励？', False),
+            ('取消任务，会退还体力吗，顺便查加成', False), ('取消任务，退不退体力', False),
+            ('取消任务，体力不会退', False), ('请不要，取消任务', False),
+            ('取消任务，再查红色资料', True), ('帮我取消任务吧，我不需要了。', True),
             ('立希，取消当前任务。再查别的。', True),
             ('帮我取消一下任务', True), ('取消这个任务', True), ('立希，把任务取消吧', True),
             ('查资料。算了，取消当前任务', True), ('取消刚才的资料任务，再确认加成。', True),

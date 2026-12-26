@@ -441,11 +441,20 @@ def _requests_task_cancel(question):
     # Only a complete instruction can cancel a plan. Gameplay questions can
     # start with the same words, e.g. “取消任务会退还体力吗？”.
     for sentence in re.split(r'[。；;！!\n]', chat_query_question(question)):
-        if re.search(r'[?？]|(?:吗|么|呢)\s*$|会不会|是否', sentence):
+        sentence = re.sub(r'\s+', '', sentence)
+        if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
             continue
-        clauses = re.split('[,，]', re.sub(r'\s+', '', sentence))
-        if any(_CANCEL_TASK.fullmatch(part) for part in clauses):
-            return True
+        clauses = re.split('[,，]', sentence)
+        for i, part in enumerate(clauses):
+            if not _CANCEL_TASK.fullmatch(part):
+                continue
+            if i and re.search(r'不要|别|勿|如果|假如|假设|要是', clauses[i-1]):
+                continue
+            # A bare verb followed by a description can be the topic of
+            # a gameplay statement. Require a request or a clear next step.
+            if (i + 1 == len(clauses) or re.search(r'请|麻烦|帮我|吧$', part)
+                    or re.match(r'再|然后|接着|接下来|另外|改查|换成', clauses[i+1])):
+                return True
     return False
 
 

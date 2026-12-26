@@ -139,6 +139,11 @@ def _has_amount(label, clause):
                 return False
     if re.search(r'为零|无加成', clause):
         return True
+    # A points bonus is a quantity only when it is the whole value of
+    # this property. A clock time such as "22点后开启" is not a bonus.
+    if (label.endswith('加成') and not _SHARED.search(clause)
+            and re.search(re.escape(label) + r'(?:为|是)\s*[+-]?\d+(?:\.\d+)?\s*点$', clause)):
+        return True
     # Prefer the full field name when the same modifier occurs more than once.
     if label in clause and clause.count(label[-2:]) > 1 and not _SHARED.search(clause):
         return any(_AMOUNT.match(clause, m.end()) for m in re.finditer(re.escape(label), clause))
@@ -280,7 +285,7 @@ _SCOPE_LINE = re.compile(
 _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
-    r'限(?:日服|国际服)|需要|必须|不适用|除非|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
+    r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
 # A server-specific amendment is a separate sentence even after a comma.
 # Ordinary parallel values still share their subject and stay together.
 _SENTENCE_BREAK = re.compile(
@@ -291,11 +296,18 @@ _SENTENCE_BREAK = re.compile(
 _QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
 _MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
 _VOID_HEADING = re.compile(r'(?:已|现已|暂时)?(?:废止|废弃|撤销|作废|失效|撤回)|错误示例|过期规则|未经核实')
+_PREVIOUS_FACT = re.compile(
+    r'^(?:前述|上述|以上|前文|上(?:一)?条|此条|该条|这一条|这条|该|此)'
+    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:已经|现已|已)?'
+    r'(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)$')
 _REVOKES_FACT = re.compile(
     r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
     r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
     r'(?P<name>[^，,。;；!！\n]{0,40}?)(?:已经|现已|已)?(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)|'
     r'^现行规则(?:已)?改为')
+_DISPOSITION = re.compile(
+    r'^(?:日服|国际服)?(?:剩余|没用完的?|未使用的?|未用完的?)\w{1,24}'
+    r'(?:运营例外|处理方式|结算方式|处置结果)(?:为|是)(?:全部|统一)作废(?:$|[,，]除)')
 _DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未公布|未确认|尚待确认|并非|不是|不为)')
 
 
@@ -335,12 +347,17 @@ def _current_statements(statements, server, withdrawn, question):
     current = []
     for sentence, section in statements:
         _, claim = _scope_parts(sentence)
-        correction = _REVOKES_FACT.search(claim)
+        # "Unused items are forfeited" states an outcome. It does not
+        # withdraw the rule that describes that outcome.
+        disposition = _DISPOSITION.match(claim)
+        correction = _REVOKES_FACT.search(claim, disposition.end() if disposition else 0)
         denial = _DENIAL.search(claim)
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
             other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
             name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
+            if correction and _PREVIOUS_FACT.fullmatch(claim):
+                name = ''
             withdrawal = name, _fact_scope(sentence, section)
             if name and withdrawn is not None:
                 withdrawn.add((withdrawal, other))
@@ -673,7 +690,25 @@ _PROPERTY = re.compile(
     r'|(?:分数|次数|数量|得分|体力|等级)?(?:上限|下限|倍率|加成|数值)|有效期|名称|颜色)$')
 _REPORTS = ('提示', '说明', '显示', '注明', '标注', '指出', '表明', '记载')
 
-_ASK_PREFIX = re.compile(r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明)+', re.I)
+_REQUEST_FIELD = re.compile(
+    r'持续时间单位|(?:每[日周月年次])?(?:领取|购买|兑换|叠加|使用)上限|触发阈值|'
+    r'速度加成|加分倍率|触发条件|(?:生效|触发)时间单位|'
+    + _PROPERTY.pattern.removesuffix('$'))
+
+
+_QUESTION_LIST = re.compile(
+    r'[,，/;；]|还有|另外|顺便|同时|然后|或者|跟|'
+    r'再(?=问|查)|(?:还|也)(?:想|请|要)(?=知道|看|查|问)|' + _NAMED_LIST.pattern)
+_ASK_PREFIX = re.compile(
+    r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
+    r'知道|看看?|是不是有|是否有|分别(?=问|查|核|确认))+')
+
+
+def _asked_items(phrase):
+    for raw in _QUESTION_LIST.split(phrase):
+        item = _ASK_PREFIX.sub('', raw.strip())
+        if item:
+            yield item
 
 
 def _check_adjacent_subject(previous, field, source):
@@ -716,8 +751,8 @@ def _matches_owner(question, label, claim, context, section):
     for group in re.split(r'[,，;；]', query):
         subject = ''
         previous = ''
-        for item in _NAMED_LIST.split(group):
-            item = _REGION.sub('', item.strip())
+        for item in _asked_items(group):
+            item = _REGION.sub('', item)
             named = _SUBJECT.match(item)
             if named:
                 subject = named[1]
@@ -728,6 +763,12 @@ def _matches_owner(question, label, claim, context, section):
                 start = item.partition(field)[0].removesuffix('的')
                 if re.fullmatch(r'\w{2,20}', start):
                     subject = start
+                elif subject and not start and not source and claim.startswith(field):
+                    # A complete, newly named property is not owned by
+                    # the previous noun only because it used a possessive.
+                    edge = _REQUEST_FIELD.search(field)
+                    if edge and edge.start() >= 2:
+                        subject = ''
                 elif not subject and not start and _check_adjacent_subject(previous, field, source):
                     # Collect all mentioned owners before choosing one.
                     # A second owner can make a field-only label ambiguous.
@@ -874,6 +915,168 @@ def _missing_names(rows, question):
     return '、'.join(dict.fromkeys(names))
 
 
+def _measurement_terms(item):
+    """Compare the user's units and limits; never rewrite the quoted fact."""
+    item = re.sub(r'(没|未)用完的?', '剩余', item).replace('每次', '单次').replace('每天', '每日')
+    item = re.sub(r'每([日周月年])(?:最多)?(?:能|可以)?(?:购买|买)(?:几|多少)', r'每\1购买上限', item)
+    item = re.sub(r'(怎么|如何|怎样)触发', '触发条件', item)
+    item = re.sub(r'(?:要)?(?:满|达到|至少)(?:多少|几)[点格次个张]?(?:才能|就能|可|会|时)?(自动)?触发', r'\1触发阈值', item)
+    if '剩余' in item:
+        item = re.sub(r'(怎么|如何)处理', '运营例外', item)
+    item = re.sub('时间(?!单位)', '时间单位', item).replace('限制', '上限')
+    item = re.sub(r'(加分|得分)(?:多少|几倍)', r'\1倍率', item)
+    return re.sub(r'加成(?:分别)?(?:是|为)?多少', '加成数值', item)
+
+
+def _question_parts(question, name, requirements):
+    """Keep a subject and the field(s) it governs in the same phrase."""
+    labels = [_normalize_label(row['label']) for row in requirements if row['knowledge']]
+    topic = ''
+    if len(labels) > 1:
+        for size in range(2, len(name) - 1):
+            if all(v.startswith(name[:size]) for v in labels):
+                topic = name[:size]
+    for sentence in re.split(r'[。！？!?；;\n]', question):
+        owners = []
+        pending = []
+        shared = False
+        for part in _asked_items(sentence):
+            item = _measurement_terms(part)
+            if not item:
+                continue
+            yield part
+            if item != part:
+                yield item
+            if topic:
+                if topic in item:
+                    shared = True
+                elif shared:
+                    tail = re.sub(r'^(?:有没有|能否|是否|基础得分|当期(?=剩余))', '', item)
+                    if not any(tail.startswith(label[len(topic):len(topic)+2]) for label in labels):
+                        shared = False
+                    else:
+                        yield topic + tail
+            field = _REQUEST_FIELD.search(item)
+            if not field:
+                owner = item.rstrip('的 ')
+                latin = re.search(r'(?<![a-z0-9])([a-z0-9]+)$', owner)
+                if latin and name.startswith(latin[1]):
+                    owner = latin[1]
+                if owner and name.startswith(owner) and owner not in pending:
+                    pending.append(owner)
+                owners = []
+                continue
+            prefix = item[:field.start()].rstrip('的 ')
+            rest = item[field.start():]
+            if prefix:
+                # A and B's rate. Stop carrying names at the first predicate.
+                for previous in pending:
+                    yield previous + rest
+                owners = [*pending, prefix]
+            else:
+                # A's rate and duration. An intervening owner replaces A.
+                owners = pending or owners
+                for previous in owners:
+                    yield previous + rest
+            pending = []
+
+
+def _asked_for_fact(row, question, requirements) -> bool | None:
+    """True for a named request, False for a conflict, None for implicit scope.
+
+    A verified link can resolve an implicit request, never a contradiction.
+    """
+    if not question:
+        return None
+    name = _normalize_label(row['label'])
+    if not re.fullmatch(r'[a-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
+        return None
+    query = _BOTH.sub('双服', _normalize_label(question)).replace('通用', '共用')
+    name = _BOTH.sub('双服', name).replace('底层机制', '机制')
+    for left, right in re.findall(r'([\u3400-\u9fff]{2})与([\u3400-\u9fff]{2})', name):
+        query = re.sub(left + '[与和]' + right, left + right, query)
+    if '与' in name:
+        left, right = name.split('与', 1)
+        for phrase in re.split(r'[，,。！？!?；;\n]', query):
+            items = _NAMED_LIST.split(phrase)
+            if any(_cjk_covered(left, a) and b.strip().startswith(right)
+                   for a, b in zip(items, items[1:])):
+                return True
+    if '双服' in query and not _REGION.search(query):
+        name = _REGION.sub('双服', name).removesuffix('差异')
+        if name.endswith('运营例外') and any(
+                _cjk_covered(name, p) for p in re.split(r'[，,。！？!?；;]', query)):
+            return True
+    latin, runs = _LATIN.findall(name), _CJK.findall(name)
+    if not latin and not runs:
+        return None
+    parts = list(dict.fromkeys(_question_parts(query, name, requirements)))
+    if any(all(_ascii_match(word, item) for word in latin) and
+           all(_cjk_covered(word, item) for word in runs) for item in parts):
+        return True
+    field = _REQUEST_FIELD.search(name)
+    if field and len(name[:field.start()].rstrip('的 ')) >= 2:
+        subject = name[:field.start()].rstrip('的 ')
+        for part in parts:
+            if field[0] in part:
+                return False
+            if subject in part and _REQUEST_FIELD.search(part.partition(subject)[-1]):
+                return False
+            other = _REQUEST_FIELD.search(part)
+            if other and other.start() >= 2 and len(other[0]) >= 4:
+                return False
+    if (re.search(r'每[日周月年次]|单次', name)
+            and re.search(r'每[天日周月年次]|单次', query)):
+        return False
+    if re.search(r'在哪(?:里)?|位置|地点', query):
+        if not re.search(r'位置|地点|入口|渠道|方法|途径', name):
+            return False
+    if name.endswith('运营例外') and any('剩余' in p for p in parts):
+        return False
+    if len(parts) > 1:
+        for i in range(2, len(name) - 1):
+            who, field = name[:i].rstrip('的 '), name[i:].lstrip('的 ')
+            if len(who) >= 2 and len(field) >= 2 and any(who in p for p in parts) and any(field in p for p in parts):
+                if not any(who in p and field in p for p in parts):
+                    return False
+    return None
+
+
+def _unanswered_names(question, requirements, missing):
+    if any(row['entity_refs'] for row in missing):
+        return ''
+    if not any(_asked_for_fact(row, question, requirements) is False for row in missing):
+        names = _missing_names(missing, question)
+        if names:
+            return names
+        # The requirement can spell out that a number or unit is needed.
+        # Only use a shorter form if the user actually used that wording.
+        short = [dict(label=re.sub(r'(?<=时间)单位$|(?<=加成)数值$', '', row['label'])) for row in missing]
+        return _missing_names(short, question)
+    # A model may have paired the right property with the wrong owner.
+    # Quote a gap only when all other items match a literal user list.
+    # This never assigns evidence or changes the plan.
+    if len(missing) != 1 or any(not row['knowledge'] for row in requirements):
+        return ''
+    asked = re.sub(r'(?:分别|各自)?(?:是|为)?(?:什么|多少)[？?。\s]*$', '', question.strip())
+    items = {_claim_key(item): item for item in _asked_items(asked.rstrip('？?。'))}
+    if len(items) != len(requirements):
+        return ''
+    for row in requirements:
+        if row is not missing[0] and items.pop(_claim_key(row['label']), None) is None:
+            return ''
+    if len(items) != 1:
+        return ''
+    name = next(iter(items.values()))
+    if not re.fullmatch(r'[\u3400-\u9fff]{4,24}', name) or _ANAPHORA.match(name):
+        return ''
+    field = _REQUEST_FIELD.search(missing[0]['label'])
+    if not field or not name.endswith(field[0]):
+        return ''
+    subject = name[:-len(field[0])].rstrip('的')
+    return name if len(subject) >= 2 and not subject.startswith(('这', '那', '另')) else ''
+
+
 def _reply_clauses(text):
     return [clause.strip() for clause in re.split('[，,。;；\n]', text)
             if clause.strip()]
@@ -926,7 +1129,7 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                    and (i, ref, binding['chunk_id']) in task.verified_knowledge}
             if not ids:
                 if (not can_infer or row.get('evidence') or row['entity_refs']
-                        or not _missing_names([row], question)):
+                        or not _asked_for_fact(row, question, task.requirements)):
                     continue
             hit = _resolve_claim(sources, row['label'], entity, question, ids or None,
                                  server=server)
@@ -963,7 +1166,7 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                 and _reply_clauses(draft) == _reply_clauses(quoted)):
             return outcome(draft, total, 'model')
     if missing:
-        names = '' if any(row['entity_refs'] for row in missing) else _missing_names(missing, question)
+        names = _unanswered_names(question, task.requirements, missing)
         tail = '。' + (names + '没查到。' if names else '其余缺资料，暂时没查到。')
         if len(quoted) + len(tail) > limit:
             tail = '。其余项目没查到。'
@@ -1190,6 +1393,9 @@ class ResearchTask:
         # leases. Neither the passage nor the answer belongs in a saved plan.
         sources = _approved_sources(self, proofs)
         for index, item in enumerate(self.requirements):
+            if (item.get('evidence') and not item['entity_refs'] and
+                    _asked_for_fact(item, question, self.requirements) is False):
+                continue
             for binding in item.get('evidence', ()):
                 cid = binding['chunk_id']
                 ref = binding['entity_ref']

@@ -7448,13 +7448,36 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(_reply_excerpt(lead + wrong, 'JUST 加成', None, 'jp'))
 
     def test_missing_subjects_must_come_from_the_question(self):
-        from ournotes_bot.application.chat_tasks import _missing_names
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, _missing_names, grounded_knowledge_reply
 
         question = '金券和银券兑换上限各多少？另外商店补给每天能买几份？'
         self.assertEqual(_missing_names([dict(label='金券兑换上限')], question), '金券兑换上限')
         self.assertEqual(_missing_names([dict(label='商店补给每日购买上限')], question), '商店补给这项')
         for label in ('铜券兑换上限', '商店100000', 'TAKI_EVIDENCE', '金券@all', '金券 99%'):
             self.assertFalse(_missing_names([dict(label=label)], question))
+
+        body = '晨星触发条件为持有指挥棒。晨星触发时间为18秒。'
+        chunk = SimpleNamespace(chunk_id='issued', text=body, chunk_sha256='1' * 64)
+        proof = SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])
+        for question, second, gap in [
+            ('晨星触发条件，还有夕月触发时间？', '晨星触发时间', '夕月触发时间'),
+            ('晨星怎么触发，持续时间是多少？', '晨星持续时间单位', '晨星持续时间'),
+            ('晨星触发条件、@全体成员触发时间？', '晨星触发时间', ''),
+        ]:
+            with self.subTest(question=question):
+                task = ResearchTask(knowledge_chunks={'issued'})
+                items = [dict(label=name, knowledge=True, entity_refs=[], fields=[], difficulty='')
+                         for name in ('晨星触发条件', second)]
+                task.set_requirements(question, [], items, [proof], question=question)
+                answer, info = grounded_knowledge_reply(task, [proof], question, '看起来是99%。', 200)
+                self.assertIn('持有指挥棒', answer)
+                self.assertIn(gap + '没查到', answer)
+                self.assertNotIn('晨星触发时间', answer)
+                self.assertNotIn('18秒', answer)
+                self.assertNotIn('@', answer)
+                self.assertEqual(info['reply_confirmed'], 1)
+                self.assertFalse(any(row['complete'] for row in task.coverage()['items']))
 
     def test_reply_diagnostics_cannot_contain_prose_or_overstate_supported_items(self):
         from ournotes_bot.application.diagnostics import Diagnostics
@@ -7906,6 +7929,28 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
              ['日服可以将未使用的旧有凭证按10比1折算，国际服旧有凭证为自动清零。'], 'intl', '自动清零'),
             ('日服青券领取条件', name, ['双服共用：' + rule + '国际服：改为登录。'], 'jp', '日服：青券领取条件为完成日常'),
             ('查青券领取条件', name, ['双服共用：青券领取条件为完成日常，国际服实际是登录。'], 'intl', ''),
+            ('晨星触发条件、夕月触发时间分别是什么？', '晨星触发时间', ['晨星触发时间为18秒。'], 'jp', ''),
+            ('请分别查金券和银券的兑换上限', '金券兑换上限', ['金券兑换上限为5次。'], 'jp', '5次'),
+            ('晨星触发条件，另外再查夕月触发时间', '晨星触发时间', ['晨星触发时间为18秒。'], 'jp', ''),
+            ('对照两服，日服晨星触发条件、国际服晨星触发时间', '日服晨星触发时间',
+             ['日服晨星触发时间为18秒。'], 'jp', ''),
+            ('对照两服，日服晨星触发条件、国际服晨星触发时间', '国际服晨星触发时间',
+             ['国际服晨星触发时间为13秒。'], 'intl', '13秒'),
+            ('晨星触发条件、夕月触发时间分别是什么？', '夕月触发时间', ['夕月触发时间为13秒。'], 'jp', '13秒'),
+            ('晨星和夕月的触发条件、朝阳持续时间', '晨星持续时间', ['晨星持续时间为18秒。'], 'jp', ''),
+            ('晨星和夕月的触发条件、朝阳持续时间', '朝阳持续时间', ['朝阳持续时间为34秒。'], 'jp', '34秒'),
+            ('晨星怎么触发？', '晨星触发条件', ['晨星触发条件为持有指挥棒。'], 'jp', '持有指挥棒'),
+            ('晨星触发时间？', '晨星触发条件', ['晨星触发条件为持有指挥棒。'], 'jp', ''),
+            ('商店补给在哪里？', '商店补给每日购买上限', ['商店补给每日购买上限为6份。'], 'jp', ''),
+            ('商店补给每天能买几份？', '商店补给每日购买上限', ['商店补给每日购买上限为6份。'], 'jp', '6份'),
+            ('晨星每月领取上限', '晨星每周领取上限', ['晨星每周领取上限为22张。'], 'jp', ''),
+            ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22点。'], 'jp', '22点'),
+            ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22点后开启。'], 'jp', ''),
+            ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22点。上述说法有误。'], 'jp', ''),
+            ('日服没用完的晨星凭证怎么处理？', '日服剩余晨星凭证运营例外',
+             ['日服剩余晨星凭证运营例外为全部作废，除了绿色券。'], 'jp', '全部作废，除了绿色券'),
+            ('日服没用完的晨星凭证怎么处理？', '日服剩余晨星凭证运营例外',
+             ['日服剩余晨星凭证运营例外已作废。'], 'jp', ''),
         ]:
             chunks = [SimpleNamespace(chunk_id='test:'+str(i), text=text, chunk_sha256=str(i)*64)
                       for i, text in enumerate(bodies)]

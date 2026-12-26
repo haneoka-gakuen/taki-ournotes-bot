@@ -597,7 +597,10 @@ class ModelRuntime:
             require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
                     'image_count_exceeded')
             image_tokens=image_count*vision.max_image_tokens
-        if body is None:
+        if body is None and image_count:
+            # Fit optional tools against the same text and image parts used at dispatch.
+            body=bound_body(profile,messages,tools,include_image_data=False)
+        elif body is None:
             body=bound_body(profile,[{key:value for key,value in message.items() if key not in ('images','image_detail')} for message in messages],tools)
         elif image_count:
             # Keep the final schema and tool choices. Only image data has a separate token bound.

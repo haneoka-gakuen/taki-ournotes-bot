@@ -9213,6 +9213,60 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(agent.store.db.execute('SELECT 1 FROM runs').fetchone())
         self.assertIsNone(agent.store.db.execute('SELECT 1 FROM chat_projection_history').fetchone())
 
+    def test_image_estimate_matches_wire_without_encoding_or_mutating_pixels(self):
+        from types import SimpleNamespace
+        from ournotes_bot.sources.model_provider import request_body
+
+        runtime = self.backend.model_runtime
+        work = SimpleNamespace(proactive=None, model_snapshot=self.snapshot)
+        tools = [{'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}]
+        for groups in ((1,), (2,), (1, 1), (1, 2)):
+            with self.subTest(groups=groups):
+                messages = [{'role': 'system', 'content': '检查图中数字'}]
+                for count in groups:
+                    messages.append({'role': 'user', 'content': '图中是什么？',
+                                     'images': (self.image,) * count, 'image_detail': 'low'})
+                body = request_body(self.snapshot.profile, messages, tools)
+                original = json.dumps(body)
+                expected = json.loads(original)
+                for item in expected['input']:
+                    if isinstance(item['content'], list):
+                        for part in item['content']:
+                            if part['type'] == 'input_image':
+                                del part['image_url']
+                bound = len(json.dumps(expected, ensure_ascii=False, separators=(',', ':')).encode()) + 4096 + sum(groups) * 128
+                with patch('base64.b64encode', side_effect=AssertionError('encoded pixels during estimation')):
+                    self.assertEqual(runtime.input_bound(work, messages, tools), bound)
+                    self.assertEqual(runtime.input_bound(work, messages, tools, body=body), bound)
+                self.assertEqual(json.dumps(body), original)
+
+    async def test_quoted_and_current_images_fit_before_optional_tools(self):
+        from ournotes_bot.application.chat_capabilities import VisionCapability
+
+        runtime = self.backend.model_runtime
+        runtime.capabilities.vision.return_value = VisionCapability(4096, 'low', 'fixture')
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768))
+        quoted = {**self.attachments[0], 'id': 'quoted',
+                  'url': 'https://multimedia.nt.qq.com.cn/download?fileid=fixture-quote'}
+        raw = {**self.request('reply', 2), 'quote_hint': 'image', 'quoted_attachments': [quoted]}
+        runtime.agent.image_loader.load_many.side_effect = (
+            (replace(self.image, attachment_id='quoted'),), (self.image,))
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('两张都看到了。')
+        with patch.object(self, 'request', return_value=raw):
+            plan, attempts = await self.prepare_native('/聊 这枚徽章怎么样？', seq=2)
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(len(attempts), 1)
+        body, = bodies
+        images = [part for row in body['input'] if isinstance(row.get('content'), list)
+                  for part in row['content'] if part['type'] == 'input_image']
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all(part['image_url'].startswith('data:image/png;base64,') for part in images))
+        self.assertIn('input_limit', self.backend.works[plan['delivery_id']].chat_context_cuts)
+        self.assertNotIn('research_task', {tool['name'] for tool in body.get('tools', [])})
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+
     async def test_named_quoted_image_budget_keeps_pixels_and_omits_optional_tools(self):
         import base64
         from ournotes_bot.application.chat_capabilities import VisionCapability

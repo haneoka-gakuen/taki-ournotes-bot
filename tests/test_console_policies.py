@@ -7680,6 +7680,13 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             with self.subTest(label=label, body=body):
                 self.assertIs(supports(body, label), expected)
 
+        trigger = '星灯触发时月灯的得分加成为23%。'
+        for actor, owner in (('星灯', False), ('月灯', True)):
+            card = dict(kind='card', id=1, name=actor, server='jp')
+            with self.subTest(actor=actor):
+                self.assertIs(supports(trigger, '得分加成', card, 'jp'), owner)
+                self.assertIs(supports('星灯触发时自身的得分加成为17%。', '得分加成', card, 'jp'), not owner)
+
     def test_research_counts_require_a_plan_and_visible_support(self):
         from ournotes_bot.application.chat_tasks import ResearchTask
         from ournotes_bot.application.diagnostics import Diagnostics
@@ -7958,6 +7965,20 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22点。上述说法已撤回，新数值尚未公布。'], 'jp', ''),
             ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22%。夕月得分加成为30%。以上数据均已失效。'], 'jp', ''),
             ('晨星得分加成是多少？', '晨星得分加成', ['晨星得分加成为22%。夕月得分加成为30%。上一条已撤回。'], 'jp', '22%'),
+            ('国际服星砂加成是多少？', '星砂加成',
+             ['两服均适用的星砂加成为17%。国际服星砂加成已撤回。'], 'intl', ''),
+            ('日服星砂加成是多少？', '星砂加成',
+             ['两服均适用的星砂加成为17%。国际服星砂加成已撤回。'], 'jp', '日服：星砂加成为17%'),
+            ('国际服星砂加成是多少？', '星砂加成',
+             ['两服均适用的星砂加成为17%。', '国际服星砂加成已撤回。'], 'intl', ''),
+            ('国际服星砂加成是多少？', '星砂加成',
+             ['双服共用：星砂加成为17%，国际服：星砂加成已更正为23%。'], 'intl', '国际服：星砂加成已更正为23%'),
+            ('国际服星砂加成是多少？', '星砂加成',
+             ['双服共用：星砂加成为17%。国际服星砂加成暂未确定。'], 'intl', ''),
+            ('国际服星砂加成是多少？', '星砂加成',
+             ['双服共用：星砂加成为17%。国际服星砂加成的说法已取消。'], 'intl', ''),
+            ('国际服星砂加成和月尘加成各是多少？', '月尘加成',
+             ['双服共用：星砂加成为17%，月尘加成为23%。国际服星砂加成已撤回。'], 'intl', '月尘加成为23%'),
             ('日服和国际服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包价格', ['日服礼包价格为30元。'], 'common', '30元'),
             ('两服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包价格', ['日服礼包价格为30元。'], 'intl', '30元'),
             ('两服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包购买上限', ['日服礼包购买上限为3次。'], 'intl', ''),

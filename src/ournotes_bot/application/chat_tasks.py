@@ -280,6 +280,12 @@ _ID_END = (r'(?![a-z0-9_.]|\s*(?:[-–—~至到]\s*\d|小时|'
 
 def _entity_clause(clause, entity, label):
     """Require an explicit name or a typed identifier, never a bare value."""
+    # An entity mentioned only in a trigger is not the owner of the
+    # following value. Keep the condition in the quote, not the binding.
+    before, field, _ = clause.partition(label)
+    event = re.search(r'(?:触发|生效|发动|登场|上场|激活|在场)(?:时|后|期间)', before) if field else None
+    actor = before[event.end():].strip().removesuffix('的') if event else ''
+    start = event.end() if actor and actor not in {'自己', '自身', '其', '本卡', '该卡'} else 0
     title = _normalize_label(str(entity.get('name') or ''))
     if title and not title.isdecimal():
         name = re.escape(title)
@@ -287,7 +293,7 @@ def _entity_clause(clause, entity, label):
             name = rf'(?<![a-z0-9]){name}(?![a-z0-9])'
         if title[-1].isdigit():
             name += _ID_END
-        match = re.search(name, clause)
+        match = re.compile(name).search(clause, start)
         if match:
             # A number in the registered name is not a measurement.
             if title not in label:
@@ -296,8 +302,8 @@ def _entity_clause(clause, entity, label):
     kind = _ENTITY_TYPES.get(entity.get('kind'))
     ident = str(entity.get('id') or '')
     if kind and ident:
-        match = re.search(rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*'
-                          rf'{re.escape(ident)}{_ID_END}', clause)
+        pattern = rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*{re.escape(ident)}{_ID_END}'
+        match = re.compile(pattern).search(clause, start)
         if match:
             # Don't treat the identifier itself as the value of a field.
             return clause[:match.start()] + ' ' + clause[match.end():]
@@ -311,29 +317,37 @@ _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION 
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
     r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
+_QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
+_MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
+_VOID = r'(?:废止|废弃|撤销|作废|失效|撤回|无效|未经核实|不再适用|(?:取消|过期|下架)(?=$|[，,。;；!！\s]))'
+_VOID_HEADING = re.compile(_VOID + '|错误示例|过期规则')
+_RETRACTION = r'(?:已经|现已|已|现)?(?:有误|错误|不实|' + _VOID + ')'
+_PREVIOUS_FACT = re.compile(
+    r'^(?:(?P<group>前述|上述|以上|前文|上文)(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?条|此条|该条|这一条|这条|该|此)'
+    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:均|全部|都)?' + _RETRACTION + r'(?=$|[,，])')
+_REVOKES_FACT = re.compile(
+    r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
+    r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
+    r'(?P<name>[^，,。;；!！\n]{0,40}?)' + _RETRACTION + r'|^现行规则(?:已)?改为')
+_MEASURE = '(?:' + '|'.join(_MEASURES) + ')'
+_REPLACEMENT = r'(?:(?:已经|现已|已)?(?:更正|调整|改)为|(?<=' + _MEASURE + r')(?:变|目前|现在|现|应)为)'
+_REGION_LIMIT = re.compile(r'(?P<name>[^,，:：]{1,40}' + _MEASURE + r'(?:的?数值)?)(?:仅限|仅在|只在|只限)(?:日服|国际服)(?:生效|适用)?$')
+_PREVIOUS_AMOUNT = re.compile(r'(?P<name>[^,，:：]{1,40}' + _MEASURE + r')(?:此前|曾|原来|原)?[为是]\s*[+-]?\d+(?:\.\d+)?\s*[%％倍点]')
+_REVISED_FACT = re.compile(
+    r'^(?P<name>[^，,。;；!！:：\n]{2,40}?)' + _REPLACEMENT + r'\s*(?P<value>.*)$')
+_DISPOSITION = re.compile(
+    r'^(?:日服|国际服)?(?:剩余|没用完的?|未使用的?|未用完的?)\w{1,24}'
+    r'(?:运营例外|处理方式|结算方式|处置结果)(?:为|是)(?:全部|统一)作废(?:$|[,，]除)')
+_DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|未确认|尚待确认|并非|不是|不为)')
+
+
 # A server-specific amendment is a separate sentence even after a comma.
 # Ordinary parallel values still share their subject and stay together.
 _SENTENCE_BREAK = re.compile(
     r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
-    + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern + '))')
-
-
-_QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
-_MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
-_VOID_HEADING = re.compile(r'(?:已|现已|暂时)?(?:废止|废弃|撤销|作废|失效|撤回)|错误示例|过期规则|未经核实')
-_PREVIOUS_FACT = re.compile(
-    r'^(?:(?P<group>前述|上述|以上|前文|上文)(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?条|此条|该条|这一条|这条|该|此)'
-    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:均|全部|都)?(?:已经|现已|已)?'
-    r'(?:作废|撤回|撤销|废止|废弃|失效|无效|有误|错误|不实|未经核实)(?=$|[,，])')
-_REVOKES_FACT = re.compile(
-    r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
-    r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
-    r'(?P<name>[^，,。;；!！\n]{0,40}?)(?:已经|现已|已)?(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)|'
-    r'^现行规则(?:已)?改为')
-_DISPOSITION = re.compile(
-    r'^(?:日服|国际服)?(?:剩余|没用完的?|未使用的?|未用完的?)\w{1,24}'
-    r'(?:运营例外|处理方式|结算方式|处置结果)(?:为|是)(?:全部|统一)作废(?:$|[,，]除)')
-_DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未公布|未确认|尚待确认|并非|不是|不为)')
+    + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern +
+    r'|[^，,。;；!！\n]{1,40}?(?:' + _VOID_HEADING.pattern + '|' + _DENIAL.pattern +
+    r'|' + _MEASURE + _REPLACEMENT + ')))')
 
 
 def _claim_key(value):
@@ -367,6 +381,41 @@ def _withdraws(withdrawal, sentence, section, question):
     return True
 
 
+def _current_value(sentence):
+    # Normalize only a self-contained replacement for field matching. The
+    # outward quote still has to preserve the original verb and any scope.
+    if '为' not in sentence:
+        return sentence
+    _, claim = _scope_parts(sentence)
+    change = _REVISED_FACT.match(claim)
+    if (change and change['name'].rstrip().endswith(_MEASURES)
+            and re.fullmatch(r'[+-]?\d+(?:\.\d+)?\s*[%％倍点]', change['value'])):
+        return sentence.removesuffix(claim) + change['name'] + '为' + change['value']
+    return sentence
+
+
+def _surviving_facts(statements, withdrawal, question):
+    for sentence, section in statements:
+        if not _withdraws(withdrawal, sentence, section, question):
+            yield sentence, section
+            continue
+        # Keep a sibling value only when every clause independently names
+        # a requested measure. Never detach a condition or infer a subject.
+        heading, body = _scope_parts(sentence)
+        if (heading and not _BOTH.search(heading)) or _REGION.search(body):
+            continue
+        parts = [part.strip() for part in re.split('[,，]', body)]
+        if len(parts) < 2:
+            continue
+        values = [re.fullmatch(r'(\w{1,32}(?:加成|倍率|数值))\s*[为是]\s*[+-]?\d+(?:\.\d+)?\s*[%％倍点]', part)
+                  for part in parts]
+        if all(match and match[1] in question for match in values):
+            parts[0] = sentence.removesuffix(body) + parts[0]
+            for part in parts:
+                if not _withdraws(withdrawal, part, section, question):
+                    yield part, section
+
+
 def _current_statements(statements, server, withdrawn, question):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
@@ -377,21 +426,42 @@ def _current_statements(statements, server, withdrawn, question):
         disposition = _DISPOSITION.match(claim)
         prior = _PREVIOUS_FACT.match(claim)
         correction = prior or _REVOKES_FACT.search(claim, disposition.end() if disposition else 0)
+        # A named change retires earlier values, including in other
+        # visible passages. Bare amendments qualify the adjacent claim.
+        if not correction and not _CORRECTION.match(claim):
+            correction = _REVISED_FACT.match(claim)
+        if not correction:
+            correction = _REGION_LIMIT.fullmatch(claim)
         denial = _DENIAL.search(claim)
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
             other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
+            if correction and correction.re is _REGION_LIMIT:
+                # A positive limit removes the *other* region. A note
+                # naming incompatible regions establishes neither.
+                other = scopes == ({'日服'} if server == 'jp' else {'国际服'} if server == 'intl' else None)
             if prior:
                 name = ''
             else:
                 name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
+                if correction and not name and correction.start():
+                    # A trailing “现已撤回” refers to this clause's earlier
+                    # figure, not an unrelated preceding sentence.
+                    before = _PREVIOUS_AMOUNT.fullmatch(claim[:correction.start()].rstrip('，, '))
+                    if before:
+                        name = _claim_key(before['name'])
+                # The server is a restriction on the withdrawal, not part
+                # of its subject, with or without a heading delimiter.
+                name = re.sub(r'^(?:日服|国际服)', '', name)
+                name = re.sub(r'^(?:此前|前述|上述|该)', '', name)
+                name = re.sub('(' + _MEASURE + r')(?:规则|说法|数据|数值|说明)$', r'\1', name)
             withdrawal = name, _fact_scope(sentence, section)
             if name and withdrawn is not None:
                 withdrawn.add((withdrawal, other))
             if other:
                 continue
             if name:
-                current = [(s, h) for s, h in current if not _withdraws(withdrawal, s, h, question)]
+                current = list(_surviving_facts(current, withdrawal, question))
             elif current and correction:
                 # A plural reference withdraws the preceding group in this
                 # section. A single reference only affects its neighbour.
@@ -400,7 +470,7 @@ def _current_statements(statements, server, withdrawn, question):
                         current.pop()
                 else:
                     current.pop()
-            if correction:
+            if correction and (correction.re is not _REVISED_FACT or _current_value(sentence) == sentence):
                 continue
         current.append((sentence, section))
     return current
@@ -475,6 +545,9 @@ def _scope_parts(sentence):
     prefix = re.match(r'^([^:：]+)[:：]\s*(.*)$', sentence)
     if prefix and _SCOPE_LINE.fullmatch(prefix[1]):
         return prefix[1], prefix[2]
+    shared = _SHARED_PREFIX.match(sentence)
+    if shared:
+        return shared[0], sentence[shared.end():].lstrip('：: ')
     amendment = re.match(r'^(日服|国际服)\s*(.*)$', sentence)
     if amendment and (_CORRECTION.match(amendment[2]) or _POST_LIMIT.match(amendment[2])):
         return amendment[1], amendment[2]
@@ -517,7 +590,8 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
-    if _VOID_HEADING.search(body) or _DENIAL.search(body) or re.search(r'有误|错误|不实|无效|现行规则', body):
+    if (_VOID_HEADING.search(body) or _DENIAL.search(body)
+            or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question)
     for sentence, section in statements:
         # A general default preceding a contrast is not the field's value.
@@ -534,11 +608,15 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
                 if not original:
                     previous = _normalize_label(previous)
                 continue
-        if previous and not _RETRACTED.search(previous):
-            yield previous, prior_section
+        if previous:
+            value = _current_value(previous)
+            if not _RETRACTED.search(value):
+                yield previous if original else value, prior_section
         previous, prior_section = sentence, section
-    if previous and not _RETRACTED.search(previous):
-        yield previous, prior_section
+    if previous:
+        value = _current_value(previous)
+        if not _RETRACTED.search(value):
+            yield previous if original else value, prior_section
 
 
 def knowledge_passage_supports(body, label, entity=None, server=''):
@@ -852,7 +930,8 @@ def _matches_question(question, label, excerpt, sentence, section, automatic):
         if not named <= colors or automatic and not named:
             return False
     claim = _SHARED_PREFIX.sub('', _scope_parts(excerpt)[1])
-    return _matches_owner(question, label, claim, context, section)
+    owners = '\n'.join(h for h in section.splitlines() if not _SCOPE_LINE.fullmatch(h))
+    return _matches_owner(question, label, claim, context, owners)
 
 
 def _approved_sources(task, leases):
@@ -909,7 +988,8 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
                 continue
             if automatic and _ANAPHORA.match(excerpt):
                 continue
-            normalized = _normalize_label(excerpt)
+            normalized = _normalize_label(_current_value(excerpt))
+            normalized = re.sub(r'^(日服|国际服):\s*', r'\1', normalized)
             if content is not None and normalized != content:
                 return None
             content = normalized

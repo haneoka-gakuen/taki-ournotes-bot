@@ -30,6 +30,7 @@ class Frame:
     complete: bool
     truncated: bool = False  # More archive pages were expected after this frame.
     legacy_archive: bool = False  # Isolated Haneoka legacy observation, not a verified final.
+    unreliable: bool = False  # Display only. No derived changes from disputed or stale observations.
 
 
 def player_detail(row):

@@ -1,0 +1,278 @@
+# L3
+# Input: Synthetic challenge and Arena snapshots. No live network or player data.
+# Output: Entry-point, measurement and rendering regressions for ranking subcommands.
+# Pos: Tests / Personal standings and observed changes.
+# Effects: In-memory fixtures only.
+from contextlib import nullcontext
+from dataclasses import replace
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from ournotes_bot.application.replies import prepare_reply
+from ournotes_bot.commands import command_help, resolve_command
+from ournotes_bot.domain.arena_history import ArenaPage, ArenaRow, ArenaSlot
+from ournotes_bot.domain.player_watch import Entry, Frame
+from ournotes_bot.domain.public_queries import PublicSnapshot
+from ournotes_bot.domain.regions import REGIONS
+from ournotes_bot.domain.watch_activity import MINUTE, speed_table
+from ournotes_bot.domain.watch_records import Board, Period, summarize
+from ournotes_bot.query.watch_request import parse_watch
+from ournotes_bot.rendering.player_watch import build_watch, paginate
+from ournotes_bot.sources.arena_store import ArenaHistory, record_arena_sample
+from ournotes_bot.sources.haneoka.arena_profiles import arena_entry
+from ournotes_bot.sources.moenotes_events import EventSnapshot, EventSong
+
+NOW = 1798081200000
+PLAYER = '11000000010'
+PERIOD = Period(7, '冬夜的回声', NOW - 2880 * MINUTE, NOW + 180 * MINUTE)
+
+
+def frame(minute, score, position=10, *, profile=PLAYER, **options):
+    rows = {} if score is None else {profile: Entry(position, position, score, '星灯')}
+    return Frame(NOW + minute * MINUTE, rows, False, **options)
+
+
+def report(frames, *, mode='activity', period=PERIOD, hours=24):
+    return summarize(Board('MyGO!!!!!', band=1), frames, PLAYER, period, mode=mode, region='jp',
+                     arena=True, hours=hours)
+
+
+def repository(frames, region='jp', *, songs=None, total=True):
+    """Serve one request-local catalog and an instrumented player history per board."""
+    songs = songs if songs is not None else (EventSong('1', '101', '冬空列车'),)
+    event = EventSnapshot(region, '7', PERIOD.title, 'nowOn', PERIOD.start, PERIOD.end, songs,
+                          source='haneoka', total_ranking_enabled=total)
+    observations = SimpleNamespace(events=lambda *a: (event,), latest=Mock(return_value=frames[-1]),
+                                   read=Mock(return_value=frames))
+    source = SimpleNamespace(foreground=nullcontext, deadline=lambda: 10, monotonic=lambda: 0,
+                             event=lambda *a: event, player_observations=observations)
+    return SimpleNamespace(event_cutoffs=source)
+
+
+def arena_repository(frames, region='jp'):
+    season = dict(seasonId=2, startAt=PERIOD.start, endAt=PERIOD.end, leagues=[dict(bandId=1)])
+    catalog = PublicSnapshot(json.dumps({'entries': {'2': season}}).encode(), NOW/1000, 'jp', game_region=region)
+    stamp = frames[-1].stamp
+    rows = [dict(position=item.position, rank=item.rank, point=item.score, pointState='value',
+                 profileId=key, name=item.name, totalPower=252100)
+            for key, item in sorted(frames[-1].rows.items(), key=lambda pair: pair[1].position)]
+    data = dict(region=region, seasonId='2', bandId='1', start=1, end=100, provider='official',
+                rows=rows, observedAtMs=stamp)
+    page = PublicSnapshot(json.dumps(data).encode(), stamp/1000, 'arena-board', provider='official',
+                          observed_ms=stamp, server_ms=stamp, game_region=region, time_kind='source_observed',
+                          freshness='fresh')
+    public = SimpleNamespace(arena=lambda *a, **kw: catalog, clock=lambda: stamp/1000,
+                             arena_entry=arena_entry, board=Mock(return_value=page))
+    pages = [ArenaPage(2, 1, f.stamp, None, tuple(
+        ArenaSlot(ArenaRow(e.position, e.rank, None, e.score, f.stamp, 'value'), uid)
+        for uid, e in f.rows.items())) for f in frames]
+    store = SimpleNamespace(enabled=True, exchange=Mock(return_value=pages), player_frames=Mock(return_value=frames))
+    return SimpleNamespace(public_queries=public, arena_history=store)
+
+
+class WatchActivityTests(TestCase):
+    def test_irregular_window_uses_real_elapsed_and_closed_period(self):
+        frames = tuple(frame(i, 5000 + (i+62)*10) for i in (-62, -59, -45, -30, -15, -5, 0))
+        period = replace(PERIOD, end=NOW)
+        row = report(frames, mode='main', period=period)
+        self.assertEqual(dict(row.measurement.metrics)['近 1 小时'], '+600')
+        self.assertEqual(dict(row.measurement.metrics)['近 3 小时'], '暂无')
+        for bad in ((frame(-66, 4800), *frames[1:]), frames[1:], frames + (frame(5, 5800),),
+                    frames[:2] + frames[3:], frames + (frame(0, 5621),)):
+            row = report(bad, mode='main', period=period)
+            self.assertEqual(dict(row.measurement.metrics)['近 1 小时'], '暂无')
+
+    def test_zero_and_missing_are_distinct_for_all_windows(self):
+        frames = tuple(frame(i, 1000) for i in range(-1440, 1, 15))
+        row = report(frames, mode='main')
+        self.assertEqual([v for _, v in row.measurement.metrics[-4:]], ['0']*4)
+        self.assertEqual(report(frames).measurement.metrics[0][1], '0')
+        self.assertEqual(report(frames[:1]).measurement.metrics[0][1], '暂无')
+        row = report(frames, mode='main', period=replace(PERIOD, start=NOW-50*MINUTE))
+        self.assertEqual([v for _, v in row.measurement.metrics[-4:]], ['暂无']*4)
+
+    def test_reentry_preserves_record_but_never_invents_an_adjacent_change(self):
+        frames = (frame(0, 1000), frame(5, 1100), frame(10, 1100), Frame(NOW+15*MINUTE, {}, True),
+                  frame(20, 1300))
+        data = report(frames).measurement
+        self.assertEqual(data.dots, ((NOW+5*MINUTE, 100),))
+        self.assertEqual(data.rows[0][1:], ('0:05:00', '1', '+100', '+1,200'))
+        self.assertEqual([r.delta for r in report(frames, mode='records').records], [200, 100, None])
+        table = speed_table(frames, PERIOD, 1, 'jp')
+        self.assertEqual([r[-1] for r in table.rows], ['暂无', '暂无', '0', '+100'])
+
+    def test_invalid_adjacent_samples_and_cross_period_data(self):
+        zero = replace(frame(5, 0), rows={PLAYER: Entry(10, 10, 0, '星灯', source_zero=True)})
+        for bad in (zero, frame(5, 0), frame(5, None), frame(5, 99, legacy_archive=True),
+                    frame(5, 600, profile='11000000011'), frame(5, 105, unreliable=True)):
+            samples = (frame(0, 100), bad, frame(10, 120))
+            self.assertFalse(report(samples).measurement.dots)
+        for frames in ((frame(0, 100), frame(16, 120)), (frame(0, 100, truncated=True), frame(5, 120)),
+                       (frame(0, 100), frame(5, 105), frame(5, 110), frame(10, 120))):
+            self.assertEqual(report(frames).measurement.metrics[0][1], '暂无')
+        frames = (frame(-5, 100), frame(0, 110), frame(5, 111), frame(10, 150))
+        period = replace(PERIOD, start=NOW, end=NOW+5*MINUTE)
+        self.assertEqual(report(frames, period=period).measurement.dots, ((NOW+5*MINUTE, 1),))
+
+        short = (frame(-1, 120), frame(0, 123))
+        self.assertEqual(dict(report(short, mode='main').measurement.metrics)['最近两次'], '+180')
+        subminute = (replace(short[0], stamp=NOW-59_999), short[1])
+        self.assertEqual(dict(report(subminute, mode='main').measurement.metrics)['最近两次'], '暂无')
+        fractional = (frame(-10, 100), frame(-5, 112), frame(0, 125))
+        self.assertEqual(dict(report(fractional).measurement.metrics)['中位数'], '+12.5')
+
+    def test_sessions_use_observed_edges_and_never_extend_into_quiet_tail(self):
+        frames = tuple(frame(i, score) for i, score in
+                       [(0, 100), (5, 130), (15, 130), (25, 130), (30, 140), (40, 140),
+                        (50, 140), (55, 140), (60, 150), (65, 150)])
+        rows = report(frames).measurement.rows
+        self.assertEqual([r[1:4] for r in rows], [('0:05:00', '1', '+10'), ('0:30:00', '2', '+40')])
+        self.assertEqual(report(frames, hours=1).measurement.metrics[0][1], '2')
+
+    def test_signed_ap_and_rank_switches(self):
+        frames = (frame(-10, 1300, 1), frame(-5, 1250, 1), frame(0, 1280, 1))
+        repo = arena_repository(frames)
+        command = '/查激奏榜线 稼动 MyGO T1 1小时'
+        result = resolve_command(command, repo).watch
+        data = result.sections[0].measurement
+        self.assertEqual(dict(data.metrics)['累计加分'], '+30')
+        self.assertEqual(dict(data.metrics)['AP 净变化'], '-20')
+        self.assertEqual(data.rows[0][1:], ('0:10:00', '2', '-20', '-120'))
+        self.assertEqual([v for _, v in data.dots], [-50, 30])
+        repo.arena_history.player_frames.assert_called_once_with('jp', 1, repo.arena_history.player_frames.call_args.args[2], {PLAYER})
+        self.assertEqual(repo.arena_history.player_frames.call_args.args[2]['seasonId'], 2)
+        self.assertIn('最近两次 +360', resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.text)
+        self.assertIn('最近两次 -600', resolve_command('/查激奏榜线 查岗 MyGO T1', arena_repository(frames[:2])).watch.text)
+        repo = arena_repository(frames)
+        table = resolve_command('/查激奏榜线 分速表 MyGO 60分', repo).watch.sections[0].measurement
+        repo.public_queries.board.assert_called_once()
+        repo.arena_history.player_frames.assert_not_called()
+        repo.arena_history.exchange.assert_called_once()
+        self.assertEqual(repo.arena_history.exchange.call_args.kwargs,
+                         dict(race=True, start_ms=NOW - 60 * MINUTE, end_ms=NOW))
+        self.assertEqual([r[1] for r in table.rows], ['+30', '-50'])
+
+    def test_ten_profiles_one_series_no_position_substitution(self):
+        frames = [Frame(NOW+i*MINUTE, {str(11000000000+p): Entry(
+            11-p if i == 0 else p, 1, 600+i*p, '同名') for p in range(1, 11) if i or p != 3}, False)
+                  for i in (0, 5, 15)]
+        repo = arena_repository(frames)
+        answer = resolve_command('/查激奏榜线 分速表 MyGO 60分', repo).watch
+        repo.public_queries.board.assert_called_once()
+        self.assertNotIn(PLAYER, answer.text)
+        self.assertEqual(answer.sections[0].measurement.rows[1][1:5], ('+5', '+10', '暂无', '+20'))
+        self.assertEqual(answer.sections[0].measurement.rows[0][-1], '+100')
+
+    def test_four_regions_and_order(self):
+        frames = tuple(frame(i, 1000 + i, 1) for i in range(-60, 1, 5))
+        for region in REGIONS:
+            repo = arena_repository(frames, region)
+            for query, expected in (('查岗', '近 1 小时 +60'), ('稼动', 'AP 净变化 +60'), ('分速表', 'T10')):
+                target = '' if query == '分速表' else 'T1'
+                result = resolve_command(f'/查激奏榜线 {query} {region} MyGO 赛季=2 {target}', repo).watch
+                self.assertIn(expected, result.text)
+                self.assertEqual(result.region, region)
+                self.assertNotIn('PT', result.text)
+            self.assertEqual(repo.arena_history.exchange.call_args.args[:2], (region, 1))
+        repo = arena_repository(frames)
+        for args in ('MyGO 分速表', 'jp 稼动 MyGO T10', '查岗 稼动 T10', '稼动 T10 查岗',
+                     '分速表 MyGO T10', '分速表 60分', '稼动 T10 4小时', '稼动 T10 记录',
+                     '稼动 MyGO T10 1小时 3小时', '稼动 MyGO T10 前十竞速'):
+            with self.subTest(args=args):
+                self.assertEqual(resolve_command('/查激奏榜线 ' + args, repo).status, 'invalid_arguments')
+        self.assertEqual(parse_watch('赛季=2 MyGO T10 12小时', arena=True, action='稼动').hours, 12)
+        self.assertIsNone(resolve_command('/稼动 T10', repo))
+        self.assertEqual(resolve_command('/查激奏榜线 稼动 MyGO 赛季=3 T1', repo).status, 'not_found')
+        for command in ('查岗 MyGO T1 记录', '查岗 MyGO T1 历史'):
+            result = resolve_command('/查激奏榜线 ' + command, repo).watch
+            self.assertEqual(result.status, 'success')
+            self.assertNotIn('AP/h', result.text)
+        self.assertIn('分速表 MyGO 60分', command_help('/帮助 查激奏榜线').text())
+
+    def test_challenge_scores_and_records_are_unchanged(self):
+        frames = tuple(frame(i, 1000+i) for i in range(-60, 1, 5))
+        repo = repository(frames)
+        for option, size in [('', 5), (' 记录', 13)]:
+            result = resolve_command('/查榜线 查岗 T10' + option, repo).watch
+            self.assertEqual([r.board.music_id for r in result.sections], ['', '101'])
+            self.assertNotIn('AP/h', result.text)
+            self.assertNotIn('近 1 小时', result.text)
+            for row in result.sections:
+                self.assertEqual(len(row.records), size)
+                self.assertFalse(row.measurement.metrics)
+        self.assertNotIn('稼动', command_help('/帮助 查榜线').text())
+        for args in ('稼动 T10', '分速表 60分'):
+            self.assertIsNone(resolve_command('/查榜线 ' + args, repo).watch)
+
+    def test_real_store_private_and_sampled_history_are_scoped(self):
+        frames = tuple(frame(i, score, 1) for i, score in [(-10, 1300), (-5, 1250), (0, 1280)])
+        repo = arena_repository(frames)
+        pages = repo.arena_history.exchange.return_value
+        season = dict(seasonId=2, startAt=PERIOD.start, endAt=PERIOD.end)
+        with TemporaryDirectory() as root, patch('ournotes_bot.sources.arena_store.arena_free_bytes', return_value=2**35):
+            path = Path(root) / 'arena.db'
+            now = NOW + MINUTE
+            repo.arena_history = store = ArenaHistory(path, scope=('bot', 'app', 'x', 'y', 'z'),
+                access='public', enabled=True, min_free_mb=0, clock=lambda: now / 1000)
+            for page in pages[:2]:
+                record_arena_sample(path, 'bot', 'app', 'jp', 1, page, now)
+            table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
+            self.assertEqual([r[1] for r in table.rows], ['+30', '-50'])
+            self.assertEqual(len(store.player_frames('jp', 1, season, {PLAYER})), 1)
+            for region, band, sid in [('tw', 1, 2), ('jp', 2, 2), ('jp', 1, 3)]:
+                self.assertFalse(store.player_frames(region, band, dict(season, seasonId=sid), {PLAYER}))
+            store.exchange('jp', 1, [season], (), pages[:2], race=False, start_ms=None, end_ms=None)
+            result = resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch
+            self.assertEqual(result.sections[0].measurement.rows[0][3], '-20')
+            # Conflicting at -5 min. Neither private history nor race may bridge the disputed point.
+            bad = replace(pages[1], slots=pages[0].slots)
+            store.exchange('jp', 1, [season], (), [bad], race=False, start_ms=None, end_ms=None)
+            self.assertFalse(resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch.sections[0].measurement.dots)
+            table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
+            self.assertEqual([r[1] for r in table.rows], ['暂无', '暂无'])
+            self.assertNotIn(PLAYER.encode(), path.read_bytes())
+
+    def test_failed_and_contested_data(self):
+        frames = (frame(-5, 200, 1), frame(0, 190, 1))
+        repo = arena_repository(frames)
+        repo.arena_history.player_frames.return_value = (frames[0], frame(0, 191, 1))
+        self.assertIn('最近两次 暂无', resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.text)
+        self.assertFalse(resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch.sections[0].measurement.dots)
+        repo.arena_history.player_frames.return_value = frames
+        page = repo.public_queries.board.return_value
+        repo.public_queries.board.return_value = replace(page, freshness='stale')
+        self.assertIn('最近两次 暂无', resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.text)
+        self.assertEqual(resolve_command('/查激奏榜线 分速表 MyGO', repo).status, 'no_history')
+        repo.public_queries.board.return_value = page
+        repo.arena_history.enabled = False
+        self.assertEqual(resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.status, 'no_history')
+        self.assertIn('最近两次 暂无', resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.text)
+
+    def test_pagination_and_text_fallback(self):
+        frames = tuple(frame(i, 1000+i, 1) for i in range(-480, 1, 5))
+        repo = arena_repository(frames)
+        answer = resolve_command('/查激奏榜线 分速表 MyGO 3小时', repo).watch
+        self.assertEqual([len(p.sections[0].measurement.rows) for p in paginate(answer)], [24, 12])
+        limited = resolve_command('/查激奏榜线 分速表 MyGO 12小时', repo).watch
+        self.assertIn('最近 72 段', limited.text)
+        self.assertEqual(len(list(paginate(limited))), 3)
+        for command in ('/查激奏榜线 稼动 MyGO T1', '/查激奏榜线 分速表 MyGO 60分', '/查激奏榜线 查岗 MyGO T1'):
+            result = resolve_command(command, repo).watch
+            sheet = build_watch(result, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
+            for key, value in sheet.model['sections'][0]['metrics']:
+                self.assertIn(f'{key} {value}', result.text)
+            with patch.dict(os.environ, OURNOTES_HTML_SOCKET=''):
+                reply = prepare_reply(command, repo, None)
+                with Image.open(BytesIO(reply.image)) as image:
+                    self.assertEqual(image.width, 1680)
+                with patch('ournotes_bot.rendering.watch_pillow.render', side_effect=ValueError):
+                    fallback = prepare_reply(command, repo, None)
+                self.assertEqual((fallback.text, fallback.image), (result.text, None))

@@ -51,6 +51,22 @@ def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
                     yield replace(answer, histories=(replace(players[0], periods=part),))
             else:
                 yield replace(answer, histories=players)
+    elif answer.mode == 'speed':
+        row, = answer.sections
+        for part in _chunks(row.measurement.rows, lambda _: 1, 24):
+            table = replace(row.measurement, rows=part)
+            yield replace(answer, sections=(replace(row, measurement=table),))
+    elif answer.mode == 'activity':
+        def height(row):
+            return 1050 + 90 * len(row.measurement.rows)
+        for rows in _chunks(answer.sections, height, limit):
+            if len(rows) == 1 and height(rows[0]) > limit and rows[0].measurement.rows:
+                row = rows[0]
+                for part in _chunks(row.measurement.rows, lambda _: 90, limit - 1050):
+                    table = replace(row.measurement, rows=part)
+                    yield replace(answer, sections=(replace(row, measurement=table),))
+            else:
+                yield replace(answer, sections=rows)
     elif answer.mode == 'records':
         def height(row):
             return 490 + sum(map(_record_height, row.records))
@@ -93,6 +109,29 @@ def _decks(answer):
                 for before, after in record.changes or ():
                     yield {'cards': [before]}
                     yield {'cards': [after]}
+
+
+def _measurements(data, region, speed):
+    """Project the same table groups and signed scatter coordinates for both renderers."""
+    tables = []
+    if data.rows:
+        group = len(data.columns) - 1
+        if speed:
+            longest = max(len(v) for row in data.rows for v in row[1:])
+            group = 10 if longest <= 6 else 5 if longest <= 12 else 2
+        for i in range(1, len(data.columns), group):
+            tables.append([(row[0], *row[i:i+group]) for row in (data.columns, *data.rows)])
+    plot = None
+    if data.dots:
+        start, end = data.bounds
+        low = min(0, min(v for _, v in data.dots))
+        high = max(0, max(v for _, v in data.dots))
+        def clock(t):
+            return datetime.fromtimestamp(t / 1000, region.tz).strftime('%m/%d %H:%M')
+        plot = {'ticks': [clock(start + (end-start) * i / 4) for i in range(5)],
+                'high': f'{high:,}', 'low': f'{low:,}', 'zero': high / (high-low),
+                'dots': [((t-start) / (end-start), (high-v) / (high-low), v > 0) for t, v in data.dots]}
+    return {'metrics': data.metrics, 'tables': tables, 'plot': plot}
 
 
 def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
@@ -144,17 +183,19 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
 
     def section(row):
         changed = row.deck_changed
-        return {**standing(row), 'player': player(row.profile, row.entry) if row.entry else None,
+        return {**standing(row), **_measurements(row.measurement, region, answer.mode == 'speed'),
+                'player': player(row.profile, row.entry) if row.entry else None,
                 'visible': row.visible, 'observed': row.observed, 'best': row.best, 'prior': row.prior,
                 'marker': row.marker,
                 'priorStamp': row.prior_stamp, 'gains': [(at, _exact(v)) for at, v in row.gains],
-                'points': row.points, 'records': [record(item, changed) for item in row.records]}
+                'points': () if answer.mode == 'activity' else row.points,
+                'records': [record(item, changed) for item in row.records]}
 
     def past(period, rows):
         return {**event(period), 'rows': [standing(row) for row in rows],
                 'outside': all(row.state == '未进前百' for row in rows)}
 
-    model = {'mode': 'watch', 'kind': answer.mode, 'arena': answer.arena,
+    model = {'mode': 'watch', 'kind': answer.mode, 'heading': answer.heading, 'arena': answer.arena,
              'region': region.label, 'zone': region_hours(region), 'timezone': region.zone_label,
              'positions': [], 'year': now.year, 'now': int(now.timestamp() * 1000),
              'filter': answer.filter_label, 'pages': f'{page}/{pages}' if pages > 1 else '',

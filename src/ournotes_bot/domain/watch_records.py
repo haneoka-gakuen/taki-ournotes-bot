@@ -1,6 +1,6 @@
 # L3
 # Input: One player's verified, ascending whole-board observations.
-# Output: Same-row achievements, score/deck changes, and a bounded rank trend.
+# Output: Same-row achievements, score/deck changes, observed intervals and a bounded rank trend.
 # Pos: Domain / Personal standings and history.
 # Effects: None.
 from __future__ import annotations
@@ -11,6 +11,7 @@ from datetime import datetime
 from .player_watch import Entry, Frame
 from .ranking_changes import prior_movement
 from .regions import REGIONS
+from .watch_activity import Measurement, activity, rates, samples
 
 _DAY = 86_400_000
 
@@ -71,6 +72,7 @@ class Standing:
     records: tuple[Change, ...] = ()
     marker: str = ''
     deck_changed: bool = False
+    measurement: Measurement = Measurement()
 
 
 @dataclass(frozen=True, repr=False)
@@ -114,15 +116,25 @@ class WatchAnswer:
     arena_source_id: str | None = None
 
     @property
+    def heading(self):
+        return {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
+                'activity': '稼动统计', 'speed': '分速表'}[self.mode]
+
+    @property
     def text(self):
         if self.message:
             return self.message
         region = REGIONS[self.region]
-        heading = {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩'}[self.mode]
-        lines = [f'{region.label} {region.zone_label}  {heading} {self.filter_label}'.rstrip()]
+        lines = [f'{region.label} {region.zone_label}  {self.heading} {self.filter_label}'.rstrip()]
         if self.period:
             lines.append(f'#{self.period.identity} {self.period.title}')
         for row in self.sections:
+            data = row.measurement
+            if self.mode == 'speed':
+                at = datetime.fromtimestamp(row.observed / 1000, region.tz).strftime('%m/%d %H:%M:%S')
+                lines.append(f'{row.board.title}  观测于 {at}')
+                lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+                continue
             if not row.entry:
                 lines.append(f'{row.board.title}  {row.state}')
                 continue
@@ -133,6 +145,10 @@ class WatchAnswer:
                 lines.append(f'最高 T{row.best}')
             if deck := _deck_text(row.entry.detail):
                 lines.append(deck)
+            if data.metrics:
+                lines.append('  '.join(f'{label} {value}' for label, value in data.metrics))
+            if data.rows:
+                lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
             for change in row.records:
                 time = datetime.fromtimestamp(change.stamp / 1000, region.tz).strftime('%m/%d %H:%M')
                 delta = ('首次观测' if change.initial else '—' if change.delta is None else f'{change.delta:+,}' if change.delta else '0')
@@ -203,7 +219,7 @@ def _trend(points, offset, end):
 
 
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
-              mode: str, region: str, arena: bool, score_limit=30_000_000) -> Standing:
+              mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
     last = frames[-1] if frames else None
     if not last or not profile:
@@ -272,8 +288,14 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         gains.append((min(at, end), gain))
     state = '榜外' if crossed else '暂无数据' if profile not in last.rows else ''
 
+    measurement = Measurement()
+    if arena and mode in ('main', 'activity'):
+        observations = samples(frames, profile, period)
+        measurement = rates(observations, last.stamp) if mode == 'main' else activity(observations, hours, region)
     if mode == 'main':
         changes = changes[-5:]
+    elif mode == 'activity':
+        changes = []
     return Standing(board, profile, last.stamp, previous, state, visible, best, prior_rank,
                     prior_at, tuple(gains), _trend(points, offset, end), tuple(reversed(changes)), marker,
-                    any(c.changes for c in changes))
+                    any(c.changes for c in changes), measurement)

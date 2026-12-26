@@ -119,6 +119,8 @@ def parse_arena(query, *, command=None, now=None):
     stage = command == STAGE_COMMAND
     legacy = command is None
     help_text = ARENA_HELP if legacy else STAGE_HELP if stage else RANK_HELP
+    if command == RANK_COMMAND and {'稼动', '稼動', '分速表'}.intersection(tokens):
+        raise PublicQueryError('invalid_arguments', '稼动或分速表须紧跟主命令。')
     if command == RANK_COMMAND and {'查岗', '查崗'}.intersection(tokens):
         raise PublicQueryError('invalid_arguments', '查岗须紧跟主命令，例如 /查激奏榜线 查岗 MyGO T10。')
     if _REMOVED.intersection(tokens):

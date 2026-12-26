@@ -9,10 +9,10 @@ import json
 import logging
 import time
 
-from ..domain.player_watch import Frame
+from ..domain.player_watch import Entry, Frame
 from ..domain.query_cancellation import thread_cancel_event
 from ..domain.public_queries import ArenaRequest, PublicQueryError
-from .arena_history import _capture, _page
+from .arena_history import _capture, _collect, _page, _players
 
 _LOG = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def _current(repository, region, season, band, first, pages, deadline):
             store.exchange(region, band, [season], (), [observation.page], race=False, start_ms=None, end_ms=None)
         except PublicQueryError as exc:
             _LOG.info('Arena profile capture unavailable: %s', exc.status)
-    return Frame(stamp, rows, first == 1 and len(rows) == 100)
+    return Frame(stamp, rows, first == 1 and len(rows) == 100, unreliable=issue == 'stale')
 
 
 def arena_latest(repository, region, season, band, *, deadline, position=None, profile=None, pages=None):
@@ -90,6 +90,29 @@ def arena_latest(repository, region, season, band, *, deadline, position=None, p
         except PublicQueryError as exc:
             _LOG.info('Arena profile lookup unavailable: %s', exc.status)
     return current
+
+
+def arena_race_frames(repository, region, season, band, duration, deadline):
+    """Use the existing race's limited token bridge, never expose its aliases or mix scopes."""
+    store = getattr(repository, 'arena_history', None)
+    if not store or not store.enabled:
+        return ()
+    source = repository.public_queries
+    sid = season['seasonId']
+    request = ArenaRequest(region=region, band=band, mode='榜单', first=1, last=100)
+    page = source.board(request, sid, deadline=deadline)
+    live, series, errors = _collect(source, region, band, [season], range(1, 11), (), 'race',
+                                    None, None, duration, store, None, None, {(band, 1): page})
+    finish = next((slot.row.observed_ms for slot in live.values() if slot.score is not None), None)
+    timeline = series[sid]
+    if errors or not timeline or next(reversed(timeline)) != finish:
+        return ()
+    frames = []
+    for stamp, slots in timeline.items():
+        rows = {key: Entry(slot.row.position, slot.row.rank, slot.score, None)
+                for key, slot in _players(slots).items() if slot and slot.score is not None}
+        frames.append(Frame(stamp, rows, False))
+    return tuple(frames)
 
 
 def arena_frames(repository, region, season, band, players):

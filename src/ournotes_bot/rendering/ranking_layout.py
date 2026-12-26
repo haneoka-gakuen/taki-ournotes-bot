@@ -5,9 +5,8 @@
 # Effects: Pillow rendering; no ranking/history queries or platform operations.
 from datetime import datetime
 from ..domain.regions import REGIONS
-from .haneoka_theme import MUTED as OLD_MUTED, lines, font, frame
+from .haneoka_theme import MUTED as OLD_MUTED, RARITY, lines, font, frame
 from .night_board import MUTED
-from .ranking_html_assets import RARITY
 from .ranking_pillow import paint
 from .cutoff_trends import coordinates, COLORS
 from .event_cutoff_visuals import CutoffPage

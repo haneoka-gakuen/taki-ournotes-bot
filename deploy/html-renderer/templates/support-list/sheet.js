@@ -1,26 +1,8 @@
 'use strict';
 const {groups, locale, notice, missions = {}} = window.__TAKI__;
 
-function missionMark(mission) {
-  const mark = document.createElement('i');
-  mark.className = 'mission';
-  mark.dataset.kind = mission;
-  mark.setAttribute('aria-label', mission);
-  if (missions[mission]) {
-    mark.style.setProperty('--art', 'url(' + missions[mission] + ')');
-  } else {
-    mark.textContent = mission[0];
-  }
-  return mark;
-}
-
 const sheet = document.querySelector('#sheet');
-if (window.__TAKI__.dateLabel) {
-  const dates = document.createElement('div');
-  dates.className = 'date-filter';
-  dates.textContent = window.__TAKI__.dateLabel;
-  sheet.append(dates);
-}
+appendFilterDate(sheet, window.__TAKI__.dateLabel);
 document.documentElement.lang = locale === 'zh' ? 'zh-CN' : locale;
 
 function el(tag, cls, ...parts) {
@@ -68,7 +50,7 @@ function tile(card) {
   const skills = el('div','skills');
   for (const s of card.skills) {
     const top = el('div', 'heading', picture(s.icon, s.label, 'icon'), s.heading);
-    if (s.mission) top.append(missionMark(s.mission));
+    if (s.mission) top.append(missionMark(s.mission, missions));
     skills.append(el('div', 'skill', top, formatReading(s.reading)));
   }
   node.append(skills);

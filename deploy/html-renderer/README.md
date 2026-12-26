@@ -10,6 +10,16 @@
 - 线上曲封、卡图、头像和活动图等按次传入。页面中的 `https://taki.invalid` 只作本地资源标识。浏览器只处理当前模板、其静态目录和本次的 `/live/` 图片。
 - 原画、固定彩蛋和已发布的一图流直接读取图片。独立的自然语言统计图仍由原入口处理。
 
+## 更新共用绘图控件
+
+共用控件在 [controls/](controls/) 维护，各模板保留自己的样式。
+
+- `appendFilterDate` 用 `textContent` 写入原始日期文字。活动和卡池要在翻译标签前插入日期。
+- `missionMark` 接收任务名和本次查询的图标表。缺少图标时显示任务名的首字母。
+- `difficultyStrip` 按 EASY、NORMAL、HARD、EXPERT 排列四格。缺档传 `null` 并保留位置。控件返回 HTML，文字只转义一次。活动曲目使用 `readSheet()` 的结果，歌曲列表用 `escapeText` 处理等级。
+
+在本目录运行 `python -B build_controls.py`，将源码和生成的 `templates/*/controls.generated.js` 一起提交。`python -B build_controls.py --check` 只核对文件是否一致。每个模板只加载本目录内的脚本，部署和运行时无需生成文件。
+
 ## 可选查询字体
 
 获得使用许可后，可额外挂载[查询字体缓存](../../docs/IMAGE_OUTPUT.md#查询字体)。例如为容器添加 `--mount type=bind,src=/srv/taki/query-fonts,dst=/opt/query-fonts,readonly -e OURNOTES_QUERY_FONT_DIR=/opt/query-fonts`，Python 侧设置为宿主机实际路径。目录包含 `regular.ttf`、`bold.ttf`、`coverage.json`、`NotoSansJP-Regular.otf`、`Pretendard-SemiBold.otf` 和对应许可文件。只有摘要固定的字库可供常规模板在本次绘制时使用。

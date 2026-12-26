@@ -101,11 +101,7 @@ function playlistTrack(t){
  const token=src=>orb(src,palette[src.match(/type(\d+)\.png/)?.[1]]||'属性')
  const a=(moved?token(t.regular)+'<i>→</i>':'')+(t.event?token(t.event):'')
  const info='<div class="tune"><strong lang="ja">'+t.title+'</strong>'+idTag(t.id)+'</div>'
- const names=['EASY','NORMAL','HARD','EXPERT']
- const levels='<div class="grades">'+['ez','nm','hd','ex'].map((k,i)=>{
-  const n=t.levels?.[i]??'未知'
-  return '<div aria-label="'+names[i]+' '+n+'" class="'+k+'">'+n+'</div>'
- }).join('')+'</div>'
+ const levels=difficultyStrip(t.levels, 'playlist')
  return '<div class="track short">'+photo(t.cover,t.title,'cover')+'<div class="song">'+info+'<div class="types">'+a+'</div></div>'+levels+'</div>'
 }
 function linkedPool(p){
@@ -182,5 +178,5 @@ function listing(scene){
 const main=document.querySelector('main')
 if(view.list)main.className='list'
 main.innerHTML=view.list?listing(view):detail(view.detail)
-if(view.dateLabel)main.querySelector('h1').insertAdjacentHTML('beforeend','<span class="query-date">'+view.dateLabel+'</span>')
+appendFilterDate(main.querySelector('h1'), window.__TAKI__.dateLabel)
 renderLabels(main,view.locale)

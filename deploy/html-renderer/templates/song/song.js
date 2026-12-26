@@ -8,7 +8,7 @@ const cover=s=>!s.cover?`<span class="cover unavailable">${missingCover}</span>`
 const badge=(a,c)=>a?img('attr'+a,c,'attr'):''
 const mission=m=>img('gekisou-'+m.toLowerCase(),m,'mission')
 const missionNo=i=>['第一段','第二段','第三段'][i]
-const tone=i=>['ez','nm','hd','ex'][i]
+const tone=i=>difficultySlots[i]?.tone
 const section=(name,qualifier='')=>`<h2>${name}${qualifier?`<span>${qualifier}</span>`:''}</h2>`
 const reward=r=>`<div class="item">${r.image?`<img src="${r.image}" alt="${escapeText(r.label)}">`:escapeText(r.label)}<span>×${fmt(r.amount)}</span></div>`
 const duration=ms=>ms==null?"—":`${Math.floor(ms/60000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}.${String(ms%1000).padStart(3,'0')}`
@@ -112,7 +112,7 @@ function list(rows){
       <span class="byline">${solo?'':`<span class="group">${escapeText(s.band)}</span>`}<span class="songid">#${s.id}</span></span>
     </div>
     <div class="order">${s.tasks.map(m=>`<span class="${m.toLowerCase()}">${mission(m)}</span>`).join('')}</div>
-    <div class="grades">${s.charts.map((c,i)=>`<div class="${tone(i)}" aria-label="${c.name} ${c.level??"—"}"><b>${c.level??"—"}</b></div>`).join('')}</div>
+    ${difficultyStrip(s.charts.map(c=>c.level == null ? null : escapeText(c.level)), 'list')}
     </article>`).join('')
 }
 // Text replies bypass artwork generation. A missing jacket may surface only on image load.

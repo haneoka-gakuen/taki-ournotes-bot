@@ -19,6 +19,8 @@ from . import query_fonts
 ASSETS = Path(__file__).with_name('assets')
 BG, INK, MUTED, ACCENT = '#fcf8fd', '#1b1b1f', '#46464f', '#555994'
 LINE, SURFACE, SOFT = '#c7c5d0', '#f0edf1', '#e0e0ff'
+RARITY = {2: 'R', 3: 'SR', 4: 'SSR', 10: 'EX', 20: 'BD'}
+ATTRIBUTE_MARK = {1: 'Red', 2: 'Blue', 3: 'Green', 4: 'Yellow', 5: 'Purple'}
 DIFFICULTIES = {'EASY': ('#def0df','#407f52'), 'NORMAL': ('#dcf2fa','#25768e'),
                 'HARD': ('#fff0d7','#a36920'), 'EXPERT': ('#ffe0ec','#bb4f81')}
 
@@ -157,7 +159,7 @@ def icon(name, width, height):
 
 
 def rarity_icon(rarity, width, height):
-    name = {2: 'R', 3: 'SR', 4: 'SSR', 20: 'BD', 10: 'EX'}.get(rarity)
+    name = RARITY.get(rarity)
     return name, icon(f'RarityIconCenter_{name}.png', width, height) if name else None
 
 

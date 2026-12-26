@@ -10,12 +10,11 @@ from PIL import Image
 
 from ..domain.regions import REGIONS
 from .catalog_layout import card_level
+from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet
 from .night_board import rank_suffix
 from .ranking_profiles import profile_budget, roster_profiles
-from .ranking_html_assets import RARITY, attach, region_hours, resolve
-
-_MARK = {1: "Red", 2: "Blue", 3: "Green", 4: "Yellow", 5: "Purple"}
+from .ranking_html_assets import attach, region_hours, resolve
 
 
 def _slots(detail):
@@ -38,7 +37,7 @@ def _card(item, key, catalog, art):
     if card:
         progress = rank if key == "support" else item.get(key + "AwakeCount")
         entry.update(art=art.get(card.thumbnail_url), rarity=RARITY.get(card.rarity),
-                     attr=_MARK.get(card.card_type), level=card_level(card, item.get(key + "Exp"), progress))
+                     attr=ATTRIBUTE_MARK.get(card.card_type), level=card_level(card, item.get(key + "Exp"), progress))
     return entry
 
 

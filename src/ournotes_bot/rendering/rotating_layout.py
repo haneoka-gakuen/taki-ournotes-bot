@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from PIL import ImageOps
 
 from ..query.contracts.info import row_text
-from .haneoka_theme import ACCENT, INK, MUTED, SOFT, SURFACE, frame, lines
+from .haneoka_theme import ACCENT, INK, MUTED, RARITY, SOFT, SURFACE, frame, lines
 from .image_output import ImageBudgetError
 
 LEFT, RIGHT, GAP = 54, 1026, 20
@@ -78,7 +78,7 @@ def _card_panels(rows, presentation):
             requests=tuple((r.image_url,_card_size(r)) for r in chunk if r.image_url)
             requests+=tuple((r.attribute_url,(28,28)) for r in chunk if r.attribute_url)
             badges=tuple(f'RarityIconCenter_{name}.png' for r in chunk
-                         if (name:={2:'R',3:'SR',4:'SSR',20:'BD',10:'EX'}.get(r.rarity)))
+                         if (name:=RARITY.get(r.rarity)))
             result.append(Panel(height,'cards','\n'.join(row_text(r) for r in chunk),chunk,title,
                                 requests=requests,badges=badges))
     return result

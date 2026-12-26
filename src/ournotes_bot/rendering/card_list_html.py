@@ -6,12 +6,9 @@ import re
 from ..data import SupportCard, localized_text
 from ..domain.attributes import ATTRIBUTE_NAMES
 from .card_rows import rows, skill_slots
-from .haneoka_theme import game_asset, prepared_render_assets
+from .haneoka_theme import ATTRIBUTE_MARK, RARITY, game_asset, prepared_render_assets
 from .html_sheet import HtmlSheet
 from .labels import label
-
-_RARITY = {2: "R", 3: "SR", 4: "SSR", 10: "EX", 20: "BD"}
-_MARK = {1: "Red", 2: "Blue", 3: "Green", 4: "Yellow", 5: "Purple"}
 
 
 def artwork(sizes, load):
@@ -113,8 +110,8 @@ def build_card_list(cards, locale, *, load, characters=(), bands=(), notice="",
             "cards": [{
                 "id": card.id,
                 "art": paths.get(card.thumbnail_url),
-                "rarity": _RARITY.get(card.rarity),
-                "attribute": _MARK.get(card.card_type),
+                "rarity": RARITY.get(card.rarity),
+                "attribute": ATTRIBUTE_MARK.get(card.card_type),
                 "attributeName": label(ATTRIBUTE_NAMES.get(card.card_type, ""), locale),
                 "skills": _skills(card, paths, locale),
                 "effect": _effect(card, locale) if live_details and not support else "",

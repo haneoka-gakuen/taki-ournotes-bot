@@ -60,6 +60,3 @@ def resolve(files, requests, load):
 
 def region_hours(region):
     return int(region.tz.utcoffset(None).total_seconds() / 3600)
-
-
-RARITY = {2: "R", 3: "SR", 4: "SSR", 10: "EX", 20: "BD"}

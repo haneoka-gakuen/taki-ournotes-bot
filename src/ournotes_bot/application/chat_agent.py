@@ -448,7 +448,11 @@ def _requests_task_cancel(question):
         for i, part in enumerate(clauses):
             if not _CANCEL_TASK.fullmatch(part):
                 continue
-            if i and re.search(r'不要|别|勿|如果|假如|假设|要是', clauses[i-1]):
+            # A detached prohibition can govern the next clause. A negative
+            # substring within a reason (e.g. “特别慢”) cannot.
+            if i and (re.search(r'如果|假如|假设|要是', clauses[i-1])
+                      or re.fullmatch(r'(?:taki|立希)?(?:请|麻烦|你|先|千万|务必)*(?:不要|别|勿)(?:啊|呀)?',
+                                      clauses[i-1], re.I)):
                 continue
             # A bare verb followed by a description can be the topic of
             # a gameplay statement. Require a request or a clear next step.

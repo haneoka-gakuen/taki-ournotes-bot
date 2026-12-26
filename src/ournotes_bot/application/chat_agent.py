@@ -3462,18 +3462,20 @@ class ChatAgent:
                         elif text is None:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
                     runtime.check(work,reply_deadline,leases)
-                    if work.chat_task.goal:
-                        self.task_event(work,'result',**reply)
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)
                         if decision.text is None:
+                            if work.chat_task.goal:
+                                self.task_event(work,'result',**reply)
                             return PreparedReply('', business_status='proactive_skip')
-                    if work.proactive is None and retain_turn:
+                    elif retain_turn:
                         if web_only and sources and status=='success':
                             work.web_urls=delivered_web_urls(text,sources)
                         self.audit(self.store.generated,work.delivery,text)
                         await self.maybe_summary(work,deadline,after_ms=summary_cutoff)
                     runtime.check(work,reply_deadline,leases)
+                    if work.chat_task.goal:
+                        self.task_event(work,'result',**reply)
                     return PreparedReply(text,parse_origin='model',processing_route='model',business_status=status,
                                          evidence=leases,evidence_deadline=work.content_deadline if leases else None)
                 require(not final,'model_attempt_limit')
@@ -3860,6 +3862,14 @@ class ChatAgent:
                         messages.append(guidance)
             raise ModelError('model_attempt_limit')
         except ModelError as exc:
+            task = work.chat_task
+            if str(exc) == 'knowledge_revoked' and task is not None and task.goal:
+                # The approval check covers the entire reply. A successful ACK
+                # for the stop notice must not save its old knowledge progress.
+                task.refresh_knowledge((), work.public_question)
+                total = sum(len(item['entity_refs']) or 1 for item in task.requirements if item['knowledge'])
+                if total:
+                    self.task_event(work, 'result', reply_total=total, reply_confirmed=0, reply_source='unverified')
             if previous_web and not web_citations:
                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
                     return missing_public_fact('quota_exceeded')

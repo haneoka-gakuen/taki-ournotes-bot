@@ -7193,9 +7193,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(research['task_status'], 'no_task')
         self.assertNotIn('task_missing', research)
 
-    async def check_rule_coverage(self, passage, expected, *, narrow=False,
-                                  draft='资料中能确认的部分已列出。', echo=False, hide=False):
-        NativeRuntimeTests.reviewed_fixture(self, passage)
+    async def prepare_rule_coverage(self, passage, *, narrow=False, withdraw=False,
+                                    draft='资料中能确认的部分已列出。', echo=False, hide=False):
+        fixture = NativeRuntimeTests.reviewed_fixture(self, passage)
         labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
         items = [dict(label=label, knowledge=True, fields=[], entity_refs=[], difficulty='') for label in labels]
 
@@ -7214,6 +7214,10 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 binding = dict(entity_ref='', chunk_id=chunk['chunk_id'])
                 claims = [dict(item, evidence=[binding]) for item in items]
                 return self.result(calls=(task(claims[:1] if narrow else claims),))
+            if withdraw:
+                work, = self.backend.works.values()
+                self.assertEqual(work.chat_task.coverage()['status'], 'completed')
+                fixture.unlink()
             # Only the model sees this parsed copy. The caller retains the
             # original request even if a provider discards the passages.
             packet = json.loads(tools[1]['data'])
@@ -7228,6 +7232,11 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         self.client.request.side_effect = respond
         plan, attempts = await self.prepare_native('/聊 红色资料里 JUST、COMBO 和 LUCK 加成分别是多少？')
+        self.assertEqual(len(attempts), 4)
+        return plan, labels
+
+    async def check_rule_coverage(self, passage, expected, **options):
+        plan, labels = await self.prepare_rule_coverage(passage, **options)
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
         work = self.backend.works[plan['delivery_id']]
         coverage = work.chat_task.coverage()
@@ -7240,12 +7249,27 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['task_missing'], 3 - sum(expected))
         search, = [e['data'] for e in events if e['kind'] == 'research']
         self.assertEqual((search['status'], search['task_status'], search['task_missing']), ('ok', 'waiting', 3))
-        self.assertEqual(len(attempts), 4)
         self.assertEqual((result['reply_total'], result['reply_confirmed']), (3, sum(expected)))
         self.assertNotIn('TAKI_EVIDENCE', json.dumps(events))
         text = plan['parts'][0]['text'].rstrip('。')
         self.assertNotIn('TAKI_EVIDENCE', text)
         return text, result
+
+    async def test_revocation_reopens_task_before_storing_stop_message(self):
+        passage = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'
+        plan, _ = await self.prepare_rule_coverage(passage, draft=passage, echo=True, withdraw=True)
+        part, = plan['parts']
+        self.assertEqual(part['business_status'], 'knowledge_revoked')
+        self.assertNotIn('12%', part['text'])
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+        saved, = self.backend.model_runtime.agent.tasks.tasks.values()
+        self.assertEqual(saved.coverage()['status'], 'waiting')
+        self.assertFalse(any(row['complete'] for row in saved.coverage()['items']))
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        result, = [e['data'] for e in events if e['kind'] == 'task' and e['data']['action'] == 'result']
+        self.assertEqual((result['completed'], result['task_missing']), (0, 3))
+        self.assertEqual((result['reply_confirmed'], result['reply_source']), (0, 'unverified'))
 
     async def test_verified_answer_removes_receipt_from_text_and_diagnostics(self):
         passage = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'

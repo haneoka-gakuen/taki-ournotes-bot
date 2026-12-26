@@ -8,7 +8,7 @@
 
 原生模型的 transport 阶段、耗时和受限上游请求 ID 由 model_runtime 按 request／attempt 关联到既有诊断库及运行日志；不保存请求/响应正文，不更改模型调用次数与费用收口。字段及阶段边界见[运行说明](../docs/CHAT_AGENT_RUNBOOK.md#模型传输诊断)。
 
-[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 协调最终候选暂存、首回执后的幂等历史投影及撤权清理；不恢复发送或接续资格。同一轮已投影历史共用一次知识审核快照，下一轮重新读取。存储升级与回退门见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
+[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 暂存最终候选，收到成功回执后只写一次历史。发送前核对候选和来源，启动与维护时核对已归档提问、回复、来源关系及留存的回执。旧记录没有正文指纹，沿用已有证明。撤权保留送达事实并清除失效历史。[conversation_state.py](ournotes_bot/application/conversation_state.py) 按投递标识撤销对应查询话题与翻页引用。恢复不给予发送资格。同一轮历史共用一次知识审核快照，下一轮重新读取。存储升级与回退见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
 
 ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及审计副本；保留可识别的人类参与消息、有效候选和新投影。来源清理与 schema 4 升级同事务完成，旧版不得绕过这一迁移。
 

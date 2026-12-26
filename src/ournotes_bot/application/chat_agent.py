@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, unquote, parse_qsl
 
 from ..config import runtime_data_dir
 from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
+from ..domain.chat_memory import SCOPE_FIELDS, message_id, search_terms
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError, KnowledgeScope
 from ..domain.model_calls import ModelError, ToolCall, require
@@ -38,7 +39,7 @@ from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen
 from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms
 from ..sources.errors import ChartDataError
 from ..data import DataError
-from .runtime_tasks import finish_thread
+from .runtime_tasks import finish_thread, run_reads
 from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
@@ -696,6 +697,27 @@ def band_alias_reference():
             '未登记或有歧义的叫法需要简短澄清。')
 
 
+def validate_chat_call(call,registry):
+    tool,args=validate_call(call,registry)
+    # Only translate input errors, never storage failures or revoked authority.
+    try:
+        if tool.kind=='memory':
+            if call.name=='group_memory_search':
+                search_terms(args['query'])
+            else:
+                for mid in args['message_ids']:
+                    message_id(mid)
+        elif tool.kind in ('knowledge','knowledge_read'):
+            KnowledgeScope(server=args['server'],version=args.get('version'),date=args.get('date'))
+            if any(key in args and not args[key].strip() for key in ('document_id','query')):
+                raise ValueError('empty_query')
+        elif call.name=='story_search' and not args['query'].strip():
+            raise ValueError('empty_query')
+    except ValueError:
+        raise ModelError('tool_arguments_invalid') from None
+    return tool,args
+
+
 def chat_tools():
     tools={name:tool for name,tool in TOOLS.items()
            if tool.kind not in ('social','conversation','clarification','gap','visible')}
@@ -765,7 +787,7 @@ class ChatAgent:
         self.service_budget=ServiceBudget(runtime.usage,runtime.backend.instance_id,runtime.backend.app_id)
         self.service_lock=asyncio.Lock()
         self.proactive=ProactiveChat(self)
-        self.recovery=ChatRecovery(self)
+        self.recovery=ChatRecovery(self,on_revoke=self.discard_revoked_tasks)
 
     @staticmethod
     def named_group_turn(work):
@@ -1020,8 +1042,7 @@ class ChatAgent:
                     row=json.loads(item['content'])
                     if 'message_id' in row and not self.store.source_valid(request.scope,row['message_id'],row['timestamp_ms']):
                         return False
-            return all(len(self.store.read(request.scope,list(work.memory_sources[i:i+48]))['messages'])==len(work.memory_sources[i:i+48])
-                       for i in range(0,len(work.memory_sources),48))
+            return len(self.store.source_timestamps(request.scope,work.memory_sources))==len(work.memory_sources)
         except (sqlite3.Error, ModelError, ServiceError, OSError, ValueError):return False
 
     def bind_memory(self,work,rows):
@@ -1223,6 +1244,17 @@ class ChatAgent:
         for work in list(backend.works.values()):
             if work.request.scope==scope:backend.finish(work,'aborted',reason='chat_memory_deleted')
         return result
+
+    def discard_revoked_tasks(self,scope,removed):
+        # An ACK may revoke an answer after its task was committed. The store
+        # also purges replies derived from it, possibly for another speaker.
+        group=tuple(scope[key] for key in SCOPE_FIELDS)
+        for tasks in (self.tasks.tasks,self.tasks.paused):
+            for key,task in list(tasks.items()):
+                if key[0]==group and task.delivery in removed:
+                    tasks.pop(key,None)
+        # Knowledge lookups independently require a visible message and a
+        # current lease. A failed follow-up must leave the previous scope intact.
 
     def audit(self,operation,*args):
         """Visible audit is secondary to usage and durable delivery facts."""
@@ -3405,25 +3437,36 @@ class ChatAgent:
                     site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
                     web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
                     ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'knowledge_search']
-                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices)
+                    story_reads = [idx for idx in run_indices if story_fact and batch_slots[idx][1].name == 'story_read']
+                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices) | set(story_reads)
                     parallel_indices = [idx for idx in run_indices if idx not in serial_sets]
                     base_leases = leases
                     common_exec_kwargs = _exec_kwargs()
+                    # A handle is usable only after the model saw its result.
+                    # Fact windows are shared, so check repeated reads in order.
+                    issued_handles = dict(story_handles)
 
                     async def _run_one(idx):
-                        out, new_l = await _execute_traced(idx, base_leases, common_exec_kwargs)
+                        runtime.check(work,deadline,base_leases)
+                        kwargs = common_exec_kwargs
+                        if calls[idx].name in ('story_read','story_search'):
+                            kwargs = dict(kwargs,story_handles=dict(issued_handles))
+                        out, new_l = await _execute_traced(idx, base_leases, kwargs)
+                        runtime.check(work,deadline,new_l)
+                        if kwargs is not common_exec_kwargs:
+                            story_handles.update((k,v) for k,v in kwargs['story_handles'].items() if k not in issued_handles)
                         executed_results[idx] = (out, tuple(item for item in new_l if item not in base_leases))
 
                     async def _run_serial(indices):
                         for idx in indices:
-                            runtime.check(work,deadline,leases)
                             await _run_one(idx)
 
                     coros = [_run_one(idx) for idx in parallel_indices]
                     if site_indices: coros.append(_run_serial(site_indices))
                     if web_indices: coros.append(_run_serial(web_indices))
+                    if story_reads: coros.append(_run_serial(story_reads))
                     if ks_indices: coros.append(_run_serial(ks_indices))
-                    await asyncio.gather(*coros)
+                    await run_reads(coros, work.ended)
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
@@ -3933,7 +3976,7 @@ class ChatAgent:
     async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None):
         runtime=self.runtime
         try:
-            tool,args=validate_call(call,self.tools if registry is None else registry)
+            tool,args=validate_chat_call(call,self.tools if registry is None else registry)
         except ModelError as exc:
             # Only model-generated call shape errors are recoverable. Never
             # echo arguments or exception text, and leave host gates fail-closed.
@@ -4025,10 +4068,9 @@ class ChatAgent:
                     else:
                         output=await finish_thread(chapter_lookup.search,self.story,args)
                 else:
-                    if fact_windows is not None and args['handle'] not in story_handles:
+                    if args['handle'] not in story_handles:
                         return {'status':'story_handle_unissued','retryable':True,
                                 'note':'只能从本轮剧情候选或已读场景的 handle 补读。'},leases
-                    require(args['handle'] in story_handles,'story_handle_unissued')
                     handle = args['handle']
                     chapter_hit = fact_windows is not None and story_handles[handle] is not None
                     before, after = args.get('before',0 if chapter_hit else 1), args.get('after',0 if chapter_hit else 1)
@@ -4382,7 +4424,7 @@ class ChatAgent:
                 # The scope check has already rejected it, before any site IO.
                 return {'status':str(exc),'retryable':False,
                         'data':'站内列表不能按指定版本或日期筛选，本次补查未执行。用已核实的同范围资料回答，缺项单独说明。'},leases
-            if tool.kind=='knowledge' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
+            if tool.kind in ('knowledge','knowledge_read') and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 return {'status':str(exc),'retryable':True,
                         'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'},leases
             if tool.kind=='chart.get' and str(exc)=='query_difficulty_mismatch':

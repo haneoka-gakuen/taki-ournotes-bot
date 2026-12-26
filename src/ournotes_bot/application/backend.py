@@ -883,10 +883,11 @@ class Backend:
             for page in snapshot.pages: visit(page)
         return total
 
-    def live(self, row, epoch):
+    def live(self, row, epoch, *, sending=True):
         if self.recovery_revoked: return False
         work = self.works.get(row['delivery'])
-        if work and work.hermes_send_deadline is not None and time.monotonic()>=work.hermes_send_deadline:
+        # A continuation's send cutoff does not revoke an already granted delivery.
+        if sending and work and work.hermes_send_deadline is not None and time.monotonic()>=work.hermes_send_deadline:
             return False
         if work and not work.chat and not self.contexts.active(work.lease):
             return False
@@ -904,7 +905,7 @@ class Backend:
             return False
         if work and work.chat and not self.model_runtime.agent.web_valid(work):
             return False
-        if work and work.proactive is not None and not self.model_runtime.agent.proactive.valid(work,sending=True):
+        if work and work.proactive is not None and not self.model_runtime.agent.proactive.valid(work,sending=sending):
             return False
         if not (work and work.active and (row['status'] == 'prepared' or work.hint and row['status']=='preparing')
                 and row['epoch'] == epoch and row['runtime'] == self.runtime and self.ledger.active(epoch)
@@ -990,11 +991,11 @@ class Backend:
         work = self.works.get(delivery)
         live = self.live(row, payload['gateway_epoch'])
         if kind == 'ack':
-            if (work and work.proactive is not None and not live
-                    and any(p['id']==part_id and p['receipt'] is None for p in parts)):
-                # Another speaker can prevent a new continuation send while a
-                # receipt for the speaker's already-sent answer still belongs to it.
-                if not work.continuation or not self.model_runtime.agent.proactive.valid(work):
+            if not live and any(p['id']==part_id and p['receipt'] is None for p in parts):
+                # A new speaker can stop an ongoing continuation send without
+                # revoking the reply. A retired owner cannot grant fresh context.
+                if not (work and work.proactive is not None and work.continuation
+                        and self.live(row, payload['gateway_epoch'], sending=False)):
                     payload = {**payload, 'allow_context': False}
             try:
                 changed = self.ledger.ack(delivery, part_id, payload['attempt_id'], payload['result'], payload['message_id'],
@@ -1014,18 +1015,21 @@ class Backend:
                 if work and work.proactive is not None:
                     work.proactive_delivered=True
                     if not live:self.model_runtime.agent.proactive.delivered(work)
+            context_revoked = payload.get('allow_context') is False
+            if context_revoked:
+                self.conversations.revoke_delivery(delivery)
             if work and work.hint and part_id=='0':
                 # Progress occupies one ordinary send slot, but creates no topic
                 # and never completes a request whose answer is still preparing.
-                if changed and (payload['result']!='success' or payload.get('allow_context') is False):
+                if context_revoked or changed and payload['result']!='success':
                     self.finish(work,'aborted',reason='hint_delivery_failed')
                 return {'recorded':True,'duplicate':not changed,**self.snapshot(self.ledger.by_delivery(delivery),payload['gateway_epoch'])}
-            context_revoked = payload.get('allow_context') is False
             history_ready = projection is None or projection['state']=='done'
             if (changed and work and work.chat and payload['result']=='success' and part_id==parts[-1]['id']
                     and (not live or context_revoked or not history_ready)):
                 self.finish(work, 'finished')
-            elif context_revoked and (changed and live or work and work.chat and work.active):
+            elif work and work.active and (context_revoked or projection is not None
+                    and projection['state'] in ('blocked','gap','expired')):
                 self.invalidate_topic(work)
                 self.finish(work, 'aborted', reason='ack_context_revoked')
             elif changed and live and (work.preference_reply or work.quote_turn_only or payload['result']=='success' and not history_ready):
@@ -1113,9 +1117,11 @@ class Backend:
             return self.snapshot(row, payload['gateway_epoch'])
         projection=next((p for p in self.ledger.projection_rows(delivery) if p['part']==part_id),None)
         if projection is not None:
-            candidate=self.model_runtime.agent.store.final_candidate(delivery,part_id)
+            store=self.model_runtime.agent.store
+            candidate=store.final_candidate(delivery,part_id)
             require(projection['state']=='candidate' and candidate is not None
-                    and candidate['digest']==projection['digest'] and candidate['expires']>self.model_runtime.agent.store.clock(),
+                    and candidate['digest']==projection['digest'] and candidate['expires']>store.clock()
+                    and store.candidate_matches(candidate),
                     'chat_final_unavailable',409)
         granted = self.ledger.intent(delivery, part_id, payload['attempt_id'])
         if granted == 'granted' and work.proactive is not None:

@@ -19,6 +19,7 @@ class Anchor:
     snapshot_id: str
     page: int
     expires: float
+    delivery: str = ''
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,17 @@ class Conversations:
                 if anchor.key == key and anchor.lineage == lineage:
                     mapping.pop(identity, None)
 
+    def revoke_delivery(self, delivery):
+        """A later denial can arrive after the delivery worker was removed."""
+        snapshot = self.snapshots.get(delivery)
+        if snapshot is not None:
+            self.invalidate(snapshot.key, snapshot.lineage)
+        else:
+            # Pagination reuses the original snapshot under another delivery ID.
+            for anchor in tuple(self.anchors.values()):
+                if anchor.delivery == delivery:
+                    self.invalidate(anchor.key, anchor.lineage)
+
     def capture(self, work, pages):
         self.sweep()
         if work.anchor is not None and work.operation is not None and work.operation.kind == 'page':
@@ -180,7 +192,7 @@ class Conversations:
             else:
                 context = (replace(context, query_context=None) if hasattr(context, 'query_context')
                            else ReadOnlyContext(snapshot.pages[page].text, query.origin))
-        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires)
+        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires, work.delivery)
         existing = self.anchors.get((snapshot.scope, message_id))
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.

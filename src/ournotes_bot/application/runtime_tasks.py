@@ -48,6 +48,26 @@ async def drain_task(task, *, on_cancel=None):
     return result
 
 
+async def run_reads(coros, stopped):
+    """Fail the batch on a host error, after every owned read has stopped."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    # The model scheduler shields its worker to retain late billing. A revoked
+    # delivery still needs to interrupt the worker's outstanding tool reads.
+    async def interrupt():
+        await stopped.wait()
+        for task in tasks:
+            task.cancel()
+
+    watcher = asyncio.create_task(interrupt())
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        watcher.cancel()
+        for task in tasks:
+            task.cancel()
+        await drain_task(asyncio.gather(watcher, *tasks, return_exceptions=True))
+
+
 async def finish_thread(function, *args, executor=None):
     # The awaiting owner stays registered even after repeated cancellation.
     stop = threading.Event()

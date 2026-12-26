@@ -787,7 +787,7 @@ class ChatAgent:
         self.service_budget=ServiceBudget(runtime.usage,runtime.backend.instance_id,runtime.backend.app_id)
         self.service_lock=asyncio.Lock()
         self.proactive=ProactiveChat(self)
-        self.recovery=ChatRecovery(self)
+        self.recovery=ChatRecovery(self,on_revoke=self.discard_revoked_tasks)
 
     @staticmethod
     def named_group_turn(work):

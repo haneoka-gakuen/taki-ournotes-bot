@@ -12,8 +12,9 @@ from .chat_jobs import ServiceError
 
 
 class ChatRecovery:
-    def __init__(self,agent):
+    def __init__(self,agent,*,on_revoke=None):
         self.agent=agent
+        self.on_revoke=on_revoke
         self.store=agent.store
         self.runtime=agent.runtime
         self.ledger=self.runtime.backend.ledger
@@ -145,7 +146,8 @@ class ChatRecovery:
             if allowed is None:ready=False
             elif not allowed:
                 self.store.revoke_projection(stored)
-                self.agent.discard_revoked_tasks(json.loads(stored['scope']))
+                if self.on_revoke is not None:
+                    self.on_revoke(json.loads(stored['scope']))
                 self.ledger.projection_done(stored['delivery'],stored['part'],'blocked')
         if delivery is None:
             for row in self.store.db.execute('SELECT * FROM chat_final_candidates WHERE (? IS NULL OR scope=?)',

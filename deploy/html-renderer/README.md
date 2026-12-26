@@ -12,7 +12,11 @@
 
 ## 更新共用绘图控件
 
-在 [controls/](controls/) 修改筛选日期、激奏标记或四档难度格。各模板保留自己的样式。日期控件接收原始文字，在翻译标签前插入页面。
+共用控件在 [controls/](controls/) 维护，各模板保留自己的样式。
+
+- `appendFilterDate` 用 `textContent` 写入原始日期文字。活动和卡池要在翻译标签前插入日期。
+- `missionMark` 接收任务名和本次查询的图标表。缺少图标时显示任务名的首字母。
+- `difficultyStrip` 按 EASY、NORMAL、HARD、EXPERT 排列四格。缺档传 `null` 并保留位置。控件返回 HTML，文字只转义一次。活动曲目使用 `readSheet()` 的结果，歌曲列表用 `escapeText` 处理等级。
 
 在本目录运行 `python -B build_controls.py`，将源码和生成的 `templates/*/controls.generated.js` 一起提交。`python -B build_controls.py --check` 只核对文件是否一致。每个模板只加载本目录内的脚本，部署和运行时无需生成文件。
 

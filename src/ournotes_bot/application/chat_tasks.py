@@ -176,7 +176,25 @@ def _cjk_covered(span, text, *, heading=False):
                for i, c in enumerate(span))
 
 
-def _label_supported(label, sentence, clause, server, regions):
+_POINT = re.compile(r'\d\s*(?:点(?!券|数)|时(?!间)|[:：][0-5]\d)')
+_CLOCK = re.compile(r'(?:北京|东京|当地|本地|服务器|日本|标准|开放|开启|开始|截止|结束|公布|刷新)时间|'
+                    r'(?:utc|gmt|jst)(?![a-z])|活动时间|时刻|时段|时间表|时区|钟点|上午|下午|晚上|凌晨', re.I)
+_CLOCK_ACTION = re.compile(r'\d\s*(?:[:：][0-5]\d|[点时]\s*(?:[0-5]?\d\s*分|整|钟|前|后|起|公布|开[放始启]|截止|刷新|结束))')
+
+
+def _clock_value(label, clause, sentence, section):
+    """A daily time or announcement time is not an amount in points."""
+    if not (label.endswith((*_MEASURES, '价格', '单价', '售价', '费用', '消耗')) and _POINT.search(clause)):
+        return False
+    if _CLOCK_ACTION.search(clause) or _CLOCK.search(section) or _CLOCK.search(clause):
+        return True
+    note = re.match(r'[,，]\s*([^,，]*)', sentence.partition(clause)[2])
+    return bool(note and _CLOCK.search(note[1]) and not _NUMBER.search(note[1]))
+
+
+def _label_supported(label, sentence, clause, server, regions, section=''):
+    if _clock_value(label, clause, sentence, section):
+        return False
     # Names and numbers must be local. Do not borrow a neighbour's score.
     if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
         return False
@@ -297,9 +315,9 @@ _QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
 _MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
 _VOID_HEADING = re.compile(r'(?:已|现已|暂时)?(?:废止|废弃|撤销|作废|失效|撤回)|错误示例|过期规则|未经核实')
 _PREVIOUS_FACT = re.compile(
-    r'^(?:前述|上述|以上|前文|上(?:一)?条|此条|该条|这一条|这条|该|此)'
-    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:已经|现已|已)?'
-    r'(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)$')
+    r'^(?:(?P<group>前述|上述|以上|前文|上文)(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?条|此条|该条|这一条|这条|该|此)'
+    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:均|全部|都)?(?:已经|现已|已)?'
+    r'(?:作废|撤回|撤销|废止|废弃|失效|无效|有误|错误|不实|未经核实)(?=$|[,，])')
 _REVOKES_FACT = re.compile(
     r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
     r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
@@ -350,14 +368,16 @@ def _current_statements(statements, server, withdrawn, question):
         # "Unused items are forfeited" states an outcome. It does not
         # withdraw the rule that describes that outcome.
         disposition = _DISPOSITION.match(claim)
-        correction = _REVOKES_FACT.search(claim, disposition.end() if disposition else 0)
+        prior = _PREVIOUS_FACT.match(claim)
+        correction = prior or _REVOKES_FACT.search(claim, disposition.end() if disposition else 0)
         denial = _DENIAL.search(claim)
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
             other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
-            name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
-            if correction and _PREVIOUS_FACT.fullmatch(claim):
+            if prior:
                 name = ''
+            else:
+                name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
             withdrawal = name, _fact_scope(sentence, section)
             if name and withdrawn is not None:
                 withdrawn.add((withdrawal, other))
@@ -366,7 +386,13 @@ def _current_statements(statements, server, withdrawn, question):
             if name:
                 current = [(s, h) for s, h in current if not _withdraws(withdrawal, s, h, question)]
             elif current and correction:
-                current.pop()
+                # A plural reference withdraws the preceding group in this
+                # section. A single reference only affects its neighbour.
+                if prior and prior['group']:
+                    while current and current[-1][0]:
+                        current.pop()
+                else:
+                    current.pop()
             if correction:
                 continue
         current.append((sentence, section))
@@ -484,7 +510,7 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
-    if _VOID_HEADING.search(body) or _DENIAL.search(body) or re.search(r'有误|错误|不实|现行规则', body):
+    if _VOID_HEADING.search(body) or _DENIAL.search(body) or re.search(r'有误|错误|不实|无效|现行规则', body):
         statements = _current_statements(statements, server, withdrawn, question)
     for sentence, section in statements:
         # A general default preceding a contrast is not the field's value.
@@ -536,7 +562,7 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     covered = set()
     if server == 'common' and entity:
         server = entity.get('server') or server
-    for sentence, _ in _fact_sentences(body, label, server=server):
+    for sentence, section in _fact_sentences(body, label, server=server):
         for clause in _field_clauses(sentence, label):
             if entity:
                 clause = _entity_clause(clause, entity, label)
@@ -545,7 +571,7 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
             # A comparison heading does not turn a single-server statement
             # into a shared rule. Respect local qualifiers after the heading.
             regions = _clause_regions(clause, sentence.partition(clause)[0])
-            if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions):
+            if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions, section):
                 continue
             if server == 'common' and not both and regions and not _REGION.search(label):
                 continue
@@ -641,6 +667,8 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 # A restriction may bring a neighbour into the quote. It
                 # cannot lend that neighbour's value to an unrelated field.
                 raw = sentence[parts[start].start():parts[end-1].end()].strip()
+                if _clock_value(label, raw, sentence, section):
+                    continue
                 if not knowledge_passage_supports(raw, label, entity, server):
                     continue
                 while left and _RESTRICTION.search(parts[left-1][0].strip()):
@@ -667,7 +695,7 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                     covered.update(range(left, right))
         if not covered:
             projected = _regional_excerpt(sentence, label, entity, server)
-            if projected:
+            if projected and not _clock_value(label, projected, sentence, section):
                 yield projected, sentence, section
 
 
@@ -711,10 +739,10 @@ def _asked_items(phrase):
             yield item
 
 
-def _check_adjacent_subject(previous, field, source):
+def _check_adjacent_subject(previous, field, source, section):
     if not re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous):
         return False
-    if len(source) >= 2 and not _NAMED_LIST.search(source):
+    if section or (len(source) >= 2 and not _NAMED_LIST.search(source)):
         return True
     # Keep independently named measures parallel when no object is
     # given. Repeating the pair must not turn one into the other's owner.
@@ -763,13 +791,13 @@ def _matches_owner(question, label, claim, context, section):
                 start = item.partition(field)[0].removesuffix('的')
                 if re.fullmatch(r'\w{2,20}', start):
                     subject = start
-                elif subject and not start and not source and claim.startswith(field):
-                    # A complete, newly named property is not owned by
-                    # the previous noun only because it used a possessive.
+                elif subject and not start and not source and not section and claim.startswith(field):
+                    # A new, self-contained property can end a shared subject.
+                    # It cannot override a section identifying the actual owner.
                     edge = _REQUEST_FIELD.search(field)
                     if edge and edge.start() >= 2:
                         subject = ''
-                elif not subject and not start and _check_adjacent_subject(previous, field, source):
+                elif not subject and not start and _check_adjacent_subject(previous, field, source, section):
                     # Collect all mentioned owners before choosing one.
                     # A second owner can make a field-only label ambiguous.
                     boundary = _PROPERTY.search(previous)
@@ -826,6 +854,21 @@ def _approved_sources(task, leases):
             if chunk.chunk_id in task.knowledge_chunks]
 
 
+def _paired_scope_for_field(question, label):
+    # A separate request for both servers can coexist with a later
+    # single-server question. Only an already approved common source
+    # may provide the other value, for that explicitly paired field.
+    field = _REGION.sub('', _normalize_label(label))
+    for part in re.split(r'[。！？!?;；\n,，]', _normalize_label(question)):
+        if not re.match(r'^(?:请问|想问|请查|帮我查)?(?:双服|两服)', part):
+            continue
+        if not re.search(r'各(?:是|为|有)?多少|分别|各自', part) or _REGION.search(part):
+            continue
+        if _REGION.search(label) and _claim_key(field) in _claim_key(_measurement_terms(part)):
+            return True
+    return False
+
+
 def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     """Find one consistent quote. A requested link cannot be repaired by a different source."""
     automatic = ids is None
@@ -836,11 +879,12 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     if not server and len(requested) == 1:
         server = 'jp' if '日服' in requested else 'intl'
     titles = _QUOTED_WORK.findall(question)
+    paired = not entity and _BOTH.search(question) and _paired_scope_for_field(question, label)
     for scope, chunk in sources:
         if not _server_matches(scope.server, label, entity):
             continue
         effective = scope.server
-        if effective == 'common' and server in ('jp', 'intl') and not _BOTH.search(label):
+        if effective == 'common' and server in ('jp', 'intl') and not _BOTH.search(label) and not paired:
             effective = server
         withdrawn = set()
         for excerpt, sentence, section in _reply_excerpts(chunk.text, label, entity, effective,
@@ -918,7 +962,10 @@ def _missing_names(rows, question):
 def _measurement_terms(item):
     """Compare the user's units and limits; never rewrite the quoted fact."""
     item = re.sub(r'(没|未)用完的?', '剩余', item).replace('每次', '单次').replace('每天', '每日')
-    item = re.sub(r'每([日周月年])(?:最多)?(?:能|可以)?(?:购买|买)(?:几|多少)', r'每\1购买上限', item)
+    item = re.sub(r'每([日周月年])(?:最多)?(?:能|可以)?(购买|买|领取|兑换|使用|叠加)(?:几|多少(?!钱))',
+                  lambda m: '每' + m[1] + ('购买' if m[2] == '买' else m[2]) + '上限', item)
+    item = re.sub('多少钱|什么价(?:格)?', '价格', item)
+    item = re.sub('持续(?:多久|多长时间)', '持续时间', item)
     item = re.sub(r'(怎么|如何|怎样)触发', '触发条件', item)
     item = re.sub(r'(?:要)?(?:满|达到|至少)(?:多少|几)[点格次个张]?(?:才能|就能|可|会|时)?(自动)?触发', r'\1触发阈值', item)
     if '剩余' in item:
@@ -941,6 +988,10 @@ def _question_parts(question, name, requirements):
         pending = []
         shared = False
         for part in _asked_items(sentence):
+            # A shared field in one clause does not imply that a later,
+            # explicitly regional field applies to both servers as well.
+            if '双服' in part and (region := _REGION.search(name)):
+                part = part.replace('双服', region[0])
             item = _measurement_terms(part)
             if not item:
                 continue

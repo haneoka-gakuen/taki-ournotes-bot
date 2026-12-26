@@ -333,10 +333,11 @@ class ArenaHistory:
             extra = "d.cards" if decks else "NULL"
             join = "LEFT JOIN arena_decks d USING (board,observed)" if decks else ""
             records = db.execute(f"""SELECT o.observed,o.snapshot,o.scores,o.players,o.conflict,{extra}
-                FROM observations o {join} WHERE o.board=? AND o.first_pos=1 AND o.conflict=0
-                AND o.observed BETWEEN ? AND ? AND o.players IS NOT NULL AND o.received>? AND o.received<=?
+                FROM observations o {join} WHERE o.board=? AND o.first_pos=1
+                AND o.observed BETWEEN ? AND ? AND (o.players IS NOT NULL OR o.conflict=1) AND o.received>? AND o.received<=?
                 ORDER BY o.observed""", (board, season["startAt"], season["endAt"], now - _IDENTITY_MS, now))
-            return tuple(_player_frame(_decode(sid, 1, rec[:5], (), True), matches, rec[5]) for rec in records)
+            return tuple(Frame(rec[0], {}, False, unreliable=True) if rec[4] else
+                         _player_frame(_decode(sid, 1, rec[:5], (), True), matches, rec[5]) for rec in records)
 
     def exchange(self, region, band, seasons, positions, pages, *, race, start_ms, end_ms):
         if not self.enabled:

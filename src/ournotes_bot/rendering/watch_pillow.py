@@ -27,7 +27,11 @@ def _single_observation(row):
 def _section_height(row, full):
     extra = (65 + sum(map(_change_height, row['records'])) if full
              else 0 if _single_observation(row) and not row['records'] else 388)
-    return 124 + (222 + extra if row['player'] else 0)
+    if row.get('tables'):
+        extra = (136 if row['metrics'] else 0) + (290 if row['plot'] else 0)
+        extra += sum(76 * len(table) + 18 for table in row['tables'])
+        return 124 + (222 if row['player'] else 0) + extra
+    return 124 + (222 + extra + (136 if row.get('metrics') else 0) if row['player'] else 0)
 
 
 def _term_height(period, dual):
@@ -69,7 +73,7 @@ def _draw(c, sheet, dual):
     page = sheet.model
     zone = timezone(timedelta(hours=page['zone']))
     suffix = ' AP' if page['arena'] else ''
-    title = {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩'}[page['kind']]
+    title = page['heading']
     scope = '  '.join(s for s in (page['region'], page['timezone'], page['filter'], page['pages']) if s)
 
     def at(stamp, fmt='%m/%d %H:%M'):
@@ -162,6 +166,43 @@ def _draw(c, sheet, dual):
             c.rect(left, min(end, baseline), left+step*.78, max(end, baseline)+2,
                    UP if diff > 0 else DOWN if diff < 0 else DIM)
 
+    def tone(value):
+        return UP if value.startswith('+') else DOWN if value.startswith('-') else MUTED if value == '暂无' else INK
+
+    def measurements(row, y):
+        cells = row['metrics']
+        if cells:
+            c.rect(25, y, 1655, y + 120, ROW)
+            step = 1630 / len(cells)
+            for i, (label, value) in enumerate(cells):
+                x = 25 + (i + .5) * step
+                c.text(x, y + 32, label, 32, MUTED, align='center')
+                c.text(x, y + 85, value, 40, tone(value), True, 'center', step-14)
+            y += 136
+        if plot := row['plot']:
+            for label, height in ((plot['high'], 0), (plot['low'], 1)):
+                c.text(211, y+34+180*height, label, 30, MUTED, align='right', width=202)
+                c.line(230, y+34+180*height, 1540)
+            c.line(230, y+34+180*plot['zero'], 1540, DIM, 2)
+            for i, label in enumerate(plot['ticks']):
+                c.text(230 + 1310*i/4, y+256, label, 30, MUTED, align='center')
+            for dx, dy, up in plot['dots']:
+                x, cy = 230 + dx*1310, y+34 + dy*180
+                c.draw.ellipse(c.xy(x-8, cy-8, x+8, cy+8), UP if up else DOWN)
+            y += 290
+        for table in row['tables']:
+            width = 350 if page['kind'] == 'speed' else 630
+            step = (1630-width) / (len(table[0])-1)
+            for i, cells in enumerate(table):
+                if i % 2:
+                    c.rect(25, y, 1655, y+76, ROW)
+                c.text(39, y+38, cells[0], 32, MUTED if not i else INK, width=width-20)
+                for j, value in enumerate(cells[1:]):
+                    c.text(25+width+(j+.5)*step, y+38, value, 32 if not i else 34,
+                           tone(value) if i else MUTED, bool(i), 'center', step-8)
+                y += 76
+            y += 18
+
     def trend(row, y):
         points = row['points']
         ranks = [r for _, r in points if r is not None]
@@ -248,8 +289,12 @@ def _draw(c, sheet, dual):
         c.rect(0, y, 1680, y+114, RAIL)
         art(row['cover'], 27, y+10, 94, 94)
         c.text(145 if row['cover'] else 35, y+57, row['title'], 44, INK, True, width=920)
-        c.text(1640, y+57, ('最后上榜 ' if row['state'] else '观测于 ') + at(row['visible'])
-               if row['player'] else row['state'], 34, MUTED, align='right')
+        if page['kind'] == 'speed':
+            c.text(1640, y+57, '观测于 ' + at(row['observed'], '%m/%d %H:%M:%S'), 34, MUTED, align='right')
+            measurements(row, y+124)
+        else:
+            c.text(1640, y+57, ('最后上榜 ' if row['state'] else '观测于 ') + at(row['visible'])
+                   if row['player'] else row['state'], 34, MUTED, align='right')
         full = page['kind'] == 'records'
         if row['player']:
             c.text(74, y+213, row['state'] or rank_text(row['rank']), 39, INK, True, 'center', 132)
@@ -269,9 +314,13 @@ def _draw(c, sheet, dual):
                     c.text(74, y+263, row['marker'], 31, UP, align='center')
             grade(row, y+133)
             deck(row['player']['cards'], 1120, y+144)
-            chart = not full and not _single_observation(row)
+            top = y + 341
+            if row['metrics']:
+                measurements(row, top)
+                top += 136
+            chart = page['kind'] == 'main' and not _single_observation(row)
             if chart:
-                trend(row, y+341)
+                trend(row, top)
             if row['records']:
-                records(row, 755 if chart else 25, y+341, full)
+                records(row, 755 if chart else 25, top, full)
         y += _section_height(row, full)

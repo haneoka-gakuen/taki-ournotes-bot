@@ -1,7 +1,7 @@
 // Shared standings typography, portraits, medals, deck slots and regional clocks come from layout.js.
 async function renderWatch(main) {
   const history=page.kind==='history', full=page.kind==='records'
-  const kind=history?'历届战绩':full?'变更记录':'个人战绩'
+  const kind=esc(page.heading)
   const img=(url,cls)=>url?'<img alt="" class="'+cls+'" src="'+esc(url)+'">':''
   const rank=n=>n==null?'—':'T'+n
   const number=n=>n>0&&n<=3?place(n,{rank:n},false):rank(n)
@@ -55,6 +55,7 @@ async function renderWatch(main) {
     const prior=row.priorStamp&&!row.state?label('名次对比 <b>'+short(row.priorStamp)+'</b>'):''
     const head='<div class="w-head">'+title+(row.player?prior+dates+label(when+' <b>'+short(at)+'</b>'):
       label(esc(row.state)))+'</div>'
+    if(page.kind==='speed')return '<div class="w-head">'+title+label('观测于 <b>'+time(row.observed)+'</b>')+'</div>'
     if(!row.player)return head
     const old=row.prior,current=row.rank,move=old&&current?old-current:null
     const change=move===0?label('→','w-was'):move?label((move>0?'↑':'↓')+Math.abs(move),move>0?'plus':'minus'):label(esc(row.marker||''),'plus')
@@ -142,10 +143,33 @@ async function renderWatch(main) {
       lines+dots+labels+'</svg></div>'
   }
 
+  function measurements(row){
+    const tone=v=>v.startsWith('-')?'minus':v.startsWith('+')?'plus':v==='暂无'?'w-was':''
+    let html=''
+    if(row.metrics.length)html+='<div class="w-metrics">'+row.metrics.map(([title,value])=>
+      '<div>'+label(esc(title))+'<b class="'+tone(value)+'">'+esc(value)+'</b></div>').join('')+'</div>'
+    const p=row.plot
+    if(p){
+      const line=(y,color)=>'<path d="M230 '+y+' H1540" stroke="'+color+'" stroke-width="2"/>'
+      const text=(x,y,t,anchor)=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+esc(t)+'</text>'
+      html+='<svg class="w-dots" viewBox="0 0 1680 290">'+line(34,'#414766')+line(214,'#414766')+
+        line(34+180*p.zero,'#adbfdd')+text(211,44,p.high,'end')+text(211,224,p.low,'end')+
+        p.ticks.map((t,i)=>text(230+1310*i/4,266,t,'middle')).join('')+
+        p.dots.map(([x,y,up])=>'<circle cx="'+(230+1310*x)+'" cy="'+(34+180*y)+
+          '" r="8" fill="'+(up?'var(--green)':'var(--pink)')+'"/>').join('')+'</svg>'
+    }
+    for(const table of row.tables){
+      html+='<div class="w-intervals">'+table.map((cells,i)=>
+        '<div>'+cells.map((v,j)=>label(esc(v),i&&j?tone(v):'')).join('')+'</div>').join('')+'</div>'
+    }
+    return html
+  }
+
   function section(row){
     let content=intro(row)
+    content+=measurements(row)
     if(row.player&&full)content+=table(row.records)
-    else if(row.player){
+    else if(row.player&&page.kind==='main'){
       const trend=row.points.filter(p=>p[1]!=null).length>1
       const wide=!trend||row.records.length<2
       if(trend||row.records.length)content+='<div class="w-detail'+(wide?' w-wide':'')+'">'+

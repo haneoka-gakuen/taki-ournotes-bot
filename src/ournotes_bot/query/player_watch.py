@@ -13,13 +13,15 @@ import time
 
 from ..domain.public_queries import PublicQueryError
 from ..domain.query_cancellation import thread_cancel_event
+from ..domain.ranking_changes import HOUR
 from ..domain.regions import REGIONS
-from ..domain.watch_records import Board, Period, PlayerHistory, WatchAnswer, placement, summarize
+from ..domain.watch_activity import speed_table
+from ..domain.watch_records import Board, Period, PlayerHistory, Standing, WatchAnswer, placement, summarize
 from .entity_lexicon import BANDS
 from .event_cutoff_query import SourceError, event_ranking_format
 from .public_queries import _arena_season
 from .ranking_periods import enrich_event, period_matches
-from .watch_arena import arena_frames, arena_latest, arena_pages
+from .watch_arena import arena_frames, arena_latest, arena_pages, arena_race_frames
 from .watch_request import parse_watch
 
 
@@ -44,6 +46,18 @@ def _boards(data, request):
                 continue
             result.append((Board(song.title, song.music_id, song.jacket), song))
     return result
+
+
+def _disputed(saved, latest, profile):
+    """Exact-ID responses may omit a position. Compare only independently verified fields."""
+    if saved.unreliable:
+        return True
+    a, b = saved.rows.get(profile), latest.rows.get(profile)
+    if not a or not b:
+        return bool(saved.complete and b or latest.complete and a)
+    return (a.score != b.score or a.source_zero != b.source_zero
+            or None not in (a.position, b.position) and a.position != b.position
+            or None not in (a.rank, b.rank) and a.rank != b.rank)
 
 
 def _identity(frame, request):
@@ -196,6 +210,8 @@ class _Reader:
             return frames
         if any(f.stamp == latest.stamp and f.truncated for f in frames):
             latest = replace(latest, truncated=True)
+        if r.arena and profile and any(_disputed(f, latest, profile) for f in frames if f.stamp == latest.stamp):
+            latest = replace(latest, unreliable=True)
         # A position locks the foreground observation. A profile lookup can lag local history.
         newer = tuple(f for f in frames if f.stamp > latest.stamp) if r.arena and r.profile else ()
         return tuple(f for f in frames if f.stamp < latest.stamp) + (latest,) + newer
@@ -268,6 +284,21 @@ class _Reader:
             if r.arena:
                 raise PublicQueryError('empty', '该赛季没有对应的乐队联赛。')
             raise PublicQueryError('empty', '本期没有开放所选榜单。' if data.songs else '本期没有歌榜。')
+        if r.mode == 'speed':
+            if len(boards) != 1:
+                raise PublicQueryError('ambiguous', '分速表请指定一个乐队。')
+            board, band = boards[0]
+            frames = arena_race_frames(self.repository, r.region, data, band, r.hours * HOUR, self.deadline)
+            table = speed_table(frames, period, r.hours, r.region)
+            if not table or not table.rows:
+                raise PublicQueryError('no_history', '暂无可比较的前十观测。')
+            label = f'近 {r.hours} 小时　末次前十　区间 AP 变化'
+            if table.limited:
+                label += f'　最近 {len(table.rows)} 段'
+            row = Standing(board, None, table.bounds[1], None, measurement=table)
+            return replace(answer, filter_label=label, period=period, sections=(row,))
+        if r.mode == 'activity':
+            answer = replace(answer, filter_label=f'近 {r.hours} 小时')
         self.preload(data, boards, anchor=True)
         latest = [(board, target, self.latest(data, target, anchor=True, profile=r.profile))
                   for board, target in boards]
@@ -294,7 +325,7 @@ class _Reader:
                 window = replace(period, start=target.effective_start_ms or period.start,
                                  end=target.effective_end_ms or period.end)
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
-                                      score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
+                                      hours=r.hours, score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
         if not any(s.entry for s in sections):
             if r.profile:
                 raise PublicQueryError('not_found', f'本期没有查到该玩家的上榜记录，可用 {r.command} {r.region} {r.profile} 历史。')
@@ -302,9 +333,9 @@ class _Reader:
         return replace(answer, period=period, sections=tuple(sections))
 
 
-def execute_watch(arguments, repository, *, arena=False, default='jp'):
+def execute_watch(arguments, repository, *, arena=False, default='jp', action='查岗'):
     try:
-        request = parse_watch(arguments, arena=arena, default=default)
+        request = parse_watch(arguments, arena=arena, default=default, action=action)
     except ValueError as exc:
         return WatchAnswer(default, arena, 'main', status='invalid_arguments', message=str(exc))
     try:

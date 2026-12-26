@@ -556,7 +556,9 @@ class CommandResult:
 
 
 def is_watch_command(head: str, subcommand: str) -> bool:
-    return (head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff") and subcommand in {"查岗", "查崗"}
+    if head == "查激奏榜线":
+        return subcommand in {"查岗", "查崗", "稼动", "稼動", "分速表"}
+    return ALIASES.get(head) == "event_cutoff" and subcommand in {"查岗", "查崗"}
 
 
 HELP_HEADS = frozenset({"帮助", "help", "菜单", "指令", "ヘルプ"})
@@ -586,7 +588,7 @@ def command_help(text: str) -> Guide | str | None:
     words = topic.split()
     if len(words) == 2 and is_watch_command(*words):
         parent = _HELP_ALIASES.get(words[0], words[0])
-        return replace(GUIDES[locale][parent], show_watch=True)
+        return replace(GUIDES[locale][parent], show_watch=words[1] in {"查岗", "查崗"})
     if len(words) != 1:
         return HELP_TEXTS[locale]
     if preference_argument(topic) is not None:
@@ -607,7 +609,7 @@ def resolve_command(content: str, repository: SongRepository, *,
         subcommand = arguments.split(None, 1)
         if subcommand and is_watch_command(head, subcommand[0]):
             from .query.player_watch import execute_watch
-            answer = execute_watch(subcommand[1] if len(subcommand) > 1 else "", repository,
+            answer = execute_watch(subcommand[1] if len(subcommand) > 1 else "", repository, action=subcommand[0],
                                    arena=head == "查激奏榜线",
                                    default=CURRENT_REGION.get().code)
             return CommandResult(("player_watch", "", None), watch=answer)

@@ -31,6 +31,8 @@ class Guide:
         if self.topic in ("查曲", "查谱面", "查卡", "查留影卡", "查角色", "查活动", "查卡池", "2"):
             return t("条件可乱序，英文不分大小写", "Any order, case-insensitive",
                      "条件は順不同、英字の大小は不問")
+        if self.topic == "查激奏榜线":
+            return t("查岗、稼动、分速表紧跟指令名", "Subcommand first, then options", "サブコマンドを先に指定")
         if self.show_watch:
             return t("查岗紧跟指令名", "Put 查岗 after the command", "コマンドの直後に 查岗")
         return t("可选参数", "Options", "オプション")
@@ -52,10 +54,12 @@ class Guide:
         period = (t("开放时间", "Open", "開催期間"), "当前    历史    全部    11月")
         rank = (t("名次", "Ranks", "順位"), "T50    1-20    T1 T10 T50")
         watch = (t("查玩家", "Player", "プレイヤー"), "查岗 T10    查岗 T10 记录")
+        analysis = ((t("稼动", "Activity", "稼働"), "稼动 MyGO T10 3小时"),
+                    (t("分速表", "Intervals", "区間差"), "分速表 MyGO 60分")) if self.topic == "查激奏榜线" else ()
         if self.show_watch:
             return (server, (t("选手", "Player", "プレイヤー"), t("T10    玩家 ID", "T10    Player ID", "T10    プレイヤーID")),
                     (t("变动", "Changes", "変動"), "T10 记录"),
-                    (t("战绩", "Results", "戦績"), "T10 历史 11月"))
+                    (t("战绩", "Results", "戦績"), "T10 历史 11月"), *analysis)
         return {
             "查曲": (song, colors, (t("曲种", "Genre", "曲種"), "原创   翻唱   J-POP   动画"),
                      difficulty, (t("整数等级", "Level", "整数Lv"), "EX24    25-27    25以下"),
@@ -82,7 +86,7 @@ class Guide:
                       (t("榜别", "Board", "対象"), "总榜    单曲"), rank, watch),
             "查激奏榜线": (server, (t("赛季", "Season", "シーズン"), "赛季=2    11月"),
                          rank, (t("走势", "Trend", "推移"), "单档 100    单档 100 历史"),
-                         (t("竞速", "Race", "競争"), "前十竞速 30分 对比 T3"), watch),
+                         (t("竞速", "Race", "競争"), "前十竞速 30分 对比 T3"), watch, *analysis),
             "查激奏舞台": (server, (t("乐队", "Band", "バンド"), "MyGO    Ave Mujica")),
             "查竞技场": (server, (t("模式", "Mode", "モード"), "总览    榜单")),
             "一图流": (server,), "主服务器": (server,),

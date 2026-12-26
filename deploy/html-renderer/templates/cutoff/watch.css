@@ -57,6 +57,15 @@ main.broad.watch section:first-of-type {margin-top:0}
 .watch .w-bars i {flex:1; position:relative; min-height:4px; background:currentColor}
 .watch .w-bars i.flat {background:#75809d}
 .watch .w-bars i.unknown {background:none}
+.watch .w-metrics {display:grid; grid-auto-flow:column; grid-auto-columns:1fr; margin:0 25px 16px; padding:12px 0; background:#252644; text-align:center; color:var(--soft); font-size:32px}
+.watch .w-metrics b {display:block; font-size:40px; font-weight:620; overflow-wrap:anywhere; margin-top:5px}
+.watch .w-dots {display:block; width:100%; fill:var(--soft); font-size:30px}
+.watch .w-intervals {margin:0 25px 18px; text-align:center; font-size:34px; font-weight:600}
+.watch .w-intervals>div {display:grid; grid-template-columns:630px; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); align-items:center; min-height:76px; overflow-wrap:anywhere}
+.watch.w-speed .w-intervals>div {grid-template-columns:350px}
+.watch .w-intervals>div:nth-child(even) {background:#252644}
+.watch .w-intervals>div:first-child {color:var(--soft); font-size:32px; font-weight:460}
+.watch .w-intervals span:first-child {text-align:left; padding-left:14px; font-size:32px; font-weight:460}
 .watch .w-detail {display:grid; grid-template-columns:724px minmax(0,1fr); gap:32px; padding-inline:25px}
 .watch .w-detail.w-wide {grid-template-columns:minmax(0,1fr)}
 .watch .w-trend {display:flex; flex-direction:column; justify-content:space-between}

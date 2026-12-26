@@ -55,6 +55,7 @@ _AMOUNT = re.compile(
     r'(?:为|是|每级|固定|统一|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
     r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
 _BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|、)?\s*国际服|国际服\s*(?:与|和|及|、)?\s*日服')
+_SHARED_PREFIX = re.compile(r'^(?:' + _BOTH.pattern + r')(?:均|都)?(?:适用|共用|通用|一致)的?')
 _JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
 _NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:' + _JOIN + ')')
 _SHARED = re.compile(r'分别|(?<!平)均|[各都](?=[为是])')
@@ -81,12 +82,18 @@ def _clause_regions(clause, prefix):
     return set(prior[-1:])
 
 
+def _shared_value(clause):
+    # “两服均适用” qualifies the scope, not the value of a list of fields.
+    prefix = _SHARED_PREFIX.match(clause)
+    return _SHARED.search(clause, prefix.end() if prefix else 0)
+
+
 def _field_clauses(sentence, label):
     measured = label.endswith(_MEASURES)
     for clause in re.split(r'[,/且]+' if measured else r'[,/]+', sentence):
         # Qualifiers before an exclusive subject do not share its value.
         clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
-        marker = _SHARED.search(clause)
+        marker = _shared_value(clause)
         if marker and not re.search(r'\d\s*[%倍]', clause[:marker.start()]):
             # A shared predicate must supply a value for every subject.
             # For “分别” a region pair is two subjects even when it is one
@@ -131,7 +138,7 @@ def _has_amount(label, clause):
         return subject in (name, name[:-2] + '的' + name[-2:])
     # The subject of a condition must not borrow the neighbouring
     # subject's multiplier ("在 COMBO 满连时 JUST 加成 12%").
-    if not _SHARED.search(clause):
+    if not _shared_value(clause):
         markers = re.findall(r'[a-z]+', label)
         if markers:
             names = re.findall(r'[a-z]+', re.split(r'[+-]?\d+\s*[%倍]', clause, 1)[0])
@@ -141,11 +148,11 @@ def _has_amount(label, clause):
         return True
     # A points bonus is a quantity only when it is the whole value of
     # this property. A clock time such as "22点后开启" is not a bonus.
-    if (label.endswith('加成') and not _SHARED.search(clause)
+    if (label.endswith('加成') and not _shared_value(clause)
             and re.search(re.escape(label) + r'(?:为|是)\s*[+-]?\d+(?:\.\d+)?\s*点$', clause)):
         return True
     # Prefer the full field name when the same modifier occurs more than once.
-    if label in clause and clause.count(label[-2:]) > 1 and not _SHARED.search(clause):
+    if label in clause and clause.count(label[-2:]) > 1 and not _shared_value(clause):
         return any(_AMOUNT.match(clause, m.end()) for m in re.finditer(re.escape(label), clause))
     anchors = [label[-2:], *_LATIN.findall(label)]
     if label.endswith('数值'):
@@ -703,7 +710,6 @@ def _reply_excerpt(body, label, entity, server):
     return next((s for s, _, _ in _reply_excerpts(body, label, entity, server)), '')
 
 
-_SHARED_PREFIX = re.compile(r'^(?:' + _BOTH.pattern + r')(?:均|都)?(?:适用|共用|通用|一致)的?')
 _SUBJECT = re.compile(r'^(?:日服|国际服|双服|两服)?(\w{2,20}?)的')
 _COLOR = re.compile(r'([\u3400-\u9fff]色)(?=资料|规则|演出|活动|的)')
 _ANAPHORA = re.compile(r'^(?:它|该项|其|前者|后者|上述|前述|同上|这(?:种|个|类|张|首))')
@@ -765,7 +771,8 @@ def _matches_owner(question, label, claim, context, section):
         region = _REGION.match(claim)
         earlier = _REGION.findall(context.removesuffix(claim))
         if not region or not earlier or earlier[-1] == region[0]:
-            owner = _SUBJECT.match(_scope_parts(context)[1])
+            # A statement shared by both servers still has its own subject.
+            owner = _SUBJECT.match(_SHARED_PREFIX.sub('', _scope_parts(context)[1]))
     if owner and owner[1] not in question:
         hint = owner.string[owner.end():].strip()[:2]
         if hint and '的' in question and hint in question:

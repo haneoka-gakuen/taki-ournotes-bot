@@ -54,7 +54,7 @@ _QUALIFIERS = (
 _AMOUNT = re.compile(
     r'(?:为|是|每级|固定|统一|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
     r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
-_BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|、)?\s*国际服|国际服\s*(?:与|和|及|、)?\s*日服')
+_BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|跟|、)?\s*国际服|国际服\s*(?:与|和|及|跟|、)?\s*日服')
 _SHARED_PREFIX = re.compile(r'^(?:' + _BOTH.pattern + r')(?:均|都)?(?:适用|共用|通用|一致)的?')
 _JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
 _NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:' + _JOIN + ')')
@@ -285,7 +285,8 @@ def _entity_clause(clause, entity, label):
     before, field, _ = clause.partition(label)
     event = re.search(r'(?:触发|生效|发动|登场|上场|激活|在场)(?:时|后|期间)', before) if field else None
     actor = before[event.end():].strip().removesuffix('的') if event else ''
-    start = event.end() if actor and actor not in {'自己', '自身', '其', '本卡', '该卡'} else 0
+    reflexive = re.match(r'(?:自己|自身|其|本卡|该卡)(?:$|的|在)', actor)
+    start = event.end() if actor and not reflexive else 0
     title = _normalize_label(str(entity.get('name') or ''))
     if title and not title.isdecimal():
         name = re.escape(title)
@@ -389,37 +390,39 @@ def _current_value(sentence):
     _, claim = _scope_parts(sentence)
     change = _REVISED_FACT.match(claim)
     if (change and change['name'].rstrip().endswith(_MEASURES)
-            and re.fullmatch(r'[+-]?\d+(?:\.\d+)?\s*[%％倍点]', change['value'])):
+            and re.fullmatch(_MEASURE_VALUE + r'(?:[,，](?:仅限|只限)[\u4e00-\u9fff]{1,12})?', change['value'])):
         return sentence.removesuffix(claim) + change['name'] + '为' + change['value']
     return sentence
 
 
-def _surviving_facts(statements, withdrawal, question):
-    for sentence, section in statements:
-        if not _withdraws(withdrawal, sentence, section, question):
-            yield sentence, section
-            continue
-        # Keep a sibling value only when every clause independently names
-        # a requested measure. Never detach a condition or infer a subject.
-        heading, body = _scope_parts(sentence)
-        if (heading and not _BOTH.search(heading)) or _REGION.search(body):
-            continue
-        parts = [part.strip() for part in re.split('[,，]', body)]
-        if len(parts) < 2:
-            continue
-        values = [re.fullmatch(r'(\w{1,32}(?:加成|倍率|数值))\s*[为是]\s*[+-]?\d+(?:\.\d+)?\s*[%％倍点]', part)
-                  for part in parts]
-        if all(match and match[1] in question for match in values):
-            parts[0] = sentence.removesuffix(body) + parts[0]
-            for part in parts:
-                if not _withdraws(withdrawal, part, section, question):
-                    yield part, section
+_MEASURE_VALUE = r'[+-]?\d+(?:\.\d+)?\s*[%％倍点]'
+_INDEPENDENT_VALUE = re.compile(
+    r'(?P<field>\w{1,32}?' + _MEASURE + r')\s*(?:[为是]|' + _REPLACEMENT + r')\s*' + _MEASURE_VALUE)
+
+
+def _parallel_values(sentence, question, changed=''):
+    # A changed field may share a sentence with a separate, untouched
+    # measure. Only split values whose names are independently known.
+    if '，' not in sentence and ',' not in sentence:
+        return (sentence,)
+    scope, body = _scope_parts(sentence)
+    if not scope and (region := _REGION.match(body)):
+        scope, body = region[0], body[region.end():]
+    if _REGION.search(body):
+        return (sentence,)
+    parts = [s.strip() for s in re.split('[，,]', body)]
+    for part in parts:
+        item = _INDEPENDENT_VALUE.fullmatch(part)
+        if not item or (item['field'] != changed and item['field'] not in question):
+            return (sentence,)
+    return [scope + '：' + part if scope else part for part in parts]
 
 
 def _current_statements(statements, server, withdrawn, question):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
-    for sentence, section in statements:
+    values = ((part, h) for text, h in statements for part in _parallel_values(text, question))
+    for sentence, section in values:
         _, claim = _scope_parts(sentence)
         # "Unused items are forfeited" states an outcome. It does not
         # withdraw the rule that describes that outcome.
@@ -461,7 +464,8 @@ def _current_statements(statements, server, withdrawn, question):
             if other:
                 continue
             if name:
-                current = list(_surviving_facts(current, withdrawal, question))
+                current = [(part, h) for text, h in current for part in _parallel_values(text, question, name)
+                           if not _withdraws(withdrawal, part, h, question)]
             elif current and correction:
                 # A plural reference withdraws the preceding group in this
                 # section. A single reference only affects its neighbour.
@@ -619,6 +623,16 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
             yield previous if original else value, prior_section
 
 
+def _field_server(label, entity, server):
+    """Use an explicit comparison column when the passage covers both servers."""
+    if server in ('jp', 'intl'):
+        return server
+    regions = set(_REGION.findall(label))
+    if len(regions) == 1:
+        return 'jp' if '日服' in regions else 'intl'
+    return (entity or {}).get('server') or server
+
+
 def knowledge_passage_supports(body, label, entity=None, server=''):
     """Conservative, local test of field support. Never score generated answer text."""
     label = _normalize_label(label)
@@ -645,8 +659,7 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
                 return False
         return True
     covered = set()
-    if server == 'common' and entity:
-        server = entity.get('server') or server
+    server = _field_server(label, entity, server)
     for sentence, section in _fact_sentences(body, label, server=server):
         for clause in _field_clauses(sentence, label):
             if entity:
@@ -723,12 +736,7 @@ def _regional_excerpt(sentence, label, entity, server):
 
 def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question=''):
     """Return an intact, bounded source span, never a generated claim or metadata."""
-    if server == 'common':
-        if entity:
-            server = entity.get('server') or server
-        regions = set(_REGION.findall(label))
-        if len(regions) == 1:
-            server = 'jp' if '日服' in regions else 'intl'
+    server = _field_server(label, entity, server)
     for sentence, section in _fact_sentences(body, label, server=server, original=True,
                                               withdrawn=withdrawn, question=question):
         if sentence.endswith(('…', '...')):
@@ -859,6 +867,8 @@ def _matches_owner(question, label, claim, context, section):
         return True
     prefix, present, _ = claim.partition(field)
     source = owner[1] if owner else prefix.removesuffix('的') if present else ''
+    if _REGION.fullmatch(source):
+        source = ''
     requested = _SUBJECT.match(label)
     candidates = set()
     for group in re.split(r'[,，;；]', query):
@@ -904,6 +914,8 @@ def _matches_owner(question, label, claim, context, section):
     if len(candidates) != 1:
         return False
     expected, = candidates
+    if source == expected:
+        return True
     location = re.fullmatch(r'(.{2,16}?)(?:里面|里|中|内)', expected)
     if location:
         if not source:
@@ -940,15 +952,35 @@ def _approved_sources(task, leases):
             if chunk.chunk_id in task.knowledge_chunks]
 
 
+def _comparison_query(question):
+    """Treat a server pair before and after a single field alike."""
+    query = _BOTH.sub('双服', _normalize_label(question))
+    if '双服' not in query:
+        return query
+    # Keep punctuation and neighbouring requests intact. A request naming
+    # one server as well as a pair needs its own scope check below.
+    parts = re.split(r'([。!?;\n])', query)
+    for index, part in enumerate(parts):
+        if part.count('双服') != 1 or _REGION.search(part):
+            continue
+        match = re.match(r'(请问|想知道|想问|请查|帮我查|请比较|比较)?'
+                         r'([\w -]{2,32}?)(?:在|,)?双服(?=各|分别|都|是|有区别)', part)
+        if match:
+            parts[index] = (match[1] or '') + '双服' + match[2] + part[match.end():]
+        elif part.startswith('双服,'):
+            parts[index] = '双服' + part[3:].lstrip()
+    return ''.join(parts)
+
+
 def _paired_scope_for_field(question, label):
     # A separate request for both servers can coexist with a later
     # single-server question. Only an already approved common source
     # may provide the other value, for that explicitly paired field.
     field = _REGION.sub('', _normalize_label(label))
-    for part in re.split(r'[。！？!?;；\n,，]', _normalize_label(question)):
-        if not re.match(r'^(?:请问|想问|请查|帮我查)?(?:双服|两服)', part):
+    for part in re.split(r'[。！？!?;；\n,，]', _comparison_query(question)):
+        if not re.match(r'^(?:请问|想知道|想问|请查|帮我查|请比较|比较)?双服', part):
             continue
-        if not re.search(r'各(?:是|为|有)?多少|分别|各自', part) or _REGION.search(part):
+        if _REGION.search(part) or not re.search(r'多少|分别|各自|比较|区别', part):
             continue
         if _REGION.search(label) and _claim_key(field) in _claim_key(_measurement_terms(part)):
             return True
@@ -967,11 +999,11 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     titles = _QUOTED_WORK.findall(question)
     paired = not entity and _BOTH.search(question) and _paired_scope_for_field(question, label)
     for scope, chunk in sources:
-        if not _server_matches(scope.server, label, entity):
-            continue
         effective = scope.server
         if effective == 'common' and server in ('jp', 'intl') and not _BOTH.search(label) and not paired:
             effective = server
+        if not _server_matches(effective, label, entity):
+            continue
         withdrawn = set()
         for excerpt, sentence, section in _reply_excerpts(chunk.text, label, entity, effective,
                                                           withdrawn=withdrawn, question=question):
@@ -996,6 +1028,7 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
             if automatic or chunk.chunk_id in ids:
                 match = excerpt, chunk
                 match_section = section
+                match_server = _field_server(label, entity, effective)
         withdrawals.extend((chunk.chunk_id, item, other) for item, other in withdrawn)
     if match and withdrawals:
         # An approved correction can arrive in a *different* visible
@@ -1008,7 +1041,9 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
             # A local exception on the opposite server is not grounds
             # to keep describing the surviving value as shared.
             if other and _BOTH.search(_scope_parts(match[0])[0]):
-                region = '日服' if server == 'jp' else '国际服'
+                region = {'jp': '日服', 'intl': '国际服'}.get(match_server)
+                if not region:
+                    return None
                 match = region + '：' + _scope_parts(match[0])[1], match[1]
     return match
 
@@ -1129,7 +1164,7 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
     name = _normalize_label(row['label'])
     if not re.fullmatch(r'[a-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
         return None
-    query = _BOTH.sub('双服', _normalize_label(question)).replace('通用', '共用')
+    query = _comparison_query(question).replace('通用', '共用')
     name = _BOTH.sub('双服', name).replace('底层机制', '机制')
     for left, right in re.findall(r'([\u3400-\u9fff]{2})与([\u3400-\u9fff]{2})', name):
         query = re.sub(left + '[与和]' + right, left + right, query)
@@ -1187,6 +1222,17 @@ def _unanswered_names(question, requirements, missing):
         names = _missing_names(missing, question)
         if names:
             return names
+        # “Both servers, separately” names two columns even if the
+        # question does not spell out the two server names.
+        if len(requirements) == 2 and len(missing) == 1:
+            name = missing[0]['label']
+            region = _REGION.match(name)
+            if region and _paired_scope_for_field(question, name):
+                field = name[region.end():]
+                if {r['label'] for r in requirements} == {'日服' + field, '国际服' + field}:
+                    names = _missing_names(missing, _BOTH.sub('日服和国际服', _comparison_query(question)))
+                    if names:
+                        return names
         # The requirement can spell out that a number or unit is needed.
         # Only use a shorter form if the user actually used that wording.
         short = [dict(label=re.sub(r'(?<=时间)单位$|(?<=加成)数值$', '', row['label'])) for row in missing]

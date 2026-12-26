@@ -7479,6 +7479,19 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(info['reply_confirmed'], 1)
                 self.assertFalse(any(row['complete'] for row in task.coverage()['items']))
 
+        chunk.text = '两服均适用的星砂加成为17%。国际服星砂加成已撤回。'
+        proof.scope.server = 'common'
+        for question in ('两服的星砂加成各是多少？', '星砂加成在两服分别是多少？', '两服的星砂加成是多少？'):
+            with self.subTest(question=question):
+                task = ResearchTask(knowledge_chunks={'issued'})
+                items = [dict(label=name, knowledge=True, entity_refs=[], fields=[], difficulty='')
+                         for name in ('国际服星砂加成', '日服星砂加成')]
+                task.set_requirements(question, [], items, [proof], question=question, server='jp')
+                answer, info = grounded_knowledge_reply(task, [proof], question, '两服都是99%。', 200, server='jp')
+                self.assertEqual(answer.rstrip('。'), '日服：星砂加成为17%。国际服星砂加成没查到')
+                self.assertEqual(info['reply_confirmed'], 1)
+                self.assertFalse(any(row['complete'] for row in task.coverage()['items']))
+
     def test_reply_diagnostics_cannot_contain_prose_or_overstate_supported_items(self):
         from ournotes_bot.application.diagnostics import Diagnostics
 
@@ -7570,6 +7583,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(supports('日服得分加成10%，国际服得分加成20%。', label, server='common'))
                 self.assertTrue(supports('日服与国际服得分加成均为10%。', label, server='common'))
         self.assertFalse(supports('日服得分加成10%，国际服未公布。', '两服得分加成差异', server='common'))
+        body = '日服得分加成10%，国际服得分加成未公布。'
+        self.assertTrue(supports(body, '日服得分加成', server='common'))
+        self.assertFalse(supports(body, '国际服得分加成', server='common'))
 
     async def test_task_cancel_requires_an_instruction_even_on_an_inherited_plan(self):
         from types import SimpleNamespace
@@ -7686,6 +7702,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             with self.subTest(actor=actor):
                 self.assertIs(supports(trigger, '得分加成', card, 'jp'), owner)
                 self.assertIs(supports('星灯触发时自身的得分加成为17%。', '得分加成', card, 'jp'), not owner)
+                self.assertIs(supports('星灯上场后自身的基础得分加成为17%。', '得分加成', card, 'jp'), not owner)
 
     def test_research_counts_require_a_plan_and_visible_support(self):
         from ournotes_bot.application.chat_tasks import ResearchTask
@@ -7979,6 +7996,30 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
              ['双服共用：星砂加成为17%。国际服星砂加成的说法已取消。'], 'intl', ''),
             ('国际服星砂加成和月尘加成各是多少？', '月尘加成',
              ['双服共用：星砂加成为17%，月尘加成为23%。国际服星砂加成已撤回。'], 'intl', '月尘加成为23%'),
+            ('日服和国际服的星砂加成各是多少？', '日服星砂加成',
+             ['两服均适用的星砂加成为17%。国际服星砂加成已撤回。'], 'intl', '日服：星砂加成为17%'),
+            ('国际服和日服的星砂加成各是多少？', '国际服星砂加成',
+             ['两服均适用的星砂加成为17%。国际服星砂加成已撤回。'], 'jp', ''),
+            ('两服的星砂加成各是多少？', '日服星砂加成',
+             ['两服均适用的星砂加成为17%。日服星砂加成已撤回。'], 'intl', ''),
+            ('国际服晚风加成是多少？', '晚风加成',
+             ['双服共用：暖阳加成为16%，晚风加成为28%。国际服暖阳加成已撤回。'], 'intl', '28%'),
+            ('国际服暖阳加成和晚风加成各是多少？', '晚风加成',
+             ['国际服暖阳加成现为32%，晚风加成为28%。'], 'intl', '28%'),
+            ('国际服暖阳加成和晚风加成各是多少？', '晚风加成',
+             ['国际服暖阳加成为16%，晚风加成为28%。国际服晚风加成已更正为36%。'], 'intl', '36%'),
+            ('国际服暖阳加成是多少？', '暖阳加成', ['国际服暖阳加成已更正为32%，仅限周末。'], 'intl', '仅限周末'),
+            ('国际服暖阳加成是多少？', '暖阳加成', ['国际服暖阳加成已更正为32%。仅限周末。'], 'intl', '仅限周末'),
+            ('国际服暖阳加成和晚风加成各是多少？', '晚风加成',
+             ['仅限周末暖阳加成为16%，晚风加成为28%。国际服暖阳加成已撤回。'], 'intl', ''),
+            ('想知道日服和国际服的星砂加成分别是多少？', '日服星砂加成',
+             ['双服共用：星砂加成为17%。国际服星砂加成已撤回。'], 'intl', '日服：星砂加成为17%'),
+            ('星砂加成两服各是多少？', '国际服星砂加成',
+             ['双服共用：星砂加成为17%。国际服星砂加成已撤回。'], 'jp', ''),
+            ('两服的星砂加成是多少？', '国际服星砂加成',
+             ['双服共用：星砂加成为17%。国际服星砂加成已撤回。'], 'jp', ''),
+            ('两服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包购买上限',
+             ['双服共用：礼包购买上限为3次。'], 'intl', ''),
             ('日服和国际服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包价格', ['日服礼包价格为30元。'], 'common', '30元'),
             ('两服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包价格', ['日服礼包价格为30元。'], 'intl', '30元'),
             ('两服的礼包价格各是多少？国际服礼包购买上限是多少？', '日服礼包购买上限', ['日服礼包购买上限为3次。'], 'intl', ''),

@@ -3358,7 +3358,12 @@ class ChatAgent:
                             return skip_proactive_evidence('unsupported_lookup')
                         text = '光凭这几句，我还不能确认。'
                     reply = {}
-                    if work.chat_task.goal or 'taki_evidence' in text.casefold():
+                    # A detached quotation may create an editing plan without
+                    # querying any knowledge. It still uses normal compaction.
+                    quote_only = (work.quote_turn_only and not work.knowledge_scope_leases
+                                  and not any(key[0] in ('knowledge_search', 'knowledge_read')
+                                              for key, _ in seen.values()))
+                    if (work.chat_task.goal and not quote_only) or 'taki_evidence' in text.casefold():
                         text, reply = grounded_knowledge_reply(
                             work.chat_task, work.knowledge_scope_leases, work.public_question,
                             text, work.text_limit - len(reply_prefix))

@@ -7310,6 +7310,36 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                      '活动期间，JUST 加成 12%，结束后恢复正常'):
             self.assertEqual(_reply_excerpt(body, label, None, 'jp'), body)
 
+    def test_following_limits_and_corrections_are_not_discarded(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        label = 'JUST 加成'
+        fact = '红色演出 JUST 加成为 12%'
+        for tail in ('，只有满破后生效', '，只能触发一次', '，活动曲除外', '。仅限满破的成员'):
+            with self.subTest(tail=tail):
+                answer = _reply_excerpt(fact + tail, label, None, 'jp')
+                self.assertIn(fact, answer)
+                self.assertIn(tail[1:], answer)
+        for body in (fact+'。实际为15%。', fact+'，旧版已改为15%。', fact+'，并非正式数值。',
+                     '旧版'+fact+'，新版尚未公布。', '12% 是旧版数据，红色演出 JUST 加成待调整。'):
+            self.assertFalse(knowledge_passage_supports(body, label, server='jp'), body)
+            self.assertFalse(_reply_excerpt(body, label, None, 'jp'), body)
+        self.assertTrue(knowledge_passage_supports('12% 是 JUST 的加成。', label, server='jp'))
+
+    def test_region_restrictions_survive_headings_and_blank_lines(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        fact = '红色演出 JUST 加成为 12%。'
+        for scope in ('### 国际服\n', '以下仅国际服生效。', '仅适用于国际服。\n\n', '## 国际服\n### 红色演出\n'):
+            body = scope + fact
+            with self.subTest(scope=scope):
+                self.assertFalse(knowledge_passage_supports(body, 'JUST 加成', server='jp'))
+                self.assertFalse(_reply_excerpt(body, '日服 JUST 加成', None, 'common'))
+                self.assertIn('12%', _reply_excerpt(body, 'JUST 加成', None, 'intl'))
+        self.assertFalse(_reply_excerpt('国际服目前，'+fact, 'JUST 加成', None, 'common'))
+        self.assertIn('12%', _reply_excerpt('## 国际服\n## 日服\n'+fact, 'JUST 加成', None, 'jp'))
+        self.assertIn('12%', _reply_excerpt('### 双服共用\n'+fact, '两服 JUST 加成', None, 'common'))
+
     def test_missing_subjects_must_come_from_the_question(self):
         from ournotes_bot.application.chat_tasks import _missing_names
 

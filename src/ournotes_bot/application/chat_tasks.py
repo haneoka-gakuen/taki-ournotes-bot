@@ -34,7 +34,7 @@ _MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 _RANKING = re.compile(r'榜单|排行榜|曲榜|排名|名次|档线|第\s*\d+\s*名|\b(?:rank|top)\s*\d*', re.I)
 _UNRESOLVED = re.compile(
     r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知|录入|收录)|没有(?:公布|说明|给出|提供|记录)|'
-    r'暂缺|待补充|待更新|如下|无记录|请见|见下文|'
+    r'暂缺|待补充|待更新|待调整|如下|无记录|请见|见下文|'
     r'尚无|暂无|不详|不明|(?:暂不|尚待|等待)公布|待(?:定|确认|核实)|无数据|请参见|详见|目录|发布于|更新于')
 _NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
 _PREDICATE = re.compile(r'(?:为|是|位于|(?<!正)在|设在|需(?:要)?|须|[仅只](?:在|能|可|限)|凭|通过|没有|不限|不得|不可|不能|未开放|直接|[:])\s*[^\W_][^\s]')
@@ -64,7 +64,8 @@ _MEASURES = ('加成', '倍率', '数值')
 _REGION = re.compile('日服|国际服')
 _RETRACTED = re.compile(
     r'错误(?:示例|说法|案例)|(?:说法|示例|描述|数据|结论|示范|信息)(?:是|为)?(?:不正确|错误|有误|不实|不成立|已作废)|'
-    r'\d[^,，]*[,，]\s*(?:实际(?:是|为)|应为|更正为)')
+    r'(?:旧版|原来).{0,100}新版(?:尚未|未|暂未)|(?:旧版|现已|已|重新)(?:调整|更正|改)为|'
+    r'并非(?:正式|实际|现行|正确|当前)|\d[^,，]*[,，]\s*(?:实际(?:是|为)|应为|更正为)')
 
 
 def _clause_regions(clause, prefix):
@@ -113,7 +114,11 @@ def _has_amount(label, clause):
         return True
     if re.search(r'并非|不是|不为|合计|总计|共计', clause):
         return False
-    if re.search(r'为零|无加成|^\d+(?:\.\d+)?\s*[%倍]\s*[是为]', clause):
+    reverse = re.match(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(.+)$', clause)
+    if reverse:
+        name = re.sub(r'\s+', '', label)
+        return re.sub(r'\s+', '', reverse[1]) in (name, name[:-2] + '的' + name[-2:])
+    if re.search(r'为零|无加成', clause):
         return True
     # Prefer the full field name when the same modifier occurs more than once.
     if label in clause and clause.count(label[-2:]) > 1 and not _SHARED.search(clause):
@@ -243,22 +248,76 @@ def _entity_clause(clause, entity, label):
     return ''
 
 
-def _fact_sentences(body, label, *, original=False):
-    # A ranking heading describes the entire list, including subsequent
-    # lines. Blank lines and Markdown headings start a new block.
+_SCOPE_LINE = re.compile(
+    r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
+    r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
+_CORRECTION = re.compile(r'^(?:实际(?:是|为)|更正(?:为|后|说明)|应为|已改为|现改为|以上有误|此说法有误|并非)')
+_POST_LIMIT = re.compile(r'^(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|[^，,]{1,20}除外)')
+
+
+def _scoped_sentences(body, label):
+    """Carry section scope through subordinate headings and blank lines."""
     ranking = False
     wants_ranking = bool(_RANKING.search(label))
-    for line in (body.strip() if original else _normalize_label(body)).splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
+    headings = {}
+    intro = ''
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
             ranking = False
+            continue
+        heading = re.match(r'^(#{1,6})\s*(.*)', line)
+        if heading:
+            yield ''  # Do not join a correction across sections.
+            depth = len(heading[1])
+            headings = {k: v for k, v in headings.items() if k < depth}
+            intro = ''
+            title = heading[2]
+            regions = set(_REGION.findall(title))
+            if len(regions) == 1:
+                headings[depth] = next(iter(regions))
+            elif _BOTH.search(title) and re.search('共用|通用|一致|相同', title):
+                headings[depth] = '双服共用'
+            ranking = not wants_ranking and bool(_RANKING.search(title))
+            continue
         if ranking:
             continue
-        sentences = re.split(r'[。;!；！]+', line.rstrip().rstrip('。;!；！').strip())
-        for sentence in sentences:
-            if sentence and not _RETRACTED.search(sentence) and (wants_ranking or not _RANKING.search(sentence)):
-                yield sentence
-        # A caption can follow the ranking title on this same line.
+        for sentence in re.split(r'[。;!；！]+', line):
+            sentence = sentence.strip()
+            if not sentence or (not wants_ranking and _RANKING.search(sentence)):
+                continue
+            if _SCOPE_LINE.fullmatch(sentence):
+                yield ''
+                intro = sentence
+                continue
+            scope = intro or headings.get(max(headings, default=0), '')
+            if scope:
+                regions = set(_REGION.findall(scope))
+                named = set(_REGION.findall(sentence))
+                if regions and named and not named.issubset(regions):
+                    continue
+                if not named and not _BOTH.search(sentence):
+                    sentence = scope.rstrip('：:') + '：' + sentence
+            yield sentence
         ranking = not wants_ranking and bool(_RANKING.search(line))
+
+
+def _fact_sentences(body, label, *, original=False):
+    # Read one sentence ahead: a correction invalidates a stale amount and
+    # an adjacent restriction must be quoted together with its claim.
+    previous = ''
+    for sentence in _scoped_sentences(body.strip() if original else _normalize_label(body), label):
+        tail = sentence.rsplit('：', 1)[-1].strip()
+        if previous and _CORRECTION.match(tail):
+            previous = ''
+        elif previous and _POST_LIMIT.match(tail):
+            previous += '，' + tail
+            continue
+        if previous and not _RETRACTED.search(previous):
+            yield previous
+        previous = sentence
+    if previous and not _RETRACTED.search(previous):
+        yield previous
 
 
 def knowledge_passage_supports(body, label, entity=None, server=''):
@@ -300,6 +359,8 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
             regions = _clause_regions(clause, sentence.partition(clause)[0])
             if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions):
                 continue
+            if server == 'common' and not both and regions and not _REGION.search(label):
+                continue
             if not both or (not regions and _BOTH.search(clause)):
                 return True
             covered.update(regions)
@@ -337,7 +398,8 @@ _RESTRICTION = re.compile(
     r'(?:时|才|后|内|期间|之前|除外|(?:日服|国际服)(?:中|内)?)$')
 _EXCEPTION = re.compile(
     r'\s*(?:但|除非|仅|前提|否则|且|不可|不能|达到.+后|超过.+时|未达到|不含|限于|其中仅|'
-    r'结束后|到期后|有.{1,16}限制|必须|只在|只限|只对|不适用)')
+    r'结束后|到期后|有.{1,16}限制|必须|只在|只限|只对|只有|只能|只适用|不适用|'
+    r'[^，,]{1,20}(?:除外|例外|时生效|才生效|才有效))')
 
 
 def _regional_excerpt(sentence, label, entity, server):

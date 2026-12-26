@@ -7793,6 +7793,98 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.backend.works[plan['delivery_id']].chat_task.turn_cancelled)
         self.assertEqual(part['text'].rstrip('。'), '已取消原任务')
 
+    async def test_cancel_blocks_a_bare_draft_and_a_later_lookup_in_the_same_batch(self):
+        NativeRuntimeTests.reviewed_fixture(self, '青券的领取条件为持有凭证。')
+        cancel = self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[])
+        read = self.call('knowledge_read', document_id='fixture', server='jp')
+        for seq, calls in enumerate(((cancel,), (cancel, read)), 1):
+            with self.subTest(relookup=seq == 2):
+                self.client.request.side_effect = [
+                    self.result(calls=calls), self.result('青券的领取条件为交付旧章。')]
+                plan, _ = await self.prepare_native('/聊 取消任务', seq=seq)
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务')
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertFalse(self.backend.model_runtime.agent.knowledge_scopes)
+
+    async def test_cancel_with_a_new_lookup_quotes_only_the_requested_replacement(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('alpha-doc', '第一本', '青券的领取条件为持有凭证。', ('jp',)),
+            ('beta-doc', '第二本', '红券的领取条件为完成登记。', ('jp',)),
+        ])
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_read', document_id='alpha-doc', server='jp'),)),
+            self.result(calls=(self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[]),)),
+            self.result(calls=(self.call('knowledge_search', server='jp', date=None, version=None,
+                                         query='红券的领取条件'),)),
+            self.result('青券的领取条件为交付旧章。'),
+        ]
+        plan, _ = await self.prepare_native('/聊 取消任务，再查红券的领取条件')
+        self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务。红券的领取条件为完成登记')
+
+    async def test_prefetched_just_answer_does_not_inherit_a_previous_knowledge_goal(self):
+        score = '合成区间规则。先比区间JUST数量，再看区间得分，最后比PERFECT数量。'
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('alpha-doc', '第一本', '青券的领取条件为持有凭证。', ('jp',)),
+            ('on-09-score', '激奏区间得分', score, ('jp',)),
+        ])
+        item = dict(label='青券的领取条件', knowledge=True, entity_refs=[], fields=[], difficulty='')
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('research_task', action='set', goal='核对青券',
+                                        entity_refs=[], requirements=[item]),)),
+            self.result('没查到。'), self.result('没查到。'),
+        ]
+        prior, _ = await self.prepare_native('/聊 请核对青券的领取条件')
+        self.assertEqual(self.backend.works[prior['delivery_id']].chat_task.goal, '核对青券')
+        self.assertEqual(self.event(prior, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(prior, 'ack')['recorded'])
+
+        async def respond(profile, body, **kwargs):
+            self.assertIn(score, str(body['messages']))
+            return self.result('先比区间JUST数量，再看区间得分，最后比PERFECT数量。')
+
+        self.client.request.side_effect = respond
+        plan, attempts = await self.prepare_native('/聊 激奏 JUST 区间怎么计分', seq=2)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.backend.works[plan['delivery_id']].chat_task.goal)
+        self.assertIn('先比区间JUST数量', plan['parts'][0]['text'])
+
+    def test_visible_corrections_and_qualifiers_apply_to_bound_and_unbound_answers(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply
+
+        name = '青券领取条件'
+        rule = '青券领取条件为完成日常。'
+        for question, label, bodies, server, expected in [
+            ('查青券领取条件', name, [rule, '勘误：青券领取条件已作废。'], 'jp', ''),
+            ('查青券领取条件', name, [rule + '青券领取条件已撤销。'], 'jp', ''),
+            ('查《活动甲》的青券领取条件', name, ['《活动甲》' + rule, '前述青券领取条件已撤回。'], 'jp', ''),
+            ('查青券领取条件', name, ['青券领取条件为完成日常，改为登录。'], 'jp', ''),
+            ('查青券领取条件', name, [rule + '只在日服生效。'], 'intl', ''),
+            ('查青券领取条件', name, [rule + '但仅限周末。'], 'jp', '完成日常，但仅限周末'),
+            ('普通模式领取条件是什么', '领取条件', ['# 挑战模式说明\n领取条件为登录。'], 'jp', ''),
+            ('查青券领取条件', '领取条件', ['蓝券领取条件为登录。'], 'jp', ''),
+            ('查青券的领取条件和蓝券的领取条件', '蓝券的领取条件', ['蓝券的领取条件为登录。'], 'jp', '蓝券的领取条件为登录'),
+            ('请问青券的领取条件', '青券的领取条件', ['青券的领取条件为登录。'], 'jp', '登录'),
+            ('查青券领取条件', name, ['# 普通模式\n' + rule, '# 挑战模式\n青券领取条件暂未公布。'], 'jp', '普通模式'),
+            ('日服青券领取条件', name, ['双服共用：' + rule + '国际服：改为登录。'], 'jp', '日服：青券领取条件为完成日常'),
+            ('查青券领取条件', name, ['双服共用：青券领取条件为完成日常，国际服实际是登录。'], 'intl', ''),
+        ]:
+            chunks = [SimpleNamespace(chunk_id='test:'+str(i), text=text, chunk_sha256=str(i)*64)
+                      for i, text in enumerate(bodies)]
+            leases = [SimpleNamespace(scope=SimpleNamespace(server='common'), chunks=chunks)]
+            for linked in (False, True):
+                with self.subTest(question=question, bodies=bodies, linked=linked):
+                    task = ResearchTask(knowledge_chunks={chunk.chunk_id for chunk in chunks})
+                    item = dict(label=label, knowledge=True, entity_refs=[], fields=[], difficulty='')
+                    if linked:
+                        item['evidence'] = [dict(entity_ref='', chunk_id=chunks[0].chunk_id)]
+                    task.set_requirements(question, [], [item], leases, question=question, server=server)
+                    answer, info = grounded_knowledge_reply(task, leases, question, '旧答案。', 200, server=server)
+                    self.assertIn(expected or '没查到能确认的资料', answer)
+                    self.assertEqual(info['reply_confirmed'], int(bool(expected)))
+                    self.assertEqual(task.coverage()['items'][0]['complete'], bool(expected and linked))
+
     def test_field_only_claims_remain_scoped_to_the_question_and_heading(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply

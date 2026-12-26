@@ -68,7 +68,7 @@ _RETRACTED = re.compile(
     r'传言称|据传|未经核实|未证实|未经证实|'
     r'错误(?:示例|说法|案例)|(?:说法|示例|描述|数据|结论|示范|信息)(?:是|为)?(?:不正确|错误|有误|不实|不成立|已作废)|'
     r'(?:旧版|原来).{0,100}新版(?:尚未|未|暂未)|(?:旧版|现已|已|重新)(?:调整|更正|改)为|'
-    r'并非(?:正式|实际|现行|正确|当前)|\d[^,，]*[,，]\s*' + _REVISION)
+    r'并非(?:正式|实际|现行|正确|当前)|[,，]\s*' + _REVISION)
 
 
 def _clause_regions(clause, prefix):
@@ -278,27 +278,59 @@ _SCOPE_LINE = re.compile(
     r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
     r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
 _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
-_POST_LIMIT = re.compile(r'(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
+_POST_LIMIT = re.compile(
+    r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
+    r'限(?:日服|国际服)|需要|必须|不适用|除非|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
 # A server-specific amendment is a separate sentence even after a comma.
 # Ordinary parallel values still share their subject and stay together.
 _SENTENCE_BREAK = re.compile(
-    r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]\s*(?:'
+    r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
     + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern + '))')
 
 
+_QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
+_MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
 _VOID_HEADING = re.compile(r'(?:已|现已|暂时)?(?:废止|废弃|撤销|作废|失效|撤回)|错误示例|过期规则|未经核实')
 _REVOKES_FACT = re.compile(
-    r'(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)'
-    r'(?P<name>[^，,。]{0,40}?)(?:已经|现已|已)?(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)|'
-    r'^(?:未经核实|现行规则(?:已)?改为)')
+    r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
+    r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
+    r'(?P<name>[^，,。;；!！\n]{0,40}?)(?:已经|现已|已)?(?:作废|撤回|撤销|废止|废弃|失效|有误|错误|不实|未经核实)|'
+    r'^现行规则(?:已)?改为')
 _DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未公布|未确认|尚待确认|并非|不是|不为)')
 
 
 def _claim_key(value):
-    return re.sub(r'[\s的]', '', _normalize_label(value))
+    return re.sub(r'[\s:的]', '', _normalize_label(value))
 
 
-def _current_statements(statements, server, withdrawn):
+def _fact_scope(sentence, section):
+    titles = _QUOTED_WORK.findall(section) or _QUOTED_WORK.findall(sentence)
+    modes = [name for part in [*section.splitlines(), sentence] for name in _MODE.findall(part)]
+    headings = [part for part in section.splitlines()
+                if not (_SCOPE_LINE.fullmatch(part) or _MODE.match(part) or _QUOTED_WORK.search(part))]
+    return frozenset(titles), frozenset(modes), frozenset(headings)
+
+
+def _withdraws(withdrawal, sentence, section, question):
+    name, scope = withdrawal
+    key = _claim_key(sentence)
+    if name not in key and not any(name in _claim_key(part) + key for part in section.splitlines()):
+        return False
+    # A correction with no local qualifier can apply across sections, but
+    # an explicitly different work or mode cannot revoke this statement.
+    target = _fact_scope(sentence, section)
+    if any(a and b and a.isdisjoint(b) for a, b in zip(scope[:2], target[:2])):
+        return False
+    # Ordinary headings (e.g. table vs appendix) are not scopes unless
+    # the question identifies one as the otherwise implicit subject.
+    if scope[2]:
+        for heading in target[2]:
+            if heading in question and heading not in scope[2] and _claim_key(heading) not in name:
+                return False
+    return True
+
+
+def _current_statements(statements, server, withdrawn, question):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
     for sentence, section in statements:
@@ -307,13 +339,15 @@ def _current_statements(statements, server, withdrawn):
         denial = _DENIAL.search(claim)
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
-            if scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None):
-                continue
+            other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
             name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
+            withdrawal = name, _fact_scope(sentence, section)
+            if name and withdrawn is not None:
+                withdrawn.add((withdrawal, other))
+            if other:
+                continue
             if name:
-                if withdrawn is not None:
-                    withdrawn.add(name)
-                current = [(s, h) for s, h in current if name not in _claim_key(s)]
+                current = [(s, h) for s, h in current if not _withdraws(withdrawal, s, h, question)]
             elif current and correction:
                 current.pop()
             if correction:
@@ -330,6 +364,7 @@ def _scoped_sentences(body, label):
     sections = {}
     excluded_depth = 7
     intro = ''
+    has_statement = False
     for line in body.splitlines():
         line = line.strip()
         if not line:
@@ -341,6 +376,7 @@ def _scoped_sentences(body, label):
             depth = len(heading[1])
             headings = {k: v for k, v in headings.items() if k < depth}
             intro = ''
+            has_statement = False
             title = heading[2].strip()
             sections = {k: v for k, v in sections.items() if k < depth}
             sections[depth] = title
@@ -359,8 +395,11 @@ def _scoped_sentences(body, label):
             sentence = sentence.strip()
             if not sentence or (not wants_ranking and _RANKING.search(sentence)):
                 continue
-            if _SCOPE_LINE.fullmatch(sentence):
+            # A postcondition after the assertion is part of that assertion.
+            if _SCOPE_LINE.fullmatch(sentence) and not (
+                    has_statement and _POST_LIMIT.match(sentence) and not sentence.endswith((':', '：'))):
                 yield '', ''
+                has_statement = False
                 intro = sentence
                 continue
             scope = intro or headings.get(max(headings, default=0), '')
@@ -371,6 +410,7 @@ def _scoped_sentences(body, label):
                     continue
                 if not named and not _BOTH.search(sentence):
                     sentence = scope.rstrip('：:') + '：' + sentence
+            has_statement = True
             yield sentence, '\n'.join(sections.values())
         ranking = not wants_ranking and bool(_RANKING.search(line))
 
@@ -385,6 +425,9 @@ def _scope_parts(sentence):
     prefix = re.match(r'^([^:：]+)[:：]\s*(.*)$', sentence)
     if prefix and _SCOPE_LINE.fullmatch(prefix[1]):
         return prefix[1], prefix[2]
+    amendment = re.match(r'^(日服|国际服)\s*(.*)$', sentence)
+    if amendment and (_CORRECTION.match(amendment[2]) or _POST_LIMIT.match(amendment[2])):
+        return amendment[1], amendment[2]
     return '', sentence
 
 
@@ -419,13 +462,13 @@ def _with_followup(previous, sentence, label, server):
     return previous + '，' + tail, True
 
 
-def _fact_sentences(body, label, *, server='', original=False, withdrawn=None):
+def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, question=''):
     # Read one sentence ahead: a correction invalidates a stale amount and
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
-    if _REVOKES_FACT.search(body) or _DENIAL.search(body) or '未经核实' in body or '现行规则' in body:
-        statements = _current_statements(statements, server, withdrawn)
+    if _VOID_HEADING.search(body) or _DENIAL.search(body) or re.search(r'有误|错误|不实|现行规则', body):
+        statements = _current_statements(statements, server, withdrawn, question)
     for sentence, section in statements:
         # A general default preceding a contrast is not the field's value.
         # The remaining claim has to supply its own name, amount and units.
@@ -550,7 +593,7 @@ def _regional_excerpt(sentence, label, entity, server):
     return ''
 
 
-def _reply_excerpts(body, label, entity, server, *, withdrawn=None):
+def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question=''):
     """Return an intact, bounded source span, never a generated claim or metadata."""
     if server == 'common':
         if entity:
@@ -558,7 +601,8 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None):
         regions = set(_REGION.findall(label))
         if len(regions) == 1:
             server = 'jp' if '日服' in regions else 'intl'
-    for sentence, section in _fact_sentences(body, label, server=server, original=True, withdrawn=withdrawn):
+    for sentence, section in _fact_sentences(body, label, server=server, original=True,
+                                              withdrawn=withdrawn, question=question):
         if sentence.endswith(('…', '...')):
             continue
         if not knowledge_passage_supports(sentence, label, entity, server):
@@ -614,12 +658,65 @@ def _reply_excerpt(body, label, entity, server):
     return next((s for s, _, _ in _reply_excerpts(body, label, entity, server)), '')
 
 
-_QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
-_MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
 _SHARED_PREFIX = re.compile(r'^(?:' + _BOTH.pattern + r')(?:均|都)?(?:适用|共用|通用|一致)的?')
 _SUBJECT = re.compile(r'^(?:日服|国际服|双服|两服)?(\w{2,20}?)的')
 _COLOR = re.compile(r'([\u3400-\u9fff]色)(?=资料|规则|演出|活动|的)')
 _ANAPHORA = re.compile(r'^(?:它|该项|其|前者|后者|上述|前述|同上|这(?:种|个|类|张|首))')
+
+
+_ASK_PREFIX = re.compile(r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明)+', re.I)
+
+
+def _matches_owner(question, label, claim, context, section):
+    """Bind this field to its own subject, including a shared subject in a list."""
+    query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
+    document = _SUBJECT.match(query)
+    if document and document[1].endswith(('资料', '资料里', '资料中')):
+        query = query[document.end():]
+    field = label.rsplit('的', 1)[-1].strip()
+    owner = _SUBJECT.match(claim) or _SUBJECT.match(_scope_parts(context)[1])
+    if owner and owner[1] not in question:
+        hint = owner.string[owner.end():].strip()[:2]
+        if hint and '的' in question and hint in question:
+            return False
+    if len(field) < 2 or field not in query:
+        return True
+    prefix, present, _ = claim.partition(field)
+    source = owner[1] if owner else prefix.removesuffix('的') if present else ''
+    requested = _SUBJECT.match(label)
+    candidates = set()
+    for group in re.split(r'[,，;；]', query):
+        subject = ''
+        previous = ''
+        for item in _NAMED_LIST.split(group):
+            item = _REGION.sub('', item.strip())
+            named = _SUBJECT.match(item)
+            if named:
+                subject = named[1]
+            if field not in item:
+                previous = item
+                continue
+            if not named:
+                start = item.partition(field)[0].removesuffix('的')
+                if re.fullmatch(r'\w{2,20}', start):
+                    subject = start
+                elif (not subject and not start and len(source) >= 2 and not _NAMED_LIST.search(source)
+                      and re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous)):
+                    # A bare list of fields does not supply an owner. If
+                    # the source names one, check it against the question.
+                    return previous.startswith(source)
+            if subject and not subject.endswith(('资料', '资料里', '模式', '模式下')):
+                candidates.add(subject)
+    if not candidates:
+        return True
+    if requested and requested[1] in candidates:
+        candidates = {requested[1]}
+    if len(candidates) != 1:
+        return False
+    expected, = candidates
+    if source:
+        return source == expected
+    return expected in section.splitlines() or claim.startswith(expected)
 
 
 def _matches_question(question, label, excerpt, sentence, section, automatic):
@@ -638,22 +735,7 @@ def _matches_question(question, label, excerpt, sentence, section, automatic):
         if not named <= colors or automatic and not named:
             return False
     claim = _SHARED_PREFIX.sub('', _scope_parts(excerpt)[1])
-    subject = _SUBJECT.match(claim)
-    if subject and subject[1] not in question:
-        field = claim[subject.end():].strip()[:2]
-        if field and '的' in question and field in question:
-            return False
-    # "查甲券的领取条件和归还地点" applies to both fields. Check the
-    # subject before the corresponding clause, including section headings.
-    query = re.sub(r'^(?:请|帮我|把|查(?:一下)?|核对|确认|问一下|关于|说明)+', '', question)
-    asked = _SUBJECT.match(_SHARED_PREFIX.sub('', query))
-    if (asked and not _NAMED_LIST.search(asked[1]) and not asked[1].endswith(('资料', '资料里'))
-            and label.rsplit('的', 1)[-1].strip() in asked.string[asked.end():]):
-        owner = subject or _SUBJECT.match(_scope_parts(context)[1])
-        if owner:
-            return owner[1] == asked[1]
-        return asked[1] in section.splitlines() or claim.startswith(asked[1])
-    return True
+    return _matches_owner(question, label, claim, context, section)
 
 
 def _approved_sources(task, leases):
@@ -668,17 +750,26 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     match = None
     content = None
     withdrawals = []
+    requested = set(_REGION.findall(question))
+    if not server and len(requested) == 1:
+        server = 'jp' if '日服' in requested else 'intl'
+    titles = _QUOTED_WORK.findall(question)
     for scope, chunk in sources:
         if not _server_matches(scope.server, label, entity):
             continue
         effective = scope.server
-        if automatic and effective == 'common' and server in ('jp', 'intl'):
+        if effective == 'common' and server in ('jp', 'intl') and not _BOTH.search(label):
             effective = server
-        if any(title not in chunk.text for title in _QUOTED_WORK.findall(question)):
-            continue
         withdrawn = set()
-        for excerpt, sentence, section in _reply_excerpts(chunk.text, label, entity, effective, withdrawn=withdrawn):
-            restrictions = [h for h in section.splitlines() if _MODE.fullmatch(h)]
+        for excerpt, sentence, section in _reply_excerpts(chunk.text, label, entity, effective,
+                                                          withdrawn=withdrawn, question=question):
+            # A correction need not repeat the work's title. Only positive
+            # evidence must independently identify the requested document.
+            if any(title not in section and title not in sentence for title in titles):
+                continue
+            restrictions = [m[0] for h in section.splitlines() if (m := _MODE.match(h))]
+            if any(_UNSAFE_EXCERPT.search(h) for h in restrictions):
+                continue
             if restrictions:
                 excerpt = '：'.join([*restrictions, excerpt])
             if not _matches_question(question, label, excerpt, sentence, section, automatic):
@@ -691,13 +782,21 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
             content = normalized
             if automatic or chunk.chunk_id in ids:
                 match = excerpt, chunk
-        withdrawals.extend((chunk.chunk_id, name) for name in withdrawn)
+                match_section = section
+        withdrawals.extend((chunk.chunk_id, item, other) for item, other in withdrawn)
     if match and withdrawals:
         # An approved correction can arrive in a *different* visible
         # passage, in either order. Local corrections were applied above.
-        key = _claim_key(match[0])
-        if any(source != match[1].chunk_id and name in key for source, name in withdrawals):
-            return None
+        for source, item, other in withdrawals:
+            if not _withdraws(item, match[0], match_section, question):
+                continue
+            if not other and source != match[1].chunk_id:
+                return None
+            # A local exception on the opposite server is not grounds
+            # to keep describing the surviving value as shared.
+            if other and _BOTH.search(_scope_parts(match[0])[0]):
+                region = '日服' if server == 'jp' else '国际服'
+                match = region + '：' + _scope_parts(match[0])[1], match[1]
     return match
 
 
@@ -739,11 +838,30 @@ def _reply_clauses(text):
             if clause.strip()]
 
 
+def cancelled_knowledge_reply(task, leases, replacement, server, draft):
+    """Only an explicit, new lookup can contribute a quote after cancellation."""
+    text = '已取消原任务。'
+    if not replacement:
+        return text
+    if not task.input_limited:
+        hit = _resolve_claim(_approved_sources(task, leases), replacement, None, replacement, None,
+                             server=server)
+        if hit:
+            return text + hit[0].rstrip('。') + '。'
+    # A pure acknowledgment is already complete. If a second answer was
+    # attempted, state the gap instead of forwarding any of its claims.
+    if re.fullmatch(r'(?:已|已经)?取消(?:了)?(?:原|旧|上一个|之前的)?任务[。！!]*', draft.strip()):
+        return text
+    return text + '新问题没查到能确认的资料。'
+
+
 def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     """Keep research progress independent of what can be vouched for in the answer."""
+    if task.turn_cancelled:
+        return '已取消原任务。', {}
     knowledge = [(i, row) for i, row in enumerate(task.requirements) if row['knowledge']]
     if not task.goal or not knowledge:
-        # A task may have been cancelled since the hint was sent.
+        # Never display the protocol suffix when no knowledge fields remain.
         if 'taki_evidence' in text.casefold():
             text = re.split(r'(?i)\[?taki_evidence', text, maxsplit=1)[0].strip() or '没查到能确认的资料。'
         return text, {}
@@ -997,7 +1115,7 @@ class ResearchTask:
                 break
         return payload
 
-    def set_requirements(self, goal, targets, proposed, proofs, *, question=''):
+    def set_requirements(self, goal, targets, proposed, proofs, *, question='', server=''):
         # The first set on a new user turn may replace the acknowledged plan.
         # After that, partial updates must leave every unmentioned slot intact.
         narrowed = False
@@ -1014,16 +1132,16 @@ class ResearchTask:
             self.goal, self.targets = goal, targets
         self.turn_planned = True
         self.requirements = proposed
-        self.verified_knowledge = set(self._verified_links(proofs, question))
+        self.verified_knowledge = set(self._verified_links(proofs, question, server))
         return narrowed
 
-    def refresh_knowledge(self, proofs, question):
+    def refresh_knowledge(self, proofs, question, *, server=''):
         """Lost visibility or later contradictions may retire, never create a binding."""
         self.knowledge_chunks = {chunk.chunk_id for proof in proofs for chunk in proof.chunks}
         if self.verified_knowledge:
-            self.verified_knowledge.intersection_update(self._verified_links(proofs, question))
+            self.verified_knowledge.intersection_update(self._verified_links(proofs, question, server))
 
-    def _verified_links(self, proofs, question):
+    def _verified_links(self, proofs, question, server):
         if not any(item.get('evidence') for item in self.requirements):
             return
 
@@ -1037,7 +1155,7 @@ class ResearchTask:
                 entity = self.entities.get(ref) if ref else None
                 if ref and not entity:
                     continue
-                if _resolve_claim(sources, item['label'], entity, question, {cid}):
+                if _resolve_claim(sources, item['label'], entity, question, {cid}, server=server):
                     yield index, ref, cid
 
     def evidence_fields(self):
@@ -1259,7 +1377,7 @@ class TaskContexts:
 
     def commit(self, request, task, delivery):
         key = self.key(request)
-        if self.generations.get(key) != task.revision: return False
+        if task.turn_cancelled or self.generations.get(key) != task.revision: return False
         now = self.clock()
         if task.transition == 'switch':
             self.topic_cutoffs[key] = (request.message_id, request.timestamp_ms, now)

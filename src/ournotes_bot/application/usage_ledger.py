@@ -237,6 +237,23 @@ class UsageLedger:
                                 [(attempt,kind,rate,count,'reserved') for kind,count,rate in action_budget])
             self.db.executemany('INSERT INTO expected_actions VALUES(?,?)',[(attempt,kind) for kind,_,_ in action_budget])
 
+    def reply_limits(self, attempt, request, user, group, profile):
+        """Only the original subject may reuse a priced, text-only hold."""
+        row = self.get(attempt)
+        limits = self.db.execute(
+            'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?', (attempt,)
+        ).fetchone()
+        require(row['state'] == 'reserved' and row['request_id'] == request
+                and row['user_key'] == user and row['group_key'] == group
+                and row['provider'] == profile.provider and row['model'] == profile.model
+                and row['config_version'] == profile.config_version and row['price'] == encode(asdict(profile.price))
+                and limits is not None and 0 < limits[0] <= profile.max_input_tokens
+                and 64 <= limits[1] <= profile.max_output_tokens
+                and Fraction(row['reserved']) == profile.reserve(*limits)
+                and not self.db.execute('SELECT 1 FROM expected_actions WHERE attempt=?', (attempt,)).fetchone(),
+                'invalid_reservation')
+        return tuple(limits)
+
     def fit_reply(self,attempt,profile,input_bound):
         """Exchange a protected closing hold for the priced wire limits without a release gap."""
         with self.db:

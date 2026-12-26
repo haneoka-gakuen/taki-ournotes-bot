@@ -9213,6 +9213,60 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(agent.store.db.execute('SELECT 1 FROM runs').fetchone())
         self.assertIsNone(agent.store.db.execute('SELECT 1 FROM chat_projection_history').fetchone())
 
+    def test_image_estimate_matches_wire_without_encoding_or_mutating_pixels(self):
+        from types import SimpleNamespace
+        from ournotes_bot.sources.model_provider import request_body
+
+        runtime = self.backend.model_runtime
+        work = SimpleNamespace(proactive=None, model_snapshot=self.snapshot)
+        tools = [{'type': 'function', 'function': {'name': 'inspect', 'parameters': {'type': 'object'}}}]
+        for groups in ((1,), (2,), (1, 1), (1, 2)):
+            with self.subTest(groups=groups):
+                messages = [{'role': 'system', 'content': '检查图中数字'}]
+                for count in groups:
+                    messages.append({'role': 'user', 'content': '图中是什么？',
+                                     'images': (self.image,) * count, 'image_detail': 'low'})
+                body = request_body(self.snapshot.profile, messages, tools)
+                original = json.dumps(body)
+                expected = json.loads(original)
+                for item in expected['input']:
+                    if isinstance(item['content'], list):
+                        for part in item['content']:
+                            if part['type'] == 'input_image':
+                                del part['image_url']
+                bound = len(json.dumps(expected, ensure_ascii=False, separators=(',', ':')).encode()) + 4096 + sum(groups) * 128
+                with patch('base64.b64encode', side_effect=AssertionError('encoded pixels during estimation')):
+                    self.assertEqual(runtime.input_bound(work, messages, tools), bound)
+                    self.assertEqual(runtime.input_bound(work, messages, tools, body=body), bound)
+                self.assertEqual(json.dumps(body), original)
+
+    async def test_quoted_and_current_images_fit_before_optional_tools(self):
+        from ournotes_bot.application.chat_capabilities import VisionCapability
+
+        runtime = self.backend.model_runtime
+        runtime.capabilities.vision.return_value = VisionCapability(4096, 'low', 'fixture')
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768))
+        quoted = {**self.attachments[0], 'id': 'quoted',
+                  'url': 'https://multimedia.nt.qq.com.cn/download?fileid=fixture-quote'}
+        raw = {**self.request('reply', 2), 'quote_hint': 'image', 'quoted_attachments': [quoted]}
+        runtime.agent.image_loader.load_many.side_effect = (
+            (replace(self.image, attachment_id='quoted'),), (self.image,))
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('两张都看到了。')
+        with patch.object(self, 'request', return_value=raw):
+            plan, attempts = await self.prepare_native('/聊 这枚徽章怎么样？', seq=2)
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(len(attempts), 1)
+        body, = bodies
+        images = [part for row in body['input'] if isinstance(row.get('content'), list)
+                  for part in row['content'] if part['type'] == 'input_image']
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all(part['image_url'].startswith('data:image/png;base64,') for part in images))
+        self.assertIn('input_limit', self.backend.works[plan['delivery_id']].chat_context_cuts)
+        self.assertNotIn('research_task', {tool['name'] for tool in body.get('tools', [])})
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+
     async def test_named_quoted_image_budget_keeps_pixels_and_omits_optional_tools(self):
         import base64
         from ournotes_bot.application.chat_capabilities import VisionCapability
@@ -11435,6 +11489,63 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.event(plan, 'intent')
             self.event(plan, 'ack')
         self.assertEqual(self.backend.lookup(plan['request_id'], 'e1')['status'], 'finished')
+
+    async def check_staged_rewrite_hold(self, *, timeout):
+        from ournotes_bot.application.admin import Admin
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        profile = replace(self.snapshot.profile, provider='openai', wire_profile='openai-responses-v1',
+                          max_output_tokens=4096, max_input_tokens=65536,
+                          user_daily_limit=500000, group_daily_limit=500000)
+        self.snapshot = replace(self.snapshot, profile=profile)
+        usage = self.backend.model_runtime.usage
+        results = iter([
+            self.result(calls=(ToolCall('help', 'catalog_info', '{"kind":"help","query":""}'),)),
+            self.result('{"participation":"reply","text":"","delay_seconds":null}'),
+            self.result('长' * 1801),
+            self.result('可以从帮助里的入口继续查'),
+        ])
+        sent = []
+
+        async def respond(effective, body, **kwargs):
+            attempt, = usage.db.execute("SELECT id FROM attempts WHERE state='started'").fetchone()
+            sent.append((attempt, effective.max_output_tokens, body['max_output_tokens']))
+            if timeout and len(sent) == 4:
+                raise asyncio.TimeoutError
+            return next(results)
+
+        self.client.request.side_effect = respond
+        value = self.observation('这个工具怎么用')
+        self.tick += 1.6
+        plan, permits, _ = await self.candidate(value)
+        self.assertEqual(len(set(permits)), 4)
+        self.assertEqual([a for a, _, _ in sent], permits)
+        self.assertEqual([limit for _, _, limit in sent], [768, 768, 4096, 768])
+        for attempt, configured, wire in sent:
+            bounds = self.attempt_bounds(attempt)
+            self.assertEqual((configured, wire), (bounds['output_bound'],) * 2)
+        if not timeout:
+            self.assertEqual([p['text'] for p in plan['parts']], ['可以从帮助里的入口继续查'])
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+        else:
+            self.assertFalse(plan['send_allowed'])
+            self.assertEqual(plan['parts'], [])
+        view = Admin(self.backend).view(self.backend.ledger.request(plan['request_id']), detail=True)
+        bills = {a['attempt_id']: a for a in view['model_attempts']}
+        self.assertEqual(len(view['model_attempts']), 4)
+        self.assertEqual(set(bills), set(permits))
+        last = bills[permits[-1]]
+        self.assertEqual(last['state'], 'settled')
+        self.assertEqual(last['billing_incomplete'], timeout)
+        self.assertEqual(last['reserved_tokens'], str(profile.reserve(profile.max_input_tokens, 768)) if timeout else '0')
+        self.assertEqual(last['usage']['status'], 'unknown' if timeout else 'known')
+
+    async def test_staged_rewrite_uses_reserved_output_on_wire(self):
+        await self.check_staged_rewrite_hold(timeout=False)
+
+    async def test_timed_out_staged_rewrite_keeps_its_entire_hold(self):
+        await self.check_staged_rewrite_hold(timeout=True)
 
     async def test_proactive_rewrite_is_billed_and_delivered_once(self):
         await self.check_proactive_rewrite('听到了，下一次排练一起试试', ['听到了，下一次排练一起试试'])
@@ -15093,6 +15204,16 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire[0]['text']['format']['name'], 'proactive_one_pass')
         self.assertEqual(wire[0]['max_output_tokens'], profile.max_output_tokens)
         self.assertEqual(self.attempt_bounds(attempts[0])['output_bound'], profile.max_output_tokens)
+        # The image budget covers pixels. All other wire fields, including the schema, count as input.
+        images = [part for item in wire[0]['input'] if isinstance(item.get('content'), list)
+                  for part in item['content'] if part['type'] == 'input_image']
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].pop('image_url').startswith('data:'))
+        size = len(json.dumps(wire[0], ensure_ascii=False, separators=(',', ':')).encode())
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        sent, = [e['data'] for e in events if e['kind'] == 'provider_chat']
+        self.assertEqual(sent['input_bound'], size + 4096 + 4096)
+        self.assertLessEqual(sent['input_bound'], self.attempt_bounds(attempts[0])['input_bound'])
 
 
 

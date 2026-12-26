@@ -6815,11 +6815,15 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertIn('cancel', actions)
             for kind,data in saved:
                 expected = {'action','status','total','completed','entities'} if kind=='task' else {
-                    'action','status','elapsed_ms','research_fallback','task_missing'}
+                    'action','status','elapsed_ms','research_fallback','task_missing','task_status'}
+                if kind == 'task' and data['action'] != 'cancel':
+                    expected.add('task_missing')
+                    self.assertEqual(data['task_missing'], data['total'] - data['completed'])
                 self.assertEqual(set(data), expected)
                 self.assertNotIn('100001', json.dumps(data))
                 if kind == 'research':
                     self.assertGreaterEqual(data['elapsed_ms'], 0)
+                    self.assertEqual((data['task_status'], data['task_missing']), ('completed', 0))
             self.event(plan,'intent')
             self.event(plan,'ack')
 
@@ -7186,6 +7190,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         research, = [e['data'] for e in events if e['kind'] == 'research']
         self.assertEqual(research['status'], 'ok')
+        self.assertEqual(research['task_status'], 'no_task')
         self.assertNotIn('task_missing', research)
 
     async def check_rule_coverage(self, passage, expected, *, narrow=False):
@@ -7221,6 +7226,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         result, = [e['data'] for e in events if e['kind'] == 'task' and e['data']['action'] == 'result']
         self.assertEqual((result['total'], result['completed']), (3, sum(expected)))
+        self.assertEqual(result['task_missing'], 3 - sum(expected))
+        search, = [e['data'] for e in events if e['kind'] == 'research']
+        self.assertEqual((search['status'], search['task_status'], search['task_missing']), ('ok', 'waiting', 3))
         self.assertEqual(len(attempts), 4)
 
     async def test_rankings_are_not_rule_evidence(self):
@@ -7235,6 +7243,43 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     async def test_second_task_set_cannot_silently_drop_other_rules(self):
         await self.check_rule_coverage('红色演出的 JUST 加成为 12%。', [True, False, False], narrow=True)
+
+    def test_knowledge_fields_follow_the_object_and_the_value(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
+
+        cases = [
+            ('金券兑换条件是持有积分，银券兑换上限为3次。', '金券兑换上限', False),
+            ('金券兑换条件是持有积分，银券兑换上限为3次。', '银券兑换上限', True),
+            ('蓝牌的领取地点在大厅，红牌的归还地点为入口。', '蓝牌的归还地点', False),
+            ('蓝牌的领取地点在大厅，归还地点为入口。', '蓝牌的归还地点', True),
+            ('银券兑换每次消耗 4 枚。', '银券兑换消耗与上限', False),
+            ('银券兑换每次消耗 4 枚，单日上限为 3 次。', '银券兑换消耗与上限', True),
+            ('本期 JUST 加成排名第 2。', 'JUST 加成', False),
+            ('本期 JUST 加成排名第 2。', 'JUST 加成排名', True),
+            ('JUST、COMBO、LUCK 加成分别为 12%、9%。', 'LUCK 加成', False),
+            ('JUST、COMBO、LUCK 加成分别为 12%、9%、6%。', 'LUCK 加成', True),
+            ('说明在第 8 页。', '说明', False),
+            ('ADJUST 加成是 9%。', 'JUST 加成', False),
+            ('JUST 加成未公布，活动为期 12 天。', 'JUST 加成', False),
+            ('红牌发放上限为 0 次。', '红牌发放上限', True),
+        ]
+        for body, label, expected in cases:
+            with self.subTest(label=label, body=body):
+                self.assertIs(supports(body, label), expected)
+
+    def test_research_counts_require_a_plan_and_visible_support(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask
+        from ournotes_bot.application.diagnostics import Diagnostics
+
+        binding = dict(entity_ref='', chunk_id='approved')
+        item = dict(label='领取地点', knowledge=True, entity_refs=[], fields=[], difficulty='', evidence=[binding])
+        task = ResearchTask(goal='领取', requirements=[item], knowledge_chunks={'approved'})
+        self.assertFalse(task.coverage()['items'][0]['complete'])
+        for data in (dict(task_status='no_task', task_missing=0), dict(task_status='completed'),
+                     dict(task_status='invented', task_missing=0), dict(task_status='partial', task_missing=True),
+                     dict(task_status='waiting', task_missing=2, text='正文')):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                Diagnostics.chat_metadata('research', data)
 
     async def test_two_objectless_knowledge_requirements_need_a_visible_binding(self):
         NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')

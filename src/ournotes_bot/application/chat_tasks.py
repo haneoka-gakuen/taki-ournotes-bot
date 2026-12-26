@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 import time
 import re
+import unicodedata
 
 from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
 from ..query.song_analysis_intent import Deck, SongAnalysis
@@ -30,6 +31,179 @@ _SUPPORT_CUE = re.compile(r'SNAP|留影|快照|支援卡', re.I)
 _MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 
 
+_RANKING = re.compile(r'榜单|排行榜|曲榜|排名|名次|档线|第\s*\d+\s*名|\b(?:rank|top)\s*\d*', re.I)
+_UNRESOLVED = re.compile(
+    r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知)|没有(?:公布|说明|给出|提供|记录)|'
+    r'尚无|暂无|不详|不明|(?:暂不|尚待|等待)公布|待(?:定|确认|核实)|无数据|请参见|详见|目录|发布于|更新于')
+_NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
+_PREDICATE = re.compile(r'(?:为|是|位于|(?<!正)在|设在|需(?:要)?|须|[仅只](?:在|能|可|限)|凭|通过|没有|不限|不得|不可|不能|未开放|直接|[:])\s*[^\W_][^\s]')
+_LATIN = re.compile(r'[a-z0-9]+')
+_CJK = re.compile(r'[\u3400-\u9fff]+')
+# A unit or comparison can express a qualifier without repeating its name.
+_QUALIFIERS = (
+    ('时间单位', r'\d\s*(?:秒|分钟|小时|天|日|周|月|年)'),
+    ('数值', r'\d'),
+    ('加成', r'[+-]\s*\d|\d\s*[%倍]'),
+    ('倍率', r'\d\s*[%倍]'),
+    ('上限', r'最多|至多|不超过|最高'),
+    ('阈值', r'(?:满|达到|不少于|不低于|>=|≥)\s*\d'),
+    ('条件', r'只在|当.+时|仅限|必须|需要|触发需|需(?:要)?连续'),
+)
+
+
+def _normalize_label(text):
+    return unicodedata.normalize('NFKC', text).casefold().strip()
+
+
+def _ascii_match(token, text):
+    return bool(re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', text))
+
+
+def _cjk_covered(span, text):
+    # Adjacent pairs anchor every significant character, allowing insertions
+    # like “补给每次消耗” for “补给消耗” without a bag-of-characters match.
+    if span in text:
+        return True
+    pairs = [span[i:i+2] in text for i in range(len(span)-1)]
+    return all(c in '的与及' or i and pairs[i-1] or i < len(pairs) and pairs[i]
+               for i, c in enumerate(span))
+
+
+def _label_supported(label, sentence, clause, server):
+    # Names and numbers must be local. Do not borrow a neighbour's score.
+    if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
+        return False
+    if _RANKING.search(clause) and not _RANKING.search(label):
+        return False
+    # Ignore cross-references, catalogue IDs, and counts in list headings.
+    clause = re.sub(r'第\s*\d+\s*[页章节]', '', clause)
+    values = clause.rsplit(':', 1)[-1]
+    numbers = [m for m in _NUMBER.finditer(values)
+               if values[m.end():].strip() != label and m.group() not in label]
+    if not numbers and not _PREDICATE.search(clause):
+        return False
+    if label.endswith(('加成', '倍率', '数值')) and not numbers and not re.search(r'为零|无加成', values):
+        return False
+    if '分别' in clause and '、' in clause:
+        subjects = clause.partition('分别')[0].split('、')
+        if len(subjects) != len(numbers):
+            return False
+    if _UNRESOLVED.search(clause) or re.search(r'[?？]', clause):
+        return False
+    if ('日服' in label or server == 'jp') and '国际服' in clause and '日服' not in clause:
+        return False
+    if ('国际服' in label or server == 'intl') and '日服' in clause and '国际服' not in clause:
+        return False
+    text = label.replace('国际服', '').replace('日服', '')
+    if '日服' in sentence and '国际服' in sentence:
+        text = text.replace('两服', '').replace('双服', '').removesuffix('差异')
+    # A clause may inherit the subject/conditions from the same sentence,
+    # never an unrelated value from a heading, metadata or another sentence.
+    for suffix, cue in _QUALIFIERS:
+        if text.endswith(suffix) and suffix not in clause and re.search(cue, clause):
+            text = text[:-len(suffix)]
+            break
+    # “加速/加分” may be expressed as “速度/得分提高”. Keep the
+    # direction and the named field in the same clause.
+    if re.search(r'提高|增加|提升', clause):
+        aliases = re.findall(r'加([\u3400-\u9fff])', text)
+        for name in aliases:
+            if name in clause:
+                clause += ' 加' + name
+                sentence += ' 加' + name
+    runs = _CJK.findall(text)
+    if not runs and not re.search(r'[a-z]', text):
+        return False
+    for span in runs:
+        if _cjk_covered(span, clause):
+            continue
+        if len(span) < 3 or not _cjk_covered(span, sentence):
+            return False
+        subject, sep, _ = sentence.partition('为')
+        # Only a continuation may inherit a missing subject. A new named
+        # object in a sibling clause must supply its own field and value.
+        compact = re.sub('[的与及]', '', span)
+        starts_with_field = any(clause.startswith(compact[i:]) for i in range(1, len(compact)-1))
+        continuing = starts_with_field or clause.startswith(('期间', '单次', '每次', '单日', '每日', '且', '并', '其', '该'))
+        field_here = span[-2:] in clause and continuing
+        header = (sep and ',' not in subject and '日服' not in subject and '国际服' not in subject
+                  and '日服' in sentence and '国际服' in sentence and span[-2:] in subject and span[:2] in clause)
+        if not (field_here or header):
+            return False
+    return True
+
+
+def knowledge_passage_supports(body, label, entity=None, server=''):
+    """Conservative, local test of field support. Never score generated answer text."""
+    label = _normalize_label(label)
+    if not label or not body:
+        return False
+    for sentence in re.split(r'[。;!\n]+', _normalize_label(body)):
+        for clause in re.split(r'[,/]+', sentence):
+            if entity:
+                name = _normalize_label(str(entity.get('name') or ''))
+                ident = str(entity.get('id') or '')
+                if not (name and name in clause or ident and _ascii_match(ident, clause)):
+                    continue
+            if _label_supported(label, sentence, clause.strip(), server):
+                return True
+    return False
+
+
+def _server_matches(server, label, entity):
+    if entity and entity.get('server') and server not in ('common', entity['server']):
+        return False
+    jp = '日服' in label
+    intl = '国际服' in label
+    if jp != intl:
+        return server in ('common', 'jp' if jp else 'intl')
+    return True
+
+
+def _requirement_preserves(old: dict, new: dict) -> bool:
+    if _normalize_label(old.get('label', '')) != _normalize_label(new.get('label', '')):
+        return False
+    if not set(old.get('entity_refs', ())) <= set(new.get('entity_refs', ())):
+        return False
+    if not set(old.get('fields', ())) <= set(new.get('fields', ())):
+        return False
+    if old.get('knowledge') and not new.get('knowledge'):
+        return False
+    return old.get('difficulty', '') == new.get('difficulty', '')
+
+
+def _merge_requirements(baseline, proposed):
+    """Keep previous slots if a second set silently drops or weakens one.
+
+    The protocol allows six entries, including entries with the same label.
+    Match each new requirement once, so one binding cannot erase a second slot.
+    """
+    edges = [
+        [j for j, cand in enumerate(proposed) if _requirement_preserves(req, cand)]
+        for req in baseline
+    ]
+    matched_by = {}
+
+    def assign(i, seen):
+        for j in edges[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in matched_by or assign(matched_by[j], seen):
+                matched_by[j] = i
+                return True
+        return False
+
+    for i in range(len(baseline)):
+        assign(i, set())
+    if len(matched_by) == len(baseline):
+        return proposed, False
+    kept = list(baseline)
+    for j, i in matched_by.items():
+        kept[i] = proposed[j]
+    return kept, True
+
+
 def _compact_text(value, limit: int) -> str:
     text = ' '.join(str(value or '').split())
     return text[:limit] if len(text) > limit else text
@@ -45,6 +219,9 @@ class ResearchTask:
     # Chunk IDs actually present in this turn's model transcript. Each binding
     # in a requirement identifies the object the model says the passage supports.
     knowledge_chunks: set = field(default_factory=set)
+    verified_knowledge: set = field(default_factory=set)
+    turn_planned: bool = False
+    turn_cancelled: bool = False
     source_messages: dict = field(default_factory=dict)
     updated: float = 0
     revision: int = 0
@@ -161,16 +338,59 @@ class ResearchTask:
                 break
         return payload
 
+    def set_requirements(self, goal, targets, proposed, proofs):
+        # The first set on a new user turn may replace the acknowledged plan.
+        # After that, partial updates must leave every unmentioned slot intact.
+        narrowed = False
+        if self.turn_planned:
+            proposed, narrowed = _merge_requirements(self.requirements, proposed)
+        if not narrowed:
+            self.goal, self.targets = goal, targets
+        self.turn_planned = True
+        self.requirements = proposed
+        self.verified_knowledge.clear()
+        if not any(item.get('evidence') for item in proposed):
+            return narrowed
+
+        # Read only previously issued, still visible passages from the validated
+        # leases. Neither the passage nor the answer belongs in a saved plan.
+        sources = {}
+        for proof in proofs:
+            for chunk in proof.chunks:
+                if chunk.chunk_id in self.knowledge_chunks:
+                    sources.setdefault(chunk.chunk_id, []).append((proof.scope.server, chunk))
+        for index, item in enumerate(proposed):
+            for binding in item.get('evidence', ()):
+                cid = binding['chunk_id']
+                ref = binding['entity_ref']
+                entity = self.entities.get(ref) if ref else None
+                if ref and not entity:
+                    continue
+                for server, chunk in sources.get(cid, ()):
+                    if _server_matches(server, item['label'], entity) and knowledge_passage_supports(
+                            chunk.text, item['label'], entity, server):
+                        self.verified_knowledge.add((index, ref, cid))
+                        break
+        return narrowed
+
+    def evidence_fields(self):
+        if not self.goal:
+            return {'task_status': 'no_task'}
+        coverage = self.coverage()
+        return {'task_status': coverage['status'],
+                'task_missing': sum(not row['complete'] for row in coverage['items'])}
+
     def coverage(self):
         rows = []
-        for item in self.requirements:
+        for index, item in enumerate(self.requirements):
             missing = [f'{ref}/{name}' for ref in item['entity_refs'] for name in item['fields']
                        if name not in self.readings.get(ref, ()) and
                        (not item.get('difficulty') or f"{name}:{item['difficulty']}" not in self.readings.get(ref, ()))]
             if item['fields'] and not item['entity_refs']: missing.append('entity')
             if item['knowledge']:
                 supported = {binding['entity_ref'] for binding in item.get('evidence', ())
-                             if binding['chunk_id'] in self.knowledge_chunks}
+                             if binding['chunk_id'] in self.knowledge_chunks and
+                             (index, binding['entity_ref'], binding['chunk_id']) in self.verified_knowledge}
                 for ref in item['entity_refs'] or ['']:
                     if ref not in supported:
                         missing.append(f'{ref}/knowledge' if ref else 'knowledge')
@@ -337,6 +557,8 @@ class TaskContexts:
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
+        task.verified_knowledge.clear()
+        task.turn_planned = task.turn_cancelled = False
         task.input_limited = False
         for item in task.requirements:
             item.pop('evidence', None)

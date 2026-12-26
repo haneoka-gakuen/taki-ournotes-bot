@@ -28,6 +28,9 @@ class ToolTrace:
                                       unknown=meta.coverage.unknown, shown=len(meta.rows),
                                       more=bool(meta.rows) and meta.coverage.eligible > len(meta.rows)))
 
+    def execution_status(self, original):
+        return original['status'] if self.started is not None else 'skipped'
+
     def event(self, original, projected):
         """Describe the transcript row, not an assertion of successful model delivery."""
         data = original.get('data')
@@ -38,7 +41,7 @@ class ToolTrace:
         started = self.started if self.started is not None else now
         ended = self.ended if self.ended is not None else now
         row = dict(name=self.name, offered=self.offered, ordinal=self.ordinal, scope=self.scope,
-                   execution_status=original['status'] if self.started is not None else 'skipped',
+                   execution_status=self.execution_status(original),
                    status=projected['status'], source=source,
                    elapsed_ms=round((now-self.queued)*1000), queue_ms=round((started-self.queued)*1000),
                    execution_ms=round((ended-started)*1000), merge_ms=round((now-ended)*1000))

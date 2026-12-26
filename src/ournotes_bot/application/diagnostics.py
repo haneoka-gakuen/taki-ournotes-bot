@@ -203,7 +203,8 @@ class Diagnostics:
             raise ValueError('chat_event_kind')
         fields={'messages','assistant_messages','image_markers','input_images','vision_approved','image_detail',
                 'automatic','loaded_images','status','name','decision','model_attempts','delivered',
-                'action','total','completed','entities','elapsed_ms','task_missing','research_fallback','evidence_route',
+                'action','total','completed','entities','elapsed_ms','task_missing','task_status','execution_status',
+                'research_fallback','evidence_route',
                 'source','reason','stage','continuation','window_seconds',
                 'input_required','input_limit','system_bytes','tool_bytes'}
         budget_fields={'hour_limit_micro','day_limit_micro','hour_cost_micro','day_cost_micro',
@@ -214,7 +215,17 @@ class Diagnostics:
                        'day_released_micro','day_unreleased_micro','day_paced_available_micro',
                        'risk_limit_micro','risk_unknown_micro','risk_reserved_micro','risk_available_micro','risk_warning','risk_round_micro'}
         fields |= budget_fields
-        codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route'}
+        codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route',
+               'task_status','execution_status'}
+        if 'execution_status' in data and (kind != 'research' or type(data['execution_status']) is not str):
+            raise ValueError('chat_event_data')
+        if 'task_status' in data:
+            state = data['task_status']
+            if (kind != 'research' or state not in ('no_task','waiting','partial','completed')
+                    or ('task_missing' in data) != (state != 'no_task')):
+                raise ValueError('chat_event_data')
+        if 'task_missing' in data and type(data['task_missing']) is not int:
+            raise ValueError('chat_event_data')
         if 'image_detail' in data and data['image_detail'] not in ('none','low','high'):
             raise ValueError('chat_event_data')
         if not set(data)<=fields or any(not (

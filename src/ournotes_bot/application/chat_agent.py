@@ -430,6 +430,38 @@ class ChapterLookup:
                 'revocation_revision':self.version[1]}
 
 
+def _research_task_fields(task):
+    return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
+
+
+def _visible_chunks(messages, issued):
+    """Intersect model-visible tool rows with the trusted lease, never its metadata."""
+    visible = set()
+    for message in messages:
+        if message['role'] != 'tool':
+            continue
+        proofs = issued.get(message.get('tool_call_id'))
+        if not proofs:
+            continue
+        try:
+            output = json.loads(message['content'])
+            if output.get('status') != 'ok':
+                continue
+            data = output['data']
+            packets = [json.loads(data)] if isinstance(data, str) else data
+            if not isinstance(packets, list) or len(packets) != len(proofs):
+                continue
+            for packet, proof in zip(packets, proofs):
+                approved = {chunk.chunk_id: chunk for chunk in proof.chunks}
+                for row in packet['passages']:
+                    chunk = approved.get(row['chunk_id'])
+                    if chunk and row['text'] == chunk.text and row['chunk_sha256'] == chunk.chunk_sha256:
+                        visible.add(chunk.chunk_id)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return visible
+
+
 def projected_readings(task, name, data, question):
     readings = dict(task.readings)
     if name == 'site_read':
@@ -1239,6 +1271,8 @@ class ChatAgent:
         data=dict(action=action,status='cancelled' if action=='cancel' else coverage['status'],
                   total=len(coverage['items']),completed=sum(item['complete'] for item in coverage['items']),
                   entities=len(work.chat_task.targets))
+        if action != 'cancel':
+            data['task_missing'] = data['total'] - data['completed']
         if not work.quote_turn_only:
             self.audit(self.store.event,work.delivery,'task/'+uuid.uuid4().hex,'task',data)
         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'task',self.runtime.backend.clock(),**data)
@@ -1251,9 +1285,13 @@ class ChatAgent:
                     self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
                     task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
                 task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+                task.verified_knowledge.clear()
+                task.turn_cancelled = True
                 task.input_limited=False
                 self.task_event(work,'cancel')
                 return {'status':'ok','data':{'task':'cancelled'}}
+            if task.turn_cancelled:
+                return {'status':'task_cancelled','retryable':False}
             refs=[*args['entity_refs'],*(ref for item in args['requirements'] for ref in item['entity_refs'])]
             require(all(ref in task.entities for ref in refs),'query_entity_mismatch')
             require(bool(args['goal'].strip()) and bool(args['requirements']),'tool_arguments_invalid')
@@ -1263,9 +1301,13 @@ class ChatAgent:
                    for item in args['requirements'] for binding in item.get('evidence', ())):
                 return {'status':'unissued_evidence','retryable':True,
                         'data':'每项只能关联本轮已读的 chunk_id 和该项指定的对象。'}
-            task.goal=args['goal'];task.targets=args['entity_refs'];task.requirements=args['requirements']
+            narrowed = task.set_requirements(args['goal'], args['entity_refs'], args['requirements'],
+                                             work.knowledge_scope_leases)
             self.task_event(work,'set')
-            return {'status':'ok','data':task.context()}
+            context = task.context()
+            if narrowed:
+                context['note'] = '同轮不可删减或改名。已保留原要求，请按实际覆盖说明缺口。'
+            return {'status':'ok','data':context}
         require(all(ref in task.entities for ref in args['entity_refs']),'query_entity_mismatch')
         question = chat_query_question(work.public_question)
         server = requested_server(question)
@@ -2488,7 +2530,8 @@ class ChatAgent:
             trace_evidence('story_registry','registered')
         story_handles={}
         pending_chapter_handles={}
-        pending_knowledge_chunks=set()
+        issued_knowledge = {}
+        last_binding_coverage = None
         fact_windows=set()
         chapter_lookup=None
         story_tools_prepared=set()
@@ -2864,7 +2907,8 @@ class ChatAgent:
                     work, question, meta_question, mechanic_server, route, registry, site, leases, tool_deadline,
                     deadline, just_card=just_card, guarantee=draw_guarantee)
                 trace = dict(action='knowledge_search',status=result['status'],evidence_route=route,
-                             elapsed_ms=round((time.monotonic()-started)*1000))
+                             elapsed_ms=round((time.monotonic()-started)*1000),
+                             **_research_task_fields(work.chat_task))
                 if retain_turn:
                     self.audit(self.store.event,work.delivery,'research/1','research',trace)
                 runtime.backend.diagnostics.chat_event(request.request_id,'research',runtime.backend.clock(),**trace)
@@ -3162,8 +3206,8 @@ class ChatAgent:
                     work.proactive_generation=False
                 # These tool results were in this model input. Sibling calls in
                 # one assistant response cannot cite each other's future output.
-                work.chat_task.knowledge_chunks.update(pending_knowledge_chunks)
-                pending_knowledge_chunks.clear()
+                if issued_knowledge:
+                    work.chat_task.knowledge_chunks = _visible_chunks(messages, issued_knowledge)
                 for handle, layer in pending_chapter_handles.items():
                     story_handles.setdefault(handle, layer)
                 pending_chapter_handles.clear()
@@ -3192,7 +3236,13 @@ class ChatAgent:
                         return PreparedReply(quote_prefix+f'{region}{subsystem or ""}{field}我不知道。',
                                              business_status='source_unavailable')
                     coverage=work.chat_task.coverage()
-                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked and not final
+                    # A binding result already returned the same per-item gaps. Keep the
+                    # original reminder for unbound answers or unread entity fields.
+                    shown = last_binding_coverage == coverage and all(
+                        gap == 'knowledge' or gap.endswith('/knowledge')
+                        for item in coverage['items'] for gap in item['missing'])
+                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked
+                            and not shown and not final
                             and work.model_attempts<budget.model_calls-(2 if staged else 1)):
                         coverage_checked=True
                         messages.append({'role':'system','content':'收束前实际覆盖检查：'+json.dumps(coverage,ensure_ascii=False)+
@@ -3424,6 +3474,7 @@ class ChatAgent:
                     if web_indices: coros.append(_run_serial(web_indices))
                     if ks_indices: coros.append(_run_serial(ks_indices))
                     await asyncio.gather(*coros)
+                last_binding_coverage = None
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
@@ -3442,7 +3493,8 @@ class ChatAgent:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
-                        pending_knowledge_chunks.clear()
+                        issued_knowledge.clear()
+                        knowledge_results.clear()
                         visible_card_fields.clear()
                     site_reading=output.pop('_site_reading',None)
                     image_input=output.pop('_image_input',None)
@@ -3582,8 +3634,8 @@ class ChatAgent:
                     if call.name=='activity_schedule' and output['status'] in ('not_available','no_results','partial','ok'):
                         trace_evidence('catalog_info',output['status'])
                     if call.name in ('knowledge_search','knowledge_read'):
-                        if task_enabled and output['status'] in ('ok','already_visible'):
-                            pending_knowledge_chunks.update(chunk_ids)
+                        if task_enabled and output['status'] == 'ok' and proofs:
+                            issued_knowledge[call.id] = proofs
                         if output['status']=='ok':
                             if evidence_key is not None:
                                 knowledge_results[evidence_key] = call.id
@@ -3620,11 +3672,18 @@ class ChatAgent:
                     if retain_turn:
                         self.audit(self.store.event, work.delivery, 'tool/'+str(tool_events), 'tool',
                                    trace.event(executed_output, output))
+                    if call.name == 'research_task' and output['status'] == 'ok':
+                        sent = output['data']
+                        if any(item.get('evidence') for item in sent.get('requirements', ())):
+                            last_binding_coverage = sent['coverage']
                     if call.name in ('knowledge_search','knowledge_read','calculate','site_search','site_read','read_entity_fields','song_analysis','story_search','story_read') or (
                             activity_questions and call.name=='catalog_info'):
                         fallback=call.name in ('site_search','site_read') and any(key[0]=='knowledge_search' for key,value in seen.values())
                         data=dict(action=call.name,status=output['status'],elapsed_ms=round((time.monotonic()-trace.queued)*1000),
-                                  research_fallback=fallback,task_missing=sum(not item['complete'] for item in work.chat_task.coverage()['items']))
+                                  research_fallback=fallback,**_research_task_fields(work.chat_task))
+                        execution = trace.execution_status(executed_output)
+                        if execution != output['status']:
+                            data['execution_status'] = execution
                         if proactive_evidence:
                             data['evidence_route']=route
                         if retain_turn:
@@ -3749,7 +3808,8 @@ class ChatAgent:
         finally:
             if name == 'site_search' and site.notice_read_status is not None:
                 backend.diagnostics.chat_event(work.request.request_id, 'research', backend.clock(),
-                    action='site_read', status=site.notice_read_status, automatic=True)
+                    action='site_read', status=site.notice_read_status, automatic=True,
+                    **_research_task_fields(getattr(work, 'chat_task', None)))
         if site.expires_at is not None:
             work.content_deadline = min(work.content_deadline, time.monotonic() + site.expires_at - time.time())
         return json.loads(text)
@@ -3774,7 +3834,8 @@ class ChatAgent:
                     raise
                 result = None
             runtime.backend.diagnostics.chat_event(work.request.request_id, 'research', runtime.backend.clock(),
-                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True)
+                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True,
+                **_research_task_fields(getattr(work, 'chat_task', None)))
             status = 'source_unavailable'
             if result is None:
                 text = '日程公告暂时读不到，这个截止时间还没法确认'

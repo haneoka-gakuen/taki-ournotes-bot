@@ -255,7 +255,7 @@ async function main(){
   const costsSource=fs.readFileSync(require.resolve('../console/costs.js'),'utf8')
     .replace(/^import .*?;\r?\n/gm,'')+'\nconst {h}=globalThis.consoleStateFixture;const stamp=String;'
   const costsModule='data:text/javascript;base64,'+Buffer.from(costsSource).toString('base64')
-  const {requestConclusion,chatEventsView,chatOutcomeLabel}=await import(costsModule)
+  const {requestConclusion,chatEventsView,chatOutcomeLabel,executionView}=await import(costsModule)
   await groupConversationViewProbe(sessionState(),costsModule)
   const chatEvents=[
     {kind:'transport',data:{attempt_id:'lookup',stage:'complete',name:'none'}},
@@ -317,6 +317,31 @@ async function main(){
   assert.ok(JSON.stringify(chatEventsView(premise)).includes('按给定关系推导 · 前提来自群友'))
 
   personaRequestDetails(chatEventsView)
+
+  function researchDetail(query,task,delivery_state='complete'){
+    const event={kind:'research',data:{action:'knowledge_search',status:'ok',...query}}
+    const chat_events=task?[event,{kind:'task',data:{action:'result',...task}}]:[event]
+    return JSON.stringify(executionView({delivery_state,confirmed_parts:delivery_state==='complete'?1:0,part_count:1,chat_events}))
+  }
+  const noPlan=researchDetail({task_status:'no_task'})
+  assert.match(noPlan,/未建资料任务/)
+  assert.match(noPlan,/工具执行 成功/)
+  assert.doesNotMatch(noPlan,/待补字段 0/)
+  assert.match(researchDetail({task_status:'no_task'},null,'closed_unsent'),/已结束，未发送/)
+  const legacy=researchDetail({task_missing:0},{status:'completed',total:3,completed:3})
+  assert.match(legacy,/字段进度未核验/)
+  assert.doesNotMatch(legacy,/待补字段 0|资料已齐/)
+  const bound=researchDetail({task_status:'waiting',task_missing:3},
+    {status:'partial',total:3,completed:1,task_missing:2})
+  assert.match(bound,/平台已确认 1 \/ 1/)
+  assert.match(bound,/查询时 等待补充 · 待补字段 3/)
+  assert.match(bound,/部分完成 · 1 \/ 3 · 待补字段 2/)
+  const clipped=researchDetail({status:'budget_exhausted',execution_status:'ok',task_status:'waiting',task_missing:3})
+  assert.match(clipped,/工具执行 成功 · 工具结果 预算不足/)
+  const pending=researchDetail({task_status:'waiting',task_missing:3},
+    {status:'completed',total:3,completed:3,task_missing:0},'uncertain')
+  assert.match(pending,/平台回执未齐 0 \/ 1/)
+  assert.match(pending,/资料已齐 · 3 \/ 3/)
 
   const provider=[{kind:'provider_chat',data:{stage:'decision',model:'fixture-model',
     persona_reason:'revision_mismatch',context:{observed:3,images:1}}}]

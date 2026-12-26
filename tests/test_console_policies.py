@@ -7176,6 +7176,66 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inherited['coverage']['status'], 'waiting')
         self.assertFalse(any('evidence' in item for item in inherited['requirements']))
 
+    async def test_research_without_task_omits_missing_count_even_on_success(self):
+        NativeRuntimeTests.reviewed_fixture(self, '红色测试牌在大厅领取。')
+        search = self.call('knowledge_search', query='红色', server='jp', date=None, version=None)
+        self.client.request.side_effect = [self.result(calls=(search,)), self.result('在大厅领取。')]
+        plan, attempts = await self.prepare_native('/聊 红色测试牌在哪领？')
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        research, = [e['data'] for e in events if e['kind'] == 'research']
+        self.assertEqual(research['status'], 'ok')
+        self.assertNotIn('task_missing', research)
+
+    async def check_rule_coverage(self, passage, expected, *, narrow=False):
+        NativeRuntimeTests.reviewed_fixture(self, passage)
+        labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
+        items = [dict(label=label, knowledge=True, fields=[], entity_refs=[], difficulty='') for label in labels]
+
+        def task(rows):
+            return self.call('research_task', action='set', goal='核对三种加成', entity_refs=[], requirements=rows)
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=(task(items),))
+            if len(tools) == 1:
+                return self.result(calls=(self.call('knowledge_search', query='红色', server='jp',
+                                                    version=None, date=None),))
+            if len(tools) == 2:
+                chunk, = json.loads(tools[-1]['data'])['passages']
+                binding = dict(entity_ref='', chunk_id=chunk['chunk_id'])
+                claims = [dict(item, evidence=[binding]) for item in items]
+                return self.result(calls=(task(claims[:1] if narrow else claims),))
+            return self.result('资料中能确认的部分已列出。')
+
+        self.client.request.side_effect = respond
+        plan, attempts = await self.prepare_native('/聊 红色资料里 JUST、COMBO 和 LUCK 加成分别是多少？')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        work = self.backend.works[plan['delivery_id']]
+        coverage = work.chat_task.coverage()
+        self.assertEqual([row['label'] for row in coverage['items']], labels)
+        self.assertEqual([row['complete'] for row in coverage['items']], expected)
+        self.assertEqual(coverage['status'], 'completed' if all(expected) else 'partial')
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        result, = [e['data'] for e in events if e['kind'] == 'task' and e['data']['action'] == 'result']
+        self.assertEqual((result['total'], result['completed']), (3, sum(expected)))
+        self.assertEqual(len(attempts), 4)
+
+    async def test_rankings_are_not_rule_evidence(self):
+        await self.check_rule_coverage('红色演出榜单前三名的分数是 112、105、98 分。', [False] * 3)
+
+    async def test_shared_passage_must_support_each_rule(self):
+        await self.check_rule_coverage('红色演出的 JUST 加成为 12%。', [True, False, False])
+
+    async def test_same_passage_can_supply_three_different_values(self):
+        await self.check_rule_coverage('红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。',
+                                       [True] * 3)
+
+    async def test_second_task_set_cannot_silently_drop_other_rules(self):
+        await self.check_rule_coverage('红色演出的 JUST 加成为 12%。', [True, False, False], narrow=True)
+
     async def test_two_objectless_knowledge_requirements_need_a_visible_binding(self):
         NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')
         items = [dict(label=label, entity_refs=[], fields=[], knowledge=True, difficulty='')

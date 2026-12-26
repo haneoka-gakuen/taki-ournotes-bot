@@ -1,5 +1,4 @@
 """Resolve ranking media once. All URLs stop at the application loader."""
-from hashlib import sha256
 from io import BytesIO
 import time
 
@@ -7,6 +6,7 @@ from ..domain.query_cancellation import thread_cancel_event
 from ..domain.query_policy import CURRENT_CONTENT_DEADLINE
 
 from .haneoka_theme import prepared_render_assets
+from .html_sheet import register_artwork
 
 
 def artwork_time(maximum):
@@ -22,23 +22,7 @@ def attach(files, image):
     """Register encoded originals or a lossless copy of an owned source image."""
     if image is None:
         return None
-    if isinstance(image, bytes):
-        data = image
-    else:
-        buf = BytesIO()
-        image.save(buf, "PNG")
-        data = buf.getvalue()
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        extension = "png"
-    elif data.startswith(b"\xff\xd8\xff"):
-        extension = "jpg"
-    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        extension = "webp"
-    else:
-        raise ValueError("unsupported ranking artwork")
-    key = f"/live/{sha256(data).hexdigest()}.{extension}"
-    files[key] = data
-    return key
+    return register_artwork(files, image, source="ranking")
 
 
 def resolve(files, requests, load):

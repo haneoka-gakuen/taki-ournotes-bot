@@ -1,5 +1,4 @@
 """Build the night member and SNAP lists from a single captured catalogue."""
-from hashlib import sha256
 from io import BytesIO
 import re
 
@@ -7,7 +6,7 @@ from ..data import SupportCard, localized_text
 from ..domain.attributes import ATTRIBUTE_NAMES
 from .card_rows import rows, skill_slots
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY, game_asset, prepared_render_assets
-from .html_sheet import HtmlSheet
+from .html_sheet import HtmlSheet, register_artwork
 from .labels import label
 
 
@@ -26,23 +25,8 @@ def artwork(sizes, load):
             for (url, _), image in images.items():
                 if image is None:
                     continue
-                if isinstance(image, BytesIO):
-                    data = image.getvalue()
-                else:
-                    buf = BytesIO()
-                    image.save(buf, "PNG")
-                    data = buf.getvalue()
-                if data.startswith(b"\x89PNG\r\n\x1a\n"):
-                    ext = "png"
-                elif data.startswith(b"\xff\xd8\xff"):
-                    ext = "jpg"
-                elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-                    ext = "webp"
-                else:
-                    raise ValueError("unsupported card list artwork")
-                path = f"/live/{sha256(data).hexdigest()}.{ext}"
-                paths[url] = path
-                files[path] = data
+                original = image.getvalue() if isinstance(image, BytesIO) else image
+                paths[url] = register_artwork(files, original, source="card list")
     return paths, files
 
 

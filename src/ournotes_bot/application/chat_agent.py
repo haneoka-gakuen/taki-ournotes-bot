@@ -435,6 +435,9 @@ _CANCEL_TASK = re.compile(
     rf'(?:taki|立希)?(?:请|麻烦)?(?:帮我)?(?:'
     rf'(?:把|将){_TASK_OBJECT}(?:取消|停止|结束)(?:一下)?|'
     rf'(?:取消|停止|结束)(?:一下)?{_TASK_OBJECT})(?:吧|了)?', re.I)
+_CANCEL_PROHIBITION = re.compile(
+    r'(?:taki|立希)?(?:请|麻烦|你|先|暂时|千万|务必|还是|最好|可)*'
+    r'(?:不要|别了?|切?勿|禁止|不许)[啊呀吧啦]?', re.I)
 
 
 def _requests_task_cancel(question):
@@ -451,8 +454,7 @@ def _requests_task_cancel(question):
             # A detached prohibition can govern the next clause. A negative
             # substring within a reason (e.g. “特别慢”) cannot.
             if i and (re.search(r'如果|假如|假设|要是', clauses[i-1])
-                      or re.fullmatch(r'(?:taki|立希)?(?:请|麻烦|你|先|千万|务必)*(?:不要|别|勿)(?:啊|呀)?',
-                                      clauses[i-1], re.I)):
+                      or _CANCEL_PROHIBITION.fullmatch(clauses[i-1])):
                 continue
             # A bare verb followed by a description can be the topic of
             # a gameplay statement. Require a request or a clear next step.

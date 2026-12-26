@@ -7327,6 +7327,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('特别慢，取消任务', True), ('不想看别的，取消刚才的资料任务', True),
             ('不要继续了，取消这个任务', True), ('如果失败了，取消任务', False),
             ('千万别，取消任务', False), ('请勿，取消任务', False),
+            ('切勿，取消任务', False), ('先别吧，取消任务', False), ('还是别，取消任务', False),
+            ('还是别取消任务', False), ('两种查法没区别，取消任务', True),
             ('立希，取消当前任务。再查别的。', True),
             ('帮我取消一下任务', True), ('取消这个任务', True), ('立希，把任务取消吧', True),
             ('查资料。算了，取消当前任务', True), ('取消刚才的资料任务，再确认加成。', True),

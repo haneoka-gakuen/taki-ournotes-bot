@@ -116,8 +116,6 @@ class Work:
     chat_task: object = None
     analysis_anchor: object = None
     analysis_text: str = ''
-    chat_task_generation: int = 0
-    chat_task_pending: object = None
     chat_additions: tuple = ()
     addressed_background: tuple = ()
     addressed_context_sources: tuple = ()

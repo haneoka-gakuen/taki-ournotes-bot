@@ -39,6 +39,7 @@ from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms
 from ..sources.errors import ChartDataError
 from ..data import DataError
 from .runtime_tasks import finish_thread
+from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
 from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
@@ -284,14 +285,6 @@ def just_card_question(question, named):
     if not levels or len(levels)>2 or compare and len(levels)!=2:
         missing.append('技能从几级到几级' if compare else '技能等级')
     return (next(iter(cards)) if len(cards)==1 else '', levels, missing)
-
-
-def evidence_version(settings, server):
-    """Cross-server defaults require agreement. Never infer a release from a date."""
-    shared = getattr(settings, 'knowledge_chat_version', None)
-    jp = getattr(settings, 'knowledge_chat_version_jp', None) or shared
-    intl = getattr(settings, 'knowledge_chat_version_intl', None) or shared
-    return {'jp': jp, 'intl': intl, 'common': jp if jp == intl else None}.get(server)
 
 
 def just_source_matches(route, card, chunk):
@@ -3404,7 +3397,7 @@ class ChatAgent:
                 if can_parallel:
                     site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
                     web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
-                    ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'knowledge_search']
+                    ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('knowledge_search','knowledge_read')]
                     serial_sets = set(site_indices) | set(web_indices) | set(ks_indices)
                     parallel_indices = [idx for idx in run_indices if idx not in serial_sets]
                     base_leases = leases
@@ -3601,8 +3594,9 @@ class ChatAgent:
                         if work.knowledge_scope is not None and work.knowledge_scope!=knowledge_scope:
                             work.knowledge_scope_ambiguous=True
                         work.knowledge_scope=knowledge_scope
+                        added=(knowledge_lease,) if knowledge_lease else knowledge_leases
                         work.knowledge_scope_leases=(*work.knowledge_scope_leases,
-                            *((knowledge_lease,) if knowledge_lease else knowledge_leases))
+                            *(item for item in added if item not in work.knowledge_scope_leases))
                     if knowledge_context is not None and output['status']=='knowledge_context':
                         saved,rows,target=knowledge_context
                         self.bind_memory(work,rows)
@@ -3954,34 +3948,77 @@ class ChatAgent:
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':args['server']}},leases
-                scope_question=chat_query_question(question)
-                background_only=chat_background_only(question,scope_question)
-                if background_only:
+                source_question=(meta_question or question) if evidence_route in _JUST_EVIDENCE else question
+                scope_question=chat_query_question(source_question)
+                background_only=chat_background_only(source_question,scope_question)
+                if work.knowledge_correction:
+                    scope_question=_REGION_NAME[work.knowledge_correction]+' '+scope_question
+                    background_only=False
+                elif background_only:
                     args={**args,'server':'jp'}
+                previous=None
+                pending_server=None
+                if not background_only:
+                    if work.knowledge_scope is not None and not work.knowledge_scope_ambiguous:
+                        previous=work.knowledge_scope
+                    elif work.knowledge_context is not None:
+                        previous=work.knowledge_context[1]
+                        if work.knowledge_target:
+                            pending_server=work.knowledge_target[0]
                 context_version=evidence_version(runtime.backend.settings,args['server'])
+                allow_common=(not (evidence_route or mechanic_server or work.proactive)
+                              if work.knowledge_scope is None and work.knowledge_context is None
+                              else not work.knowledge_scope_ambiguous and work.knowledge_scope==KnowledgeScope(server='common'))
                 scope=scope_for(scope_question,{'server':args['server'],'version':args.get('version'),'date':args.get('date')},
-                                default_version=context_version,
-                                allow_common=not work.knowledge_scope_ambiguous and
-                                             work.knowledge_scope==KnowledgeScope(server='common'))
+                                previous,reset_on_server_change=True,pending_server=pending_server,
+                                default_version=context_version,allow_common=allow_common)
+                candidate_scopes,versions=baseline_scopes(runtime.backend.settings,scope)
+                doc_id=args['document_id'].strip()
+                prior_hits=tuple(dict.fromkeys(
+                    (lease.scope,chunk.key)
+                    for lease in work.knowledge_scope_leases
+                    for chunk in lease.chunks
+                    if chunk.doc_id==doc_id
+                ))
                 await finish_thread(knowledge.observe)
-                read=await finish_thread(partial(knowledge.read_document,scope,args['document_id'],
-                    section=args.get('section') or None,offset=args.get('offset',0)))
-                if read.code=='scope_mismatch' and context_version and scope.version is None and scope.date is None:
-                    alt_scope=replace(scope,version=context_version)
-                    alt_read=await finish_thread(partial(knowledge.read_document,alt_scope,args['document_id'],
+                runtime.check(work,turn_deadline,leases)
+                if prior_hits:
+                    matched_hits=tuple((hit_scope,hit_key) for hit_scope,hit_key in prior_hits
+                                       if hit_scope in candidate_scopes)
+                    if not matched_hits:
+                        return {'status':'scope_mismatch','data':'该资料不适用于当前区服、版本或日期范围。',
+                                'sections':[],'retryable':True},leases
+                    hit_keys={hit_key for _,hit_key in matched_hits}
+                    if len(hit_keys)!=1:
+                        return {'status':'stale','data':'资料版本已变化，请重新查询。',
+                                'sections':[],'retryable':False},leases
+                    read_scopes=tuple(dict.fromkeys(hit_scope for hit_scope,_ in matched_hits))
+                    expected_key=next(iter(hit_keys))
+                else:
+                    read_scopes=candidate_scopes
+                    expected_key=None
+                if len(read_scopes)==1 and expected_key is None and not versions:
+                    read=await finish_thread(partial(knowledge.read_document,read_scopes[0],args['document_id'],
                         section=args.get('section') or None,offset=args.get('offset',0)))
-                    if alt_read.code=='ok':
-                        scope,read=alt_scope,alt_read
+                else:
+                    read=await finish_thread(partial(knowledge.read_document_scopes,read_scopes,args['document_id'],
+                        section=args.get('section') or None,offset=args.get('offset',0),
+                        expected_key=expected_key, regional_versions=versions))
                 if read.code!='ok':
+                    runtime.check(work,turn_deadline,leases)
                     return {'status':read.code,'data':read.message,'sections':list(read.sections),
-                            'retryable':read.code!='unavailable'},leases
-                leases=(*leases,read.lease)
+                            'retryable':read.code not in ('unavailable','stale')},leases
+                if read.lease not in leases:
+                    leases=(*leases,read.lease)
                 evidence=await finish_thread(partial(knowledge.prepare_evidence,read.lease))
                 runtime.check(work,turn_deadline,leases)
-                return {'status':'ok','document_id':args['document_id'],'data':evidence,
+                output={'status':'ok','document_id':args['document_id'],'data':evidence,
                         'sections':list(read.sections),'total_chunks':read.total_chunks,
                         'offset':read.offset,'has_more':read.has_more,
-                        '_knowledge_scope':scope,'_knowledge_lease':read.lease},leases
+                        '_knowledge_scope':scope,'_knowledge_lease':read.lease}
+                if read.lease.scope!=scope:
+                    output['version_context']=baseline_version_context(read.lease.scope.version)
+                return output,leases
             if tool.kind=='image':
                 require(vision is not None and runtime.capabilities_for(work).vision(work.model_snapshot)==vision,'image_capability_unverified')
                 work.vision_capability=vision
@@ -4257,13 +4294,14 @@ class ChatAgent:
                     retrieval_options['prioritize_adjacent'] = True
                 retrieval_identity = (focus.get('focus_query'), focus.get('document_ids'),
                                       retrieval_options.get('prioritize_adjacent', False),retrieval_options.get('limit',6))
-                if context_version and scope.version is None and scope.date is None:
+                scopes,versions=baseline_scopes(runtime.backend.settings,scope)
+                if versions:
                     # A configured evidence baseline supplements general documents;
                     # it does not turn their unknown version into a verified one.
-                    scopes=(scope,replace(scope,version=context_version))
                     await finish_thread(knowledge.observe)
+                    runtime.check(work,turn_deadline,leases)
                     cache=self.proactive.controller.knowledge_leases(work.proactive) if work.proactive is not None else knowledge_cache
-                    key=(query,scopes,knowledge.approved_set_revision,
+                    key=(query,scopes,versions,knowledge.approved_set_revision,
                          work.proactive_authority,retrieval_identity)
                     new_leases=cache.get(key) if cache is not None else None
                     if new_leases is not None and not await finish_thread(partial(knowledge.validate_current,new_leases)):
@@ -4271,10 +4309,12 @@ class ChatAgent:
                         new_leases=None
                     if new_leases is None:
                         results=await finish_thread(partial(knowledge.retrieve_scopes,key[0],scopes,
-                            knowledge.approved_set_revision,rank_scopes=True,**retrieval_options))
+                            knowledge.approved_set_revision,rank_scopes=True,regional_versions=versions,**retrieval_options))
                         if results[0].code!='ok':
                             return {'status':results[0].code,'data':results[0].message,'retryable':True},leases
                         new_leases=tuple(r.lease for r in results if r.lease.chunks)
+                        if not new_leases:
+                            return {'status':'missing','retryable':True},leases
                     if evidence_route in _JUST_EVIDENCE:
                         new_leases=tuple(narrowed for lease in new_leases
                                          if (narrowed:=just_lease(lease,evidence_route,just_card)).chunks)
@@ -4283,15 +4323,16 @@ class ChatAgent:
                     runtime.check(work,turn_deadline,leases)
                     data=[json.loads(await finish_thread(partial(knowledge.prepare_evidence,lease)))
                           for lease in new_leases]
-                    leases=(*leases,*new_leases)
+                    leases=(*leases,*(lease for lease in new_leases if lease not in leases))
                     runtime.check(work,turn_deadline,leases)
                     if cache is not None:
                         if key not in cache and len(cache)>=2:del cache[next(iter(cache))]
                         cache[key]=new_leases
-                    return {'status':'ok','data':data,**conditions(new_leases),'version_context':{
-                        'version':context_version,'source':'configured_evidence_baseline',
-                        'note':'这是所问区服的资料基线，不能据此断言其他区服相同或线上为最新版。问现行规则时，带版本的结论先注明适用版本。没有后续依据就说明现行情况未核实。'},
-                        '_knowledge_scope':scope,'_knowledge_leases':new_leases},leases
+                    output={'status':'ok','data':data,**conditions(new_leases),
+                            '_knowledge_scope':scope,'_knowledge_leases':new_leases}
+                    if context_version:
+                        output['version_context']=baseline_version_context(context_version)
+                    return output,leases
                 await finish_thread(knowledge.observe)
                 runtime.check(work,turn_deadline,leases)
                 cache=self.proactive.controller.knowledge_leases(work.proactive) if work.proactive is not None else knowledge_cache
@@ -4311,7 +4352,8 @@ class ChatAgent:
                     lease=just_lease(lease,evidence_route,just_card)
                     if not lease.chunks:
                         return {'status':'missing','retryable':False},leases
-                leases=(*leases,lease)
+                if lease not in leases:
+                    leases=(*leases,lease)
                 evidence=await finish_thread(partial(knowledge.prepare_evidence,lease))
                 runtime.check(work,turn_deadline,leases)
                 if cache is not None:
@@ -4382,7 +4424,7 @@ class ChatAgent:
                 # The scope check has already rejected it, before any site IO.
                 return {'status':str(exc),'retryable':False,
                         'data':'站内列表不能按指定版本或日期筛选，本次补查未执行。用已核实的同范围资料回答，缺项单独说明。'},leases
-            if tool.kind=='knowledge' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
+            if tool.kind in ('knowledge','knowledge_read') and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 return {'status':str(exc),'retryable':True,
                         'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'},leases
             if tool.kind=='chart.get' and str(exc)=='query_difficulty_mismatch':

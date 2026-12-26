@@ -312,20 +312,48 @@ def _scoped_sentences(body, label):
         ranking = not wants_ranking and bool(_RANKING.search(line))
 
 
-def _continuation(sentence, previous, label, server):
-    # Only a scope prefix may be peeled off. In "旧版已改为：15%" or
-    # "仅限：满破的成员" the text before the colon carries the meaning.
+_DEFAULT_CONTRAST = re.compile(
+    r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*(?:常规|通常|一般|默认|基础|标准)数?值\s*[,，]?\s*但(?:是)?\s*')
+
+
+def _scope_parts(sentence):
+    # In "旧版已改为：15%" and "仅限：满破的成员" the prefix carries
+    # the meaning. Only peel off an actual region heading.
     prefix = re.match(r'^([^:：]+)[:：]\s*(.*)$', sentence)
-    if not prefix or not _SCOPE_LINE.fullmatch(prefix[1]):
-        return sentence
-    scope = set(_REGION.findall(prefix[1]))
+    if prefix and _SCOPE_LINE.fullmatch(prefix[1]):
+        return prefix[1], prefix[2]
+    return '', sentence
+
+
+def _with_followup(previous, sentence, label, server):
+    """Return the qualified claim and whether it consumed the next sentence."""
+    heading, tail = _scope_parts(sentence)
+    correction = _CORRECTION.match(tail)
+    if not correction and not _POST_LIMIT.match(tail):
+        return previous, False
+    scope = set(_REGION.findall(heading))
     if len(scope) == 1:
+        title, claim = _scope_parts(previous)
+        prior = set(_REGION.findall(title or previous))
         target = {'jp': '日服', 'intl': '国际服'}.get(server)
         requested = {target} if target else set(_REGION.findall(label))
-        prior = set(_REGION.findall(previous))
-        if (requested and scope.isdisjoint(requested)) or (prior and scope.isdisjoint(prior)):
-            return ''
-    return prefix[2]
+        if len(requested) == 1:
+            target, = requested
+            # After a local exception a shared heading is no longer a
+            # valid description of a standalone, single-region excerpt.
+            if _BOTH.search(title):
+                previous = target + '：' + claim
+            if target not in scope:
+                # Do not let the other server interrupt a later correction.
+                return previous, True
+        if len(prior) == 1 and scope.isdisjoint(prior):
+            return previous, False
+        if len(requested) != 1 and len(prior) != 1:
+            # A shared answer must name the region of its exception.
+            tail = sentence
+    if correction:
+        return '', False
+    return previous + '，' + tail, True
 
 
 def _fact_sentences(body, label, *, server='', original=False):
@@ -333,12 +361,16 @@ def _fact_sentences(body, label, *, server='', original=False):
     # an adjacent restriction must be quoted together with its claim.
     previous = ''
     for sentence in _scoped_sentences(body.strip() if original else _normalize_label(body), label):
-        tail = _continuation(sentence, previous, label, server) if previous else ''
-        if previous and _CORRECTION.match(tail):
-            previous = ''
-        elif previous and _POST_LIMIT.match(tail):
-            previous += '，' + tail
-            continue
+        # A general default preceding a contrast is not the field's value.
+        # The remaining claim has to supply its own name, amount and units.
+        heading, claim = _scope_parts(sentence)
+        focused = _DEFAULT_CONTRAST.sub('', claim)
+        if focused != claim:
+            sentence = (heading + '：' if heading else '') + focused
+        if previous:
+            previous, consumed = _with_followup(previous, sentence, label, server)
+            if consumed:
+                continue
         if previous and not _RETRACTED.search(previous):
             yield previous
         previous = sentence
@@ -470,7 +502,10 @@ def _reply_excerpt(body, label, entity, server):
                 left, right = start, end
                 while left and _RESTRICTION.search(parts[left-1][0].strip()):
                     left -= 1
-                while right < len(parts) and _EXCEPTION.match(parts[right][0]):
+                while right < len(parts):
+                    part = parts[right][0].strip()
+                    if not (_EXCEPTION.match(part) or _POST_LIMIT.match(_scope_parts(part)[1])):
+                        break
                     right += 1
                 fragment = sentence[parts[left].start():parts[right-1].end()].strip()
                 if not fragment or len(fragment) > 220 or _UNSAFE_EXCERPT.search(fragment):

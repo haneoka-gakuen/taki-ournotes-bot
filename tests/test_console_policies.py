@@ -7382,6 +7382,42 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_reply_excerpt(source, label, None, server), region + '：' + fact[:-1])
             self.assertFalse(_reply_excerpt(other + '：12% 是 JUST 的加成。', label, None, server))
 
+    def test_single_region_exceptions_cannot_be_global_or_silently_removed(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        fact = '红色演出 JUST 加成为 12%'
+        first = '### 双服共用\n' + fact + '。'
+        for region, server, other in (('日服', 'jp', '国际服'), ('国际服', 'intl', '日服')):
+            label = region + ' JUST 加成'
+            for where in (region, other):
+                scope = where + '：'
+                source = first + scope + '仅限：满破的成员。'
+                corrected = first + scope + '实际为：15%。'
+                with self.subTest(region=region, where=where):
+                    expected = region + '：' + fact
+                    if where == region:
+                        expected += '，仅限：满破的成员'
+                    self.assertEqual(_reply_excerpt(source, label, None, 'common'), expected)
+                    self.assertEqual(_reply_excerpt(source, 'JUST 加成', None, server), expected)
+                    self.assertEqual(_reply_excerpt(corrected, label, None, 'common'),
+                                     '' if where == region else expected)
+                    for common in ('两服 JUST 加成', 'JUST 加成'):
+                        self.assertEqual(_reply_excerpt(source, common, None, 'common'),
+                                         '双服共用：' + fact + '，' + scope + '仅限：满破的成员')
+                        self.assertFalse(knowledge_passage_supports(corrected, common, server='common'))
+                        self.assertFalse(_reply_excerpt(corrected, common, None, 'common'))
+        limits = '日服：仅限满破。国际服：仅限联机。'
+        self.assertEqual(_reply_excerpt(first + limits, '两服 JUST 加成', None, 'common'),
+                         '双服共用：' + fact + '，日服：仅限满破，国际服：仅限联机')
+        self.assertEqual(_reply_excerpt(first + limits, 'JUST 加成', None, 'intl'),
+                         '国际服：' + fact + '，仅限联机')
+        self.assertFalse(_reply_excerpt(first + limits + '日服：实际为15%。', 'JUST 加成', None, 'jp'))
+        for lead in ('12%是常规值但', '12% 为默认值，但是'):
+            focused = 'JUST加成为15%，仅限满破'
+            self.assertEqual(_reply_excerpt(lead + focused, 'JUST 加成', None, 'jp'), focused)
+            for wrong in ('COMBO加成为15%', 'JUST加成待调整', 'JUST加成持续15秒'):
+                self.assertFalse(_reply_excerpt(lead + wrong, 'JUST 加成', None, 'jp'))
+
     def test_missing_subjects_must_come_from_the_question(self):
         from ournotes_bot.application.chat_tasks import _missing_names
 

@@ -664,6 +664,15 @@ _COLOR = re.compile(r'([\u3400-\u9fff]色)(?=资料|规则|演出|活动|的)')
 _ANAPHORA = re.compile(r'^(?:它|该项|其|前者|后者|上述|前述|同上|这(?:种|个|类|张|首))')
 
 
+# Infer an implicit subject from a neighbouring field only when the
+# entire phrase has a recognisable property boundary. A shared prefix
+# between two names (including editions) is insufficient.
+_PROPERTY = re.compile(
+    r'(?:(?:领取|兑换|生效|参与|开放|获取|获得|使用|触发|归还|结算|发放|刷新|解锁|申请|完成)?'
+    r'(?:规则|条件|方式|流程|地点|位置|时间|时限|日期|范围|数量|要求|限制|价格|消耗|效果|概率)'
+    r'|(?:分数|次数|数量|得分|体力|等级)?(?:上限|下限|倍率|加成|数值)|有效期|名称|颜色)$')
+_REPORTS = ('提示', '说明', '显示', '注明', '标注', '指出', '表明', '记载')
+
 _ASK_PREFIX = re.compile(r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明)+', re.I)
 
 
@@ -674,7 +683,14 @@ def _matches_owner(question, label, claim, context, section):
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
     field = label.rsplit('的', 1)[-1].strip()
-    owner = _SUBJECT.match(claim) or _SUBJECT.match(_scope_parts(context)[1])
+    owner = _SUBJECT.match(claim)
+    if not owner:
+        # A new server's own clause does not inherit an object from
+        # the preceding server's rule, even within the same sentence.
+        region = _REGION.match(claim)
+        earlier = _REGION.findall(context.removesuffix(claim))
+        if not region or not earlier or earlier[-1] == region[0]:
+            owner = _SUBJECT.match(_scope_parts(context)[1])
     if owner and owner[1] not in question:
         hint = owner.string[owner.end():].strip()[:2]
         if hint and '的' in question and hint in question:
@@ -700,11 +716,21 @@ def _matches_owner(question, label, claim, context, section):
                 start = item.partition(field)[0].removesuffix('的')
                 if re.fullmatch(r'\w{2,20}', start):
                     subject = start
-                elif (not subject and not start and len(source) >= 2 and not _NAMED_LIST.search(source)
+                elif (not subject and not start
+                      and (_PROPERTY.fullmatch(field) or (source and not _NAMED_LIST.search(source)))
                       and re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous)):
-                    # A bare list of fields does not supply an owner. If
-                    # the source names one, check it against the question.
-                    return previous.startswith(source)
+                    # Collect all mentioned owners before choosing one.
+                    # A second owner can make a field-only label ambiguous.
+                    boundary = _PROPERTY.search(previous)
+                    if boundary and boundary.start() >= 2:
+                        subject = previous[:boundary.start()]
+                        if not owner and re.fullmatch(re.escape(previous) + r'[为是][^,，]+[,，]\s*', prefix):
+                            source = subject
+                    elif len(source) >= 2 and not _NAMED_LIST.search(source):
+                        # The preceding field can introduce this one
+                        # through a reporting verb, without naming an object.
+                        if owner or not source.startswith(previous) or source[len(previous):] not in _REPORTS:
+                            return False
             if subject and not subject.endswith(('资料', '资料里', '模式', '模式下')):
                 candidates.add(subject)
     if not candidates:
@@ -714,6 +740,11 @@ def _matches_owner(question, label, claim, context, section):
     if len(candidates) != 1:
         return False
     expected, = candidates
+    location = re.fullmatch(r'(.{2,16}?)(?:里面|里|中|内)', expected)
+    if location:
+        if not source:
+            return location[1] in context or location[1] in section
+        expected = location[1]
     if source:
         return source == expected
     return expected in section.splitlines() or claim.startswith(expected)

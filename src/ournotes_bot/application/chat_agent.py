@@ -47,7 +47,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
                           private_context, public_source_question, required_card_setup, requires_public_source,
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
-                         read_entity_fields, task_transition)
+                         read_entity_fields, task_transition, grounded_knowledge_reply, REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -1300,11 +1300,11 @@ class ChatAgent:
             logger.error('Chat audit unavailable operation=%s failures=%s',operation.__name__,self.audit_failures)
             return False
 
-    def task_event(self,work,action):
+    def task_event(self,work,action,**reply):
         coverage=work.chat_task.coverage()
         data=dict(action=action,status='cancelled' if action=='cancel' else coverage['status'],
                   total=len(coverage['items']),completed=sum(item['complete'] for item in coverage['items']),
-                  entities=len(work.chat_task.targets))
+                  entities=len(work.chat_task.targets), **reply)
         if action != 'cancel':
             data['task_missing'] = data['total'] - data['completed']
         if not work.quote_turn_only:
@@ -1344,6 +1344,8 @@ class ChatAgent:
             context = task.context()
             if narrowed:
                 context['note'] = '同轮不可删减或改名。已保留原要求，请按实际覆盖说明缺口。'
+            if work.proactive is None and task.verified_knowledge:
+                context['note'] += REPLY_EVIDENCE_NOTE
             return {'status':'ok','data':context}
         require(all(ref in task.entities for ref in args['entity_refs']),'query_entity_mismatch')
         question = chat_query_question(work.public_question)
@@ -3355,20 +3357,32 @@ class ChatAgent:
                         if work.proactive is not None:
                             return skip_proactive_evidence('unsupported_lookup')
                         text = '光凭这几句，我还不能确认。'
-                    if work.chat_task.goal:
-                        self.task_event(work,'result')
-                    if site.source_notes:
+                    reply = {}
+                    if work.chat_task.goal or 'taki_evidence' in text.casefold():
+                        text, reply = grounded_knowledge_reply(
+                            work.chat_task, work.knowledge_scope_leases, work.public_question,
+                            text, work.text_limit - len(reply_prefix))
+                    if site.source_notes and not reply:
                         # Replace standalone model-written Haneoka labels with the verified footer.
                         text=re.sub(r'(?im)^[ \t]*(?:来源|資料來源|资料来源|source)[：:][ \t]*Haneoka'
                             r'(?:[ \t]*[（(](?:日服|国际服(?:英文)?)[）)]|[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*[（(](?:版本[ \t]*)?[\w.-]+[）)]|[ \t]*(?:角色)?(?:数据|资料|档案))'
                             r'|[ \t]*/[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*/[ \t]*版本[ \t]+[\w.-]+)?)?[ \t]*$', '', text).rstrip()
-                    attribution = site.attribution() if site.source_notes else ''
-                    draft, sources = cited_web_answer(text, web_citations.values())
+                    attribution = site.attribution() if site.source_notes and not reply else ''
+                    draft, sources = (text, ()) if reply else cited_web_answer(text, web_citations.values())
                     text = append_web_sources(reply_prefix + draft + attribution, sources)
                     status = 'success'
-                    if len(chat_text(text)) > work.text_limit:
+                    if reply:
+                        # No subsequent model rewrite may undo the source check.
+                        if len(chat_text(text)) > work.text_limit:
+                            text, status = CHAT_TOO_LONG, 'model_response_too_long'
+                            reply.update(reply_confirmed=0, reply_source='unverified')
+                        if work.proactive is not None:
+                            revised = dict(participation='reply', text=text) if status == 'success' else dict(participation='skip')
+                            decision = self.proactive.parse_decision(work, json.dumps(revised, ensure_ascii=False),
+                                                                      check_recent=check_recent)
+                    elif len(chat_text(text)) > work.text_limit:
                         unused_final = final_attempt if final_attempt != reservation else None
                         text = None if late_web and time.monotonic() >= deadline else await self.compact_answer(
                             work, user_question, draft, reply_prefix, attribution, sources, user, group,
@@ -3380,6 +3394,8 @@ class ChatAgent:
                         elif text is None:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
                     runtime.check(work,reply_deadline,leases)
+                    if work.chat_task.goal:
+                        self.task_event(work,'result',**reply)
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)
                         if decision.text is None:

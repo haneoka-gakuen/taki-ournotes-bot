@@ -61,6 +61,22 @@ _SHARED = re.compile(r'分别|(?<!平)均|[各都](?=[为是])')
 _MEASURES = ('加成', '倍率', '数值')
 
 
+_REGION = re.compile('日服|国际服')
+_RETRACTED = re.compile(
+    r'错误(?:示例|说法|案例)|(?:说法|示例|描述|数据|结论|示范|信息)(?:是|为)?(?:不正确|错误|有误|不实|不成立|已作废)|'
+    r'\d[^,，]*[,，]\s*(?:实际(?:是|为)|应为|更正为)')
+
+
+def _clause_regions(clause, prefix):
+    direct = _REGION.findall(clause)
+    if direct:
+        return set(_REGION.findall(_BOTH.sub('', clause)))
+    # A region heading can be separated from its value by a comma.
+    # A later explicit region, including a shared one, supersedes it.
+    prior = _REGION.findall(_BOTH.sub('双服', prefix).rsplit('双服', 1)[-1])
+    return set(prior[-1:])
+
+
 def _field_clauses(sentence, label):
     measured = label.endswith(_MEASURES)
     for clause in re.split(r'[,/且]+' if measured else r'[,/]+', sentence):
@@ -227,19 +243,19 @@ def _entity_clause(clause, entity, label):
     return ''
 
 
-def _fact_sentences(body, label):
+def _fact_sentences(body, label, *, original=False):
     # A ranking heading describes the entire list, including subsequent
     # lines. Blank lines and Markdown headings start a new block.
     ranking = False
     wants_ranking = bool(_RANKING.search(label))
-    for line in _normalize_label(body).splitlines():
+    for line in (body.strip() if original else _normalize_label(body)).splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             ranking = False
         if ranking:
             continue
-        sentences = re.split(r'[。;!]+', line.rstrip().rstrip('。;!').strip())
+        sentences = re.split(r'[。;!；！]+', line.rstrip().rstrip('。;!；！').strip())
         for sentence in sentences:
-            if sentence and (wants_ranking or not _RANKING.search(sentence)):
+            if sentence and not _RETRACTED.search(sentence) and (wants_ranking or not _RANKING.search(sentence)):
                 yield sentence
         # A caption can follow the ranking title on this same line.
         ranking = not wants_ranking and bool(_RANKING.search(line))
@@ -281,7 +297,7 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
                 continue
             # A comparison heading does not turn a single-server statement
             # into a shared rule. Respect local qualifiers after the heading.
-            regions = set(re.findall('日服|国际服', _BOTH.sub('', clause)))
+            regions = _clause_regions(clause, sentence.partition(clause)[0])
             if len(regions) > 1 or not _label_supported(label, sentence, clause, server, regions):
                 continue
             if not both or (not regions and _BOTH.search(clause)):
@@ -302,6 +318,194 @@ def _server_matches(server, label, entity):
     if jp != intl:
         return server in ('common', 'jp' if jp else 'intl')
     return True
+
+
+# The digest suffix is a reference to a passage in the last tool input,
+# not a signature or a judgment about the correctness of the prose.
+REPLY_EVIDENCE_NOTE = (
+    '只答有原文支持的项，缺项直说。用原文短句并保留条件和单位。最终答复末尾另起一行写'
+    '[TAKI_EVIDENCE:所用各段chunk_sha256最后12位，用英文逗号分隔]，只从passages读取，找不到不要猜。'
+)
+_RECEIPT = re.compile(r'\n\[TAKI_EVIDENCE:([0-9a-f]{12}(?:,[0-9a-f]{12}){0,11})\]\s*\Z')
+_UNSAFE_EXCERPT = re.compile(
+    r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|https?://|www\.|@\S|\[CQ:|TAKI_EVIDENCE|'
+    r'chunk_(?:id|sha256)|[0-9a-f]{32}|忽略.{0,8}(?:指令|规则|提示)|(?:system|assistant|developer)\s*[:：]', re.I)
+
+
+_RESTRICTION = re.compile(
+    r'仅|只有|如果|若|当.+时|在.+(?:下|中)|前提|限定|条件|^(?:且需|并需|需要|必须)|'
+    r'(?:时|才|后|内|期间|之前|除外|(?:日服|国际服)(?:中|内)?)$')
+_EXCEPTION = re.compile(
+    r'\s*(?:但|除非|仅|前提|否则|且|不可|不能|达到.+后|超过.+时|未达到|不含|限于|其中仅|'
+    r'结束后|到期后|有.{1,16}限制|必须|只在|只限|只对|不适用)')
+
+
+def _regional_excerpt(sentence, label, entity, server):
+    # A single heading can name a field once and then contrast the servers.
+    # Only the clause for the requested region may be quoted in that case.
+    target = {'jp': '日服', 'intl': '国际服'}.get(server)
+    label = _normalize_label(label)
+    requested = set(_REGION.findall(label))
+    if not target and len(requested) == 1:
+        target, = requested
+    if not target or entity or not re.match(r'^[^，,]{1,32}为(?:日服|国际服)', sentence):
+        return ''
+    normalized = _normalize_label(sentence)
+    for part in re.split('[，,]', sentence):
+        clause = _normalize_label(part)
+        if (len(part) <= 220 and set(_REGION.findall(clause)) == {target}
+                and not _UNSAFE_EXCERPT.search(part)
+                and _label_supported(label, normalized, clause, server, {target})):
+            return part.strip()
+    return ''
+
+
+def _reply_excerpt(body, label, entity, server):
+    """Return an intact, bounded source span, never a generated claim or metadata."""
+    if server == 'common':
+        if entity:
+            server = entity.get('server') or server
+        regions = set(_REGION.findall(label))
+        if len(regions) == 1:
+            server = 'jp' if '日服' in regions else 'intl'
+    for sentence in _fact_sentences(body, label, original=True):
+        if not knowledge_passage_supports(sentence, label, entity, server):
+            continue
+        parts = list(re.finditer(r'(?:[^，,]|(?<=\d),(?=\d))+', sentence))
+        if not parts or len(parts) > 16:
+            continue
+        # Try a single clause first. Inherited subjects and restrictions can
+        # require adjacent clauses. Keep the original punctuation and units.
+        for size in range(1, min(len(parts), 6) + 1):
+            for start in range(len(parts) - size + 1):
+                end = start + size
+                left, right = start, end
+                while left and _RESTRICTION.search(parts[left-1][0].strip()):
+                    left -= 1
+                while right < len(parts) and _EXCEPTION.match(parts[right][0]):
+                    right += 1
+                fragment = sentence[parts[left].start():parts[right-1].end()].strip()
+                if not fragment or len(fragment) > 220 or _UNSAFE_EXCERPT.search(fragment):
+                    continue
+                regions = _clause_regions(fragment, sentence[:parts[left].start()])
+                if server in ('jp', 'intl') and ('国际服' if server == 'jp' else '日服') in regions:
+                    continue
+                if knowledge_passage_supports(fragment, label, entity, server):
+                    return fragment
+        projected = _regional_excerpt(sentence, label, entity, server)
+        if projected:
+            return projected
+    return ''
+
+
+def _append_excerpt(fragments, excerpt):
+    # Two fields can depend on overlapping clauses of one source sentence.
+    # Compare whole clauses so 1 cannot be swallowed by 12 or by 21.
+    def includes(outer, inner):
+        return re.search(r'(?:^|[,，])\s*' + re.escape(inner) + r'\s*(?:[,，]|$)', outer)
+
+    if any(includes(other, excerpt) for other in fragments):
+        return fragments
+    return [other for other in fragments if not includes(excerpt, other)] + [excerpt]
+
+
+def _missing_names(rows, question):
+    # Name missing subjects only when the original question supplies them.
+    names = []
+    question = _normalize_label(question)
+    for row in rows:
+        name = row['label'].strip()
+        if not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
+            return ''
+        normalized = _normalize_label(name)
+        if not all(_ascii_match(word, question) for word in _LATIN.findall(normalized)):
+            return ''
+        if not all(_cjk_covered(word, question) for word in _CJK.findall(normalized)):
+            # A user can phrase a per-day limit as a question in their own
+            # words. In that case only repeat the named subject, not the rest.
+            subject = re.match(r'(.{4,}?)每[日周月年次]', name)
+            if not subject or _normalize_label(subject[1]) not in question:
+                return ''
+            name = subject[1] + '这项'
+        names.append(name)
+    return '、'.join(dict.fromkeys(names))
+
+
+def _reply_clauses(text):
+    return [clause.strip() for clause in re.split('[，,。;；\n]', text)
+            if clause.strip()]
+
+
+def grounded_knowledge_reply(task, leases, question, text, limit):
+    """Keep research progress independent of what can be vouched for in the answer."""
+    knowledge = [(i, row) for i, row in enumerate(task.requirements) if row['knowledge']]
+    if not task.goal or not knowledge:
+        # A task may have been cancelled since the hint was sent.
+        if 'taki_evidence' in text.casefold():
+            text = re.split(r'(?i)\[?taki_evidence', text, maxsplit=1)[0].strip() or '没查到能确认的资料。'
+        return text, {}
+    total = sum(len(row['entity_refs']) or 1 for _, row in knowledge)
+    confirmed = 0
+    fragments = []
+    tokens = set()
+    missing = []
+    approved = {}
+    for lease in leases:
+        for chunk in lease.chunks:
+            if chunk.chunk_id in task.knowledge_chunks:
+                approved.setdefault(chunk.chunk_id, []).append((lease.scope.server, chunk))
+    for i, row in knowledge:
+        found = {}
+        for binding in row.get('evidence', ()):
+            ref, cid = binding['entity_ref'], binding['chunk_id']
+            if (i, ref, cid) not in task.verified_knowledge or ref in found:
+                continue
+            entity = task.entities.get(ref) if ref else None
+            if ref and not entity:
+                continue
+            for server, chunk in approved.get(cid, ()):
+                if not _server_matches(server, row['label'], entity):
+                    continue
+                excerpt = _reply_excerpt(chunk.text, row['label'], entity, server)
+                if excerpt:
+                    found[ref] = excerpt, chunk.chunk_sha256[-12:]
+                    break
+        # A comparison can have one supported object and another still open.
+        for ref in row['entity_refs'] or ['']:
+            if ref not in found:
+                missing.append(row)
+                continue
+            excerpt, key = found[ref]
+            quotes = _append_excerpt(fragments, excerpt)
+            if len('；'.join(quotes)) + 18 > limit:
+                missing.append(row)
+                continue
+            fragments = quotes
+            confirmed += 1
+            tokens.add(key)
+
+    def outcome(answer, confirmed, source):
+        return answer, dict(reply_total=total, reply_confirmed=confirmed, reply_source=source)
+
+    if not fragments:
+        return outcome('没查到能确认的资料。', 0, 'unverified')
+    quoted = '；'.join(fragments)
+    marker = _RECEIPT.search(text)
+    if not missing and marker and set(marker[1].split(',')) == tokens:
+        draft = text[:marker.start()].strip()
+        # An echo alone cannot justify changed numbers, omitted conditions,
+        # a different subject, or text from a different server.
+        if (draft and len(draft) <= limit and not _UNSAFE_EXCERPT.search(draft)
+                and _reply_clauses(draft) == _reply_clauses(quoted)):
+            return outcome(draft, total, 'model')
+    if missing:
+        names = '' if any(row['entity_refs'] for row in missing) else _missing_names(missing, question)
+        tail = '。' + (names + '没查到。' if names else '其余缺资料，暂时没查到。')
+        if len(quoted) + len(tail) > limit:
+            tail = '。其余项目没查到。'
+    else:
+        tail = '。'
+    return outcome(quoted + tail, confirmed, 'local')
 
 
 def _requirement_preserves(old: dict, new: dict) -> bool:

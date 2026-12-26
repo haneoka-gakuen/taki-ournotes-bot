@@ -256,17 +256,37 @@ export function requestConclusion(detail){
  }
  return '';
 }
-function fieldProgress(event){
+function hasReplyData(event){
+ const d=event.data;
+ return event.kind==='task'&&d?.action==='result'&&
+   ['reply_total','reply_confirmed','reply_source'].some(key=>Object.hasOwn(d,key));
+}
+
+function replyEvidence(event){
+ const d=event.data;
+ if(!hasReplyData(event)||!Object.hasOwn(d,'reply_total')||!Object.hasOwn(d,'reply_confirmed'))return '';
+ const {reply_total:total,reply_confirmed:confirmed,reply_source:source}=d;
+ // Only local replies can certify a subset. Match the diagnostics count limits.
+ if(![d.total,total,confirmed].every(n=>Number.isInteger(n)&&n>0&&n<=1e6)||
+    total>2*d.total||confirmed>total||!['model','local'].includes(source)||
+    (source==='model'&&confirmed!==total))return '未核实';
+ return `${confirmed} / ${total} · ${source==='local'?'按原文整理':'与原文一致'}`;
+}
+
+function fieldProgress(event,showLookup=false){
  const d=event.data||{};
  if(event.kind==='research'){
    if(d.task_status==='no_task')return '未建资料任务';
    if(!d.task_status||!Number.isInteger(d.task_missing)||d.task_missing<0)return '字段进度未核验';
+   if(showLookup&&d.task_status==='completed')return d.task_missing?'字段进度未核验':'字段已查齐';
    return [eventText(d.task_status),'待补字段 '+d.task_missing].join(' · ');
  }
  if(d.status==='cancelled')return '任务已取消';
  if(![d.total,d.completed,d.task_missing].every(Number.isInteger)||d.total<=0||d.completed<0||
     d.task_missing<0||d.completed+d.task_missing!==d.total)return '字段进度未核验';
- return [eventText(d.status),`${d.completed} / ${d.total}`,d.task_missing?'待补字段 '+d.task_missing:''].filter(Boolean).join(' · ');
+ const progress=`${d.completed} / ${d.total}`;
+ const status=showLookup&&d.status==='completed'?'':eventText(d.status);
+ return [status,showLookup?'已查到字段 '+progress:progress,d.task_missing?'待补字段 '+d.task_missing:''].filter(Boolean).join(' · ');
 }
 
 function researchOutcome(data={}){
@@ -291,7 +311,10 @@ function executionProgressSummary(detail){
  const tools=[ran.length&&`${ran.length} 次`,...new Set(ran.map(r=>r.execution)),
    skipped&&`未执行 ${skipped} 次`,research.some(r=>!r.execution)&&'执行未核验',
    ...new Set(research.map(r=>r.result))].filter(Boolean).join(' · ')||'没有查询记录';
- return stats([['送达',delivery],['工具执行',tools],['字段进度',fieldProgress(events.at(-1))]]);
+ const last=events.at(-1),reply=replyEvidence(last);
+ const items=[['送达',delivery],['工具执行',tools],['字段进度',fieldProgress(last,hasReplyData(last))]];
+ if(reply)items.push(['答复依据',reply]);
+ return stats(items);
 }
 
 export function executionView(detail){
@@ -332,6 +355,9 @@ eventValues.chat_service_risk_warning='旧规则下累计风险余额偏低';
 export function chatEventsView(events,{group=false}={}){
  const visible=Array.isArray(events)?events.filter(e=>e.kind!=='attempt_stage'):[];
  if(!visible.length)return group?h('p',{class:'empty-copy'},'近期还没有交流判断或资料任务记录。'):null;
+ // The same request may have logged a completed lookup before the final reply.
+ // Only a single request detail can safely group events without request IDs.
+ const replyRequests=new Set(visible.filter(hasReplyData).map(e=>e.request_id).filter(id=>!group||id));
  return h('div',{class:'conversation-events'},[h('h3',group?'近期交流记录':'交流处理记录'),
    group&&h('p',{class:'field-note'},'查看接话、跳过和资料补查的原因；只保留操作状态，不展示聊天正文。'),
    h('ol',visible.map(event=>{const data=event.data||{},parts=[];
@@ -340,9 +366,11 @@ export function chatEventsView(events,{group=false}={}){
        const state=skipped?'工具未执行':execution?'工具执行 '+execution:'执行未核验';
        parts.push(eventText(data.action)||data.action,state);
        if(result)parts.push(result);
-       parts.push('查询时 '+fieldProgress(event));
+       parts.push('查询时 '+fieldProgress(event,replyRequests.has(event.request_id)));
      }else if(event.kind==='task'){
-       parts.push(eventText(data.action),fieldProgress(event));
+       parts.push(eventText(data.action),fieldProgress(event,hasReplyData(event)||replyRequests.has(event.request_id)));
+       const reply=replyEvidence(event);
+       if(reply)parts.push(reply==='未核实'?'答复依据未核实':'答复依据 '+reply);
      }else{
        for(const key of ['name','action','decision','status','reason','source'])if(eventText(data[key]))parts.push(eventText(data[key]));
      }

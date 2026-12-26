@@ -7193,7 +7193,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(research['task_status'], 'no_task')
         self.assertNotIn('task_missing', research)
 
-    async def check_rule_coverage(self, passage, expected, *, narrow=False):
+    async def check_rule_coverage(self, passage, expected, *, narrow=False,
+                                  draft='资料中能确认的部分已列出。', echo=False, hide=False):
         NativeRuntimeTests.reviewed_fixture(self, passage)
         labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
         items = [dict(label=label, knowledge=True, fields=[], entity_refs=[], difficulty='') for label in labels]
@@ -7213,7 +7214,17 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 binding = dict(entity_ref='', chunk_id=chunk['chunk_id'])
                 claims = [dict(item, evidence=[binding]) for item in items]
                 return self.result(calls=(task(claims[:1] if narrow else claims),))
-            return self.result('资料中能确认的部分已列出。')
+            # Only the model sees this parsed copy. The caller retains the
+            # original request even if a provider discards the passages.
+            packet = json.loads(tools[1]['data'])
+            if hide:
+                packet['passages'].clear()
+            if echo or hide:
+                self.assertIn('TAKI_EVIDENCE', json.dumps(tools[-1]))
+                if packet['passages']:
+                    key = packet['passages'][0]['chunk_sha256'][-12:]
+                    return self.result(draft + '\n[TAKI_EVIDENCE:' + key + ']')
+            return self.result(draft)
 
         self.client.request.side_effect = respond
         plan, attempts = await self.prepare_native('/聊 红色资料里 JUST、COMBO 和 LUCK 加成分别是多少？')
@@ -7230,6 +7241,94 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         search, = [e['data'] for e in events if e['kind'] == 'research']
         self.assertEqual((search['status'], search['task_status'], search['task_missing']), ('ok', 'waiting', 3))
         self.assertEqual(len(attempts), 4)
+        self.assertEqual((result['reply_total'], result['reply_confirmed']), (3, sum(expected)))
+        self.assertNotIn('TAKI_EVIDENCE', json.dumps(events))
+        text = plan['parts'][0]['text'].rstrip('。')
+        self.assertNotIn('TAKI_EVIDENCE', text)
+        return text, result
+
+    async def test_verified_answer_removes_receipt_from_text_and_diagnostics(self):
+        passage = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'
+        text, result = await self.check_rule_coverage(passage, [True]*3, draft=passage, echo=True)
+        self.assertEqual(text, passage.rstrip('。'))
+        self.assertEqual(result['reply_source'], 'model')
+
+    async def test_same_answer_after_model_loses_excerpt_uses_local_evidence(self):
+        passage = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'
+        text, result = await self.check_rule_coverage(passage, [True]*3, draft=passage, hide=True)
+        self.assertEqual(text, '红色演出的 JUST 加成为 12%；COMBO 加成为 9%；LUCK 加成为 6%')
+        self.assertEqual(result['reply_source'], 'local')
+
+    async def test_receipt_cannot_authorize_changed_numbers(self):
+        passage = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'
+        draft = passage.replace('9%', '99%').replace('6%', '80%')
+        text, result = await self.check_rule_coverage(passage, [True]*3, draft=draft, echo=True)
+        self.assertEqual(text, '红色演出的 JUST 加成为 12%；COMBO 加成为 9%；LUCK 加成为 6%')
+        self.assertEqual(result['reply_source'], 'local')
+
+    async def test_partial_answer_never_sends_an_unverified_claim_or_a_broken_receipt(self):
+        draft = 'JUST 加成 12%，COMBO 加成 99%，LUCK 加成 80%。\n[TAKI_EVIDENCE:11223'
+        text, result = await self.check_rule_coverage('红色演出的 JUST 加成为 12%，内部编号 999。',
+                                                      [True, False, False], draft=draft)
+        self.assertEqual(text, '红色演出的 JUST 加成为 12%。COMBO 加成、LUCK 加成没查到')
+        self.assertEqual(result['reply_source'], 'local')
+
+    async def test_no_rule_evidence_returns_no_model_facts(self):
+        text, result = await self.check_rule_coverage('红色演出榜单前三名的分数是 112、105、98 分。',
+                                                      [False]*3, draft='JUST 加成 12%，COMBO 加成 99%。')
+        self.assertEqual(text, '没查到能确认的资料')
+        self.assertEqual(result['reply_source'], 'unverified')
+
+    def test_answer_excerpts_preserve_qualifiers_and_do_not_repeat_the_same_value(self):
+        from ournotes_bot.application.chat_tasks import _reply_excerpt, _append_excerpt
+
+        condition = '仅在持有通行证时，JUST 加成为 12%，但不可叠加'
+        self.assertEqual(_reply_excerpt(condition + '，兑换价为99枚。', 'JUST 加成', None, 'jp'), condition)
+        body = '分服运营例外为日服允许将未使用的积分按10比1折算为徽章，国际服暂未开放折算功能且剩余积分直接清零。'
+        self.assertEqual(_reply_excerpt(body, '国际服剩余积分运营例外', None, 'intl'),
+                         '国际服暂未开放折算功能且剩余积分直接清零')
+        limit = '演出体力每5分钟恢复1点，自然恢复上限为15点，达到上限后不再累加'
+        self.assertEqual(_reply_excerpt(limit, '演出体力自然恢复与上限', None, 'jp'), limit)
+        self.assertEqual(_append_excerpt(['演出体力每5分钟恢复1点'], limit), [limit])
+        self.assertEqual(_append_excerpt([limit], '自然恢复上限为15点'), [limit])
+        self.assertEqual(_append_excerpt(['数值1'], '数值12'), ['数值1','数值12'])
+        for bad in ('JUST 加成 12% [CQ:at,qq=all]', 'JUST 加成 12% @all', 'JUST 加成 12% https://example.invalid'):
+            self.assertFalse(_reply_excerpt(bad, 'JUST 加成', None, 'jp'))
+
+    def test_source_corrections_and_server_headings_apply_to_the_whole_claim(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports, _reply_excerpt
+
+        label = 'JUST 加成'
+        for body in ('国际服，JUST 加成 99%，日服暂未开放。', 'JUST 加成 12%，以上为错误示例。',
+                     'JUST 加成 12%，此说法不正确。', 'JUST 加成 12%，实际是 5%。'):
+            with self.subTest(body=body):
+                self.assertFalse(knowledge_passage_supports(body, label, server='jp'))
+                self.assertFalse(_reply_excerpt(body, label, None, 'jp'))
+        self.assertEqual(_reply_excerpt('国际服，JUST 加成 99%，日服 JUST 加成 12%。', label, None, 'jp'),
+                         '日服 JUST 加成 12%')
+        for body in ('仅限红色歌曲，且需满体力，JUST 加成 12%', 'JUST 加成 12%，仅在联机时生效',
+                     '活动期间，JUST 加成 12%，结束后恢复正常'):
+            self.assertEqual(_reply_excerpt(body, label, None, 'jp'), body)
+
+    def test_missing_subjects_must_come_from_the_question(self):
+        from ournotes_bot.application.chat_tasks import _missing_names
+
+        question = '金券和银券兑换上限各多少？另外商店补给每天能买几份？'
+        self.assertEqual(_missing_names([dict(label='金券兑换上限')], question), '金券兑换上限')
+        self.assertEqual(_missing_names([dict(label='商店补给每日购买上限')], question), '商店补给这项')
+        for label in ('铜券兑换上限', '商店100000', 'TAKI_EVIDENCE', '金券@all', '金券 99%'):
+            self.assertFalse(_missing_names([dict(label=label)], question))
+
+    def test_reply_diagnostics_cannot_contain_prose_or_overstate_supported_items(self):
+        from ournotes_bot.application.diagnostics import Diagnostics
+
+        ok = dict(action='result', total=2, reply_source='local', reply_total=4, reply_confirmed=1)
+        Diagnostics.chat_metadata('task', ok)
+        for change in (dict(reply_total=5), dict(action='set'), dict(reply_confirmed=True),
+                       dict(reply_confirmed=0), dict(reply_source='model'), dict(reply_source='unverified'),
+                       dict(reply_source='正文'), dict(reply_confirmed=5), dict(text='正文')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                Diagnostics.chat_metadata('task', {**ok, **change})
 
     async def test_rankings_are_not_rule_evidence(self):
         await self.check_rule_coverage('红色演出榜单前三名的分数是 112、105、98 分。', [False] * 3)

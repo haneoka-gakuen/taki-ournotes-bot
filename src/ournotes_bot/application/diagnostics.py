@@ -204,6 +204,7 @@ class Diagnostics:
         fields={'messages','assistant_messages','image_markers','input_images','vision_approved','image_detail',
                 'automatic','loaded_images','status','name','decision','model_attempts','delivered',
                 'action','total','completed','entities','elapsed_ms','task_missing','task_status','execution_status',
+                'reply_total','reply_confirmed','reply_source',
                 'research_fallback','evidence_route',
                 'source','reason','stage','continuation','window_seconds',
                 'input_required','input_limit','system_bytes','tool_bytes'}
@@ -216,7 +217,17 @@ class Diagnostics:
                        'risk_limit_micro','risk_unknown_micro','risk_reserved_micro','risk_available_micro','risk_warning','risk_round_micro'}
         fields |= budget_fields
         codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route',
-               'task_status','execution_status'}
+               'task_status','execution_status','reply_source'}
+        if any(key in data for key in ('reply_source', 'reply_confirmed', 'reply_total')):
+            total, confirmed = data.get('reply_total'), data.get('reply_confirmed')
+            source = data.get('reply_source')
+            if (kind != 'task' or data.get('action') != 'result'
+                    or type(total) is not int or type(confirmed) is not int
+                    or type(data.get('total')) is not int or not 0 <= confirmed <= total <= 2 * data['total']
+                    or not total or source not in ('model', 'local', 'unverified')
+                    or (source == 'unverified') != (confirmed == 0)
+                    or (source == 'model' and confirmed != total)):
+                raise ValueError('chat_event_data')
         if 'execution_status' in data and (kind != 'research' or type(data['execution_status']) is not str):
             raise ValueError('chat_event_data')
         if 'task_status' in data:

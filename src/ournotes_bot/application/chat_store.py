@@ -411,6 +411,18 @@ class ChatStore:
             result.append(message);size+=count
         return list(reversed(result))
 
+    def source_timestamps(self,scope,message_ids):
+        """Recheck the bound sources without loading dialogue on each tool gate."""
+        if not message_ids:return {}
+        if len(message_ids)>120:raise ValueError('chat_memory_limit')
+        self.sweep()
+        key=self._scope(scope)
+        ids=[message_id(mid) for mid in message_ids]
+        rows=self.db.execute(
+            'SELECT message_id,timestamp_ms FROM memory_messages WHERE scope=? '
+            'AND message_id IN (SELECT value FROM json_each(?))',(key,encoded(ids)))
+        return {mid:stamp for mid,stamp in rows if self._visible(key,mid)}
+
     def read(self,scope,message_ids):
         self.sweep();key=self._scope(scope)
         if not isinstance(message_ids,(list,tuple)) or not 1<=len(message_ids)<=48: raise ValueError('chat_memory_limit')

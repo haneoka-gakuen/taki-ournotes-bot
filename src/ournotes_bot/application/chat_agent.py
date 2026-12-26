@@ -1042,8 +1042,7 @@ class ChatAgent:
                     row=json.loads(item['content'])
                     if 'message_id' in row and not self.store.source_valid(request.scope,row['message_id'],row['timestamp_ms']):
                         return False
-            return all(len(self.store.read(request.scope,list(work.memory_sources[i:i+48]))['messages'])==len(work.memory_sources[i:i+48])
-                       for i in range(0,len(work.memory_sources),48))
+            return len(self.store.source_timestamps(request.scope,work.memory_sources))==len(work.memory_sources)
         except (sqlite3.Error, ModelError, ServiceError, OSError, ValueError):return False
 
     def bind_memory(self,work,rows):

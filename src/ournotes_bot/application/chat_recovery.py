@@ -36,13 +36,9 @@ class ChatRecovery:
             if 'message_id' in reference:
                 sources[reference['message_id']]=reference['timestamp_ms']
                 if item['role']=='user' and 'message_id' in source:reply_to=source['message_id']
-        # read() also performs retention maintenance. Verify the same IDs in
-        # bounded batches instead of sweeping the whole store for each ID.
-        for offset in range(0,len(work.memory_sources),48):
-            ids=work.memory_sources[offset:offset+48]
-            rows=self.store.read(work.request.scope,ids)['messages']
-            if len(rows)!=len(ids):raise ValueError('chat_memory_deleted')
-            sources.update((row['message_id'],row['timestamp_ms']) for row in rows)
+        bound=self.store.source_timestamps(work.request.scope,work.memory_sources)
+        if len(bound)!=len(work.memory_sources):raise ValueError('chat_memory_deleted')
+        sources.update(bound)
         for scope,mid in work.image_sources:
             sources[mid]=self.agent.images.get(scope,mid).timestamp_ms
         snapshot=work.primary_model_snapshot if work.budget_fallback else work.model_snapshot

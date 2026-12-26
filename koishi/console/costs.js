@@ -260,11 +260,12 @@ function fieldProgress(event){
  const d=event.data||{};
  if(event.kind==='research'){
    if(d.task_status==='no_task')return '未建资料任务';
-   if(!d.task_status||!Number.isInteger(d.task_missing))return '字段进度未核验';
+   if(!d.task_status||!Number.isInteger(d.task_missing)||d.task_missing<0)return '字段进度未核验';
    return [eventText(d.task_status),'待补字段 '+d.task_missing].join(' · ');
  }
  if(d.status==='cancelled')return '任务已取消';
- if(!Number.isInteger(d.task_missing))return '字段进度未核验';
+ if(![d.total,d.completed,d.task_missing].every(Number.isInteger)||d.total<=0||d.completed<0||
+    d.task_missing<0||d.completed+d.task_missing!==d.total)return '字段进度未核验';
  return [eventText(d.status),`${d.completed} / ${d.total}`,d.task_missing?'待补字段 '+d.task_missing:''].filter(Boolean).join(' · ');
 }
 
@@ -317,6 +318,10 @@ Object.assign(eventValues,{echo:'主动回复重复当前消息，已跳过',lig
 Object.assign(eventValues,{
  no_task:'未建资料任务',missing:'未找到对应资料',already_visible:'已在上下文中',
  unissued_evidence:'引用未发放',query_server_mismatch:'区服不符',skipped:'未执行',
+ query_date_mismatch:'日期不符',query_version_mismatch:'版本不符',knowledge_scope_ambiguous:'资料范围不明确',
+ query_difficulty_mismatch:'难度不符',query_entity_mismatch:'对象不符',tool_unregistered:'未提供该工具',
+ tool_arguments_invalid:'参数无效',knowledge_context_unavailable:'无法沿用原资料范围',
+ story_scope_mismatch:'剧情范围不符',story_handle_unissued:'未提供剧情候选',invalid_argument:'参数无效',
  knowledge_read:'续读知识库',calculate:'数值计算',song_analysis:'乐曲分析',story_search:'剧情搜索',
  story_read:'读取剧情',catalog_info:'活动日程',
 });
@@ -331,8 +336,9 @@ export function chatEventsView(events,{group=false}={}){
    group&&h('p',{class:'field-note'},'查看接话、跳过和资料补查的原因；只保留操作状态，不展示聊天正文。'),
    h('ol',visible.map(event=>{const data=event.data||{},parts=[];
      if(event.kind==='research'){
-       const {execution,result}=researchOutcome(data);
-       parts.push(eventText(data.action)||data.action,execution?'工具执行 '+execution:'执行未核验');
+       const {execution,result,skipped}=researchOutcome(data);
+       const state=skipped?'工具未执行':execution?'工具执行 '+execution:'执行未核验';
+       parts.push(eventText(data.action)||data.action,state);
        if(result)parts.push(result);
        parts.push('查询时 '+fieldProgress(event));
      }else if(event.kind==='task'){

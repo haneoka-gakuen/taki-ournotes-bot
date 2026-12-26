@@ -321,7 +321,12 @@ async function main(){
   function researchDetail(query,task,delivery_state='complete'){
     const event={kind:'research',data:{action:'knowledge_search',status:'ok',...query}}
     const chat_events=task?[event,{kind:'task',data:{action:'result',...task}}]:[event]
-    return JSON.stringify(executionView({delivery_state,confirmed_parts:delivery_state==='complete'?1:0,part_count:1,chat_events}))
+    function visible(node){
+      if(typeof node==='string')return node
+      if(!node||['details','time'].includes(node.type))return ''
+      return (Array.isArray(node.children)?node.children:[node.children]).map(visible).join(' ')
+    }
+    return visible(executionView({delivery_state,confirmed_parts:delivery_state==='complete'?1:0,part_count:1,chat_events}))
   }
   const noPlan=researchDetail({task_status:'no_task'})
   assert.match(noPlan,/未建资料任务/)
@@ -342,6 +347,13 @@ async function main(){
   const skipped=researchDetail({status:'budget_exhausted',execution_status:'skipped',task_status:'no_task'})
   assert.match(skipped,/未执行 1 次/)
   assert.doesNotMatch(skipped,/1 次 · 未执行/)
+  const rejected=researchDetail({status:'query_date_mismatch',execution_status:'skipped',task_status:'no_task'})
+  assert.match(rejected,/未执行 1 次 · 工具结果 日期不符/)
+  assert.match(rejected,/工具未执行 · 工具结果 日期不符/)
+  assert.doesNotMatch(rejected,/query_date_mismatch|1 次 · 未执行/)
+  const incomplete=researchDetail({task_status:'waiting',task_missing:3},{status:'completed',task_missing:0})
+  assert.match(incomplete,/字段进度未核验/)
+  assert.doesNotMatch(incomplete,/undefined|资料已齐/)
   const historicalResearch=researchDetail({status:'budget_exhausted',task_missing:0,total:3,completed:3})
   assert.match(historicalResearch,/执行未核验/)
   assert.match(historicalResearch,/工具结果 预算不足/)

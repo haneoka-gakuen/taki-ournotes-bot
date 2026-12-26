@@ -7268,6 +7268,58 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t['action'] for t in task], ['set', 'result'])
         self.assertEqual(task[-1]['task_missing'], 1)
 
+    def test_units_and_sibling_values_cannot_supply_a_target(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
+
+        target = dict(kind='support_card', id=10, name='蓝牌1')
+        for text in ('留影10级', '留影10.5%', 'SNAP 10%', '留影10 秒', '蓝牌10'):
+            with self.subTest(text=text):
+                self.assertFalse(supports(text+'得分加成20%', '得分加成', target))
+        self.assertTrue(supports('留影10的得分加成20%', '得分加成', target))
+        self.assertFalse(supports('留影10级得分加成20%', '得分加成', {**target, 'name':'留影10'}))
+        self.assertFalse(supports('角色卡1加成10%和角色卡2加成', '加成', dict(kind='card', id=2)))
+        self.assertFalse(supports('以下为曲榜。\n歌A得分加成10%\n歌B得分加成20%', '歌B得分加成'))
+        for text, expected in [
+            ('得分加成10%和速度加成', (True, False)), ('速度加成与得分加成10%', (True, False)),
+            ('得分加成与速度加成分别为10%', (False, False)),
+            ('得分加成与速度加成分别为10%和20%', (True, True)),
+            ('得分加成和速度加成均为10%', (True, True)),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(tuple(supports(text, field) for field in ('得分加成', '速度加成')), expected)
+
+    def test_two_server_requirement_needs_both_facts_or_an_explicit_shared_rule(self):
+        from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
+
+        for label in ('双服得分加成', '两服得分加成', '日服与国际服得分加成'):
+            with self.subTest(label=label):
+                self.assertFalse(supports('日服得分加成10%，国际服未公布。', label, server='common'))
+                self.assertFalse(supports('日服得分加成10%，国际服速度加成10%。', label, server='common'))
+                self.assertTrue(supports('日服得分加成10%，国际服得分加成20%。', label, server='common'))
+                self.assertTrue(supports('日服与国际服得分加成均为10%。', label, server='common'))
+        self.assertFalse(supports('日服得分加成10%，国际服未公布。', '两服得分加成差异', server='common'))
+
+    async def test_task_cancel_requires_an_instruction_even_on_an_inherited_plan(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ournotes_bot.application.chat_tasks import ResearchTask
+
+        agent = self.backend.model_runtime.agent
+        for text, allowed in [
+            ('取消任务会退还体力吗？', False), ('结束任务奖励怎么领？', False), ('不要取消任务', False),
+            ('帮我取消一下任务', True), ('取消这个任务', True), ('立希，把任务取消吧', True),
+            ('查资料。算了，取消当前任务', True), ('取消刚才的资料任务，再确认加成。', True),
+        ]:
+            for inherited in (False, True):
+                with self.subTest(text=text, inherited=inherited):
+                    task = ResearchTask(goal='查加成', turn_planned=not inherited)
+                    work = SimpleNamespace(public_question=text, chat_task=task, quote_turn_only=True)
+                    with patch.object(agent, 'task_event') as event:
+                        result = await agent.research(work, 'research_task', {'action':'cancel'}, None, 0, 0, ())
+                    self.assertEqual(result['status'], 'ok' if allowed else 'task_cancel_denied')
+                    self.assertEqual(event.called, allowed)
+                    self.assertEqual(task.goal, '' if allowed else '查加成')
+
     def test_typed_evidence_and_current_server_follow_the_target(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, knowledge_passage_supports
@@ -7291,6 +7343,13 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(task.coverage()['items'][0]['complete'], accepted, server)
         task.record_entity('card', 10, '蓝牌', server='jp')
         self.assertFalse(task.coverage()['items'][0]['complete'])
+        # A name resolved by explicit_entities has no region until the first site_read.
+        task.entities[ref].pop('server')
+        task.set_requirements('核对加成', [ref], [item], [proof])
+        self.assertTrue(task.coverage()['items'][0]['complete'])
+        task.record_entity('card', 10, '', server='intl')
+        self.assertFalse(task.coverage()['items'][0]['complete'])
+        self.assertEqual(task.entities[ref]['name'], '蓝牌')
 
     def test_knowledge_fields_follow_the_object_and_the_value(self):
         from ournotes_bot.application.chat_tasks import knowledge_passage_supports as supports
@@ -8143,6 +8202,41 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(knowledge.retrieve.call_args.args[1].server,server)
             self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_rejected_host_lookup_does_not_count_as_a_retrieval(self):
+        from unittest.mock import patch
+        from ournotes_bot.domain.model_calls import ModelError
+
+        self.backend.knowledge = Mock()
+        with patch('ournotes_bot.application.chat_agent.scope_for', side_effect=ModelError('query_date_mismatch')):
+            plan, _ = await self.prepare_native('/聊 日服 1.1.0 版本 JUST 扩窗怎么叠？')
+        self.backend.knowledge.retrieve.assert_not_called()
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        checks = [e['data'] for e in events if e['kind'] == 'research']
+        self.assertEqual([(e['status'], e.get('execution_status')) for e in checks],
+                         [('query_date_mismatch', 'skipped')])
+        self.assertNotIn('task_missing', checks[0])
+
+    async def test_web_limit_records_a_skipped_tool_without_starting_the_provider(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ournotes_bot.application.chat_tool_trace import ToolTrace
+        from ournotes_bot.natural_query.native_tools import Tool, obj, string
+
+        runtime = self.backend.model_runtime
+        work = SimpleNamespace(request=SimpleNamespace(request_id='web-limit'), model_snapshot=self.snapshot,
+                               model_attempts=2, turn_budget=SimpleNamespace(web_rounds=1), web_rounds_used=1)
+        call = self.call('web_search', query='公开日程')
+        tool = Tool('web_search', '公开搜索', obj({'query':string(160)}, ('query',)), 'web')
+        trace = ToolTrace(call.name, True, 1, 'current', started=1)
+        with patch.object(runtime, 'capabilities_for') as capabilities, patch.object(runtime, 'attempt') as attempt:
+            result, _ = await runtime.agent.execute(work, call, '公开日程', None, (), 0, 0,
+                registry={call.name:tool}, web=capabilities.return_value.web.return_value, tool_trace=trace)
+        attempt.assert_not_called()
+        self.assertEqual(result, {'status':'budget_exhausted', 'retryable':False})
+        row = trace.event(result, result)
+        self.assertEqual((row['execution_status'], row['execution_reason'], row['execution_ms']),
+                         ('skipped', 'web_round_limit', 0))
+
     async def test_explicit_international_never_uses_jp_site_or_knowledge(self):
         from ournotes_bot.domain.model_calls import ToolCall
         from unittest.mock import patch
@@ -8156,6 +8250,14 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             plan,_=await self.prepare_native('/聊 国际服这张卡的技能是什么')
         outputs=[json.loads(row['content']) for row in bodies[-1]['messages'] if row['role']=='tool']
         self.assertEqual([output['status'] for output in outputs],['query_server_mismatch','query_server_mismatch'])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        checks = [e['data'] for e in events if e['kind'] == 'research']
+        self.assertEqual([(e['status'], e.get('execution_status')) for e in checks],
+                         [('query_server_mismatch', 'skipped')] * 2)
+        store = self.backend.model_runtime.agent.store
+        saved = [json.loads(data) for data, in store.db.execute(
+            "SELECT data FROM events WHERE run_id=? AND kind='tool' ORDER BY rowid", (plan['delivery_id'],))]
+        self.assertEqual([(e['execution_status'], e['execution_ms']) for e in saved], [('skipped', 0)] * 2)
         self.backend.knowledge.retrieve.assert_not_called()
         self.assertEqual(plan['parts'][0]['business_status'],'success')
 

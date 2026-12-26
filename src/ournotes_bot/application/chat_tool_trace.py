@@ -28,6 +28,11 @@ class ToolTrace:
                                       unknown=meta.coverage.unknown, shown=len(meta.rows),
                                       more=bool(meta.rows) and meta.coverage.eligible > len(meta.rows)))
 
+    def reject(self, reason):
+        """A dispatch check failed before the requested tool ran."""
+        self.reason = reason
+        self.started = None
+
     def execution_status(self, original):
         return original['status'] if self.started is not None else 'skipped'
 
@@ -38,7 +43,7 @@ class ToolTrace:
         source = {k: provenance[k] for k in ('source', 'server', 'release', 'text_release',
                                              'observed_at', 'source_revision') if k in provenance}
         now = time.monotonic()
-        started = self.started if self.started is not None else now
+        started = self.started if self.started is not None else (self.ended if self.ended is not None else now)
         ended = self.ended if self.ended is not None else now
         row = dict(name=self.name, offered=self.offered, ordinal=self.ordinal, scope=self.scope,
                    execution_status=self.execution_status(original),

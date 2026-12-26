@@ -52,16 +52,18 @@ _QUALIFIERS = (
 )
 
 _AMOUNT = re.compile(
-    r'(?:为|是|每级|固定|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
+    r'(?:为|是|每级|固定|统一|有|提升|提高|增加|最多|至少|不超过|约|均|各|分别|[:\s])*'
     r'(?:[+-]\s*)?\d+(?:\.\d+)?\s*(?:[%倍]|$)')
-_NAMED_LIST = re.compile(r'、|(?<=[a-z0-9%])\s*(?:与|和|及)\s*(?=[a-z])')
+_BOTH = re.compile(r'两服|双服|日服\s*(?:与|和|及|、)?\s*国际服|国际服\s*(?:与|和|及|、)?\s*日服')
+_NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:、|以及|(?<![涉以])及(?!时)|与|和(?!声))')
+_SHARED = re.compile(r'分别|均|各[为是]|都[为是]')
 
 
 def _field_clauses(sentence, label):
     for clause in re.split('[,/]+', sentence):
         # Qualifiers before an exclusive subject do not share its value.
         clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
-        if '与' in label or re.search(r'分别|均|各[为是]|都[为是]', clause):
+        if '与' in label or _SHARED.search(clause):
             yield clause
         else:
             yield from (part.strip() for part in _NAMED_LIST.split(clause))
@@ -76,8 +78,10 @@ def _has_amount(label, clause):
         return False
     if re.search(r'为零|无加成|^\d+(?:\.\d+)?\s*[%倍]\s*[是为]', clause):
         return True
-    names = _LATIN.findall(label)
-    anchors = [label[-2:], *names]
+    # Prefer the full field name when the same modifier occurs more than once.
+    if label in clause and clause.count(label[-2:]) > 1 and not _SHARED.search(clause):
+        return any(_AMOUNT.match(clause, m.end()) for m in re.finditer(re.escape(label), clause))
+    anchors = [label[-2:], *_LATIN.findall(label)]
     if label.endswith('数值'):
         anchors.append(label[:-2][-2:] or '数值')
     return any(_AMOUNT.match(clause, pos.end()) for word in anchors
@@ -128,8 +132,9 @@ def _label_supported(label, sentence, clause, server):
     if not _has_amount(label, clause):
         return False
     if '分别' in clause:
-        subjects = _NAMED_LIST.split(clause.partition('分别')[0])
-        if len(subjects) > 1 and len(subjects) != len(numbers):
+        subjects, _, amounts = clause.partition('分别')
+        count = len(_NAMED_LIST.split(subjects))
+        if count > 1 and count != len(_NUMBER.findall(amounts)):
             return False
     if _UNRESOLVED.search(clause) or re.search(r'[?？]', clause):
         return False
@@ -138,8 +143,6 @@ def _label_supported(label, sentence, clause, server):
     if ('国际服' in label or server == 'intl') and '日服' in clause and '国际服' not in clause:
         return False
     text = label.replace('国际服', '').replace('日服', '')
-    if '日服' in sentence and '国际服' in sentence:
-        text = text.replace('两服', '').replace('双服', '').removesuffix('差异')
     # A clause may inherit the subject/conditions from the same sentence,
     # never an unrelated value from a heading, metadata or another sentence.
     for suffix, cue in _QUALIFIERS:
@@ -178,16 +181,29 @@ _ENTITY_TYPES = {
 }
 
 
-def _entity_clause(clause, entity):
+_ID_END = r'(?![a-z0-9_.]|\s*[%倍级星秒分张次抽点名项个条类种])'
+
+
+def _entity_clause(clause, entity, label):
     """Require an explicit name or a typed identifier, never a bare value."""
     title = _normalize_label(str(entity.get('name') or ''))
-    if title and not title.isdecimal() and (not title.isascii() and title in clause or _ascii_match(title, clause)):
-        return clause
+    if title and not title.isdecimal():
+        name = re.escape(title)
+        if title.isascii():
+            name = rf'(?<![a-z0-9]){name}(?![a-z0-9])'
+        if title[-1].isdigit():
+            name += _ID_END
+        match = re.search(name, clause)
+        if match:
+            # A number in the registered name is not a measurement.
+            if title not in label:
+                return clause[:match.start()] + ' ' + clause[match.end():]
+            return clause
     kind = _ENTITY_TYPES.get(entity.get('kind'))
     ident = str(entity.get('id') or '')
     if kind and ident:
         match = re.search(rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*'
-                          rf'{re.escape(ident)}(?![a-z0-9])', clause)
+                          rf'{re.escape(ident)}{_ID_END}', clause)
         if match:
             # Don't treat the identifier itself as the value of a field.
             return clause[:match.start()] + ' ' + clause[match.end():]
@@ -202,7 +218,7 @@ def _fact_sentences(body, label):
     for line in _normalize_label(body).splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             ranking = False
-        if not wants_ranking and _RANKING.search(line) and not re.search(r'[。;!]', line):
+        if not wants_ranking and _RANKING.search(line) and not re.search(r'[。;!]', line.rstrip('。;! ')):
             ranking = True
         if not ranking:
             for sentence in re.split(r'[。;!]+', line):
@@ -215,13 +231,27 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     label = _normalize_label(label)
     if not label or not body:
         return False
+    both = bool(_BOTH.search(label)) or ('日服' in label and '国际服' in label)
+    if both:
+        if server not in ('common', ''):
+            return False
+        label = _BOTH.sub('', label).replace('日服', '').replace('国际服', '').removesuffix('差异').strip()
+    covered = set()
     if server == 'common' and entity:
         server = entity.get('server') or server
     for sentence in _fact_sentences(body, label):
         for clause in _field_clauses(sentence, label):
             if entity:
-                clause = _entity_clause(clause, entity)
-            if clause and _label_supported(label, sentence, clause, server):
+                clause = _entity_clause(clause, entity, label)
+            if not clause or not _label_supported(label, sentence, clause, server):
+                continue
+            if not both or _BOTH.search(clause):
+                return True
+            # A common document can contain different, incomplete regional
+            # statements. Both clauses need their own value for this field.
+            if ('日服' in clause) != ('国际服' in clause):
+                covered.add('日服' if '日服' in clause else '国际服')
+            if len(covered) == 2:
                 return True
     return False
 
@@ -323,7 +353,7 @@ class ResearchTask:
         clean_title = _compact_text(title, _MAX_LABEL_CHARS)
         clean_server = _compact_text(server, 16)
         previous = self.entities.get(ref, {})
-        if previous.get('server') and previous['server'] != clean_server:
+        if previous and previous.get('server') != clean_server:
             self.verified_knowledge = {row for row in self.verified_knowledge if row[1] != ref}
         self.discovered_entities.pop(ref, None)
         self.discovered_entities[ref] = dict(kind=kind, id=ident, title=clean_title, server=clean_server)
@@ -336,7 +366,9 @@ class ResearchTask:
                 'kind': kind,
                 'id': ident,
                 'server': clean_server,
-                'name': clean_title or previous.get('name', ''),
+                # Task identities use the exact catalogue title for later
+                # lookups. Only the compact session summary is abbreviated.
+                'name': title or previous.get('name', ''),
             }
         return ref
 

@@ -7622,6 +7622,10 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('JUST、COMBO、LUCK 加成分别为 12%、9%、6%。', 'LUCK 加成', True),
             ('说明在第 8 页。', '说明', False),
             ('ADJUST 加成是 9%。', 'JUST 加成', False),
+            ('在 COMBO 满连时 JUST 加成为 12%。', 'JUST 加成', True),
+            ('在 COMBO 满连时 JUST 加成为 12%。', 'COMBO 加成', False),
+            ('蓝牌的领取条件为在归还地点出示签条。', '蓝牌的归还地点', False),
+            ('刚才的领取条件已作废。', '领取条件', False),
             ('JUST 加成未公布，活动为期 12 天。', 'JUST 加成', False),
             ('红牌发放上限为 0 次。', '红牌发放上限', True),
         ]
@@ -7642,6 +7646,176 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                      dict(task_status='waiting', task_missing=2, text='正文')):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 Diagnostics.chat_metadata('research', data)
+
+    async def check_unlinked_knowledge_reply(self, body, expected, confirmed, *, binding=None, appendix=''):
+        record = f'## 主表\n{body}\n\n## 附录\n{appendix}\n' if appendix else body
+        NativeRuntimeTests.reviewed_fixture(self, record)
+        labels = ['蓝牌的领取条件', '蓝牌的归还地点']
+        items = [dict(label=label, entity_refs=[], fields=[], knowledge=True, difficulty='') for label in labels]
+
+        def task(requirements):
+            return self.call('research_task', action='set', goal='查清蓝牌的领取条件和归还地点',
+                             entity_refs=[], requirements=requirements)
+
+        def search(label):
+            if appendix:
+                return self.call('knowledge_read', document_id='fixture', server='jp', offset=0,
+                                 section='主表' if label == labels[0] else '附录', date=None, version=None)
+            return self.call('knowledge_search', server='jp', date=None, version=None, query=label)
+
+        async def respond(profile, request, **kwargs):
+            outputs = [json.loads(m['content']) for m in request['messages'] if m['role'] == 'tool']
+            if not outputs:
+                return self.result(calls=(task(items), search(labels[0])))
+            passage, = json.loads(outputs[1]['data'])['passages']
+            self.assertIn(body, passage['text'])
+            if len(outputs) == 2:
+                calls = []
+                if binding:
+                    cid = passage['chunk_id'] if binding == 'first' else 'unknown:123456'
+                    ref = dict(entity_ref='', chunk_id=cid)
+                    calls.append(task([dict(items[0], evidence=[ref]), items[1]]))
+                return self.result(calls=(*calls, search(labels[1])))
+            if binding == 'unknown':
+                self.assertIn('unissued_evidence', [out['status'] for out in outputs])
+            if appendix:
+                self.assertNotIn('附录', passage['text'])
+                later, = json.loads(outputs[-1]['data'])['passages']
+                self.assertIn(appendix, later['text'])
+            return self.result('无需签条，在北门归还。')
+
+        self.client.request.side_effect = respond
+        plan, attempts = await self.prepare_native('/聊 把蓝牌的领取条件和归还地点分别查清')
+        part, = plan['parts']
+        self.assertEqual(part['business_status'], 'success')
+        self.assertEqual(part['text'].rstrip('。'), expected)
+        linked = binding == 'first' and confirmed > 0
+        self.assertEqual(len(attempts), 3 if linked else 4)
+        work = self.backend.works[plan['delivery_id']]
+        self.assertEqual([row['complete'] for row in work.chat_task.coverage()['items']], [linked, False])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        result, = [e['data'] for e in events if e['kind'] == 'task' and e['data']['action'] == 'result']
+        self.assertEqual(result['task_missing'], 1 if linked else 2)
+        self.assertEqual((result['reply_total'], result['reply_confirmed']), (2, confirmed))
+        self.assertEqual(result['reply_source'], 'local' if confirmed else 'unverified')
+        self.assertNotIn('持有签条', json.dumps(events, ensure_ascii=False))
+
+    async def test_missing_link_can_quote_visible_fact_without_completing_task(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。', '蓝牌的领取条件为持有签条。蓝牌的归还地点没查到', 1)
+
+    async def test_rejected_link_cannot_trigger_local_fallback(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。', '没查到能确认的资料', 0, binding='unknown')
+
+    async def test_linking_one_claim_does_not_hide_another_fact_in_the_same_source(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。蓝牌的归还地点为南门。', '蓝牌的领取条件为持有签条；蓝牌的归还地点为南门', 2,
+            binding='first')
+
+    async def test_conflicting_statements_cannot_fill_in_a_missing_link(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。蓝牌的领取条件为出示收据。', '没查到能确认的资料', 0)
+
+
+    async def test_late_contradiction_reopens_a_linked_claim(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。', '没查到能确认的资料', 0, binding='first', appendix='蓝牌的领取条件为出示收据。')
+
+    async def test_later_correction_can_invalidate_a_different_passage(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。', '没查到能确认的资料', 0, binding='first', appendix='勘误，前述蓝牌领取条件有误。')
+
+    async def test_withdrawal_targets_the_named_fact_in_either_order(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的归还地点为南门。蓝牌的领取条件为持有签条。勘误，前述归还地点已撤回。',
+            '蓝牌的领取条件为持有签条。蓝牌的归还地点没查到', 1)
+
+    async def test_same_field_on_another_subject_cannot_complete_a_claim(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条，且红牌的归还地点在西侧柜台。',
+            '蓝牌的领取条件为持有签条。蓝牌的归还地点没查到', 1)
+
+    async def test_additional_distinct_fact_can_be_quoted_without_a_second_binding(self):
+        await self.check_unlinked_knowledge_reply(
+            '蓝牌的领取条件为持有签条。', '蓝牌的领取条件为持有签条；蓝牌的归还地点为南门', 2,
+            binding='first', appendix='蓝牌的归还地点为南门。')
+
+    async def test_switching_to_an_inherited_region_reopens_a_prior_binding(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('first-doc', '第一本', '青券的领取条件为持有凭证。', ('jp',)),
+            ('other-doc', '第二本', '紫券的归还地点为北门。', ('intl',)),
+        ])
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_read', document_id='other-doc', server='intl'),)),
+            self.result('紫券的归还地点为北门。'),
+        ]
+        prior, _ = await self.prepare_native('/聊 请核对国际服紫券的归还地点')
+        self.assertEqual(self.event(prior, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(prior, 'ack')['recorded'])
+
+        async def respond(profile, request, **kwargs):
+            outputs = [json.loads(m['content']) for m in request['messages'] if m['role'] == 'tool']
+            if not outputs:
+                return self.result(calls=(self.call('knowledge_read', document_id='first-doc', server='jp'),))
+            if len(outputs) == 1:
+                passage, = json.loads(outputs[0]['data'])['passages']
+                link = dict(entity_ref='', chunk_id=passage['chunk_id'])
+                item = dict(label='青券的领取条件', knowledge=True, entity_refs=[], fields=[], difficulty='', evidence=[link])
+                return self.result(calls=(self.call('research_task', action='set', goal='核对青券',
+                                                    entity_refs=[], requirements=[item]),))
+            if len(outputs) == 2:
+                self.assertEqual(outputs[1]['data']['coverage']['status'], 'completed')
+                return self.result(calls=(self.call('knowledge_search', query='紫券的归还地点',
+                                                    server='intl', followup=True, version=None, date=None),))
+            self.assertEqual(outputs[2]['status'], 'ok')
+            return self.result('青券的领取条件为持有凭证。')
+
+        self.client.request.side_effect = respond
+        plan, _ = await self.prepare_native('/聊 请核对青券的领取条件', seq=2)
+        self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '没查到能确认的资料')
+        work = self.backend.works[plan['delivery_id']]
+        self.assertEqual(work.knowledge_context[1].server, 'intl')
+        self.assertFalse(work.chat_task.coverage()['items'][0]['complete'])
+
+    async def test_cancel_discards_the_old_knowledge_draft(self):
+        NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')
+        item = dict(label='蓝牌的领取条件', knowledge=True, entity_refs=[], fields=[], difficulty='')
+        self.client.request.side_effect = [
+            self.result(calls=(
+                self.call('research_task', action='set', goal='核对蓝牌', entity_refs=[], requirements=[item]),
+                self.call('knowledge_read', document_id='fixture', server='jp'))),
+            self.result(calls=(self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[]),)),
+            self.result('蓝牌的领取条件为交付旧章。'),
+        ]
+        plan, _ = await self.prepare_native('/聊 取消任务')
+        part, = plan['parts']
+        self.assertTrue(self.backend.works[plan['delivery_id']].chat_task.turn_cancelled)
+        self.assertEqual(part['text'].rstrip('。'), '已取消原任务')
+
+    def test_field_only_claims_remain_scoped_to_the_question_and_heading(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply
+
+        for question, label, body, expected in [
+            ('请查深蓝牌的领取条件', '领取条件', '蓝牌的领取条件为出示铜签。', ''),
+            ('查蓝牌的归还地点', '归还地点', '## 红牌\n归还地点为东门。', ''),
+            ('查蓝牌的归还地点', '归还地点', '## 蓝牌\n归还地点为南门。', '归还地点为南门'),
+            ('只查《春季须知》的归还地点', '归还地点', '## 《春季须知》\n无记录。\n## 《秋季须知》\n归还地点为东门。', ''),
+            ('单人模式下，活动倍率是多少？', '活动倍率', '## 仅限联机模式\n活动倍率为2倍。', ''),
+            ('活动倍率是多少？', '活动倍率', '## 仅限联机模式\n活动倍率为2倍。', '仅限联机模式：活动倍率为2倍'),
+            ('请核实蓝牌的领取条件', '领取条件', '## 已废止\n\n### 手续\n蓝牌的领取条件为出示铜签。', ''),
+        ]:
+            with self.subTest(question=question, body=body):
+                task = ResearchTask(knowledge_chunks={'issued'})
+                chunk = SimpleNamespace(chunk_id='issued', text=body, chunk_sha256='1' * 64)
+                proof = SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])
+                item = dict(label=label, knowledge=True, entity_refs=[], fields=[], difficulty='')
+                task.set_requirements(question, [], [item], [proof], question=question)
+                answer, info = grounded_knowledge_reply(task, [proof], question, '随便答。', 200)
+                self.assertEqual(answer.rstrip('。'), expected or '没查到能确认的资料')
+                self.assertEqual(info['reply_confirmed'], int(bool(expected)))
+                self.assertFalse(task.coverage()['items'][0]['complete'])
 
     async def test_two_objectless_knowledge_requirements_need_a_visible_binding(self):
         NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')

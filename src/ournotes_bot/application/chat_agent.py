@@ -468,9 +468,31 @@ def _research_task_fields(task):
     return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
 
 
-def _visible_chunks(messages, issued):
+def _applicable_knowledge(work, question, proofs):
+    """Apply the current question and the scope actually accepted on a follow-up."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return (), ''
+    previous = work.knowledge_context[1] if work.knowledge_context else None
+    server = (server or (work.knowledge_target[0] if work.knowledge_target else None)
+              or (previous.server if previous else 'jp'))
+    dates, versions = map(set, scope_mentions(question))
+    if (previous and previous.server == server and not dates and not versions
+            and not re.search(r'当前|现在|現時|目前', question)):
+        if previous.date:
+            dates.add(previous.date)
+        if previous.version:
+            versions.add(previous.version)
+    return tuple(proof for proof in proofs
+                 if proof.scope.server in (server, 'common')
+                 and (not dates or dates == {proof.scope.date})
+                 and (not versions or versions == {proof.scope.version})), server
+
+
+def _visible_knowledge(messages, issued):
     """Intersect model-visible tool rows with the trusted lease, never its metadata."""
-    visible = set()
+    visible_leases = []
     for message in messages:
         if message['role'] != 'tool':
             continue
@@ -487,13 +509,20 @@ def _visible_chunks(messages, issued):
                 continue
             for packet, proof in zip(packets, proofs):
                 approved = {chunk.chunk_id: chunk for chunk in proof.chunks}
+                kept = []
+                seen_ids = set()
                 for row in packet['passages']:
-                    chunk = approved.get(row['chunk_id'])
-                    if chunk and row['text'] == chunk.text and row['chunk_sha256'] == chunk.chunk_sha256:
-                        visible.add(chunk.chunk_id)
+                    cid = row['chunk_id']
+                    chunk = approved.get(cid)
+                    if (chunk and cid not in seen_ids and not row.get('truncated')
+                            and row['text'] == chunk.text and row['chunk_sha256'] == chunk.chunk_sha256):
+                        seen_ids.add(cid)
+                        kept.append(chunk)
+                if kept:
+                    visible_leases.append(replace(proof, chunks=tuple(kept)))
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-    return visible
+    return tuple(visible_leases)
 
 
 def projected_readings(task, name, data, question):
@@ -1311,7 +1340,7 @@ class ChatAgent:
             self.audit(self.store.event,work.delivery,'task/'+uuid.uuid4().hex,'task',data)
         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'task',self.runtime.backend.clock(),**data)
 
-    async def research(self,work,name,args,site,deadline,turn_deadline,leases):
+    async def research(self,work,name,args,site,deadline,turn_deadline,leases,*,visible_knowledge=None):
         task=work.chat_task
         if name=='research_task':
             if args['action']=='cancel':
@@ -1338,8 +1367,9 @@ class ChatAgent:
                    for item in args['requirements'] for binding in item.get('evidence', ())):
                 return {'status':'unissued_evidence','retryable':True,
                         'data':'每项只能关联本轮已读的 chunk_id 和该项指定的对象。'}
+            proofs = work.knowledge_scope_leases if visible_knowledge is None else visible_knowledge
             narrowed = task.set_requirements(args['goal'], args['entity_refs'], args['requirements'],
-                                             work.knowledge_scope_leases)
+                                             proofs, question=work.public_question)
             self.task_event(work,'set')
             context = task.context()
             if narrowed:
@@ -2574,9 +2604,22 @@ class ChatAgent:
         pending_chapter_handles={}
         issued_knowledge = {}
         last_binding_coverage = None
+        visible_knowledge = ()
         fact_windows=set()
         chapter_lookup=None
         story_tools_prepared=set()
+        answer_server = ''
+
+        def project_knowledge(inputs):
+            nonlocal visible_knowledge, answer_server
+            if not issued_knowledge:
+                return
+            proofs = _visible_knowledge(inputs, issued_knowledge)
+            applicable, answer_server = _applicable_knowledge(work, scoped_question, proofs)
+            if applicable != visible_knowledge:
+                visible_knowledge = applicable
+                work.chat_task.refresh_knowledge(applicable, work.public_question)
+
         def evidence_reply(text,status='success'):
             decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')
             text=self.proactive.decision(work,json.dumps(decision,ensure_ascii=False))
@@ -3170,7 +3213,9 @@ class ChatAgent:
                              if story_fact else '只输出本轮回复。用实际读到的审核资料回答，缺失的结论直接说不知道。'
                              if just_evidence else '本轮检索预算结束。结合当前群聊和已有结果决定是否接话，按 reply/skip/defer 的 JSON 格式输出，不要再调用工具。'
                              if work.proactive is not None and not proactive_evidence else '本轮检索预算结束。用已有资料和计算结果给出完整结论；确实查不到的单项简短标明具体缺口，不再调用工具。')
-                    if work.chat_task.goal:closing+='\n任务完成情况：'+json.dumps(work.chat_task.coverage(),ensure_ascii=False)+'；逐项回应，缺资料的项目直接说具体缺口。'
+                    if work.chat_task.goal:
+                        project_knowledge(messages)
+                        closing+='\n任务完成情况：'+json.dumps(work.chat_task.coverage(),ensure_ascii=False)+'；逐项回应，缺资料的项目直接说具体缺口。'
                     if scope_note:closing+='\n'+scope_note
                     messages.append({'role':'system','content':reply_closing(closing)})
                 reservation=final_attempt if final else None
@@ -3251,8 +3296,7 @@ class ChatAgent:
                     work.proactive_generation=False
                 # These tool results were in this model input. Sibling calls in
                 # one assistant response cannot cite each other's future output.
-                if issued_knowledge:
-                    work.chat_task.knowledge_chunks = _visible_chunks(messages, issued_knowledge)
+                project_knowledge(messages)
                 for handle, layer in pending_chapter_handles.items():
                     story_handles.setdefault(handle, layer)
                 pending_chapter_handles.clear()
@@ -3333,6 +3377,7 @@ class ChatAgent:
                                     return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc))
                                 raise
                             finally:work.proactive_generation=False
+                            project_knowledge(generation)
                             require(not generated.tool_calls and isinstance(generated.text,str)
                                     and 0<len(generated.text.strip())<=4000,'model_protocol_error')
                             require('<TAKI_SKIP>' not in generated.text or generated.text.strip()=='<TAKI_SKIP>',
@@ -3363,10 +3408,15 @@ class ChatAgent:
                     quote_only = (work.quote_turn_only and not work.knowledge_scope_leases
                                   and not any(key[0] in ('knowledge_search', 'knowledge_read')
                                               for key, _ in seen.values()))
-                    if (work.chat_task.goal and not quote_only) or 'taki_evidence' in text.casefold():
+                    marker = 'taki_evidence' in text.casefold()
+                    if work.chat_task.turn_cancelled and (marker or (
+                            work.knowledge_scope_leases and not visible_knowledge)):
+                        # The original task can no longer endorse its draft.
+                        text = '已取消原任务。'
+                    elif (work.chat_task.goal and not quote_only) or marker:
                         text, reply = grounded_knowledge_reply(
-                            work.chat_task, work.knowledge_scope_leases, work.public_question,
-                            text, work.text_limit - len(reply_prefix))
+                            work.chat_task, visible_knowledge, work.public_question,
+                            text, work.text_limit - len(reply_prefix), server=answer_server)
                     if site.source_notes and not reply:
                         # Replace standalone model-written Haneoka labels with the verified footer.
                         text=re.sub(r'(?im)^[ \t]*(?:来源|資料來源|资料来源|source)[：:][ \t]*Haneoka'
@@ -3504,7 +3554,7 @@ class ChatAgent:
                         evidence_route='public_fact' if web_only and event_lookup else route, just_card=just_card,
                         mechanic_server=mechanic_server if mechanic else None,
                         activity_questions=activity_questions if activity_result is None else (),
-                        activity_day=queried_day,
+                        activity_day=queried_day, visible_knowledge=visible_knowledge,
                     )
                 executed_results = {}
                 async def _execute_traced(idx, current_leases, kwargs):
@@ -3556,8 +3606,11 @@ class ChatAgent:
                     else:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
+                    if call.name=='research_task' and output['status']!='ok':
+                        work.chat_task.turn_evidence_rejected = True
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
                         issued_knowledge.clear()
+                        visible_knowledge = ()
                         knowledge_results.clear()
                         visible_card_fields.clear()
                     site_reading=output.pop('_site_reading',None)
@@ -4055,7 +4108,7 @@ class ChatAgent:
                 lines.append(f'[活动公告详情]({source_url})')
         return '\n'.join(lines), 'success'
 
-    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None):
+    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None,visible_knowledge=None):
         runtime=self.runtime
 
         def rejected(result, reason=None):
@@ -4074,7 +4127,8 @@ class ChatAgent:
             return rejected({'status':str(exc),'retryable':True})
         try:
             if tool.kind=='research':
-                return await self.research(work,call.name,args,site,deadline,turn_deadline,leases),leases
+                return await self.research(work,call.name,args,site,deadline,turn_deadline,leases,
+                                           visible_knowledge=visible_knowledge),leases
             if tool.kind=='calculate':
                 remaining=min(1.5,max(0.2,deadline-time.monotonic()))
                 calc=await finish_thread(partial(run_calculation,args['code'],timeout_seconds=remaining))

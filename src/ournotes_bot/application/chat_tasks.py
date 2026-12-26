@@ -261,8 +261,13 @@ def _entity_clause(clause, entity, label):
 _SCOPE_LINE = re.compile(
     r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
     r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
-_CORRECTION = re.compile(r'^(?:以上有误|此说法有误|并非|' + _REVISION + ')')
-_POST_LIMIT = re.compile(r'^(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|[^，,]{1,20}除外)')
+_CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
+_POST_LIMIT = re.compile(r'(?:只有|只能|仅限|仅在|仅对|仅当|不适用|除非|[^，,]{1,20}除外)')
+# A server-specific amendment is a separate sentence even after a comma.
+# Ordinary parallel values still share their subject and stay together.
+_SENTENCE_BREAK = re.compile(
+    r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]\s*(?:'
+    + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern + '))')
 
 
 def _scoped_sentences(body, label):
@@ -292,7 +297,7 @@ def _scoped_sentences(body, label):
             continue
         if ranking:
             continue
-        for sentence in re.split(r'[。;!；！]+', line):
+        for sentence in _SENTENCE_BREAK.split(line):
             sentence = sentence.strip()
             if not sentence or (not wants_ranking and _RANKING.search(sentence)):
                 continue
@@ -370,6 +375,10 @@ def _fact_sentences(body, label, *, server='', original=False):
         if previous:
             previous, consumed = _with_followup(previous, sentence, label, server)
             if consumed:
+                # The source renderer joins clauses with a full-width comma.
+                # Match them just like the same clauses on a single line.
+                if not original:
+                    previous = _normalize_label(previous)
                 continue
         if previous and not _RETRACTED.search(previous):
             yield previous

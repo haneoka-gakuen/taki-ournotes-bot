@@ -7399,13 +7399,18 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         expected += '，仅限：满破的成员'
                     self.assertEqual(_reply_excerpt(source, label, None, 'common'), expected)
                     self.assertEqual(_reply_excerpt(source, 'JUST 加成', None, server), expected)
-                    self.assertEqual(_reply_excerpt(corrected, label, None, 'common'),
-                                     '' if where == region else expected)
-                    for common in ('两服 JUST 加成', 'JUST 加成'):
-                        self.assertEqual(_reply_excerpt(source, common, None, 'common'),
-                                         '双服共用：' + fact + '，' + scope + '仅限：满破的成员')
-                        self.assertFalse(knowledge_passage_supports(corrected, common, server='common'))
-                        self.assertFalse(_reply_excerpt(corrected, common, None, 'common'))
+                    for sep in ('。', '，', ',', '；', '\n'):
+                        amended = corrected.replace('。' + scope, sep + scope)
+                        self.assertEqual(_reply_excerpt(amended, label, None, 'common'),
+                                         '' if where == region else expected)
+                        limited = source.replace('。' + scope, sep + scope)
+                        self.assertEqual(_reply_excerpt(limited, label, None, 'common'), expected)
+                        for common in ('两服 JUST 加成', 'JUST 加成'):
+                            self.assertTrue(knowledge_passage_supports(limited, common, server='common'))
+                            self.assertFalse(knowledge_passage_supports(amended, common, server='common'))
+                            self.assertFalse(_reply_excerpt(amended, common, None, 'common'))
+                            self.assertEqual(_reply_excerpt(limited, common, None, 'common'),
+                                             '双服共用：' + fact + '，' + scope + '仅限：满破的成员')
         limits = '日服：仅限满破。国际服：仅限联机。'
         self.assertEqual(_reply_excerpt(first + limits, '两服 JUST 加成', None, 'common'),
                          '双服共用：' + fact + '，日服：仅限满破，国际服：仅限联机')

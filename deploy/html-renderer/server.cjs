@@ -61,7 +61,8 @@ async function readRequest(socket) {
     check(contentType, 'asset-type')
     pictures.set(key, { body, contentType })
   }
-  return { template, model, width, scale, pictures }
+  // Earlier renderers reject this template, allowing the caller to draw the same sheet locally.
+  return { template: template === 'cutoff-ap' ? 'cutoff' : template, model, width, scale, pictures }
 }
 async function writeFrame(socket, buffer) {
   check(!socket.destroyed, 'disconnected')

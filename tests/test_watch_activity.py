@@ -106,7 +106,7 @@ class WatchActivityTests(TestCase):
         self.assertEqual(data.dots, ((NOW+5*MINUTE, 100),))
         self.assertEqual(data.rows[0][1:], ('0:05:00', '1', '+100', '+1,200'))
         self.assertEqual([r.delta for r in report(frames, mode='records').records], [200, 100, None])
-        table = speed_table(frames, PERIOD, 1, 'jp')
+        table = speed_table(frames, PERIOD, 1, 'jp', selected={10: PLAYER})
         self.assertEqual([r[-1] for r in table.rows], ['暂无', '暂无', '0', '+100'])
 
     def test_invalid_adjacent_samples_and_cross_period_data(self):
@@ -239,6 +239,62 @@ class WatchActivityTests(TestCase):
             table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
             self.assertEqual([r[1] for r in table.rows], ['暂无', '暂无'])
             self.assertNotIn(PLAYER.encode(), path.read_bytes())
+
+    def test_observed_empty_page_breaks_all_three_measurements(self):
+        frames = (frame(-10, 1100, 1), frame(-5, None), frame(0, 1500, 1))
+        repo = arena_repository(frames)
+        with TemporaryDirectory() as root:
+            repo.arena_history = ArenaHistory(Path(root) / 'arena.db', scope=('bot', 'app', 'x', 'y', 'z'),
+                access='public', enabled=True, min_free_mb=0, clock=lambda: (NOW + MINUTE) / 1000)
+            for item in frames:
+                repo.public_queries.board.return_value = arena_repository((item,)).public_queries.board.return_value
+                result = resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch
+            self.assertIn('最近两次 暂无', result.text)
+            self.assertIn('AP 净变化 暂无', resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch.text)
+            table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
+            self.assertEqual([r[1] for r in table.rows], ['暂无', '暂无'])
+
+    def test_end_identity_survives_missing_ap_but_not_missing_id(self):
+        frames = tuple(Frame(NOW + i * MINUTE, {str(11000000000+p): Entry(p, p, 4000-p*100+i*4, '同名')
+                                               for p in range(1, 11)}, False) for i in (-15, -10, -5, 0))
+        for state, value in [('source_zero', 0), ('null', None), ('missing', None), ('no-id', 3000)]:
+            with self.subTest(state=state), TemporaryDirectory() as root:
+                repo = arena_repository(frames)
+                repo.arena_history = ArenaHistory(Path(root) / 'arena.db', scope=('bot', 'app', 'x', 'y', 'z'),
+                    access='public', enabled=True, min_free_mb=0, clock=lambda: (NOW + MINUTE) / 1000)
+                for item in frames:
+                    page = arena_repository((item,)).public_queries.board.return_value
+                    data = json.loads(page.body)
+                    if item is frames[-1]:
+                        if state == 'no-id':
+                            data['rows'][-1].pop('profileId')
+                        else:
+                            data['rows'][-1].update(pointState=state, point=value)
+                    repo.public_queries.board.return_value = replace(page, body=json.dumps(data).encode())
+                    answer = resolve_command('/查激奏榜线 分速表 MyGO 1小时', repo).watch
+                rows = answer.sections[0].measurement.rows
+                self.assertEqual([r[9] for r in rows], ['+20'] * 3)
+                self.assertEqual([r[10] for r in rows], ['暂无'] * 3 if state == 'no-id' else ['暂无', '+20', '+20'])
+
+    def test_joined_actions_filters_and_ap_template_fallback(self):
+        from ournotes_bot.application.replies import _capture_ranking
+        from ournotes_bot.rendering.html_sheet import HtmlRenderError
+        repo = arena_repository((frame(-5, 100, 1), frame(0, 120, 1)))
+        for action in ('分速表', '稼动 T1', '稼動T1', '查岗T1'):
+            query = action + ' MyGO 2026年12月' + ('' if '查岗' in action else ' 3小时')
+            result = resolve_command('/查激奏榜线' + query, repo).watch
+            self.assertEqual(result.text, resolve_command('/查激奏榜线 ' + query, repo).watch.text)
+            self.assertIn('2026', result.filter_label)
+            if '查岗' not in action:
+                self.assertIn('近 3 小时', result.filter_label)
+            sheet = build_watch(result, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
+            self.assertEqual(sheet.template, 'cutoff-ap')
+            with patch('ournotes_bot.application.replies._capture', side_effect=HtmlRenderError), \
+                    patch('ournotes_bot.rendering.watch_pillow.render', return_value=b'local') as draw:
+                self.assertEqual(_capture_ranking(sheet), b'local')
+                draw.assert_called_once_with(sheet)
+        for text in ('查激奏榜线稼动是什么意思', '查激奏榜线分速表在哪里', '查榜线分速表 MyGO'):
+            self.assertIsNone(resolve_command(text, repo))
 
     def test_failed_and_contested_data(self):
         frames = (frame(-5, 200, 1), frame(0, 190, 1))

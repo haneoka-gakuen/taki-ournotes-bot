@@ -203,4 +203,6 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'sections': [section(row) for row in answer.sections],
              'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins,
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
-    return HtmlSheet('cutoff', model, files, 1680, 1)
+    # Older cutoff templates accept watch payloads but silently omit all AP measurements.
+    needs_ap = answer.arena and answer.mode in ('main', 'activity', 'speed')
+    return HtmlSheet('cutoff-ap' if needs_ap else 'cutoff', model, files, 1680, 1)

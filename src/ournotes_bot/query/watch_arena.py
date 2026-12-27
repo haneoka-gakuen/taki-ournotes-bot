@@ -96,23 +96,27 @@ def arena_race_frames(repository, region, season, band, duration, deadline):
     """Use the existing race's limited token bridge, never expose its aliases or mix scopes."""
     store = getattr(repository, 'arena_history', None)
     if not store or not store.enabled:
-        return ()
+        return (), {}
     source = repository.public_queries
     sid = season['seasonId']
     request = ArenaRequest(region=region, band=band, mode='榜单', first=1, last=100)
     page = source.board(request, sid, deadline=deadline)
     live, series, errors = _collect(source, region, band, [season], range(1, 11), (), 'race',
                                     None, None, duration, store, None, None, {(band, 1): page})
-    finish = next((slot.row.observed_ms for slot in live.values() if slot.score is not None), None)
+    finish = next((slot.row.observed_ms for slot in live.values()
+                   if slot.row.state in ('value', 'source_zero', 'null', 'missing')), None)
     timeline = series[sid]
     if errors or not timeline or next(reversed(timeline)) != finish:
-        return ()
+        return (), {}
+    # End positions require an unambiguous identity, independently of AP availability.
+    selected = {slot.row.position: key for key, slot in _players(timeline[finish]).items()
+                if slot and 1 <= slot.row.position <= 10}
     frames = []
     for stamp, slots in timeline.items():
         rows = {key: Entry(slot.row.position, slot.row.rank, slot.score, None)
                 for key, slot in _players(slots).items() if slot and slot.score is not None}
         frames.append(Frame(stamp, rows, False))
-    return tuple(frames)
+    return tuple(frames), selected
 
 
 def arena_frames(repository, region, season, band, players):

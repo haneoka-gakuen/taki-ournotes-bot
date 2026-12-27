@@ -170,13 +170,11 @@ def activity(points, hours, region):
     return Measurement(tuple(metrics), columns, tuple(reversed(rows)), tuple(dots), (start, end))
 
 
-def speed_table(frames, period, hours, region):
+def speed_table(frames, period, hours, region, *, selected):
     """Pin end positions to race tokens. A previous occupant never supplies another player's AP."""
     if not frames or frames[-1].unreliable:
         return None
     finish = frames[-1]
-    selected = {entry.position: profile for profile, entry in finish.rows.items()
-                if entry.position is not None and 1 <= entry.position <= 10}
     if not selected:
         return None
     start = finish.stamp - hours * HOUR

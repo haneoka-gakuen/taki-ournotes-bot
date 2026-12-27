@@ -391,7 +391,9 @@ def _split_info_input(text: str) -> str:
         return text
     first = parts[0]
     normalized = unicodedata.normalize('NFKC', first)
-    if match := _JOINED_RANKING.match(normalized):
+    if re.fullmatch(r'查激奏榜线(?:稼[动動](?:[tT]?\d+)?|分速表)', normalized):
+        text = '查激奏榜线 ' + text[len('查激奏榜线'):]
+    elif match := _JOINED_RANKING.match(normalized):
         text = text[:match.end()] + ' ' + text[match.end():]
     elif first.startswith('查激奏榜线') and first != '查激奏榜线':
         # Only split a confirmed band. Keep questions such as 频率是多少 out of the command path.
@@ -402,7 +404,7 @@ def _split_info_input(text: str) -> str:
         if band and band_id(band) is not None:
             text = '查激奏榜线 ' + text[len('查激奏榜线'):]
     if text.partition(' ')[0] in RANKING_HEADS:
-        return re.sub(r'^(\S+\s+查[岗崗])(?=[tT]?\d)', r'\1 ', text)
+        return re.sub(r'^(\S+\s+查[岗崗]|查激奏榜线\s+稼[动動])(?=[tT]?\d)', r'\1 ', text)
     if joined := split_joined_info_head(first):
         return ' '.join((*joined, *parts[1:]))
     if len(parts) > 1 and first.casefold() in _INFO_HEADS and first != '查角色':

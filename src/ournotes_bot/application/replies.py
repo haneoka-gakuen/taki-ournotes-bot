@@ -918,7 +918,7 @@ def _capture_ranking(sheet, *, arena=None):
         return _capture(sheet)
     except (html_sheet.HtmlRenderError, ConnectionError, FileNotFoundError) as exc:
         from ..rendering.ranking_html_assets import artwork_time
-        if not artwork_time(1) or sheet.template not in {"cutoff", "arena-rank"}:
+        if not artwork_time(1) or sheet.template not in {"cutoff", "cutoff-ap", "arena-rank"}:
             raise
         logger.warning("榜单模板不可用，改用本地绘图，错误类型=%s", type(exc).__name__)
         if sheet.template == "arena-rank":

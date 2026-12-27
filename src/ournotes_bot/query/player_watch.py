@@ -284,21 +284,22 @@ class _Reader:
             if r.arena:
                 raise PublicQueryError('empty', '该赛季没有对应的乐队联赛。')
             raise PublicQueryError('empty', '本期没有开放所选榜单。' if data.songs else '本期没有歌榜。')
+        if r.mode in ('speed', 'activity'):
+            label = '　'.join(filter(None, (answer.filter_label, f'近 {r.hours} 小时')))
+            answer = replace(answer, filter_label=label)
         if r.mode == 'speed':
             if len(boards) != 1:
                 raise PublicQueryError('ambiguous', '分速表请指定一个乐队。')
             board, band = boards[0]
-            frames = arena_race_frames(self.repository, r.region, data, band, r.hours * HOUR, self.deadline)
-            table = speed_table(frames, period, r.hours, r.region)
+            frames, selected = arena_race_frames(self.repository, r.region, data, band, r.hours * HOUR, self.deadline)
+            table = speed_table(frames, period, r.hours, r.region, selected=selected)
             if not table or not table.rows:
                 raise PublicQueryError('no_history', '暂无可比较的前十观测。')
-            label = f'近 {r.hours} 小时　末次前十　区间 AP 变化'
+            label = answer.filter_label + '　末次前十　区间 AP 变化'
             if table.limited:
                 label += f'　最近 {len(table.rows)} 段'
             row = Standing(board, None, table.bounds[1], None, measurement=table)
             return replace(answer, filter_label=label, period=period, sections=(row,))
-        if r.mode == 'activity':
-            answer = replace(answer, filter_label=f'近 {r.hours} 小时')
         self.preload(data, boards, anchor=True)
         latest = [(board, target, self.latest(data, target, anchor=True, profile=r.profile))
                   for board, target in boards]

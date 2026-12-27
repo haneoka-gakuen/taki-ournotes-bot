@@ -242,6 +242,18 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
         if text.endswith(suffix) and suffix not in clause and re.search(cue, clause):
             text = text[:-len(suffix)]
             break
+    if _SCHEDULE.fullmatch(text) and _WHEN.search(clause):
+        # A longer name can contain the requested name verbatim.
+        schedule = _schedule_name(clause)
+        wanted = _schedule_name(text)
+        if schedule and schedule != wanted:
+            # A later field can complete an explicit subject from the
+            # same sentence ("pass purchase …, claim reward …").
+            prefix = sentence.partition(clause)[0]
+            if not wanted.endswith(schedule) or wanted.removesuffix(schedule) not in prefix:
+                return False
+        if schedule and text.endswith(('时间', '时刻', '日期')):
+            text = text[:-2]
     runs = _CJK.findall(text)
     if not runs and not re.search(r'[a-z]', text):
         return False
@@ -330,6 +342,7 @@ _REVOKES_FACT = re.compile(
     r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
     r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
     r'(?P<name>[^，,。;；!！\n]{0,40}?)' + _RETRACTION + r'|^现行规则(?:已)?改为')
+_ACTION = r'(?:刷新|重置|开放|开启|开始|关闭|结束|截止|发放|结算|上线|实装|生效)'
 _MEASURE = '(?:' + '|'.join(_MEASURES) + ')'
 _REPLACEMENT = r'(?:(?:已经|现已|已)?(?:更正|调整|改)为|(?<=' + _MEASURE + r')(?:变|目前|现在|现|应)为)'
 _REGION_LIMIT = re.compile(r'(?P<name>[^,，:：]{1,40}' + _MEASURE + r'(?:的?数值)?)(?:仅限|仅在|只在|只限)(?:日服|国际服)(?:生效|适用)?$')
@@ -345,14 +358,73 @@ _DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|未确认|尚�
 # A server-specific amendment is a separate sentence even after a comma.
 # Ordinary parallel values still share their subject and stay together.
 _SENTENCE_BREAK = re.compile(
-    r'[。;!；！]+|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
+    r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
+    r'|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
     + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern +
     r'|[^，,。;；!！\n]{1,40}?(?:' + _VOID_HEADING.pattern + '|' + _DENIAL.pattern +
-    r'|' + _MEASURE + _REPLACEMENT + ')))')
+    r'|(?:' + _MEASURE + '|' + _ACTION + r'(?:时间|时刻|日期)?)' + _REPLACEMENT + ')))')
 
 
 def _claim_key(value):
     return re.sub(r'[\s:的]', '', _normalize_label(value))
+
+
+# A named schedule can be written with the time on either side of the
+# action. Keep the subject and the action together when matching updates.
+_SCHEDULE = re.compile(r'(?P<subject>[\w《》]{2,36}?)(?P<action>' + _ACTION + r')(?:时间|时刻|日期|计划)?$')
+_DAY = r'(?:\d{4}年)?(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])[日号]'
+_HOUR = (r'(?:凌晨|早上|上午|中午|下午|晚上)?(?:2[0-3]|[01]?\d)'
+         r'(?:(?:点|时)(?:整|半|[0-5]?\d分)?|[:：][0-5]\d)')
+_WHEN = re.compile(r'(?:(?:' + _DAY + r'|每天|每日|每晚|每早)(?:\s*' + _HOUR + r')?|' + _HOUR + ')')
+_UNCHANGED = re.compile(r'[,，]\s*其[他余](?:安排|时间|内容)不变$')
+_TIME_QUERY = re.compile(r'几[点时号]|哪天|什么时候|何时|时间|日期|时刻')
+
+
+# A pair of deadlines can share a subject. A second subject, if
+# supplied, always wins. Never borrow it from a task label or model.
+_DEADLINE = re.compile(
+    r'(?P<title>[\w《》]{0,32}?)(?P<verb>报名|申请|购买|领取(?:奖励)?|使用|兑换|参与)截止(?:时间|日期|时刻)?')
+_DEADLINE_VALUE = re.compile(_DEADLINE.pattern + r'(?:[为是]\s*' + _WHEN.pattern +
+                             r'|(?:尚|暂)?未(?:公布|确定|确认))$')
+
+
+def _parallel_dates(sentence):
+    """Split complete parallel dates before considering any corrections."""
+    if sentence.count('截止') != 2 or not re.search(r'[,，]', sentence):
+        return (sentence,)
+    parts = re.split(r'[,，]\s*', sentence)
+    if len(parts) != 2:
+        return (sentence,)
+    left, right = (_DEADLINE_VALUE.fullmatch(part) for part in parts)
+    if not left or not left['title']:
+        return (sentence,)
+    if not right:
+        # The second field can name a non-date. It must not inherit
+        # the first date as a value, or prevent that date being quoted.
+        invalid = _DEADLINE.match(parts[1])
+        if invalid and re.fullmatch(r'[为是]\s*\d+(?:\.\d+)?点(?:数|券|加成)', parts[1][invalid.end():]):
+            return (parts[0],)
+        return (sentence,)
+    if not right['title']:
+        parts[1] = left['title'] + '：' + parts[1]
+    return parts
+
+
+def _schedule_name(value):
+    _, body = _scope_parts(_normalize_label(value))
+    name = re.sub(r'^(?:更正:|勘误:)?(?:' + _BOTH.pattern + r'|日服|国际服)?', '', body)
+    # “A原定于11月9日开放” and “A11月9日开放计划” name the same event.
+    name = re.sub(r'(?:原定|预计|计划)?于?(?:' + _WHEN.pattern + ')', '', name)
+    name = re.sub(r'(?:已(?:经)?|现已)?(?:调整|更正|改)?[为是]$', '', name)
+    field = _SCHEDULE.fullmatch(_claim_key(name))
+    return field['subject'] + field['action'] if field else ''
+
+
+def _same_schedule(name, sentence):
+    # Do not treat a duration, unrelated points, or a neighbouring
+    # event in a multi-field sentence as the changed date.
+    return (_SCHEDULE.fullmatch(name) and _WHEN.search(sentence)
+            and (event := _schedule_name(name)) and event == _schedule_name(sentence))
 
 
 def _fact_scope(sentence, section):
@@ -366,7 +438,8 @@ def _fact_scope(sentence, section):
 def _withdraws(withdrawal, sentence, section, question):
     name, scope = withdrawal
     key = _claim_key(sentence)
-    if name not in key and not any(name in _claim_key(part) + key for part in section.splitlines()):
+    if (name not in key and not _same_schedule(name, sentence)
+            and not any(name in _claim_key(part) + key for part in section.splitlines())):
         return False
     # A correction with no local qualifier can apply across sections, but
     # an explicitly different work or mode cannot revoke this statement.
@@ -385,10 +458,13 @@ def _withdraws(withdrawal, sentence, section, question):
 def _current_value(sentence):
     # Normalize only a self-contained replacement for field matching. The
     # outward quote still has to preserve the original verb and any scope.
-    if '为' not in sentence:
+    if '为' not in sentence or not re.search(r'(?:更正|调整|改|变|目前|现在|现|应)为', sentence):
         return sentence
     _, claim = _scope_parts(sentence)
-    change = _REVISED_FACT.match(claim)
+    change = _REVISED_FACT.match(re.sub(r'^(?:更正|勘误)[:：] *', '', claim))
+    if (change and _NUMBER.search(change['value']) and _WHEN.fullmatch(_UNCHANGED.sub('', change['value']))
+            and _schedule_name(change['name'])):
+        return sentence.removesuffix(claim) + change['name'] + '为' + change['value']
     if (change and change['name'].rstrip().endswith(_MEASURES)
             and re.fullmatch(_MEASURE_VALUE + r'(?:[,，](?:仅限|只限)[\u4e00-\u9fff]{1,12})?', change['value'])):
         return sentence.removesuffix(claim) + change['name'] + '为' + change['value']
@@ -421,6 +497,7 @@ def _parallel_values(sentence, question, changed=''):
 def _current_statements(statements, server, withdrawn, question):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
+    rescheduled = []
     values = ((part, h) for text, h in statements for part in _parallel_values(text, question))
     for sentence, section in values:
         _, claim = _scope_parts(sentence)
@@ -432,7 +509,7 @@ def _current_statements(statements, server, withdrawn, question):
         # A named change retires earlier values, including in other
         # visible passages. Bare amendments qualify the adjacent claim.
         if not correction and not _CORRECTION.match(claim):
-            correction = _REVISED_FACT.match(claim)
+            correction = _REVISED_FACT.match(re.sub(r'^(?:更正|勘误)[:：] *', '', claim))
         if not correction:
             correction = _REGION_LIMIT.fullmatch(claim)
         denial = _DENIAL.search(claim)
@@ -464,8 +541,13 @@ def _current_statements(statements, server, withdrawn, question):
             if other:
                 continue
             if name:
+                schedule = _schedule_name(name)
+                dated = schedule and _current_value(sentence) != sentence
+                if schedule:
+                    rescheduled.append(withdrawal)
                 current = [(part, h) for text, h in current for part in _parallel_values(text, question, name)
-                           if not _withdraws(withdrawal, part, h, question)]
+                           if not _withdraws(withdrawal, part, h, question)
+                           or dated and _current_value(part) != part]
             elif current and correction:
                 # A plural reference withdraws the preceding group in this
                 # section. A single reference only affects its neighbour.
@@ -477,7 +559,17 @@ def _current_statements(statements, server, withdrawn, question):
             if correction and (correction.re is not _REVISED_FACT or _current_value(sentence) == sentence):
                 continue
         current.append((sentence, section))
+    if rescheduled:
+        # A shared default may follow the explicit exceptions in a table.
+        # Never use the default to reinstate an amended time.
+        current = [(s, h) for s, h in current if not _BOTH.search(s)
+                   or _current_value(s) != s
+                   or not any(_withdraws(update, s, h, question) for update in rescheduled)]
     return current
+
+
+_NUMBERED = re.compile(r'^\d{1,3}[.、)）]\s*(?!\d)')
+_LIST_HEADING = re.compile(r'^([\w《》]{2,32}(?:任务|委托|挑战|活动|奖励))[:：]$')
 
 
 def _scoped_sentences(body, label):
@@ -489,8 +581,12 @@ def _scoped_sentences(body, label):
     excluded_depth = 7
     intro = ''
     has_statement = False
+    list_title = ''
     for line in body.splitlines():
         line = line.strip()
+        if list_title and line and not _NUMBERED.match(line):
+            list_title = ''
+            yield '', ''
         if not line:
             ranking = False
             continue
@@ -515,6 +611,14 @@ def _scoped_sentences(body, label):
             continue
         if ranking or excluded_depth < 7:
             continue
+        title = _LIST_HEADING.fullmatch(line)
+        if title:
+            yield '', ''
+            list_title = title[1]
+            continue
+        if list_title and (_VOID_HEADING.search(list_title) or _RANKING.search(list_title)
+                           or re.search('已过期|已取消|已下架|已撤销', list_title)):
+            continue
         for sentence in _SENTENCE_BREAK.split(line):
             sentence = sentence.strip()
             if not sentence or (not wants_ranking and _RANKING.search(sentence)):
@@ -527,6 +631,10 @@ def _scoped_sentences(body, label):
                 intro = sentence
                 continue
             scope = intro or headings.get(max(headings, default=0), '')
+            if list_title and (region := _REGION.match(list_title)):
+                if _REGION.search(scope) and region[0] not in scope:
+                    continue
+                scope = region[0]
             if scope:
                 regions = set(_REGION.findall(scope))
                 named = set(_REGION.findall(sentence))
@@ -535,7 +643,8 @@ def _scoped_sentences(body, label):
                 if not named and not _BOTH.search(sentence):
                     sentence = scope.rstrip('：:') + '：' + sentence
             has_statement = True
-            yield sentence, '\n'.join(sections.values())
+            section = '\n'.join(sections.values())
+            yield sentence, (section + '\n' + list_title).strip() if list_title else section
         ranking = not wants_ranking and bool(_RANKING.search(line))
 
 
@@ -594,6 +703,8 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
+    if '截止' in label and body.count('截止') > 1:
+        statements = ((part, section) for s, section in statements for part in _parallel_dates(s))
     if (_VOID_HEADING.search(body) or _DENIAL.search(body)
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question)
@@ -762,7 +873,7 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 raw = sentence[parts[start].start():parts[end-1].end()].strip()
                 if _clock_value(label, raw, sentence, section):
                     continue
-                if not knowledge_passage_supports(raw, label, entity, server):
+                if raw != sentence and not knowledge_passage_supports(raw, label, entity, server):
                     continue
                 while left and _RESTRICTION.search(parts[left-1][0].strip()):
                     if (_SUBJECT.match(parts[left][0].strip().removeprefix('且'))
@@ -783,7 +894,7 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 regions = _clause_regions(fragment, sentence[:parts[left].start()])
                 if server in ('jp', 'intl') and ('国际服' if server == 'jp' else '日服') in regions:
                     continue
-                if raw == fragment or knowledge_passage_supports(fragment, label, entity, server):
+                if fragment in (raw, sentence) or knowledge_passage_supports(fragment, label, entity, server):
                     yield fragment, sentence, section
                     covered.update(range(left, right))
         if not covered:
@@ -841,6 +952,22 @@ def _check_adjacent_subject(previous, field, source, section):
     if previous.endswith(_MEASURES) and field.endswith(_MEASURES):
         return False
     return _PROPERTY.fullmatch(field) is not None
+
+
+def _positive_award(claim, field):
+    return (re.search(r'(?:可(?:以)?领(?:取)?|可获得|奖励为)' + re.escape(field)
+                      + r'\s*[0-9]+\s*(?:个|张|枚|份|次)(?:$|[,，])', claim)
+            and not re.search(r'不|无|取消|失效|尚未|并非|仅限|除外', claim))
+
+
+def _list_owner(claim, section, field, expected):
+    # “Task X 拿 Y” can ask for the item after a completion condition.
+    # Require an explicit list header and an amount right on that row.
+    award = re.fullmatch(r'(.{2,20}?)(?:拿到?|领取?|获得|获取)', expected)
+    if not award or not field or not _NUMBERED.match(claim):
+        return False
+    header = _REGION.sub('', section.splitlines()[-1])
+    return header == award[1] and _positive_award(claim, field)
 
 
 def _matches_owner(question, label, claim, context, section):
@@ -914,7 +1041,7 @@ def _matches_owner(question, label, claim, context, section):
     if len(candidates) != 1:
         return False
     expected, = candidates
-    if source == expected:
+    if source == expected or section and _list_owner(claim, section, field, expected):
         return True
     location = re.fullmatch(r'(.{2,16}?)(?:里面|里|中|内)', expected)
     if location:
@@ -943,6 +1070,13 @@ def _matches_question(question, label, excerpt, sentence, section, automatic):
             return False
     claim = _SHARED_PREFIX.sub('', _scope_parts(excerpt)[1])
     owners = '\n'.join(h for h in section.splitlines() if not _SCOPE_LINE.fullmatch(h))
+    if owners and _NUMBERED.match(claim):
+        title = _REGION.sub('', owners.splitlines()[-1])
+        wanted = re.search(r'([\w《》]{2,32}?(?:任务|委托|挑战|活动))'
+                           r'(?:拿到?|领取?|获得|获取)(\w{1,16}?)(?=需要|要|得|如何|怎么|[，,。？?])', question)
+        if wanted and (title != _REGION.sub('', _ASK_PREFIX.sub('', wanted[1]))
+                       or not _positive_award(claim, wanted[2])):
+            return False
     return _matches_owner(question, label, claim, context, owners)
 
 
@@ -964,7 +1098,7 @@ def _comparison_query(question):
         if part.count('双服') != 1 or _REGION.search(part):
             continue
         match = re.match(r'(请问|想知道|想问|请查|帮我查|请比较|比较)?'
-                         r'([\w -]{2,32}?)(?:在|,)?双服(?=各|分别|都|是|有区别)', part)
+                         r'([\w -]{2,32}?)(?:在|,)?双服(?=(?:现在|目前)?(?:各|分别|都|是|有区别))', part)
         if match:
             parts[index] = (match[1] or '') + '双服' + match[2] + part[match.end():]
         elif part.startswith('双服,'):
@@ -980,11 +1114,32 @@ def _paired_scope_for_field(question, label):
     for part in re.split(r'[。！？!?;；\n,，]', _comparison_query(question)):
         if not re.match(r'^(?:请问|想知道|想问|请查|帮我查|请比较|比较)?双服', part):
             continue
-        if _REGION.search(part) or not re.search(r'多少|分别|各自|比较|区别', part):
+        if _REGION.search(part) or not re.search(r'多少|分别|各自|比较|区别|几点|几号', part):
             continue
+        if (_REGION.search(label) and _TIME_QUERY.search(part)
+                and (schedule := _schedule_name(field)) and _cjk_covered(schedule, part)):
+            return True
         if _REGION.search(label) and _claim_key(field) in _claim_key(_measurement_terms(part)):
             return True
     return False
+
+
+def _supersedes_default(update, section, default, prior_section, question):
+    # A named amendment overrides the same server's date or a shared
+    # default. A second amendment or a different subject stays ambiguous.
+    regions = set(_REGION.findall(update))
+    if len(regions) != 1 or _current_value(update) == update or _current_value(default) != default:
+        return False
+    if not _BOTH.match(default) and set(_REGION.findall(default)) != regions:
+        return False
+    _, body = _scope_parts(update)
+    change = _REVISED_FACT.match(re.sub(r'^(?:更正|勘误)[:：] *', '', body))
+    if not change or not _WHEN.fullmatch(_UNCHANGED.sub('', change['value'])):
+        return False
+    name = _schedule_name(change['name'])
+    if not name or name != _schedule_name(default) or not _WHEN.search(default):
+        return False
+    return _withdraws((name, _fact_scope(update, section)), default, prior_section, question)
 
 
 def _resolve_claim(sources, label, entity, question, ids, *, server=''):
@@ -992,6 +1147,7 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     automatic = ids is None
     match = None
     content = None
+    previous = prior_section = ''
     withdrawals = []
     requested = set(_REGION.findall(question))
     if not server and len(requested) == 1:
@@ -1018,13 +1174,22 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
                 excerpt = '：'.join([*restrictions, excerpt])
             if not _matches_question(question, label, excerpt, sentence, section, automatic):
                 continue
+            if (_BOTH.search(question) and not _REGION.search(label) and _schedule_name(label)
+                    and not _BOTH.match(excerpt)):
+                continue
             if automatic and _ANAPHORA.match(excerpt):
                 continue
             normalized = _normalize_label(_current_value(excerpt))
             normalized = re.sub(r'^(日服|国际服):\s*', r'\1', normalized)
             if content is not None and normalized != content:
-                return None
+                if _supersedes_default(previous, prior_section, excerpt, section, question):
+                    continue
+                if not _supersedes_default(excerpt, section, previous, prior_section, question):
+                    return None
+                # A link to the old default cannot certify the update.
+                match = None
             content = normalized
+            previous, prior_section = excerpt, section
             if automatic or chunk.chunk_id in ids:
                 match = excerpt, chunk
                 match_section = section
@@ -1040,11 +1205,21 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
                 return None
             # A local exception on the opposite server is not grounds
             # to keep describing the surviving value as shared.
-            if other and _BOTH.search(_scope_parts(match[0])[0]):
+            if other and (_BOTH.search(_scope_parts(match[0])[0]) or _BOTH.match(match[0]) and _schedule_name(match[0])):
                 region = {'jp': '日服', 'intl': '国际服'}.get(match_server)
                 if not region:
                     return None
-                match = region + '：' + _scope_parts(match[0])[1], match[1]
+                rest = _scope_parts(match[0])[1]
+                match = region + '：' + (_BOTH.sub('', rest, count=1) if _BOTH.match(rest) else rest), match[1]
+    if match and _BOTH.match(match[0]) and _REGION.search(label) and _schedule_name(label):
+        # If one server also supplies a conflicting date, this default is
+        # usable only for the surviving server, never as a shared assertion.
+        wanted = _REGION.search(label)[0]
+        opposite = '日服' if wanted == '国际服' else '国际服'
+        if any(set(_REGION.findall(text)) == {opposite} and _same_schedule(_schedule_name(label), text)
+               for _, chunk in sources if opposite in chunk.text
+               for text, _ in _scoped_sentences(chunk.text, label)):
+            match = wanted + '：' + _BOTH.sub('', match[0], count=1).lstrip('的：: '), match[1]
     return match
 
 
@@ -1154,6 +1329,57 @@ def _question_parts(question, name, requirements):
             pending = []
 
 
+def _requested_deadline(name, query):
+    requested = _DEADLINE.fullmatch(name)
+    if not requested:
+        return None
+    if '截止' not in query:
+        if not _TIME_QUERY.search(query) and _REQUEST_FIELD.search(query):
+            return False
+        return None
+    found = False
+    for part in re.split(r'[。!?;,\n]', query):
+        before, mark, _ = part.partition('截止')
+        if not mark:
+            continue
+        owner = ''
+        for term in _asked_items(before.removeprefix('/聊').strip().removesuffix('分别')):
+            item = _DEADLINE.fullmatch(re.sub('领奖$', '领取奖励', term.removesuffix('的')) + '截止')
+            if not item:
+                owner = ''
+                continue
+            owner = item['title'] or owner
+            found = True
+            if (item['verb'] == requested['verb']
+                    and owner.removesuffix('的') == requested['title'].removesuffix('的')):
+                return True
+    return False if found and requested['title'] else None
+
+
+def _asked_schedule(name, query):
+    """Share an explicit subject across a list of time questions only."""
+    schedule = _SCHEDULE.fullmatch(name)
+    if not schedule or not _TIME_QUERY.search(query):
+        return False
+    subject, action = schedule['subject'], schedule['action']
+    for clause in re.split(r'[。!?;\n]', query):
+        shown = ''
+        for part in re.split(r'[、,]', clause):
+            timed = _TIME_QUERY.search(part)
+            if not timed:
+                shown = ''
+                continue
+            prefix = _ASK_PREFIX.sub('', part[:timed.start()].strip()).removeprefix('/聊').strip()
+            if prefix:
+                shown = prefix.removesuffix('的')
+            predicate = part[timed.end():].strip()
+            if shown == subject and predicate.removesuffix('呢') == action:
+                return True
+            if action == '发放' and subject == shown + '奖励' and predicate.removesuffix('呢') in ('发奖励', '发放奖励'):
+                return True
+    return False
+
+
 def _asked_for_fact(row, question, requirements) -> bool | None:
     """True for a named request, False for a conflict, None for implicit scope.
 
@@ -1180,12 +1406,25 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
         if name.endswith('运营例外') and any(
                 _cjk_covered(name, p) for p in re.split(r'[，,。！？!?；;]', query)):
             return True
+    if '截止' in name:
+        relevant = _requested_deadline(name, query)
+        if relevant is not None:
+            return relevant
+    if _asked_schedule(name, query):
+        return True
     latin, runs = _LATIN.findall(name), _CJK.findall(name)
     if not latin and not runs:
         return None
     parts = list(dict.fromkeys(_question_parts(query, name, requirements)))
     if any(all(_ascii_match(word, item) for word in latin) and
            all(_cjk_covered(word, item) for word in runs) for item in parts):
+        return True
+    # A neighbouring question can ask for a different subject's time.
+    # An omitted suffix is allowed only beside its own time question.
+    if (name.endswith(('时间', '日期', '时刻')) and (event := _SCHEDULE.fullmatch(name))
+            and any(_TIME_QUERY.search(item) and _cjk_covered(name[:-2], item)
+                    and re.search(event['action'] + r'(?=$|[呢的]|[日时几]|是|到|在|何|哪)', item)
+                    for item in parts)):
         return True
     field = _REQUEST_FIELD.search(name)
     if field and len(name[:field.start()].rstrip('的 ')) >= 2:
@@ -1215,10 +1454,10 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
     return None
 
 
-def _unanswered_names(question, requirements, missing):
+def _unanswered_names(question, requirements, missing, asked):
     if any(row['entity_refs'] for row in missing):
         return ''
-    if not any(_asked_for_fact(row, question, requirements) is False for row in missing):
+    if not any(asked(row) is False for row in missing):
         names = _missing_names(missing, question)
         if names:
             return names
@@ -1236,6 +1475,12 @@ def _unanswered_names(question, requirements, missing):
         # The requirement can spell out that a number or unit is needed.
         # Only use a shorter form if the user actually used that wording.
         short = [dict(label=re.sub(r'(?<=时间)单位$|(?<=加成)数值$', '', row['label'])) for row in missing]
+        for item in short:
+            if (item['label'].endswith(('日期', '时间', '时刻')) and _TIME_QUERY.search(question)
+                    and _SCHEDULE.fullmatch(item['label'])):
+                item['label'] = item['label'][:-2]
+            if item['label'].endswith('演出') and item['label'][:-2] + '打' in question:
+                item['label'] = item['label'][:-2]
         return _missing_names(short, question)
     # A model may have paired the right property with the wrong owner.
     # Quote a gap only when all other items match a literal user list.
@@ -1302,6 +1547,16 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     can_infer = (task.turn_planned and not task.turn_cancelled and not task.turn_evidence_rejected
                  and not task.input_limited)
     inferred = False
+    # Match each field to this question once, including gaps. This map
+    # never contains source material and lasts only for this reply.
+    requests = {}
+
+    def asked(item):
+        key = id(item)
+        if key not in requests:
+            requests[key] = _asked_for_fact(item, question, task.requirements)
+        return requests[key]
+
     for i, row in knowledge:
         found = {}
         for ref in row['entity_refs'] or ['']:
@@ -1313,7 +1568,7 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                    and (i, ref, binding['chunk_id']) in task.verified_knowledge}
             if not ids:
                 if (not can_infer or row.get('evidence') or row['entity_refs']
-                        or not _asked_for_fact(row, question, task.requirements)):
+                        or not asked(row)):
                     continue
             hit = _resolve_claim(sources, row['label'], entity, question, ids or None,
                                  server=server)
@@ -1350,7 +1605,11 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                 and _reply_clauses(draft) == _reply_clauses(quoted)):
             return outcome(draft, total, 'model')
     if missing:
-        names = _unanswered_names(question, task.requirements, missing)
+        names = _unanswered_names(question, task.requirements, missing, asked)
+        # A condition can mention the same object as a different missing
+        # fact. Do not claim the quoted object itself was absent.
+        if names and any(name in quoted for name in names.split('、')):
+            names = ''
         tail = '。' + (names + '没查到。' if names else '其余缺资料，暂时没查到。')
         if len(quoted) + len(tail) > limit:
             tail = '。其余项目没查到。'
@@ -1567,9 +1826,10 @@ class ResearchTask:
         """Lost visibility or later contradictions may retire, never create a binding."""
         self.knowledge_chunks = {chunk.chunk_id for proof in proofs for chunk in proof.chunks}
         if self.verified_knowledge:
-            self.verified_knowledge.intersection_update(self._verified_links(proofs, question, server))
+            kept = self._verified_links(proofs, question, server, existing=self.verified_knowledge)
+            self.verified_knowledge.intersection_update(kept)
 
-    def _verified_links(self, proofs, question, server):
+    def _verified_links(self, proofs, question, server, *, existing=None):
         if not any(item.get('evidence') for item in self.requirements):
             return
 
@@ -1577,10 +1837,17 @@ class ResearchTask:
         # leases. Neither the passage nor the answer belongs in a saved plan.
         sources = _approved_sources(self, proofs)
         for index, item in enumerate(self.requirements):
-            if (item.get('evidence') and not item['entity_refs'] and
-                    _asked_for_fact(item, question, self.requirements) is False):
+            bindings = item.get('evidence', ())
+            if existing is not None:
+                # Refresh can only remove links. Recheck every surviving
+                # link against *all* visible sources, including amendments.
+                bindings = [b for b in bindings if b['chunk_id'] in self.knowledge_chunks
+                            and (index, b['entity_ref'], b['chunk_id']) in existing]
+            if not bindings:
                 continue
-            for binding in item.get('evidence', ()):
+            if not item['entity_refs'] and _asked_for_fact(item, question, self.requirements) is False:
+                continue
+            for binding in bindings:
                 cid = binding['chunk_id']
                 ref = binding['entity_ref']
                 entity = self.entities.get(ref) if ref else None

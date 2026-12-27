@@ -7920,6 +7920,97 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.backend.works[plan['delivery_id']].chat_task.goal)
         self.assertIn('先比区间JUST数量', plan['parts'][0]['text'])
 
+    def _known_reply(self, question, labels, sources, *, link=None, server='jp'):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply
+
+        chunks = [SimpleNamespace(chunk_id=f'test:{i}', text=text, chunk_sha256=str(i) * 64)
+                  for i, text in enumerate(sources)]
+        scope = SimpleNamespace(server='common')
+        leases = [SimpleNamespace(scope=scope, chunks=chunks)]
+        task = ResearchTask()
+        offered = leases if link is None else [SimpleNamespace(scope=scope, chunks=[chunks[link]])]
+        task.refresh_knowledge(offered, question, server=server)
+        rows = [dict(label=label, knowledge=True, fields=[], entity_refs=[]) for label in labels]
+        if link is not None:
+            for row in rows:
+                row['evidence'] = [dict(entity_ref='', chunk_id=chunks[link].chunk_id)]
+        self.assertFalse(task.set_requirements(question, [], rows, offered, question=question, server=server))
+        task.refresh_knowledge(leases, question, server=server)
+        text, info = grounded_knowledge_reply(task, leases, question, '全部99%。', 200, server=server)
+        self.assertNotIn('99%', text)
+        return text, info['reply_confirmed'], sum(i['complete'] for i in task.coverage()['items'])
+
+    def test_revised_times_override_only_the_matching_server(self):
+        q = '回声任务日服和国际服现在分别几点刷新？'
+        labels = ['日服回声任务刷新时间', '国际服回声任务刷新时间']
+        old = '两服回声任务每天凌晨4点刷新。'
+        jp = '日服回声任务刷新时间已调整为每天凌晨5点。'
+        intl = '国际服回声任务刷新时间已调整为每天凌晨3点。'
+        for link in (None, 0):
+            with self.subTest(link=link):
+                for body in (old + jp + intl, intl + jp + old):
+                    text, confirmed, complete = self._known_reply(q, labels, [body], link=link)
+                    self.assertIn('5点', text)
+                    self.assertIn('3点', text)
+                    self.assertNotIn('4点', text)
+                    self.assertEqual((confirmed, complete), (2, 0 if link is None else 2))
+                text, confirmed, _ = self._known_reply(q, labels, [old + intl], link=link)
+                self.assertIn('日服', text)
+                self.assertIn('4点', text)
+                self.assertNotIn('两服', text)
+                self.assertEqual(confirmed, 2)
+                for extra in (jp.replace('5点', '6点'), '日服回声任务刷新时间尚未公布。'):
+                    text, confirmed, _ = self._known_reply(q, labels, [old + jp + intl + extra], link=link)
+                    self.assertIn('3点', text)
+                    self.assertNotRegex(text, '[456]点')
+                    self.assertIn('没查到', text)
+                    self.assertEqual(confirmed, 1)
+        # A link to an old passage cannot certify dates found in other passages.
+        self.assertEqual(self._known_reply(q, labels, [old, jp, intl], link=0)[1:], (0, 0))
+        self.assertEqual(self._known_reply(q, labels, [old, jp, intl])[1:], (2, 0))
+
+    def test_time_and_condition_must_belong_to_the_requested_subject(self):
+        for question in ('晨星生效时间、夕月生效条件分别是什么？', '晨星的触发条件和生效时间是什么？'):
+            for link in (None, 0):
+                with self.subTest(question=question, link=link):
+                    text, confirmed, complete = self._known_reply(
+                        question, ['夕月生效时间'], ['夕月生效时间为18秒。'], link=link)
+                    self.assertEqual((confirmed, complete), (0, 0))
+                    self.assertNotIn('18秒', text)
+
+    def test_separate_deadlines_retain_only_current_dates(self):
+        for link in (None, 0):
+            q = '日服花火通行证购买和领奖分别截止到几号？'
+            labels = ['日服花火通行证购买截止时间', '日服花火通行证领取奖励截止时间']
+            body = ('日服花火通行证购买截止时间为11月20日，领取奖励截止时间为11月23日。'
+                    '日服花火通行证领取奖励截止时间调整为11月25日。')
+            text, count, _ = self._known_reply(q, labels, [body], link=link)
+            self.assertEqual(count, 2)
+            self.assertIn('20日', text)
+            self.assertIn('25日', text)
+            self.assertNotIn('23日', text)
+            q = '国际服青叶集市的兑换截止时间是几号？'
+            body = '国际服青叶集市兑换截止时间为9月8日。更正：国际服青叶集市兑换截止时间改为9月9日18点。'
+            text, count, _ = self._known_reply(q, ['国际服青叶集市兑换截止时间'], [body], link=link, server='intl')
+            self.assertEqual(count, 1)
+            self.assertIn('9月9日18点', text)
+            self.assertNotIn('8日', text)
+
+    def test_numbered_rewards_require_the_right_task_server_and_item(self):
+        q = '国际服特训任务拿练习票要打几场什么模式？票给多少？能自动打吗？'
+        labels = ['单人演出', '练习票', '自动']
+        body = '国际服特训任务：\n1. 完成3场协力演出可领星石30个。\n2. 完成5场单人演出可领练习票2张。'
+        text, count, complete = self._known_reply(q, labels, [body], link=0, server='intl')
+        self.assertEqual((count, complete), (2, 2))
+        self.assertIn('5场单人演出可领练习票2张', text)
+        self.assertNotIn('3场', text)
+        self.assertIn('自动没查到', text)
+        for before, after in [('特训', '别的'), ('国际服', '日服'), ('可领练习票', '不可领练习票'),
+                              ('练习票2张', '练习票，星石2个')]:
+            with self.subTest(after=after):
+                self.assertEqual(self._known_reply(q, labels, [body.replace(before, after)], link=0, server='intl')[1:], (0, 0))
+
     def test_visible_corrections_and_qualifiers_apply_to_bound_and_unbound_answers(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply

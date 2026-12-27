@@ -5,8 +5,9 @@ from decimal import Decimal
 from ..domain.info_catalog import TRIAL_EVENT, CardRef
 from ..domain.regions import REGIONS
 from ..query.contracts.info import CardFace
-from .event_gacha_layout import (BASE, BLUE, CATEGORY, KINDS, MINT, PALE, RARITY, WHITE,
+from .event_gacha_layout import (BASE, BLUE, CATEGORY, KINDS, MINT, PALE, WHITE,
                                  batches, dates, stamp, width, wrap)
+from .haneoka_theme import RARITY
 
 
 def percent(rate):

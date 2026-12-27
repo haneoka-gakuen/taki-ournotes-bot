@@ -7,11 +7,11 @@ import re
 from ..domain.info_catalog import TRIAL_EVENT
 from ..query.contracts.info import InfoView
 from .activity_sheet import curves, facts, last_bonus, mode, shared_targets, status, times, zone
-from .event_gacha_layout import CATEGORY, RARITY, TYPES, dates, stamp
+from .event_gacha_layout import CATEGORY, TYPES, dates, stamp
 from .gacha_sheet import guaranteed_lineup, percent, recruitment_zone
+from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet
 
-_COLORS = {1: "Red", 2: "Blue", 3: "Green", 4: "Yellow", 5: "Purple"}
 _LANES = {2: "member", 3: "support"}
 _KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree"}
 
@@ -46,7 +46,7 @@ def _event_card(key, fact, src):
     kind, ident = key
     return dict(id=ident, kind=_LANES[kind], src=src(fact.image_url) if fact else "",
                 rarity=RARITY.get(fact.card_rarity) if fact else None,
-                attr=_COLORS.get(fact.card_attribute) if fact else None)
+                attr=ATTRIBUTE_MARK.get(fact.card_attribute) if fact else None)
 
 
 def _event_cards(record, src):
@@ -157,7 +157,7 @@ def _pool_face(faces, kind, ident, src, locale, image="", rarity=None):
     number = face.rarity if face and face.rarity else rarity
     return dict(kind=_KINDS[kind], id=ident, name=_title(face, locale) if face else "",
                 src=src((face.image if face else "") or image), rarity=number, grade=RARITY.get(number),
-                attr=_COLORS.get(face.attribute) if face else None)
+                attr=ATTRIBUTE_MARK.get(face.attribute) if face else None)
 
 
 def _lineup(pool, sheet, faces, src, locale):

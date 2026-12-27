@@ -1,7 +1,8 @@
 """Assemble the HTML arena board from the already captured public view."""
 from .arena_panels import WIDTH, arena_panel
+from .haneoka_theme import RARITY
 from .html_sheet import HtmlSheet
-from .ranking_html_assets import RARITY, resolve
+from .ranking_html_assets import resolve
 
 
 def build_arena_panel(view):

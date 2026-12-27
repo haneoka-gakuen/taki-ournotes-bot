@@ -7,14 +7,13 @@ import re
 from PIL import Image, ImageColor, ImageDraw, ImageOps
 
 from ..domain.query_images import MAX_IMAGE_EDGE
-from .haneoka_theme import font, prepare_assets
+from .haneoka_theme import RARITY, font, prepare_assets
 from .image_output import canvas_budget, encode_image
 from .night_assets import icon
 
 WHITE, PALE, BLUE, MINT = '#f9f9ff', '#c4d5ed', '#b3e2ff', '#86fff0'
 LINE, BASE = '#38394f', '#19192f'
 KINDS = {2: '成员卡', 3: '留影卡'}
-RARITY = {2: 'R', 3: 'SR', 4: 'SSR', 20: 'BD', 10: 'EX'}
 TYPES = {1: '红', 2: '蓝', 3: '绿', 4: '黄', 5: '紫'}
 CATEGORY = {'stars': '星钻招募', 'ticket': '票券招募', 'ad': '广告招募',
             'pass': '通行证招募', 'bonus': 'T.G.W 特典', 'other': '其他'}

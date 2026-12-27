@@ -8,7 +8,7 @@ from ..data import SupportCard, localized_text
 from ..domain.attributes import ATTRIBUTE_NAMES
 from ..domain.query_images import MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS
 from .card_rows import rows, skill_slots
-from .haneoka_theme import font, icon as game_icon, lines, prepared_render_assets
+from .haneoka_theme import ATTRIBUTE_MARK, RARITY, font, icon as game_icon, lines, prepared_render_assets
 from .image_output import canvas_budget, encode_image, reclaim_after_render
 from .labels import label as ui_label
 from .night_assets import icon
@@ -17,8 +17,6 @@ from .readable_pages import ImagePart
 _BASE = "#1c1a32"
 _INK = "#fcfcfd"
 _MUTED = "#ced6f1"
-_RARITY = {2: "R", 3: "SR", 4: "SSR", 10: "EX", 20: "BD"}
-_MARKS = {1: "Red", 2: "Blue", 3: "Green", 4: "Yellow", 5: "Purple"}
 _ART = {"member-list": (498, 663), "support-list": (660, 372)}
 _FACE = (234, 234)
 _ICON = (60, 60)
@@ -141,7 +139,7 @@ def _paint_tile(image, card, assets, x, top, locale, details):
             image.paste(picture, (x+10, top+10), picture if picture.mode == "RGBA" else None)
     else:
         _text(draw, x+w//2, top+h//2, "—", 56, _MUTED)
-    frame = icon(f"{family}/media/frame-{_RARITY.get(card.rarity)}.png", (w,h), stretch=True)
+    frame = icon(f"{family}/media/frame-{RARITY.get(card.rarity)}.png", (w,h), stretch=True)
     if frame is not None:
         with frame:
             image.paste(frame, (x, top), frame)
@@ -150,7 +148,7 @@ def _paint_tile(image, card, assets, x, top, locale, details):
     # Some banners have a face in the upper-left or lower-left corner.
     size = 54 if support and card.id in (51, 58, 63) else 81
     inset = 18 if support else 11
-    mark = icon(f"{family}/media/attr-{_MARKS.get(card.card_type)}.png", (size,size))
+    mark = icon(f"{family}/media/attr-{ATTRIBUTE_MARK.get(card.card_type)}.png", (size,size))
     if mark is not None:
         with mark:
             image.paste(mark, (x+inset, top+inset), mark)

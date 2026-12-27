@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 from ..query.contracts.info import InfoAnswer, InfoRow, RankingPlot, row_text
 from . import readable_pages, rotating_layout
-from .haneoka_theme import Canvas, ACCENT, INK, MUTED, SOFT, SURFACE, frame, lines, prepare_assets, icon
+from .haneoka_theme import Canvas, ACCENT, INK, MUTED, RARITY, SOFT, SURFACE, frame, lines, prepare_assets, icon
 from .image_output import ImageBudgetError, reclaim_after_render
 
 WIDTH = 1080
@@ -467,7 +467,7 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
                     if url:requests.add((url,(48,48)))
                 if block.game_icon:badges.add(block.game_icon)
                 if block.attribute_url:requests.add((block.attribute_url,(32,32)))
-                rarity={2:'R',3:'SR',4:'SSR',20:'BD',10:'EX'}.get(block.rarity)
+                rarity=RARITY.get(block.rarity)
                 if rarity:badges.add(f'RarityIconCenter_{rarity}.png')
                 for child in block.children:
                     if not isinstance(child,_Block):continue

@@ -218,5 +218,5 @@ const pool=view.detail
 sheet.className=view.list?'directory':'pool '+pool.category+(pool.rest.length?' roster':'')+
   (pool.campaign?' campaign-pool':'')+(pool.compactShop?' point-pool':'')
 sheet.innerHTML=view.list?poolIndex(view.entries):detail(pool)
-if(view.dateLabel)sheet.querySelector('h1').insertAdjacentHTML('beforeend','<span class="query-date">'+view.dateLabel+'</span>')
+appendFilterDate(sheet.querySelector('h1'), window.__TAKI__.dateLabel)
 renderLabels(sheet,view.locale)

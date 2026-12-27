@@ -29,6 +29,27 @@ class HtmlSheet:
     scale: float = 1
 
 
+def register_artwork(files: dict[str, bytes], image: bytes | Image.Image, *, source: str) -> str:
+    """Name an already loaded image. The caller owns loading, cancellation and lifetime."""
+    if isinstance(image, bytes):
+        data = image
+    else:
+        with io.BytesIO() as stream:
+            image.save(stream, "PNG")
+            data = stream.getvalue()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        extension = "png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        extension = "jpg"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        extension = "webp"
+    else:
+        raise ValueError(f"unsupported {source} artwork")
+    path = f"/live/{sha256(data).hexdigest()}.{extension}"
+    files[path] = data
+    return path
+
+
 class HtmlRenderError(ValueError):
     """The browser could not produce the requested, complete layout."""
 

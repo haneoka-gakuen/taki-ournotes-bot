@@ -302,6 +302,15 @@ _ID_END = (r'(?![a-z0-9_.]|\s*(?:[-–—~至到]\s*\d|小时|'
            r'[%倍级星秒时分张次抽点名项个条类种层阶档万千枚天日周月年]))')
 
 
+def _typed_identifier(entity, *, any_id=False):
+    kind = _ENTITY_TYPES.get(entity.get('kind'))
+    ident = str(entity.get('id') or '')
+    if not kind or not ident:
+        return re.compile(r'(?!)')
+    key = r'\d+' if any_id else re.escape(ident)
+    return re.compile(rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*{key}{_ID_END}')
+
+
 def _entity_clause(clause, entity, label):
     """Require an explicit name or a typed identifier, never a bare value."""
     # An entity mentioned only in a trigger is not the owner of the
@@ -312,6 +321,17 @@ def _entity_clause(clause, entity, label):
     reflexive = re.match(r'(?:自己|自身|其|本卡|该卡)(?:$|的|在)', actor)
     start = event.end() if actor and not reflexive else 0
     title = _normalize_label(str(entity.get('name') or ''))
+    identifier = _typed_identifier(entity)
+    if field and _PROPERTY.fullmatch(label):
+        # A longer name, a trigger, or a card required as payment cannot
+        # identify the owner. A reflexive points back to the trigger itself.
+        owner = before[:event.start()] if reflexive else before[start:]
+        owner = owner.strip().removesuffix('的').strip()
+        owner = _REGION.sub('', owner, count=1) if _REGION.match(owner) else owner
+        names = _NAMED_LIST.split(owner) if _shared_value(clause) else [owner]
+        if not any((title and title == name.strip(' 《》「」【】“”"')) or identifier.fullmatch(name)
+                   for name in names):
+            return ''
     if title and not title.isdecimal():
         name = re.escape(title)
         if title.isascii():
@@ -324,14 +344,10 @@ def _entity_clause(clause, entity, label):
             if title not in label:
                 return clause[:match.start()] + ' ' + clause[match.end():]
             return clause
-    kind = _ENTITY_TYPES.get(entity.get('kind'))
-    ident = str(entity.get('id') or '')
-    if kind and ident:
-        pattern = rf'(?<![a-z0-9_])(?:{kind})\s*(?:id)?\s*[:#]?\s*{re.escape(ident)}{_ID_END}'
-        match = re.compile(pattern).search(clause, start)
-        if match:
-            # Don't treat the identifier itself as the value of a field.
-            return clause[:match.start()] + ' ' + clause[match.end():]
+    match = identifier.search(clause, start)
+    if match:
+        # Don't treat the identifier itself as the value of a field.
+        return clause[:match.start()] + ' ' + clause[match.end():]
     return ''
 
 
@@ -1506,7 +1522,7 @@ def _matches_owner(question, label, claim, context, section):
     return expected in section.splitlines() or claim.startswith(expected)
 
 
-def _matches_question(question, label, excerpt, sentence, section, automatic):
+def _matches_question(question, label, excerpt, sentence, section, automatic, *, bound=False):
     """A field-only label must not erase a subject, source or restriction."""
     if not question:
         return True
@@ -1537,7 +1553,9 @@ def _matches_question(question, label, excerpt, sentence, section, automatic):
     # An elided exchange cap has its owner in the adjacent source context.
     if owner := _exchange_owner(question, label):
         return _EXCHANGE_REGION.sub('', context).startswith(owner)
-    return _matches_owner(question, label, claim, context, owners)
+    # With repeated properties both sides have already matched the same
+    # catalogue identity. The last noun in a shared question cannot override it.
+    return bound or _matches_owner(question, label, claim, context, owners)
 
 
 def _approved_sources(task, leases):
@@ -1612,7 +1630,7 @@ def _region_quote(text, server):
     return ('日服：' if server == 'jp' else '国际服：') + text
 
 
-def _resolve_claim(sources, label, entity, question, ids, *, server=''):
+def _resolve_claim(sources, label, entity, question, ids, *, server='', bound=False):
     """Find one consistent quote. A requested link cannot be repaired by a different source."""
     requested = set(_REGION.findall(question))
     if not server and len(requested) == 1:
@@ -1636,10 +1654,10 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
             return _region_quote(jp[0], 'jp') + '；' + _region_quote(intl[0], 'intl'), jp[1]
         if paired_value and jp[0] != intl[0]:
             return None
-    return _scope_claim(sources, label, entity, question, ids, server)
+    return _scope_claim(sources, label, entity, question, ids, server, bound=bound)
 
 
-def _scope_claim(sources, label, entity, question, ids, server, *, projection=False):
+def _scope_claim(sources, label, entity, question, ids, server, *, projection=False, bound=False):
     automatic = ids is None
     match = None
     content = None
@@ -1665,7 +1683,7 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 continue
             if restrictions:
                 excerpt = '：'.join([*restrictions, excerpt])
-            if not _matches_question(question, label, excerpt, sentence, section, automatic):
+            if not _matches_question(question, label, excerpt, sentence, section, automatic, bound=bound):
                 continue
             if (not projection and _BOTH.search(question) and not _REGION.search(label) and _schedule_name(label)
                     and not _BOTH.match(excerpt)):
@@ -2077,6 +2095,10 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
         return '已取消原任务。', {}
     knowledge = [(i, row) for i, row in enumerate(task.requirements) if row['knowledge']]
     if not task.goal or not knowledge:
+        # A rejected set has no verified slots. Do not publish its draft or
+        # create a task just to represent the failure.
+        if task.turn_knowledge_requested and task.turn_evidence_rejected:
+            return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
         # Never display the protocol suffix when no knowledge fields remain.
         if 'taki_evidence' in text.casefold():
             text = re.split(r'(?i)\[?taki_evidence', text, maxsplit=1)[0].strip() or '没查到能确认的资料。'
@@ -2105,9 +2127,6 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     for i, row in knowledge:
         found = {}
         for ref in row['entity_refs'] or ['']:
-            entity = task.entities.get(ref) if ref else None
-            if ref and not entity:
-                continue
             ids = {binding['chunk_id'] for binding in row.get('evidence', ())
                    if binding['entity_ref'] == ref
                    and (i, ref, binding['chunk_id']) in task.verified_knowledge}
@@ -2115,8 +2134,7 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                 if (not can_infer or row.get('evidence') or row['entity_refs']
                         or not asked(row)):
                     continue
-            hit = _resolve_claim(sources, task._bound_field(row, question), entity, question, ids or None,
-                                 server=server)
+            hit = task._bound_claim(row, ref, sources, question, ids or None, server)
             if hit:
                 excerpt, chunk = hit
                 found[ref] = excerpt, chunk.chunk_sha256[-12:]
@@ -2245,6 +2263,7 @@ class ResearchTask:
     turn_planned: bool = False
     turn_cancelled: bool = False
     turn_evidence_rejected: bool = False
+    turn_knowledge_requested: bool = False
     source_messages: dict = field(default_factory=dict)
     updated: float = 0
     revision: int = 0
@@ -2468,25 +2487,61 @@ class ResearchTask:
             kept = self._verified_links(proofs, question, server, existing=self.verified_knowledge)
             self.verified_knowledge.intersection_update(kept)
 
-    def _bound_field(self, item, question):
-        # A repeated field needs a separate issued identity and the user's
-        # exact owner/field pair. Never rewrite the stored requirement.
-        label, refs = item['label'], item['entity_refs']
-        if not question or self.turn_question or not refs or not _PROPERTY.fullmatch(label):
-            return label
-        if len(refs) != 1:
-            return ''
-        name = self.entities.get(refs[0], {}).get('name')
-        if not name or sum(entity.get('name') == name for entity in self.entities.values()) != 1:
-            return ''
-        if not any(row['knowledge'] and row['label'] == label and row['entity_refs']
-                   and row['entity_refs'] != refs for row in self.requirements):
-            return label
-        qualified = name + '的' + label
-        if any(part in (qualified, name + label) for part in _asked_items(question.rstrip('。？！?!'))):
-            return qualified
-        return ''
+    def _asked_binding(self, question, label, ref, entity):
+        """Collect adjacent names up to their property, including A and B's shared field."""
+        query = re.sub(r'(?:分别|各自|各)?[是为]?(?:什么|多少)[？?。\s]*$', '', question.strip())
+        regions = set(_REGION.findall(query))
+        if len(regions) == 1 and not _server_matches('jp' if '日服' in regions else 'intl', '', entity):
+            return False
+        owners = set()
+        for raw in _asked_items(query.rstrip('。？！?!')):
+            part = _normalize_label(re.sub(r'^(?:我)?(?:只)?(?:想)?(?:问|查)(?:一下)?', '', raw))
+            field = part.endswith(label)
+            name = part.removesuffix(label).removesuffix('的') if field else part
+            region = _REGION.match(name)
+            if region:
+                name = name[region.end():].strip()
+            if name:
+                found = {key for key, obj in self.entities.items()
+                         if _normalize_label(obj.get('name') or '') == name
+                         or _typed_identifier(obj).fullmatch(name)}
+                if len(found) == 1:
+                    owners.update(found)
+                elif not _typed_identifier(entity, any_id=True).fullmatch(name):
+                    owners.clear()
+                if (region and ref in found
+                        and not _server_matches('jp' if region[0] == '日服' else 'intl', '', entity)):
+                    return False
+            if field:
+                if ref in owners:
+                    return True
+                owners.clear()
+        return False
 
+    def _bound_claim(self, item, ref, sources, question, ids, server):
+        """Check the same individual binding for task progress and the final quote."""
+        label = item['label']
+        entity = self.entities.get(ref) if ref else None
+        if ref and not entity:
+            return None
+        bound = False
+        if entity:
+            # Shared labels are normal. Counting the same object twice is not.
+            matching = [r for row in self.requirements if row['knowledge']
+                        and row['label'] == label and row.get('difficulty') == item.get('difficulty')
+                        for r in row['entity_refs']]
+            if matching.count(ref) != 1:
+                return None
+            name = _normalize_label(entity.get('name') or '')
+            if not name or sum(_normalize_label(e.get('name') or '') == name for e in self.entities.values()) != 1:
+                # A non-unique title cannot identify an object in the passage.
+                # Keep the typed ID match, without changing the catalogue entry.
+                entity = dict(entity, name='')
+            if len(matching) > 1 and question and not self.turn_question and _PROPERTY.fullmatch(label):
+                if not self._asked_binding(question, label, ref, entity):
+                    return None
+                bound = True
+        return _resolve_claim(sources, label, entity, question, ids, server=server, bound=bound)
     def _verified_links(self, proofs, question, server, *, existing=None):
         if not any(item.get('evidence') for item in self.requirements):
             return
@@ -2505,16 +2560,10 @@ class ResearchTask:
                 continue
             if not item['entity_refs'] and _asked_for_fact(item, question, self.requirements) is False:
                 continue
-            label = self._bound_field(item, question)
-            if not label:
-                continue
             for binding in bindings:
                 cid = binding['chunk_id']
                 ref = binding['entity_ref']
-                entity = self.entities.get(ref) if ref else None
-                if ref and not entity:
-                    continue
-                if _resolve_claim(sources, label, entity, question, {cid}, server=server):
+                if self._bound_claim(item, ref, sources, question, {cid}, server):
                     yield index, ref, cid
 
     def evidence_fields(self):
@@ -2706,6 +2755,7 @@ class TaskContexts:
         task.readings = {}; task.knowledge_chunks.clear()
         task.verified_knowledge.clear()
         task.turn_planned = task.turn_cancelled = task.turn_evidence_rejected = False
+        task.turn_knowledge_requested = False
         task.input_limited = False
         for item in task.requirements:
             item.pop('evidence', None)

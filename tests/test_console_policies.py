@@ -7964,6 +7964,48 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_first_turn_distinguishes_explicit_owners_of_the_same_field(self):
         await self.check_first_turn_card_fields(['琥珀牌', '青羽牌'], '琥珀牌的领取条件和青羽牌的领取条件', True)
 
+    def test_shared_knowledge_requirement_checks_each_named_object(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply, knowledge_passage_supports
+
+        first, second = '合成曲100001', '合成曲100002'
+        question = f'日服{first}和{second}，得分加成各是多少？'
+        trigger = f'{first}触发时{second}的得分加成为23%。'
+        for split, question in ((False, question), (True, question),
+                                (False, f'{first}和{second}的得分加成分别是多少？'),
+                                (True, '歌曲ID100001和歌曲ID100002，得分加成各是多少？')):
+            for other in ('', f'{first}的得分加成为17%。'):
+                with self.subTest(split=split, question=question, other=other):
+                    task = ResearchTask()
+                    refs = [task.record_entity('song', i, title)
+                            for i, title in enumerate((first, second), 100001)]
+                    chunk = SimpleNamespace(chunk_id='current', text=trigger + other, chunk_sha256='b' * 64)
+                    leases = [SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])]
+                    task.refresh_knowledge(leases, question)
+                    groups = [[ref] for ref in refs] if split else [refs]
+                    rows = [dict(label='得分加成', knowledge=True, fields=[], entity_refs=group,
+                                 evidence=[dict(entity_ref=r, chunk_id=chunk.chunk_id) for r in group])
+                            for group in groups]
+                    task.set_requirements(question, refs, rows, leases, question=question, server='jp')
+                    task.refresh_knowledge(leases, question, server='jp')
+                    reply, result = grounded_knowledge_reply(task, leases, question, '都是99%。', 200, server='jp')
+                    self.assertEqual(result['reply_total'], 2)
+                    self.assertEqual(result['reply_confirmed'], 2 if other else 1)
+                    self.assertEqual(task.coverage()['status'], 'completed' if other else 'partial')
+                    self.assertIn(trigger.rstrip('。'), reply)
+                    self.assertEqual('17%' in reply, bool(other))
+                    self.assertEqual('没查到' in reply, not other)
+                    self.assertNotIn('99%', reply)
+                    self.assertEqual({ref for _, ref, _ in task.verified_knowledge},
+                                     set(refs if other else refs[1:]))
+
+        card = dict(name='琥珀牌', kind='card', id=100001)
+        for owner in ('深琥珀牌', '琥珀牌改', '深琥珀牌触发时青羽牌', '深琥珀牌触发时自身', '【深琥珀牌】'):
+            self.assertFalse(knowledge_passage_supports(f'{owner}的领取条件为持有铜章。', '领取条件', card, 'jp'))
+
+        payment = '青羽牌的领取条件为持有角色卡ID100001。'
+        self.assertFalse(knowledge_passage_supports(payment, '领取条件', card, 'jp'))
+
     async def test_one_name_cannot_prove_two_card_identities(self):
         await self.check_first_turn_card_fields(['琥珀牌', '琥珀牌'], '角色卡10、角色卡11，琥珀牌的领取条件', False)
 
@@ -8007,6 +8049,73 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             self.now += .05
+
+    async def test_rejected_knowledge_task_cannot_publish_an_unverified_draft(self):
+        self.catalog()
+        NativeRuntimeTests.reviewed_fixture(self, '合成曲100002的得分加成为23%。')
+        refs = ['song:100001', 'song:100002']
+
+        def request(chunk=None):
+            item = dict(label='得分加成', knowledge=True, fields=[], entity_refs=refs, difficulty='')
+            if chunk:
+                item['evidence'] = [dict(entity_ref=r, chunk_id=chunk) for r in refs]
+            return self.call('research_task', action='set', goal='比较两首的得分加成',
+                             entity_refs=refs, requirements=[item])
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=(request(),))
+            if len(tools) == 1:
+                self.assertEqual(tools[0]['status'], 'query_entity_mismatch')
+                return self.result(calls=(self.call('knowledge_search', query='红色', server='jp',
+                                                    version=None, date=None),))
+            if len(tools) == 2:
+                chunk = json.loads(tools[1]['data'])['passages'][0]['chunk_id']
+                return self.result(calls=(request(chunk),))
+            self.assertEqual(tools[-1]['status'], 'query_entity_mismatch')
+            return self.result('两首都有 99% 加成。')
+
+        self.client.request.side_effect = respond
+        plan, calls = await self.prepare_native('/聊 红色资料里的得分加成是多少？')
+        self.assertEqual(len(calls), 4)
+        task = self.backend.works[plan['delivery_id']].chat_task
+        self.assertEqual(task.evidence_fields(), {'task_status': 'no_task'})
+        self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '没查到能确认的资料')
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
+    async def check_empty_knowledge_reply(self, question, draft, expected):
+        self.catalog()
+        NativeRuntimeTests.reviewed_fixture(self, '合成曲100001的得分加成为17%。')
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=(self.call('knowledge_search', query='红色', server='intl',
+                                                    version=None, date=None),))
+            self.assertEqual(tools[-1]['status'], 'missing')
+            return self.result(draft)
+
+        self.client.request.side_effect = respond
+        plan, calls = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected.rstrip('。'))
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
+    async def test_empty_knowledge_lookup_cannot_supply_a_numeric_answer(self):
+        await self.check_empty_knowledge_reply('国际服合成曲100001的得分加成是多少？', '两首都有 99% 加成。',
+                                               '没查到能确认的资料。')
+
+    async def test_empty_knowledge_lookup_cannot_supply_a_multiplier(self):
+        await self.check_empty_knowledge_reply('国际服红色测试牌的得分加成倍率呢？', '加成是2.5倍。',
+                                               '没查到能确认的资料。')
+
+    async def test_empty_knowledge_lookup_preserves_clarification_and_title(self):
+        question = '国际服合成曲100001的得分加成是多少？'
+        draft = '请确认一下，你问的是合成曲100001吗？'
+        await self.check_empty_knowledge_reply(question, draft, draft)
 
     def test_reduced_knowledge_field_retains_both_entity_bindings(self):
         from ournotes_bot.application.chat_tasks import ResearchTask

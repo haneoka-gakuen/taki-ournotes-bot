@@ -316,6 +316,9 @@ _MECHANIC_CHUNK = re.compile(r'(.+:s\d+):p([1-9]\d*):[0-9a-f]{16}')
 _MECHANIC_HEADING = re.compile(r'(?:#{1,4} [^\n]*\n)+')
 _MECHANIC_QUANTITY = re.compile(r'(?:多少|几)\s*(分钟|抽|次|分|点|倍|秒|张|个)|多少|多大|多高')
 _MECHANIC_NUMBER = r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万点]+)'
+_MECHANIC_VALUE = re.compile(
+    rf'(?:百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒]|分钟|次(?!要))'
+    rf'|(?:加成|倍率|概率|掉率|上限|数值|保底)\s*(?:为|是|等于|[=：:])?\s*{_MECHANIC_NUMBER}(?=\s|[，,。！!；;]|$))')
 _MECHANIC_CONDITION_QUESTION = re.compile(r'条件|限制|适用|前提|什么情况|什么时候|(?:能|可|会)否|跨期|跨池|继承')
 _MECHANIC_CONDITION = re.compile(r'仅限|只(?:能|在|限)|才|必须|须|限于|适用于|不能|不(?:跨|继承|计入|累计)|(?:达到|满足).+后|(?:各|每)(?:期|个卡池).+单独')
 _MECHANIC_RULE = re.compile(r'为(?!了)|等于|是指|指的是|达到|累计|触发|兑换|判定为|计为|按.+(?:计算|计分)|[=×÷]')
@@ -1407,6 +1410,8 @@ class ChatAgent:
                 return {'status':'ok','data':{'task':'cancelled'}}
             if task.turn_cancelled:
                 return {'status':'task_cancelled','retryable':False}
+            if any(item['knowledge'] for item in args['requirements']):
+                task.turn_knowledge_requested = True
             refs=[*args['entity_refs'],*(ref for item in args['requirements'] for ref in item['entity_refs'])]
             require(all(ref in task.entities for ref in refs),'query_entity_mismatch')
             require(bool(args['goal'].strip()) and bool(args['requirements']),'tool_arguments_invalid')
@@ -3476,7 +3481,19 @@ class ChatAgent:
                     cancelled = work.chat_task.turn_cancelled
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif (work.chat_task.goal and not quote_only) or marker:
+                    elif (not work.chat_task.goal and seen and not (visible_knowledge or has_local_answer
+                              or site.source_notes or web_citations or activity_result or work.quote_turn_only)
+                          and (_MECHANIC_QUANTITY.search(work.public_question)
+                               or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question)
+                          and all(sig[0] in ('knowledge_search', 'knowledge_read')
+                                  and row.get('status') in ('missing', 'no_results', 'not_available', 'source_unavailable')
+                                  for sig, row in seen.values())
+                          and _MECHANIC_VALUE.search(text)):
+                        # A failed lookup alone cannot justify a new quantity.
+                        text = '没查到能确认的资料。'
+                        reply = dict(reply_confirmed=0, reply_source='unverified')
+                    elif ((work.chat_task.goal and not quote_only) or marker
+                          or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected)):
                         text, reply = grounded_knowledge_reply(
                             work.chat_task, visible_knowledge,
                             work.chat_task.turn_question or work.public_question,

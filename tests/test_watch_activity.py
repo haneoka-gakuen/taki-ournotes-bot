@@ -358,6 +358,38 @@ class WatchActivityTests(TestCase):
         self.assertEqual([r.delta for r in report(series, mode='main').records], [100])
         self.assertEqual(report(series, mode='records').records[0].delta, 200)
 
+    def test_personal_layout_keeps_observation_context_and_hides_unrelated_comparisons(self):
+        frames = tuple(frame(i, 3300 if i < -720 else 3400, 1) for i in range(-780, -649, 5))
+        repo = arena_repository(frames)
+
+        def model(action):
+            answer = resolve_command('/查激奏榜线 '+action+' MyGO T1', repo).watch
+            return build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={}).model
+
+        watch = model('查岗')
+        row, = watch['sections']
+        self.assertEqual(row['recent'], 1)
+        self.assertEqual(row['rankTicks'], ['12/23 23:00', '12/24 01:10'])
+        self.assertEqual(row['daily'], ['12/24', 100])
+        self.assertTrue(row['priorStamp'])
+        self.assertFalse(row['gains'])
+        sleep = model('查睡觉')
+        self.assertEqual(sleep['labels'], watch['labels'])
+        self.assertNotIn('持平', sleep['filter'])
+        rest_row, = sleep['sections']
+        self.assertEqual(rest_row['metrics'][0], ('AP 持平超过 25 分钟', '2 段'))
+        self.assertEqual(rest_row['observedLabel'], '观测 12/23 23:00–12/24 01:10')
+        self.assertFalse(rest_row['gains'] or rest_row['priorStamp'] or rest_row['prior'])
+
+    def test_rank_plot_breaks_inside_sampled_bins_without_inventing_an_exit(self):
+        frames = tuple(frame(i, 1200) for i in range(-60, 1, 5))
+        self.assertFalse(report(frames, mode='main').rank_breaks)
+        for missing in (frames[:3] + frames[4:], frames[:3] + (frame(-45, None),) + frames[4:]):
+            row = report(missing, mode='main')
+            self.assertTrue(row.rank_breaks)
+            self.assertNotIn(None, [rank for _, rank in row.points])
+            self.assertEqual(row.records, ())
+
     def test_confirmed_plateaus_only_and_no_cross_gap_delta(self):
         frames = tuple(frame(i, 1300) for i in range(-30, 1, 5))
         self.assertEqual(report(frames, mode='rest').measurement.rows[0][-1], '0:30:00')

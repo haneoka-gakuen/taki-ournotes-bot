@@ -74,6 +74,7 @@ class Standing:
     marker: str = ''
     deck_changed: bool = False
     measurement: Measurement = Measurement()
+    rank_breaks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
@@ -221,6 +222,20 @@ def _trend(points, offset, end):
     return tuple(points[i] for i in sorted(selected))
 
 
+def _rank_breaks(frames, trend, joined):
+    # A missing poll inside a downsampled bin must still interrupt its line.
+    selected = {stamp for stamp, _ in trend}
+    gaps = []
+    pending = False
+    for frame in frames:
+        pending = pending or frame.stamp not in joined
+        if frame.stamp in selected:
+            if pending and frame.stamp != trend[0][0]:
+                gaps.append(frame.stamp)
+            pending = False
+    return tuple(gaps)
+
+
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
               mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
@@ -292,12 +307,19 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     state = '榜外' if crossed else '暂无数据' if profile not in last.rows else ''
 
     measurement = Measurement()
+    trend = _trend(points, offset, end)
+    rank_breaks = ()
     if arena and mode in ('main', 'activity', 'rest'):
         observations = samples(frames, profile, period)
         if mode == 'main':
             measurement = rates(observations, last.stamp)
-            recent = deque(((a[0], b[0], delta) for a, b, delta in confirmed_pairs(observations) if delta),
-                           maxlen=RECENT_LIMIT)
+            joined = set()
+            recent = deque(maxlen=RECENT_LIMIT)
+            for left, right, delta in confirmed_pairs(observations):
+                joined.add(right[0])
+                if delta:
+                    recent.append((left[0], right[0], delta))
+            rank_breaks = _rank_breaks(frames, trend, joined)
             stamps = {t for a, b, _ in recent for t in (a, b)}
             entries = {f.stamp: f.rows[profile] for f in frames if f.stamp in stamps}
             changes = [Change(b, entries[b], delta, entries[a].rank) for a, b, delta in recent]
@@ -308,5 +330,5 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     elif mode == 'main':
         changes = changes[-5:]
     return Standing(board, profile, last.stamp, previous, state, visible, best, prior_rank,
-                    prior_at, tuple(gains), _trend(points, offset, end), tuple(reversed(changes)), marker,
-                    any(c.changes for c in changes), measurement)
+                    prior_at, tuple(gains), trend, tuple(reversed(changes)), marker,
+                    any(c.changes for c in changes), measurement, rank_breaks)

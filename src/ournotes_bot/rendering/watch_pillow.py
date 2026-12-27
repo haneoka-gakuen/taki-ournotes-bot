@@ -13,6 +13,19 @@ from .image_output import canvas_budget, reclaim_after_render
 from .night_board import CYAN, DIM, DOWN, INK, MUTED, RAIL, ROW, UP, Sheet, number
 
 
+def _personal_height(row):
+    if not row['player']:
+        return 100
+    h = 370 + (66 if row['gains'] else 0) + (160 if row['metrics'] else 0)
+    n = row['recent']
+    if n is None:
+        return h + sum(96*len(t)+18 for t in row['tables']) + (312 if row['plot'] else 0)
+    table = 76 + 89*n
+    if _single_observation(row):
+        return h + table
+    return h + (max(388, table) if n and n == len(row['records']) else 388 + table)
+
+
 def _change_height(record):
     if record['initial']:
         return 189
@@ -27,8 +40,6 @@ def _single_observation(row):
 def _section_height(row, full):
     extra = (65 + sum(map(_change_height, row['records'])) if full
              else 0 if _single_observation(row) and not row['records'] else 388)
-    if row.get('recent') is not None:
-        extra = (0 if _single_observation(row) else 388) + 76 + 66 * row['recent']
     if row.get('tables') or row.get('plot'):
         extra = (136 if row['metrics'] else 0) + (290 if row['plot'] else 0)
         extra += sum(76 * len(table) + 18 for table in row['tables'])
@@ -59,9 +70,10 @@ def _height(page, dual):
 @reclaim_after_render
 def render(sheet):
     model = sheet.model
-    single = _height(model, False)
+    single = (226 + sum(map(_personal_height, model['sections'])) if model.get('personal')
+              else _height(model, False))
     dual = bool(model['histories'] and single > sheet.width * 3 and _height(model, True) <= single * .8)
-    height = _height(model, dual)
+    height = _height(model, True) if dual else single
     with canvas_budget(sheet.width, height):
         canvas = Sheet(height, width=sheet.width)
         try:
@@ -112,20 +124,19 @@ def _draw(c, sheet, dual):
         c.text(x, y + 134, '  '.join(traits), 30, MUTED, width=382)
         art(player['thumbnail'], x + 398, y, 304, 171)
 
-    def records(row, x, y, full, *, compact=False):
+    def records(row, x, y, full):
         wide = full and any(r['changes'] is None or r['changes'] or r['initial'] for r in row['records'])
         width = 895 if not full and x > 25 else 945 if wide else 1625
-        widths = (240, 142, 162, 255) if compact else (width / 4,) * 4
-        centers = [x + sum(widths[:i]) + size/2 for i, size in enumerate(widths)]
+        step = width / 4
         for i, label in enumerate(['观测时间', 'AP 变化' if suffix else '涨分', 'AP' if suffix else '成绩', '名次变化']):
-            c.text(centers[i], y + 27, label, 31, MUTED, align='center')
+            c.text(x + step*(i+.5), y + 27, label, 31, MUTED, align='center')
         if wide:
             c.text(1304, y + 27, '卡位变化', 31, MUTED, align='center')
         y += 54
         for index, rec in enumerate(row['records']):
             h = _change_height(rec) if full else 66
             if index % 2 == 0:
-                c.rect(x, y, x + sum(widths) if compact else 1653, y+h, ROW)
+                c.rect(x, y, 1653, y+h, ROW)
             cy = y+h/2
             before = '榜外' if rec['crossed'] else rank_text(rec['previous']) if rec['previous'] and rec['previous'] != rec['rank'] else ''
             movement = (before + ' → ' if before else '') + rank_text(rec['rank'])
@@ -133,7 +144,7 @@ def _draw(c, sheet, dual):
             delta = '首次观测' if rec['first'] else '—' if diff is None else f'{diff:+,}' if diff else '0'
             for col, val in enumerate((at(rec['stamp']), delta, number(int(rec['score'])), movement)):
                 color = (UP if diff > 0 else DOWN) if col == 1 and diff else INK
-                c.text(centers[col], cy, val, 34, color, col in (1, 2), 'center', widths[col]-11)
+                c.text(x + step*(col+.5), cy, val, 34, color, col in (1, 2), 'center', step-11)
             if full and rec['initial']:
                 deck(rec['initial'], 1045, y+14)
             elif full and rec['changes'] is None:
@@ -151,10 +162,10 @@ def _draw(c, sheet, dual):
                             card(change[side]['support'], left+off, top+141, 94, 54)
             y += h
 
-    def grade(row, y):
+    def grade(row, y, x=982):
         changes = [int(n) if n is not None else None for _, n in row['gains']]
         values = [n for n in changes if n is not None]
-        c.text(982, y + (52 if values else 88), number(int(row['score']))+suffix,
+        c.text(x, y + (52 if values else 88), number(int(row['score']))+suffix,
                43, INK, True, 'center', 240)
         if not values:
             return
@@ -165,7 +176,7 @@ def _draw(c, sheet, dual):
         for i, diff in enumerate(changes):
             if diff is None:
                 continue
-            left, end = 861+i*step, baseline-diff*scale
+            left, end = x-121+i*step, baseline-diff*scale
             c.rect(left, min(end, baseline), left+step*.78, max(end, baseline)+2,
                    UP if diff > 0 else DOWN if diff < 0 else DIM)
 
@@ -174,28 +185,45 @@ def _draw(c, sheet, dual):
 
     def measurements(row, y):
         cells = row['metrics']
+        personal = page.get('personal')
         if cells:
-            c.rect(25, y, 1655, y + 120, ROW)
+            if personal:
+                c.line(32, y, 1648)
+            else:
+                c.rect(25, y, 1655, y + 120, ROW)
             step = 1630 / len(cells)
             for i, (label, value) in enumerate(cells):
                 x = 25 + (i + .5) * step
-                c.text(x, y + 32, label, 38, MUTED, align='center')
-                c.text(x, y + 85, value, 44, tone(value), True, 'center', step-14)
-            y += 136
+                c.text(x, y + (44 if personal else 32), label, 42 if personal else 38, MUTED, align='center')
+                c.text(x, y + (104 if personal else 85), value, 52 if personal else 44, tone(value), True, 'center', step-14)
+            y += 160 if personal else 136
+        if personal:
+            for table in row['tables']:
+                for i, cells in enumerate(table):
+                    if i % 2:
+                        c.rect(25, y, 1655, y+96, ROW)
+                    c.text(48, y+48, cells[0], 48 if i else 44, INK if i else MUTED, width=398)
+                    for x, value in zip((855, 1460), cells[1:]):
+                        c.text(x, y+48, value, 53 if i else 44, INK if i else MUTED, bool(i), 'center')
+                    y += 96
+                y += 18
         if plot := row['plot']:
+            size = 41 if personal else 36
             for label, height in ((plot['high'], 0), (plot['low'], 1)):
-                c.text(211, y+34+180*height, label, 36, MUTED, align='right', width=202)
+                c.text(211, y+34+180*height, label, size, MUTED, align='right', width=202)
                 c.line(230, y+34+180*height, 1540)
             if 'zero' in plot:
                 c.line(230, y+34+180*plot['zero'], 1540, DIM, 2)
             for path in plot.get('paths', ()):
                 c.draw.line([c.xy(230+dx*1310, y+34+dy*180) for dx, dy in path], UP, c.px(5))
             for i, label in enumerate(plot['ticks']):
-                c.text(230 + 1310*i/4, y+256, label, 36, MUTED, align='center')
+                c.text(230 + 1310*i/4, y+256, label, size, MUTED, align='center')
             for dx, dy, up in plot.get('dots', ()):
                 x, cy = 230 + dx*1310, y+34 + dy*180
                 c.draw.ellipse(c.xy(x-8, cy-8, x+8, cy+8), UP if up else DOWN)
             y += 290
+        if personal:
+            return
         for table in row['tables']:
             width = 380 if page['kind'] == 'speed' else 630
             step = (1630-width) / (len(table[0])-1)
@@ -214,15 +242,23 @@ def _draw(c, sheet, dual):
         ranks = [r for _, r in points if r is not None]
         lo, hi = min(ranks), max(ranks)
         hi = max(lo+1, hi)
-        left = min(points[0][0], page['event']['start'] or points[0][0])
+        personal = page.get('personal')
+        left = points[0][0] if personal else min(points[0][0], page['event']['start'] or points[0][0])
         end = max(points[-1][0], min(row['observed'], page['event']['end'] or row['observed']))
-        width = 585 if row['records'] and row.get('recent') is None else 1460
-        c.text(40, y+26, '名次走势', 31, MUTED)
+        width = 585 if row['records'] and (not personal or row['recent'] == len(row['records'])) else 1460
+        c.text(40, y+26, '名次走势', 42 if personal else 31, MUTED)
         for rank, h in [(lo, y+90), (hi, y+292)]:
-            c.text(100, h, rank_text(rank), 28, DIM, align='right', width=95)
+            c.text(100, h, rank_text(rank), 34 if personal else 28, MUTED if personal else DIM, align='right', width=95)
             c.line(115, h, 115+width)
-        c.text(115, y+332, at(left, '%m/%d'), 28, DIM)
-        c.text(115+width, y+332, at(end, '%m/%d'), 28, DIM, align='right')
+        if personal:
+            labels = row['rankTicks']
+            for i, label in enumerate(labels):
+                align = ('left' if not i else 'right' if i == len(labels)-1 else 'center') if len(label)>5 else 'center'
+                c.text(115+width*i/(len(labels)-1), y+342, label, 38, MUTED, align=align)
+        else:
+            c.text(115, y+332, at(left, '%m/%d'), 28, DIM)
+            c.text(115+width, y+332, at(end, '%m/%d'), 28, DIM, align='right')
+        breaks = set(row.get('rankBreaks', ()))
         prev, exited = None, False
         for stamp, rank in points:
             if rank is None:
@@ -230,7 +266,7 @@ def _draw(c, sheet, dual):
                 continue
             x = 115 + width*(stamp-left)/max(1, end-left)
             cy = y + 90 + 202*(rank-lo)/(hi-lo)
-            if prev:
+            if prev and stamp not in breaks and not (personal and exited):
                 a, b = prev
                 if exited:
                     for i in range(0, 20, 2):
@@ -241,8 +277,118 @@ def _draw(c, sheet, dual):
                 c.text(((prev[0] if prev else 115)+x)/2, y+192, '榜外', 27, MUTED, align='center')
             c.draw.ellipse(c.xy(x-7, cy-7, x+7, cy+7), UP)
             prev, exited = (x, cy), False
+        if personal and prev:
+            x, cy = prev
+            c.draw.ellipse(c.xy(x-9, cy-9, x+9, cy+9), '#ffd681')
         if exited:
             c.text((prev[0]+115+width)/2, y+192, '榜外', 27, MUTED, align='center')
+
+    def personal_row(row, y):
+        c.rect(0, y, 1680, y+(166 if row['gains'] else 100), RAIL)
+        art(row['cover'], 27, y+4, 92, 92)
+        c.text(140 if row['cover'] else 48, y+50, row['title'], 44, INK, True, width=635)
+        if row['priorStamp'] and not row['state']:
+            c.text(48 if row['gains'] else 474, y+(116 if row['gains'] else 50), '名次对比 '+at(row['priorStamp']), 39, MUTED)
+        if row['gains']:
+            c.text(1632, y+116, '每日变化 '+at(row['gains'][0][0], '%m/%d')+'–'+at(row['gains'][-1][0], '%m/%d'),
+                   39, MUTED, align='right')
+        c.text(1632, y+50, row.get('observedLabel') or row['state'], 39, MUTED, align='right')
+        if not (player := row['player']):
+            return
+        if row['gains']:
+            y += 66
+        if row['state']:
+            c.text(70, y+200, row['state'], 39, INK, True, 'center', 141)
+        else:
+            if row['rank'] in (1, 2, 3):
+                c.place(70, y+200, row['rank'], row['rank'], INK, size=46)
+            else:
+                c.text(70, y+200, rank_text(row['rank']), 46, INK, True, 'center', 145)
+            if row['prior'] and row['rank']:
+                diff = row['prior'] - row['rank']
+                movement = ('↑' if diff > 0 else '↓') + str(abs(diff)) if diff else '→'
+                c.text(70, y+269, movement, 33, UP if diff > 0 else DOWN if diff else MUTED, align='center')
+            elif row['marker']:
+                c.text(70, y+269, row['marker'], 33, UP, align='center')
+        previous = '末次 ' + rank_text(row['rank']) if row['state'] else (
+            '原 ' + rank_text(row['prior']) if row['prior'] else '')
+        best = '最高 ' + rank_text(row['best']) if row['best'] else ''
+        comparison = '    '.join(v for v in (previous, best) if v)
+        compact = not player['cards'] and not player['thumbnail']
+        if compact:
+            card(player['favorite'], 170, y+160, 85, 104)
+            x = 282 if player['favorite'] else 194
+            c.text(x, y+185, player['name'], 51, INK, True, width=660-x)
+            c.text(x, y+259, 'ID '+player['id'], 38, MUTED, width=660-x)
+            traits = [f"等级 {player['level']}"] if player['level'] else []
+            if player['power']:
+                traits.append(f"综合力 {player['power']:,}")
+            c.text(717, y+188, '  '.join(traits), 38, MUTED, width=493)
+            c.text(717, y+257, comparison, 38, MUTED, width=493)
+        else:
+            identity(player, 132, y+131)
+            c.text(132, y+315, comparison, 31, MUTED, width=374)
+            deck(player['cards'], 1120, y+150)
+        if row['gains']:
+            grade(row, y+138, 975 if player['cards'] else 1495)
+        else:
+            daily = row.get('daily')
+            x = 975 if player['cards'] else 1632
+            align = 'center' if player['cards'] else 'right'
+            c.text(x, y+(181 if daily else 225), number(int(row['score']))+suffix,
+                   47 if player['cards'] else 58, INK, True, align, 248 if player['cards'] else 416)
+            if daily:
+                date, value = daily
+                value = int(value)
+                c.text(x, y+250, f'{date}  {value:+,} AP' if value else f'{date}  0 AP', 36 if player['cards'] else 42,
+                       UP if value > 0 else DOWN if value < 0 else MUTED,
+                       align=align, width=253 if player['cards'] else 416)
+        y += 370
+        measurements(row, y)
+        if row['recent'] is None:
+            return
+        y += 160 if row['metrics'] else 0
+        n = row['recent']
+        records = row['records']
+        beside = n and n == len(records) and not _single_observation(row)
+        if not _single_observation(row):
+            trend(row, y)
+            if not beside:
+                y += 388
+        if not n:
+            c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
+            return
+        for j in range(0, len(records), n):
+            x = 885 if j or beside else 40
+            right = 795 if x == 40 and n < len(records) else 1640
+            c.text(x+22, y+38, '观测时间', 44, MUTED)
+            c.text(right-22, y+38, 'AP 变化', 44, MUTED, align='right')
+            for k, rec in enumerate(records[j:j+n]):
+                top = y+76+k*89
+                if k % 2 == 0:
+                    c.rect(x, top, right, top+89, ROW)
+                c.text(x+22, top+44, at(rec['stamp']), 52, INK)
+                delta = f"{int(rec['delta']):+,}"
+                c.text(right-22, top+44, delta, 52, tone(delta), True, 'right')
+
+    if page.get('personal'):
+        from .night_board import measure
+        c.rig(220)
+        c.text(48, 74, page['event']['title'], 48, INK, True)
+        x = 84 + measure(page['event']['title'], 48, True)
+        c.text(x, 74, title, 68, INK, True)
+        c.text(x+34+measure(title, 68, True), 74, f"第 {page['event']['id']} 赛季", 48, UP, True)
+        c.text(1632, 74, '  '.join(filter(None, (page['region'], page['timezone'], page['filter']))),
+               42, MUTED, align='right')
+        for key, value in page['labels']:
+            x = 48 if key == '赛季开始' else 1632-measure(value, 42, True)-176
+            c.text(x, 166, key, 40, MUTED)
+            c.text(x+176, 166, value, 42, INK, True)
+        y = 226
+        for row in page['sections']:
+            personal_row(row, y)
+            y += _personal_height(row)
+        return
 
     if page['histories']:
         y = 0
@@ -327,17 +473,6 @@ def _draw(c, sheet, dual):
             chart = page['kind'] == 'main' and not _single_observation(row)
             if chart:
                 trend(row, top)
-            if row.get('recent') is not None:
-                top += 388 if chart else 0
-                count = row['recent']
-                if not count:
-                    c.text(45, top + 31, 'AP 变化　暂无', 34, MUTED)
-                elif count < len(row['records']):
-                    for i in range(2):
-                        part = row['records'][i*count:(i+1)*count]
-                        records(dict(row, records=part), 25 + 831*i, top, False, compact=True)
-                else:
-                    records(row, 25, top, False)
-            elif row['records']:
+            if row['records']:
                 records(row, 755 if chart else 25, top, full)
         y += _section_height(row, full)

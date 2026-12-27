@@ -57,12 +57,14 @@ def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
             table = replace(row.measurement, rows=part)
             yield replace(answer, sections=(replace(row, measurement=table),))
     elif answer.mode in ('activity', 'rest'):
+        height_per_row = 100 if answer.mode == 'rest' else 90
+
         def height(row):
-            return 1050 + 90 * len(row.measurement.rows)
+            return 1050 + height_per_row * len(row.measurement.rows)
         for rows in _chunks(answer.sections, height, limit):
             if len(rows) == 1 and height(rows[0]) > limit and rows[0].measurement.rows:
                 row = rows[0]
-                for part in _chunks(row.measurement.rows, lambda _: 90, limit - 1050):
+                for part in _chunks(row.measurement.rows, lambda _: height_per_row, limit - 1050):
                     table = replace(row.measurement, rows=part)
                     yield replace(answer, sections=(replace(row, measurement=table),))
             else:
@@ -192,19 +194,56 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
                      'member': a['memberCardId'] != b['memberCardId'],
                      'support': a['supportCardId'] != b['supportCardId']} for a, b in item.changes]}
 
+    personal = answer.arena and answer.mode in ('main', 'rest')
+    resting = answer.mode == 'rest'
+    filters, _, threshold = answer.filter_label.rpartition('　') if resting else (answer.filter_label, '', '')
+
+    def clock(stamp, fmt='%m/%d %H:%M'):
+        return datetime.fromtimestamp(stamp / 1000, region.tz).strftime(fmt)
+
     def section(row):
         changed = row.deck_changed
         recent = None
-        if answer.arena and answer.mode == 'main' and row.entry:
-            recent = len(row.records)
-            if recent > 5 and all(abs(r.delta) < 100_000 and r.entry.score < 1_000_000
-                                  and (r.previous or 0) <= 100 and (r.entry.rank or 0) <= 100 for r in row.records):
-                recent = (recent + 1) // 2
-        return {**standing(row), **_measurements(row.measurement, region, answer.mode == 'speed'),
+        measured = _measurements(row.measurement, region, answer.mode == 'speed')
+        gains = () if resting else row.gains
+        if personal and row.entry:
+            if resting:
+                (_, count), *totals = measured['metrics']
+                measured['metrics'] = [(threshold, count if count == '暂无' else count + ' 段'), *totals]
+            else:
+                recent = len(row.records)
+                if recent > 5 and all(abs(r.delta) < 1_000_000 for r in row.records):
+                    recent = (recent + 1) // 2
+                measured['rankBreaks'] = row.rank_breaks
+                if row.points:
+                    left = row.points[0][0]
+                    right = max(row.points[-1][0], min(row.observed, answer.period.end or row.observed))
+                    across = clock(left)[:5] != clock(right)[:5]
+                    wide = not recent or recent < len(row.records)
+                    count = 4 if wide else 1 if across else 2
+                    fmt = '%m/%d %H:%M' if across else '%H:%M'
+                    measured['rankTicks'] = [clock(left+(right-left)*i/count, fmt) for i in range(count+1)]
+                daily = [(at, v) for at, v in gains if v is not None]
+                if not daily:
+                    gains = ()
+                if len(daily) == 1:
+                    at, value = daily[0]
+                    measured['daily'] = [clock(at, '%m/%d'), _exact(value)]
+                    gains = ()
+            start = (row.measurement.paths[0][0][0] if resting and row.measurement.paths else
+                     row.points[0][0] if not resting and row.points else None)
+            if row.visible:
+                observed = clock(row.visible)
+                if start and start < row.visible and not row.state:
+                    end = observed[6:] if clock(start)[:5] == observed[:5] else observed
+                    measured['observedLabel'] = '观测 ' + clock(start) + '–' + end
+                else:
+                    measured['observedLabel'] = ('最后上榜 ' if row.state else '观测于 ') + observed
+        return {**standing(row), **measured,
                 'player': player(row.profile, row.entry) if row.entry else None,
-                'visible': row.visible, 'observed': row.observed, 'best': row.best, 'prior': row.prior,
-                'marker': row.marker,
-                'priorStamp': row.prior_stamp, 'gains': [(at, _exact(v)) for at, v in row.gains],
+                'visible': row.visible, 'observed': row.observed, 'best': row.best, 'prior': None if resting else row.prior,
+                'marker': '' if resting else row.marker,
+                'priorStamp': None if resting else row.prior_stamp, 'gains': [(at, _exact(v)) for at, v in gains],
                 'points': () if answer.mode in ('activity', 'rest') else row.points,
                 'recent': recent,
                 'records': [record(item, changed) for item in row.records]}
@@ -222,7 +261,15 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins,
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
     # Older cutoff templates accept watch payloads but silently omit all AP measurements.
-    if answer.arena and answer.mode in ('main', 'rest'):
+    if personal:
+        period = answer.period
+        state = ''
+        if period.start and period.end:
+            state = '尚未开始' if model['now'] < period.start else '已结束' if model['now'] > period.end else '进行中'
+        dates = [(key, clock(at, '%Y/%m/%d %H:%M'))
+                 for key, at in (('赛季开始', period.start), ('赛季结束', period.end)) if at]
+        model.update(personal=True, title=answer.heading, labels=dates,
+                     filter='　'.join(filter(None, (state, filters, model['pages']))))
         return HtmlSheet('cutoff-ap-detail', model, files, 1680, 1)
     needs_ap = answer.arena and answer.mode in ('activity', 'speed')
     return HtmlSheet('cutoff-ap' if needs_ap else 'cutoff', model, files, 1680, 1)

@@ -132,6 +132,13 @@ def _sheet(model, files):
     return HtmlSheet("cutoff", model, files, width, scale)
 
 
+def _profile_order(rows, target):
+    """Prioritize downloads near the selected rank without reordering the board."""
+    if target is not None:
+        rows = sorted(rows, key=lambda item: abs(item[0] - target))
+    return (reference for _, reference in rows)
+
+
 def _event_page(answer, boards, *, assets, load, server_label, catalogs,
                 song_bands, load_profile, pages, budget):
     event = answer.event
@@ -146,8 +153,9 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
             return (board.source, getattr(board, "provider", None) or "", event.event_id, stamp)
         return None
 
-    references = ((b.player_id(p), observation(b), _thumbnails(d))
-                  for b, group in zip(boards, details) for p, d in zip(ranks, group))
+    rows = ((p, (b.player_id(p), observation(b), _thumbnails(d)))
+            for b, group in zip(boards, details) for p, d in zip(ranks, group))
+    references = _profile_order(rows, answer.request.target_rank)
     requests = _requests((d for group in details for d in group), catalogs)
     art, profiles = roster_profiles(files, event.server, references, load_profile, compact,
                                     lambda: _roster_art(files, requests, load, compact), budget)
@@ -235,9 +243,10 @@ def build_arena_roster(view, load, load_profile):
     if logo is not None:
         logo.close()
     compact = len(result.rows) >= 96
-    references = ((players[r.position].profile_id, ("arena", result.season_id, r.observed_ms)
-                   if r.observed_ms else None, players[r.position].thumbnails)
-                  for r in result.rows if r.position in players)
+    rows = ((r.position, (players[r.position].profile_id, ("arena", result.season_id, r.observed_ms)
+                          if r.observed_ms else None, players[r.position].thumbnails))
+            for r in result.rows if r.position in players)
+    references = _profile_order(rows, result.target)
     art, profiles = roster_profiles(files, sheet.region, references, load_profile, compact,
                                     lambda: _roster_art(files, requests, load, compact))
     heading, changes = solo_summary(sheet)

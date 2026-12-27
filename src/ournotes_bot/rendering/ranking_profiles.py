@@ -22,6 +22,8 @@ from ..domain.query_cancellation import profile_read, thread_cancel_event
 from .ranking_html_assets import artwork_time, attach
 
 _CONCURRENCY = 8
+_CACHE_SECONDS = 300
+_CDN_START_WINDOW = 1.5
 _pool = ThreadPoolExecutor(max_workers=_CONCURRENCY, thread_name_prefix="profile")
 _lock = RLock()
 _pending = {}
@@ -81,9 +83,9 @@ class _Transfer:
             if self.http is task:
                 self.http = None
 
-    def wanted(self):
+    def wanted(self, minimum=0):
         with _lock:
-            return any(waiter.remaining() for waiter in self.waiters)
+            return any(waiter.remaining() > minimum for waiter in self.waiters)
 
     def leave(self, budget):
         with _lock:
@@ -104,10 +106,14 @@ class _Transfer:
 
 def _read(load, server, url, compact, transfer):
     try:
+        # A queued CDN read can reach the worker just before the sheet closes.
+        # A later caller sharing this transfer may still have a full window.
+        if server != "jp" and not transfer.wanted(_CDN_START_WINDOW):
+            return None
         # Set once at dispatch. Each reply independently bounds its own wait.
         token = profile_read.set(transfer.register)
         try:
-            raw = load(server, url, 7.5)
+            raw = load(server, url, 7.5 if server == "jp" else 9)
         finally:
             profile_read.reset(token)
         if not raw or len(raw) > 4_000_000 or not transfer.wanted():
@@ -151,7 +157,7 @@ def _drain():
                 continue
             transfer.finished = monotonic()
             if transfer.wanted() and isinstance(key, bytes) and data and len(data) <= 131072:
-                _recent[key] = (transfer.finished + 30, data)
+                _recent[key] = (transfer.finished + _CACHE_SECONDS, data)
                 if len(_recent) > 128:
                     _recent.popitem(last=False)
             transfer.future.set_result(data)
@@ -163,13 +169,16 @@ def _submit(key, load, server, url, compact, budget, reserved=0):
         now = monotonic()
         while _recent and next(iter(_recent.values()))[0] <= now:
             _recent.popitem(last=False)
-        if not budget.remaining():
+        remaining = budget.remaining()
+        if not remaining:
             return None
         if key in _recent:
             return _recent[key][1]
         if key in _pending:
             _pending[key].waiters.add(budget)
             return _pending[key]
+        if server != "jp" and remaining <= _CDN_START_WINDOW:
+            return None
         if budget.left <= reserved or len(_pending) + len(_retiring) >= 32:
             return None
         budget.left -= 1

@@ -176,29 +176,29 @@ def _draw(c, sheet, dual):
             step = 1630 / len(cells)
             for i, (label, value) in enumerate(cells):
                 x = 25 + (i + .5) * step
-                c.text(x, y + 32, label, 32, MUTED, align='center')
-                c.text(x, y + 85, value, 40, tone(value), True, 'center', step-14)
+                c.text(x, y + 32, label, 38, MUTED, align='center')
+                c.text(x, y + 85, value, 44, tone(value), True, 'center', step-14)
             y += 136
         if plot := row['plot']:
             for label, height in ((plot['high'], 0), (plot['low'], 1)):
-                c.text(211, y+34+180*height, label, 30, MUTED, align='right', width=202)
+                c.text(211, y+34+180*height, label, 36, MUTED, align='right', width=202)
                 c.line(230, y+34+180*height, 1540)
             c.line(230, y+34+180*plot['zero'], 1540, DIM, 2)
             for i, label in enumerate(plot['ticks']):
-                c.text(230 + 1310*i/4, y+256, label, 30, MUTED, align='center')
+                c.text(230 + 1310*i/4, y+256, label, 36, MUTED, align='center')
             for dx, dy, up in plot['dots']:
                 x, cy = 230 + dx*1310, y+34 + dy*180
                 c.draw.ellipse(c.xy(x-8, cy-8, x+8, cy+8), UP if up else DOWN)
             y += 290
         for table in row['tables']:
-            width = 350 if page['kind'] == 'speed' else 630
+            width = 380 if page['kind'] == 'speed' else 630
             step = (1630-width) / (len(table[0])-1)
             for i, cells in enumerate(table):
                 if i % 2:
                     c.rect(25, y, 1655, y+76, ROW)
-                c.text(39, y+38, cells[0], 32, MUTED if not i else INK, width=width-20)
+                c.text(48, y+38, cells[0], 38, MUTED if not i else INK, width=width-28)
                 for j, value in enumerate(cells[1:]):
-                    c.text(25+width+(j+.5)*step, y+38, value, 32 if not i else 34,
+                    c.text(25+width+(j+.5)*step, y+38, value, 38 if not i else 39,
                            tone(value) if i else MUTED, bool(i), 'center', step-8)
                 y += 76
             y += 18

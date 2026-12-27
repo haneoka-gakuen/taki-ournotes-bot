@@ -118,7 +118,7 @@ def _measurements(data, region, speed):
         group = len(data.columns) - 1
         if speed:
             longest = max(len(v) for row in data.rows for v in row[1:])
-            group = 10 if longest <= 6 else 5 if longest <= 12 else 2
+            group = 10 if longest <= 5 else 5 if longest <= 10 else 2
         for i in range(1, len(data.columns), group):
             tables.append([(row[0], *row[i:i+group]) for row in (data.columns, *data.rows)])
     plot = None

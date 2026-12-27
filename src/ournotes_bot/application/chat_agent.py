@@ -448,10 +448,17 @@ _NEW_LOOKUP = re.compile(r'(?:再|然后|接着|接下来|另外|改)?(查(?:询
 def _task_cancel_instruction(question):
     # Only a complete instruction can cancel a plan. Gameplay questions can
     # start with the same words, e.g. “取消任务会退还体力吗？”.
-    sentences = re.split(r'[。；;！!\n]', chat_query_question(question))
+    text = chat_query_question(question)
+    # An explicit veto, even at the end, overrides a possible cancellation.
+    if re.search(rf'(?:不要|不用|别|勿|禁止|不许)(?:真的?|再|去|帮我|给我|执行)*'
+                 rf'(?:(?:把|将){_TASK_OBJECT})?(?:取消|停止|结束)', re.sub(r'\s+', '', text)):
+        return None
+    sentences = re.split(r'[。；;！!\n]', text)
     for index, raw in enumerate(sentences):
         sentence = re.sub(r'\s+', '', raw)
         if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
+            continue
+        if re.search(r'举(?:一?个)?例|比如|例如|比方说|示例|原话是|有人说|[他她]说', sentence):
             continue
         clauses = re.split('[,，]', sentence)
         for i, part in enumerate(clauses):
@@ -486,11 +493,9 @@ def _research_task_fields(task):
     return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
 
 
-def _replacement_lookup(question, *, redirect=False):
+def _replacement_lookup(question):
     instruction = _task_cancel_instruction(question)
-    if instruction and (not redirect or instruction[1]):
-        return instruction[0]
-    return ''
+    return instruction[0] if instruction else ''
 
 
 def _applicable_knowledge(work, question, proofs):
@@ -2550,18 +2555,16 @@ class ChatAgent:
         card_correction = re.match(
             r'^不是[这那](?:一)?张[，,、。！!：:\s]+(?:我(?:说|指)的(?:是)?|是|换成)',
             user_question.strip()) is not None
-        redirect = (_replacement_lookup(work.public_question, redirect=True)
-                    if explicit_text and retain_turn and not has_quote and not transition else '')
+        # Only the user's own instruction counts, never text in the quote preview.
+        instruction = (_task_cancel_instruction(question) if explicit_text and retain_turn
+                       and not transition and not topics and not work.chat_additions else None)
+        replacement, redirect = instruction or ('', False)
         work.chat_task=(self.tasks.begin(request,valid_source,
                             question=user_question if explicit_text and not has_quote else '',
-                            inherit=not (redirect or card_correction or public_check.kind or just_evidence) and (follow or not (
+                            inherit=not (replacement or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
                             transition=transition,catalog_version=cat_ver)
                         if retain_turn and task_enabled else ResearchTask())
-        if redirect:
-            # The user's instruction takes effect before the first model call.
-            self.cancel_task(work)
-            work.knowledge_scope_at_start = saved_scope
         if follow and not work.chat_task.analysis:
             if proactive_evidence:
                 return skip_proactive_evidence('context_expired')
@@ -2648,7 +2651,6 @@ class ChatAgent:
         chapter_lookup=None
         story_tools_prepared=set()
         answer_server = ''
-        replacement = redirect
 
         def project_knowledge(inputs):
             nonlocal visible_knowledge, answer_server
@@ -2835,6 +2837,11 @@ class ChatAgent:
                                 if runtime.input_bound(work,[*messages,note],initial_tools)<=work.model_snapshot.profile.max_input_tokens:
                                     messages.append(note)
             self.audit(self.store.begin,work,context)
+            if replacement:
+                # The new task already excludes the old plan. Record the cancellation
+                # once the run exists, still before the first model call.
+                self.cancel_task(work)
+                work.knowledge_scope_at_start = saved_scope
             self.bind_memory(work,[json.loads(item['content']) for item in context if 'message_id' in json.loads(item['content'])])
             self.audit(self.store.bind_sources,work.delivery,work.request.scope,list(work.memory_sources))
             if settings_reply:

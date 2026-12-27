@@ -7594,6 +7594,11 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         agent = self.backend.model_runtime.agent
         for text, allowed in [
+            ('只是举个例子，取消任务，改查红券的领取条件。不要真的取消。', False),
+            ('例如，取消任务，改查红券的领取条件。', False),
+            ('取消任务，改查红券的领取条件。还是别取消了。', False),
+            ('他说，取消任务，再查红色资料。', False),
+            ('取消任务，再查红券的领取条件。别把任务取消了。', False),
             ('别取消，先说领法', False), ('不要取消，先告诉我领取条件', False),
             ('先别查这张的价格', False), ('先别查这张的价格，改查蓝牌的领取条件', False),
             ('不要查这张了，改查蓝牌的领取条件', True), ('取消这个任务，改查蓝牌的领取条件吧', True),
@@ -7935,9 +7940,55 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertTrue(text.startswith('已取消原任务'))
             self.assertEqual('完成登记' in text, read in calls)
             self.assertEqual('没查到' in text, seq != 1)
+            store = self.backend.model_runtime.agent.store
+            saved = [(kind, json.loads(data)) for kind, data in store.db.execute(
+                "SELECT kind,data FROM events WHERE run_id=? AND kind IN ('task','research') ORDER BY rowid",
+                (plan['delivery_id'],))]
+            diagnostics = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+            self.assertEqual(saved, [(row['kind'], row['data']) for row in diagnostics
+                                     if row['kind'] in ('task', 'research')])
+            self.assertEqual([data for kind, data in saved if kind == 'task'], [
+                dict(action='cancel', status='cancelled', total=0, completed=0, entities=0)])
+            self.assertEqual(saved[0][0], 'task')
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             self.now += .05
+
+    async def test_redirect_honors_the_request_but_not_a_quote_or_an_example(self):
+        from unittest.mock import patch
+        self.catalog()
+        self.backend.reference_profiles = {'fixture'}
+        agent = self.backend.model_runtime.agent
+        cancel = self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[])
+        redirect = '取消任务，改查红券的领取条件'
+        example = '只是举个例子，取消任务，改查红券的领取条件。不要真的取消。'
+        for seq, (question, quote, calls, cancelled) in enumerate([
+                ('合成曲100001 的 EXPERT Note', False, (self.task_call(['song:100001'], ['notes'], 'EXPERT'),), False),
+                (example, False, (), False),
+                ('这句是什么意思', True, (cancel,), False),
+                (redirect, True, (), True),
+                ('合成曲100001 的 EXPERT Note', False, (self.task_call(['song:100001'], ['notes'], 'EXPERT'),), False),
+                ('取消任务，再确认红券的领取条件', False, (), True),
+                ('取消任务，再核对红券的领取条件', False, (), True)], 1):
+            with self.subTest(seq=seq, question=question):
+                req = self.request('native' + str(seq), seq)
+                if quote:
+                    req.update(trigger='quoted_reply', quoted_text=redirect, reference={
+                        'message_id': ref, 'adapter_profile_version': 'fixture'})
+                self.client.request.side_effect = ([self.result(calls=calls)] if calls else []) + [self.result('合成回复。')] * 3
+                with patch.object(self, 'request', return_value=req):
+                    plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+                if seq == 1:
+                    ref = 'accepted-' + plan['request_id'][:8]
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.now += .05
+                saved = [json.loads(data)['action'] for data, in agent.store.db.execute(
+                    "SELECT data FROM events WHERE run_id=? AND kind='task' ORDER BY rowid", (plan['delivery_id'],))]
+                self.assertEqual(saved.count('cancel'), int(cancelled))
+                self.assertEqual(bool(agent.tasks.tasks), not cancelled)
+                if cancelled:
+                    self.assertIn('没查到', plan['parts'][0]['text'])
 
     async def test_cancel_discards_the_old_knowledge_draft(self):
         NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')

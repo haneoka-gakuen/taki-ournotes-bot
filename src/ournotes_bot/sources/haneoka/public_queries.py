@@ -184,6 +184,7 @@ class PublicQueries:
         self._foreground_waiters = 0
         self._history_turn = Condition()
         self._history_reads = {}
+        self.on_arena_release = None
 
     def _acquire(self, deadline, limited, background):
         with self._capacity:
@@ -307,6 +308,18 @@ class PublicQueries:
                 self.cache.popitem(last=False)
         return snapshot, result
 
+    def _release(self, server, deadline, *, background=False):
+        return self.read(f'/api/v1/servers/{server}/release?projection=identity',
+                         project=lambda snapshot, value: release_identity(value, server),
+                         ttl=0 if background else 60, deadline=deadline, background=background)
+
+    def catalog_releases(self):
+        """Anonymous change hints only. The catalog owner verifies and publishes both releases."""
+        deadline = time.monotonic() + 12
+        with public_http_scope():
+            return {server: self._release(server, deadline, background=True)
+                    for server in ('jp', 'intl')}
+
     def arena(self, region, *, deadline=None):
         region = region_value(region)
         server = 'jp' if region == 'jp' else 'intl'
@@ -315,10 +328,12 @@ class PublicQueries:
             return _reply_limit(deadline if deadline is not None else time.monotonic() + _TIMEOUT, required=True)
 
         try:
-            identity = self.read(f'/api/v1/servers/{server}/release?projection=identity',
-                                 project=lambda snapshot, value: release_identity(value, server), deadline=read_limit())
+            identity = self._release(server, read_limit())
         except ChartDataError as exc:
             raise PublicQueryError('invalid_source', '竞技场资料版本身份异常。') from exc
+        notify = self.on_arena_release
+        if notify is not None:
+            notify(identity)
         path = f'/api/v1/servers/{server}/arena?' + urlencode({'release': identity['releaseId'], 'projection': 3})
         return self.read(path, ttl=1800, deadline=read_limit(),
                          project=partial(self._arena_view, identity=identity, server=server, region=region))

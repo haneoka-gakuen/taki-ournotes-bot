@@ -13,6 +13,70 @@ from ..sources.cutoff_sampler import HistorySampler
 logger = logging.getLogger(__name__)
 
 
+class _CatalogWatch:
+    """Wake the existing catalog loop, never run a second publisher."""
+
+    interval = 60
+
+    def __init__(self, repository):
+        self.repository = repository
+        self.loop = asyncio.get_running_loop()
+        self.wake = asyncio.Event()
+        self.retry_at = 0
+
+    def differs(self, identities):
+        saved = self.repository.capture_catalog().source_snapshot or {}
+        published = saved.get('identities', {})
+        return any(published.get(item['server'], {}).get(key) != item[key]
+                   for item in identities for key in ('releaseId', 'sourceId'))
+
+    def hint(self, identity):
+        # Arena callers may run on query threads and hold an older snapshot.
+        if self.differs((identity,)) and not self.wake.is_set():
+            try:
+                self.loop.call_soon_threadsafe(self.wake.set)
+            except RuntimeError:
+                if not self.loop.is_closed():
+                    raise
+
+    def changed(self):
+        identities = self.repository.public_queries.catalog_releases()
+        return self.differs(identities.values())
+
+    async def wait(self, delay, owner):
+        due = time.monotonic() + delay
+        poll = time.monotonic() + self.interval
+        while True:
+            now = time.monotonic()
+            if now >= due:
+                return
+            if now < self.retry_at:
+                await asyncio.sleep(min(due, self.retry_at) - now)
+                continue
+            if now < poll:
+                try:
+                    await asyncio.wait_for(self.wake.wait(), min(poll, due) - now)
+                except asyncio.TimeoutError:
+                    pass
+            hinted = self.wake.is_set()
+            self.wake.clear()
+            if time.monotonic() >= due:
+                return
+            try:
+                changed = await finish_thread(owner.execute, self.changed, 'check_catalog_release',
+                                              executor=owner._catalog_pool)
+            except Exception as exc:
+                # Don't let repeated queries defeat the source's retry window.
+                self.retry_at = time.monotonic() + max(60, getattr(exc, 'retry_after', None) or 0)
+                logger.warning('Catalog release check failed type=%s', type(exc).__name__)
+                continue
+            if changed:
+                return
+            poll = time.monotonic() + self.interval
+            if hinted:
+                self.retry_at = time.monotonic() + 10
+
+
 def _practice_priority():
     # Linux schedules native threads independently. Do not change the host
     # process priority on platforms that lack this distinction.
@@ -130,6 +194,12 @@ class RuntimeTasks:
     async def loop(self, function, interval, aligned=False, *, immediate=False, fixed_rate=False):
         name=function.__name__
         start = time.monotonic() if fixed_rate else None
+        watch = None
+        public = getattr(self.repository, 'public_queries', None)
+        if (function == self.refresh_catalog and self._catalog_pool is not None
+                and callable(getattr(public, 'catalog_releases', None))):
+            watch = _CatalogWatch(self.repository)
+            public.on_arena_release = watch.hint
         try:
             while True:
                 delay=interval-time.time()%interval if aligned and not immediate else 0
@@ -138,21 +208,30 @@ class RuntimeTasks:
                 immediate=False
                 with self.observation_lock:
                     self.observations.setdefault(name,{})['next_run_at']=time.time()+delay
-                if delay:await asyncio.sleep(delay)
+                if delay and watch:
+                    await watch.wait(delay, self)
+                elif delay:
+                    await asyncio.sleep(delay)
                 try:
                     if function == self.refresh_catalog and self._catalog_pool is not None:
-                        await finish_thread(self.execute, function, executor=self._catalog_pool)
+                        result = await finish_thread(self.execute, function, executor=self._catalog_pool)
+                        if watch and result['code'] not in ('fresh', 'cached'):
+                            watch.retry_at = time.monotonic() + 120
                     elif function == self.refresh_practice:
                         await finish_thread(self.execute, function, executor=self._practice_pool)
                     else:
                         await finish_thread(lambda:self.execute(function))
                 except Exception as exc:
+                    if watch:
+                        watch.retry_at = time.monotonic() + 120
                     logger.error('Background refresh failed type=%s',type(exc).__name__)
                 if not aligned and not fixed_rate:
                     with self.observation_lock:
                         self.observations[name]['next_run_at']=time.time()+interval
                     await asyncio.sleep(interval)
         finally:
+            if watch and public.on_arena_release == watch.hint:
+                public.on_arena_release = None
             with self.observation_lock:
                 self.observations.setdefault(name,{}).update(running=False,next_run_at=None)
 

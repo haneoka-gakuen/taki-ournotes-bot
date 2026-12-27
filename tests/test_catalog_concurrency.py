@@ -1089,6 +1089,78 @@ class CatalogConcurrencyTests(unittest.TestCase):
 
 
 class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
+    def release_fixture(self):
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+        ids = {s: dict(schema='haneoka-resource-release-identity-v1', server=s,
+                       releaseId='r-' + 'a' * 20, sourceId='src') for s in ('jp', 'intl')}
+        self.remote = copy.deepcopy(ids)
+        self.seen = []
+
+        def fetch(url, limit, timeout):
+            self.assertTrue(url.endswith('/release?projection=identity'))
+            server = url.split('/')[-2]
+            self.seen.append(server)
+            return 200, json.dumps(self.remote[server]).encode(), {}
+
+        snapshot = SimpleNamespace(source_snapshot={'identities': ids}, cache_state='fresh',
+                                   metadata={}, songs=[], last_successful_sync_at=None)
+        repo = SimpleNamespace(data_source='haneoka', public_queries=PublicQueries(fetch=fetch),
+                               capture_catalog=lambda: snapshot, refresh_song_traits=lambda: None)
+        self.published = threading.Event()
+
+        def publish(*, scheduled):
+            self.assertTrue(scheduled)
+            snapshot.source_snapshot = {'identities': copy.deepcopy(self.remote)}
+            self.published.set()
+
+        repo.refresh = Mock(side_effect=publish)
+        owner = RuntimeTasks(repo, SimpleNamespace(cutoff_sampling_enabled=False))
+        self.addAsyncCleanup(owner.close)
+        return owner, repo
+
+    async def test_arena_change_wakes_one_catalog_owner_and_detaches(self):
+        owner, repo = self.release_fixture()
+        public = repo.public_queries
+        owner.tasks.append(asyncio.create_task(owner.loop(owner.refresh_catalog, 10**10, True)))
+        await asyncio.sleep(0)
+        public.on_arena_release(self.remote['intl'])
+        await asyncio.sleep(0)
+        self.assertFalse(self.seen)
+        self.remote['intl']['releaseId'] = 'r-' + 'b' * 20
+        await asyncio.to_thread(lambda: [public.on_arena_release(self.remote['intl']) for _ in range(15)])
+        self.assertTrue(await asyncio.to_thread(self.published.wait, 3))
+        await owner.close()
+        self.assertIsNone(public.on_arena_release)
+        repo.refresh.assert_called_once_with(scheduled=True)
+        self.assertEqual(self.seen, ['jp', 'intl'])
+
+    async def test_release_timer_bypasses_cached_identity_and_detects_source_change(self):
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        owner, repo = self.release_fixture()
+        watch = _CatalogWatch(repo)
+        self.assertFalse(watch.changed())
+        self.remote['jp']['sourceId'] = 'new-source'
+        with patch.object(_CatalogWatch, 'interval', .05):
+            owner.tasks.append(asyncio.create_task(owner.loop(owner.refresh_catalog, 10**10, True)))
+            self.assertTrue(await asyncio.to_thread(self.published.wait, 3))
+            await owner.close()
+        repo.refresh.assert_called_once_with(scheduled=True)
+        self.assertEqual(self.seen[:4], ['jp', 'intl', 'jp', 'intl'])
+
+    async def test_release_rate_limit_does_not_publish_or_block_regular_refresh(self):
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        owner, repo = self.release_fixture()
+        public = repo.public_queries
+        public.fetch = Mock(return_value=(429, b'', {'retry-after': '120'}))
+        watch = _CatalogWatch(repo)
+        watch.wake.set()
+        with self.assertLogs('ournotes_bot.application.runtime_tasks', level='WARNING'):
+            await watch.wait(.25, owner)
+        self.assertGreater(watch.retry_at, 0)
+        self.assertIn('/api/v1/servers/jp/release?projection=identity', public.cooldowns)
+        repo.refresh.assert_not_called()
+        self.assertEqual(public.fetch.call_count, 1)
+
     async def test_rate_refresh_requires_guest_publication_and_checks_for_replacement(self):
         publication = SimpleNamespace(snapshot=dict(
             identities={s: {'server': s} for s in ('jp', 'intl')},

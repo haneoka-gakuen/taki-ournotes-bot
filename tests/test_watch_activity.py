@@ -381,6 +381,23 @@ class WatchActivityTests(TestCase):
         self.assertEqual(rest_row['observedLabel'], '观测 12/23 23:00–12/24 01:10')
         self.assertFalse(rest_row['gains'] or rest_row['priorStamp'] or rest_row['prior'])
 
+    def test_short_observations_and_large_ap_use_readable_unique_axes(self):
+        from ournotes_bot.rendering.night_board import measure
+
+        repo = arena_repository((frame(-1, 1_122_000, 1), frame(0, 1_122_001, 1)))
+
+        def section(action):
+            answer = resolve_command(f'/查激奏榜线 {action} MyGO T1', repo).watch
+            sheet = build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={})
+            return sheet.model['sections'][0]
+
+        self.assertEqual(section('查岗')['rankTicks'], ['11:59', '12:00'])
+        plot = section('查睡觉')['plot']
+        self.assertEqual(plot['ticks'], ['12/24 11:59', '12/24 12:00'])
+        self.assertEqual(plot['high'], '1,122,001 AP')
+        for label in (plot['high'], plot['low']):
+            self.assertGreaterEqual(plot['left'] - 19 - measure(label, 41), 24)
+
     def test_rank_plot_breaks_inside_sampled_bins_without_inventing_an_exit(self):
         frames = tuple(frame(i, 1200) for i in range(-60, 1, 5))
         self.assertFalse(report(frames, mode='main').rank_breaks)

@@ -88,6 +88,10 @@ main.watch.w-personal {background:var(--base)}
 .watch.w-personal .stage .labels {flex-wrap:wrap}
 .watch.w-personal .w-head {padding:18px 47px; min-height:96px; flex-wrap:wrap; gap:10px 30px}
 .watch.w-personal .w-head>span {font-size:39px; color:var(--muted)}
+/* Keep the band and observation period together when the day comparison needs a second row. */
+.watch.w-personal .w-head:has(>span:nth-of-type(3)) {display:grid; grid-template-columns:1fr auto}
+.watch.w-personal .w-head>span:nth-of-type(3) {grid-area:1/2; text-align:right}
+.watch.w-personal .w-head:has(>span:nth-of-type(3))>span:nth-of-type(2) {text-align:right}
 .watch.w-personal .w-player {padding-block:28px}
 .watch.w-personal .w-grade {gap:10px}
 .watch.w-personal .w-grade strong {white-space:normal; overflow-wrap:anywhere}

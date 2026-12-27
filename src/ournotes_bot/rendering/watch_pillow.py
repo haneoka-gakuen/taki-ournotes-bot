@@ -209,17 +209,19 @@ def _draw(c, sheet, dual):
                 y += 18
         if plot := row['plot']:
             size = 41 if personal else 36
+            left = plot.get('left', 230)
+            width = 1540 - left
             for label, height in ((plot['high'], 0), (plot['low'], 1)):
-                c.text(211, y+34+180*height, label, size, MUTED, align='right', width=202)
-                c.line(230, y+34+180*height, 1540)
+                c.text(left-19, y+34+180*height, label, size, MUTED, align='right', width=left-28)
+                c.line(left, y+34+180*height, 1540)
             if 'zero' in plot:
-                c.line(230, y+34+180*plot['zero'], 1540, DIM, 2)
+                c.line(left, y+34+180*plot['zero'], 1540, DIM, 2)
             for path in plot.get('paths', ()):
-                c.draw.line([c.xy(230+dx*1310, y+34+dy*180) for dx, dy in path], UP, c.px(5))
+                c.draw.line([c.xy(left+dx*width, y+34+dy*180) for dx, dy in path], UP, c.px(5))
             for i, label in enumerate(plot['ticks']):
-                c.text(230 + 1310*i/4, y+256, label, size, MUTED, align='center')
+                c.text(left + width*i/(len(plot['ticks'])-1), y+256, label, size, MUTED, align='center')
             for dx, dy, up in plot.get('dots', ()):
-                x, cy = 230 + dx*1310, y+34 + dy*180
+                x, cy = left + dx*width, y+34 + dy*180
                 c.draw.ellipse(c.xy(x-8, cy-8, x+8, cy+8), UP if up else DOWN)
             y += 290
         if personal:

@@ -113,6 +113,15 @@ def _decks(answer):
                     yield {'cards': [after]}
 
 
+def _ticks(start, end, region, intervals, fmt='%m/%d %H:%M'):
+    """Keep labels distinct for short, irregular observation windows."""
+    intervals = min(intervals, max(1, (end - start) // 60_000))
+    if end - start < 60_000:
+        fmt = '%H:%M:%S'
+    return [datetime.fromtimestamp((start + (end-start)*i/intervals) / 1000, region.tz).strftime(fmt)
+            for i in range(intervals + 1)]
+
+
 def _measurements(data, region, speed):
     """Project the same table groups and signed scatter coordinates for both renderers."""
     tables = []
@@ -123,9 +132,6 @@ def _measurements(data, region, speed):
             group = 10 if longest <= 5 else 5 if longest <= 10 else 2
         for i in range(1, len(data.columns), group):
             tables.append([(row[0], *row[i:i+group]) for row in (data.columns, *data.rows)])
-    def ticks(start, end):
-        return [datetime.fromtimestamp((start + (end-start)*i/4) / 1000, region.tz).strftime('%m/%d %H:%M')
-                for i in range(5)]
 
     plot = None
     if data.paths:
@@ -134,14 +140,18 @@ def _measurements(data, region, speed):
         low, high = min(values), max(values)
         if low == high:
             low, high = low - 1, high + 1
-        plot = {'ticks': ticks(start, end), 'high': f'{high:,} AP', 'low': f'{low:,} AP',
+        # Keep the full AP label at 41 px, including the sign, separators and unit.
+        upper, lower = f'{high:,} AP', f'{low:,} AP'
+        left = max(230, 52 + max(len(upper), len(lower)) * 22)
+        intervals = min(4, max(1, (1540 - left) // 265))
+        plot = {'ticks': _ticks(start, end, region, intervals), 'high': upper, 'low': lower, 'left': left,
                 'paths': [[((t-start)/(end-start), (high-v)/(high-low)) for t, v in path]
                           for path in data.paths]}
     elif data.dots:
         start, end = data.bounds
         low = min(0, min(v for _, v in data.dots))
         high = max(0, max(v for _, v in data.dots))
-        plot = {'ticks': ticks(start, end),
+        plot = {'ticks': _ticks(start, end, region, 4),
                 'high': f'{high:,}', 'low': f'{low:,}', 'zero': high / (high-low),
                 'dots': [((t-start) / (end-start), (high-v) / (high-low), v > 0) for t, v in data.dots]}
     return {'metrics': data.metrics, 'tables': tables, 'plot': plot}
@@ -222,7 +232,7 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
                     wide = not recent or recent < len(row.records)
                     count = 4 if wide else 1 if across else 2
                     fmt = '%m/%d %H:%M' if across else '%H:%M'
-                    measured['rankTicks'] = [clock(left+(right-left)*i/count, fmt) for i in range(count+1)]
+                    measured['rankTicks'] = _ticks(left, right, region, count, fmt)
                 daily = [(at, v) for at, v in gains if v is not None]
                 if not daily:
                     gains = ()

@@ -161,14 +161,15 @@ async function renderWatch(main) {
     const p=row.plot
     let chart=''
     if(p){
-      const line=(y,color)=>'<path d="M230 '+y+' H1540" stroke="'+color+'" stroke-width="2"/>'
+      const left=p.left||230, x=fraction=>left+(1540-left)*fraction
+      const line=(y,color)=>'<path d="M'+left+' '+y+' H1540" stroke="'+color+'" stroke-width="2"/>'
       const text=(x,y,t,anchor)=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+esc(t)+'</text>'
       chart='<svg class="w-dots" viewBox="0 0 1680 290">'+line(34,'#414766')+line(214,'#414766')+
-        (p.zero==null?'':line(34+180*p.zero,'#adbfdd'))+text(211,44,p.high,'end')+text(211,224,p.low,'end')+
-        p.ticks.map((t,i)=>text(230+1310*i/4,266,t,'middle')).join('')+
+        (p.zero==null?'':line(34+180*p.zero,'#adbfdd'))+text(left-19,44,p.high,'end')+text(left-19,224,p.low,'end')+
+        p.ticks.map((t,i)=>text(x(i/(p.ticks.length-1)),266,t,'middle')).join('')+
         (p.paths||[]).map(path=>'<polyline fill="none" stroke="var(--green)" stroke-width="5" points="'+
-          path.map(([x,y])=>(230+1310*x)+','+(34+180*y)).join(' ')+'"/>').join('')+
-        (p.dots||[]).map(([x,y,up])=>'<circle cx="'+(230+1310*x)+'" cy="'+(34+180*y)+
+          path.map(([dx,y])=>x(dx)+','+(34+180*y)).join(' ')+'"/>').join('')+
+        (p.dots||[]).map(([dx,y,up])=>'<circle cx="'+x(dx)+'" cy="'+(34+180*y)+
           '" r="8" fill="'+(up?'var(--green)':'var(--pink)')+'"/>').join('')+'</svg>'
     }
     if(!page.personal)html+=chart

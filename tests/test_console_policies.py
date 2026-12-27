@@ -8103,6 +8103,161 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                                        [task + '\n仅限日服，但该奖励已取消。'], link=link)
             self.assertEqual(result[1:], (0, 0))
 
+    def test_future_and_withdrawn_announcements_never_complete_a_task(self):
+        title = '日服「纸鸢」任务'
+        question = title + '的奖励和截止时间是什么？'
+        claim = title + '奖励为春风券3张，截止时间为7月8日。'
+        for source in (title + '的奖励和截止时间将在后续公告中公布。',
+                       claim + '\n以上公告已撤销，奖励和截止时间以重新发布为准。',
+                       claim + '上述通知已作废。'):
+            for link in (None, 0):
+                with self.subTest(link=link, source=source):
+                    text, count, complete = self._known_reply(
+                        question, ['奖励', '截止时间'], [source], link=link)
+                    self.assertEqual((count, complete), (0, 0))
+                    self.assertIn('没查到', text)
+                    self.assertNotIn('春风券', text)
+
+    def test_a_notice_changes_only_its_own_reward_or_date(self):
+        title = '日服「纸鸢」任务'
+        original = title + '奖励为春风券3张，截止时间为7月8日19:00（日本时间）。'
+        changed = original + '\n更正：本任务奖励改为春风券4张，截止时间不变。'
+        another = original + '日服「采花」任务奖励为花瓣6个。更正：本任务奖励改为花瓣8个。'
+        for link in (None, 0):
+            for body, amount, old in ((changed, '4张', '3张'), (another, '3张', '花瓣')):
+                with self.subTest(link=link, amount=amount):
+                    text, count, complete = self._known_reply(
+                        title + '奖励是什么，什么时候截止？', ['奖励', '截止时间'], [body], link=link)
+                    self.assertEqual((count, complete), (2, 2 if link is not None else 0))
+                    self.assertIn('春风券' + amount, text)
+                    self.assertIn('7月8日19:00（日本时间）', text)
+                    self.assertNotIn(old, text)
+            deadline = title + '原定截止时间为7月8日19:00（日本时间）。\n现已延期至'
+            question = title + '什么时候截止？'
+            text, count, complete = self._known_reply(
+                question, ['截止时间'], [deadline + '7月10日18:00（日本时间）。'], link=link)
+            self.assertEqual((count, complete), (1, int(link is not None)))
+            self.assertIn('7月10日18:00（日本时间）', text)
+            self.assertNotIn('7月8日', text)
+            self.assertEqual(self._known_reply(
+                question, ['截止时间'], [deadline + '另行通知。'], link=link)[1:], (0, 0))
+
+    def test_reward_claims_keep_account_limits_and_other_conditions(self):
+        first = '国际服「月食」委托奖励为星月币30枚'
+        for link in (None, 0):
+            question = '国际服「月食」委托奖励是什么，能反复领吗？'
+            text, count, complete = self._known_reply(
+                question, ['奖励', '领取次数'], [first + '。\n每个账号仅可领取一次。'], server='intl', link=link)
+            self.assertEqual((count, complete), (2, 2 if link is not None else 0))
+            self.assertEqual(text.count('每个账号仅可领取一次'), 1)
+            self.assertIn('星月币30枚', text)
+            note = '仅限首次完成困难难度的玩家领取，每人限领一次'
+            text, count, _ = self._known_reply(
+                '国际服「月食」委托奖励是什么？', ['奖励'], [first + '，' + note + '。'], server='intl', link=link)
+            self.assertEqual(count, 1)
+            self.assertIn(note, text)
+
+    def test_task_fields_follow_named_entries_and_server_headings(self):
+        question = '日服「月食」任务的奖励和截止时间是什么？'
+        rows = '\n①「纸鸢」任务奖励为春风券3张，截止时间为7月8日。\n②「月食」任务奖励为星月币30枚，截止时间为7月10日。'
+        for link in (None, 0):
+            def reply(body):
+                return self._known_reply(question, ['奖励', '截止时间'], [body], link=link)
+
+            text, count, complete = reply('日服本周任务' + rows)
+            self.assertEqual((count, complete), (2, 2 if link is not None else 0))
+            self.assertIn('星月币30枚', text)
+            self.assertIn('7月10日', text)
+            self.assertNotIn('春风券', text)
+            self.assertNotIn('7月8日', text)
+            self.assertEqual(reply('国际服本周任务' + rows)[1:], (0, 0))
+            text, count, _ = reply('日服「月食」任务\n奖励：星月币30枚。\n国际服「月食」任务\n截止时间：7月12日。')
+            self.assertEqual(count, 1)
+            self.assertIn('截止时间没查到', text)
+            self.assertNotIn('7月12日', text)
+
+    def test_separate_and_pending_dates_do_not_replace_another_named_field(self):
+        q = '日服「画灯」任务的奖励和截止时间是什么？'
+        first = '日服「画灯」任务奖励为灯芯8枚，截止时间为6月1日。'
+        for link in (None, 0):
+            def reply(body):
+                return self._known_reply(q, ['奖励', '截止时间'], [body], link=link)
+
+            for correction, kept, removed in [
+                ('现已延期至另行通知。', '灯芯8枚', '6月1日'),
+                ('本任务奖励已撤销，截止时间不变。', '6月1日', '8枚'),
+                ('本任务奖励改为另行公布。', '6月1日', '8枚'),
+                ('本任务截止时间待定，奖励不变。', '灯芯8枚', '6月1日'),
+            ]:
+                with self.subTest(link=link, correction=correction):
+                    text, count, complete = reply(first + correction)
+                    self.assertIn(kept, text)
+                    self.assertNotIn(removed, text)
+                    self.assertIn('没查到', text)
+                    self.assertEqual((count, complete), (1, int(link is not None)))
+            self.assertEqual(reply(first + '本公告已撤回。')[1:], (0, 0))
+            text, count, _ = reply(first + '更正：本任务奖励改为灯芯5枚，截止时间改为6月3日。')
+            self.assertEqual(count, 2)
+            self.assertIn('灯芯5枚', text)
+            self.assertIn('6月3日', text)
+            self.assertNotIn('8枚', text)
+            self.assertNotIn('6月1日', text)
+
+    def test_a_scoped_notice_cannot_transfer_an_update_to_another_task(self):
+        q = '国际服「风铃」任务的奖励和截止时间是什么？'
+        first = '国际服「风铃」任务\n奖励：音符券3张。\n截止时间：7月9日20:00（北京时间）。'
+        foreign = '日服「风铃」任务奖励为音符券7张，截止时间为7月10日。'
+        other = '国际服「画灯」任务奖励为灯芯8枚，截止时间为6月1日。'
+        updated = '更正：本任务奖励改为音符券4张。'
+        for link in (None, 0):
+            for body, amount in [(first + updated, '4张'), (first + '\n' + foreign + updated, '3张'),
+                                 (first + '\n' + other + updated, '3张')]:
+                with self.subTest(link=link, body=body):
+                    text, count, done = self._known_reply(q, ['奖励', '截止时间'], [body], link=link, server='intl')
+                    self.assertEqual((count, done), (2, 2 if link is not None else 0))
+                    self.assertIn('音符券' + amount, text)
+                    self.assertNotIn('4张' if amount == '3张' else '3张', text)
+                    self.assertIn('7月9日20:00（北京时间）', text)
+                    self.assertNotIn('灯芯', text)
+                    self.assertNotIn('7月10日', text)
+
+    def test_changed_rewards_keep_limits_and_refuse_conflicts(self):
+        title = '日服「风铃」活动'
+        original = title + '奖励为音符券3张。'
+        date = title + '截止时间为6月1日20:00（日本时间）。'
+        question = title + '的奖励是什么？'
+        for link in (None, 0):
+            def reply(body):
+                return self._known_reply(question, ['奖励'], [body], link=link)
+
+            for condition in ('每个账号仅可领取一次', '仅限首次参加', '只限完成困难挑战'):
+                with self.subTest(link=link, condition=condition):
+                    text, count, done = reply(original + date + '更正：本活动奖励改为音符券5张，' + condition + '。')
+                    self.assertIn('音符券5张', text)
+                    self.assertIn(condition, text)
+                    self.assertNotIn('3张', text)
+                    self.assertEqual((count, done), (1, int(link is not None)))
+            for change in ('本活动奖励改为音符券5张，奖励不变', '本活动奖励已撤销音符券5张',
+                           '本活动奖励改为尚未确定5张', '公告已撤销', '公告撤回'):
+                with self.subTest(link=link, change=change):
+                    text, count, done = reply(original + change + '。')
+                    self.assertEqual((count, done), (0, 0))
+                    self.assertIn('没查到', text)
+                    self.assertNotIn('张', text)
+
+    def test_another_task_cannot_supply_a_missing_deadline(self):
+        question = '日服「星河」活动的奖励和截止时间是什么？'
+        for link in (None, 0):
+            for other in ('夜色任务：', '午夜委托：', '夜色任务奖励为宝珠8枚', '「夜色」任务'):
+                body = '日服「星河」活动奖励为星石5个。\n' + other + '\n截止时间为8月5日。'
+                with self.subTest(link=link, other=other):
+                    text, count, done = self._known_reply(question, ['奖励', '截止时间'], [body], link=link)
+                    self.assertEqual((count, done), (1, int(link is not None)))
+                    self.assertIn('星石5个', text)
+                    self.assertIn('截止时间没查到', text)
+                    self.assertNotIn('8月5日', text)
+                    self.assertNotIn('宝珠', text)
+
     def test_visible_corrections_and_qualifiers_apply_to_bound_and_unbound_answers(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply

@@ -34,7 +34,7 @@ _MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 _RANKING = re.compile(r'榜单|排行榜|曲榜|排名|名次|档线|第\s*\d+\s*名|\b(?:rank|top)\s*\d*', re.I)
 _UNRESOLVED = re.compile(
     r'未(?:给出|说明|提及|记载|公开|公布|确定|确认|提供|知|录入|收录)|没有(?:公布|说明|给出|提供|记录)|'
-    r'暂缺|待补充|待更新|待调整|如下|无记录|请见|见下文|'
+    r'暂缺|待补充|待更新|待调整|如下|无记录|请见|见下文|(?:另行|稍后|日后|后续|届时|以后).{0,12}(?:公布|发布|通知)|'
     r'尚无|暂无|不详|不明|(?:暂不|尚待|等待)公布|待(?:定|确认|核实)|无数据|请参见|详见|目录|发布于|更新于')
 _NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
 _PREDICATE = re.compile(r'(?:为|是|位于|(?<!正)在|设在|需(?:要)?|须|[仅只](?:在|能|可|限)|凭|通过|没有|不限|不得|不可|不能|未开放|直接|[:])\s*[^\W_][^\s]')
@@ -218,6 +218,9 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
                if values[m.end():].strip() != label and m.group() not in label]
     if re.search(r'(?:共|计)\s*\d+\s*[种项个类条]', clause):
         return False
+    if label in ('领取次数', '领取上限') and _REDEMPTION.fullmatch(clause):
+        return ('领' in clause and not (server == 'jp' and regions == {'国际服'})
+                and not (server == 'intl' and regions == {'日服'}))
     if not numbers and not _PREDICATE.search(clause) and not re.search(r'为零|无加成', clause):
         return False
     if not _has_amount(label, clause):
@@ -331,17 +334,21 @@ _SCOPE_LINE = re.compile(
     r'^(?:以下|下文|本节|本段|下列|规则|内容|数据|仅|只|限|适用于|在|面向|针对|为|\s)*'
     r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
 _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
+_REDEMPTION = re.compile(
+    r'每(?:个|位)?(?:账号|帐号|用户|人|玩家|角色)(?:每天|每日|每周)?(?:仅可|只可|只能|最多可?|限|限于)'
+    r'(?:领(?:取)?|兑换)\s*(?:[一二两三四五六七八九十]+|\d+)\s*次')
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
-    r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外)')
+    r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外|' + _REDEMPTION.pattern + ')')
 _QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
+_NAMED_ENTRY = re.compile(r'(?:「[^」\n]{1,40}」|“[^”\n]{1,40}”|《[^》\n]{1,40}》)(?:任务|委托|挑战|活动)')
 _MODE = re.compile(r'(?:(?:仅限|只限|仅适用于|只适用于|仅在|仅对)\s*|^)(\w{1,12}模式)')
 _VOID = r'(?:废止|废弃|撤销|作废|失效|撤回|无效|未经核实|不再适用|(?:取消|过期|下架)(?=$|[，,。;；!！\s]))'
 _VOID_HEADING = re.compile(_VOID + '|错误示例|过期规则')
 _RETRACTION = r'(?:已经|现已|已|现)?(?:有误|错误|不实|' + _VOID + ')'
 _PREVIOUS_FACT = re.compile(
-    r'^(?:(?P<group>前述|上述|以上|前文|上文)(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?条|此条|该条|这一条|这条|该|此)'
-    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论))?(?:均|全部|都)?' + _RETRACTION + r'(?=$|[,，])')
+    r'^(?:(?P<group>前述|上述|以上|前文|上文|(?:本|该|此|这份)?(?=公告|通知))(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?条|此条|该条|这一条|这条|该|此)'
+    r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论|公告|通知|安排))?(?:均|全部|都)?' + _RETRACTION + r'(?=$|[,，])')
 _REVOKES_FACT = re.compile(
     r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
     r'(?:(?:所述|前述|上述|以上|此前|前文|上(?:一)?条|该(?:规则|说法|传言)|这(?:条|一条|个说法)|勘误)[:：,，\s]*)*'
@@ -526,6 +533,81 @@ def _parallel_values(sentence, question, changed=''):
     return [scope + '：' + part if scope else part for part in parts]
 
 
+_ZONE = r'(?:\s*[(（](?:北京|日本|当地|东京|服务器|本地)时间[)）])?'
+_DATE_VALUE = _WHEN.pattern + _ZONE
+_PRIZE = r'[\w·]{1,24}?\s*\d+\s*(?:枚|张|个|次|份|点|颗|件)'
+_DEFER = r'(?:现已|已经|现|已)?(?:延期|延后|推迟|提前|延长)(?:至|到)'
+_AMENDMENT = re.compile(
+    r'^(?:(?:更正|勘误|更新)[:：]\s*)?(?:[本该](?P<item>任务|委托|活动|挑战)的?)?'
+    r'(?:(?:(?P<reward>奖励)|(?P<time>(?:截止|结束)(?:时间|日期)?))'
+    r'(?:' + _REPLACEMENT + r'|' + _DEFER + r'|(?P<void>' + _RETRACTION + r'|待定|未公布))|' + _DEFER + r')'
+    r'(?P<value>.*)$')
+_AWARD_SLOT = re.compile(r'奖励\s*[为是:：]\s*(?P<value>' + _PRIZE + r')(?=$|[,，])')
+_DATE_SLOT = re.compile(r'(?P<old>原定)?(?P<name>(?:截止|结束)(?:时间|日期)?)\s*[为是:：]\s*'
+                        r'(?P<value>' + _DATE_VALUE + r')(?=$|[,，])')
+
+
+def _amend_entry(current, section, regions, update, suffix):
+    """An adjacent correction can retire one field without retiring its neighbours."""
+    explicit = _NAMED_ENTRY.search(section)
+    pattern = _AWARD_SLOT if update['reward'] else _DATE_SLOT
+    for index in range(len(current) - 1, -1, -1):
+        previous, area = current[index]
+        if not previous or area != section or regions and regions != set(_REGION.findall(previous)):
+            break
+        if update['item'] and update['item'] not in area + previous:
+            break
+        matches = list(pattern.finditer(previous))
+        if not matches:
+            if (_REDEMPTION.match(_scope_parts(previous)[1])
+                    or explicit and (_DATE_SLOT.search(previous) or _AWARD_SLOT.search(previous))):
+                continue
+            break
+        if update['time'] and any(slot['name'][:2] != update['time'][:2] for slot in matches):
+            break
+        value = update['value'].strip()
+        valid = (len(matches) == 1 and suffix is not None and not update['void']
+                 and not _UNRESOLVED.search(value) and not _DENIAL.search(value)
+                 and re.fullmatch(_PRIZE if update['reward'] else _DATE_VALUE, value))
+        # Retain literal units, time zones and other conditions. If the new
+        # value is unclear, the old value is no longer evidence either.
+        def replace(slot):
+            if not valid:
+                return ''
+            start = slot.start() if update['reward'] else slot.start('name')
+            return previous[start:slot.start('value')] + value
+        current[index] = pattern.sub(replace, previous).strip('，, ') + (suffix if valid else ''), area
+        return True
+    return False
+
+
+def _notice_update(current, section, sentence, claim):
+    if not _AMENDMENT.match(claim):
+        return False
+    # Keep restrictions with their new value. A cancelled, ambiguous or
+    # contradictory change cannot establish either the old or the new value.
+    changes = {}
+    unchanged = set()
+    key = None
+    for part in re.split(r'[,，]\s*', claim):
+        update = _AMENDMENT.fullmatch(part)
+        if update:
+            key = '奖励' if update['reward'] else '时间'
+            changes[key] = (update, None if key in changes else '')
+        elif key is None:
+            return False
+        elif part in ('截止时间不变', '结束时间不变', '奖励不变'):
+            unchanged.add('奖励' if part == '奖励不变' else '时间')
+        elif part not in ('其余不变', '其余内容不变'):
+            update, suffix = changes[key]
+            changes[key] = (update, suffix + '，' + part if suffix is not None and _POST_LIMIT.match(part) else None)
+    regions = set(_REGION.findall(sentence.removesuffix(claim)))
+    changed = False
+    for name, (update, suffix) in changes.items():
+        changed |= _amend_entry(current, section, regions, update, None if name in unchanged else suffix)
+    return changed
+
+
 def _current_statements(statements, server, withdrawn, question):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
@@ -533,6 +615,8 @@ def _current_statements(statements, server, withdrawn, question):
     values = ((part, h) for text, h in statements for part in _parallel_values(text, question))
     for sentence, section in values:
         _, claim = _scope_parts(sentence)
+        if current and _notice_update(current, section, sentence, claim):
+            continue
         # "Unused items are forfeited" states an outcome. It does not
         # withdraw the rule that describes that outcome.
         disposition = _DISPOSITION.match(claim)
@@ -587,7 +671,7 @@ def _current_statements(statements, server, withdrawn, question):
             elif current and correction:
                 # A plural reference withdraws the preceding group in this
                 # section. A single reference only affects its neighbour.
-                if prior and prior['group']:
+                if prior and prior['group'] is not None:
                     while current and current[-1][0]:
                         current.pop()
                 else:
@@ -638,6 +722,10 @@ def _scoped_sentences(body, label):
     intro = ''
     has_statement = False
     list_title = ''
+    entry = entry_region = ''
+    named_entries = _NAMED_ENTRY.search(body)
+    if named_entries:
+        body = re.sub(r'[,，]\s*(?=(?:日服|国际服)?' + _NAMED_ENTRY.pattern + ')', '。', body)
     for line in body.splitlines():
         line = line.strip()
         # A line break before a restriction or withdrawal does not close a list.
@@ -651,6 +739,7 @@ def _scoped_sentences(body, label):
             continue
         heading = re.match(r'^(#{1,6})\s*(.*)', line)
         if heading:
+            entry = entry_region = ''
             yield '', ''  # Do not join a correction across sections.
             depth = len(heading[1])
             headings = {k: v for k, v in headings.items() if k < depth}
@@ -670,9 +759,19 @@ def _scoped_sentences(body, label):
             continue
         if ranking or excluded_depth < 7:
             continue
+        # A title can introduce either a whole list or just one numbered
+        # row. Its following fields belong to that entry until the next one.
+        if (_REGION.match(line) and not _LIST_HEADING.fullmatch(line) and named_entries
+              and re.fullmatch(r'(?:日服|国际服)\w{0,12}(?:任务|委托|活动|挑战)(?:列表|一览|清单)?[:：]?', line)):
+            if len(_REGION.findall(line)) == 1 and not _VOID_HEADING.search(line):
+                yield '', ''
+                entry = entry_region = list_title = ''
+                intro = _REGION.match(line)[0]
+                continue
         title = _LIST_HEADING.fullmatch(line)
         if title:
             yield '', ''
+            entry = entry_region = ''
             list_title = title[1]
             continue
         if list_title and (_VOID_HEADING.search(list_title) or _RANKING.search(list_title)
@@ -682,15 +781,24 @@ def _scoped_sentences(body, label):
             sentence = sentence.strip()
             if not sentence or (not wants_ranking and _RANKING.search(sentence)):
                 continue
+            if named_entries:
+                names = _NAMED_ENTRY.findall(sentence)
+                if names:
+                    entry = names[0] if len(names) == 1 else ''
+                    prefix = sentence.partition(entry)[0].strip() if entry else ''
+                    entry_region = prefix if _REGION.fullmatch(prefix) else ''
+                elif entry and re.match(r'^(?:日服|国际服)?\w{2,24}(?:任务|委托|活动|挑战)(?:奖励|截止|结束|$)', sentence):
+                    entry = entry_region = ''
             # A postcondition after the assertion is part of that assertion.
             if _SCOPE_LINE.fullmatch(sentence) and not (
                     has_statement and _POST_LIMIT.match(sentence) and not sentence.endswith((':', '：'))):
                 yield '', ''
                 has_statement = False
                 intro = sentence
+                entry_region = ''
                 continue
             scope = intro or headings.get(max(headings, default=0), '')
-            if list_title and (region := _REGION.match(list_title)):
+            if region := _REGION.match(entry_region or list_title):
                 if _REGION.search(scope) and region[0] not in scope:
                     continue
                 scope = region[0]
@@ -704,7 +812,7 @@ def _scoped_sentences(body, label):
                     sentence = scope.rstrip('：:') + '：' + sentence
             has_statement = True
             section = '\n'.join(sections.values())
-            yield sentence, (section + '\n' + list_title).strip() if list_title else section
+            yield sentence, '\n'.join(filter(None, (section, list_title, entry)))
         ranking = not wants_ranking and bool(_RANKING.search(line))
 
 
@@ -773,7 +881,7 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     if _GROUP_LIMIT.search(body):
         statements = _apply_group_limits(statements)
     if (_VOID_HEADING.search(body) or _DENIAL.search(body)
-            or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|' + _REPLACEMENT, body)):
+            or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|待定|延期|延后|推迟|提前|延长|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question)
     for sentence, section in statements:
         # A general default preceding a contrast is not the field's value.
@@ -1136,6 +1244,10 @@ def _matches_question(question, label, excerpt, sentence, section, automatic):
         return False
     if '模式' in question and any(mode not in question for mode in _MODE.findall(excerpt)):
         return False
+    if label in ('截止时间', '截止日期') and _NAMED_ENTRY.search(question):
+        qualifier = re.search(r'(领奖|领取(?:奖励)?|申请|报名|兑换|使用|购买)截止', excerpt)
+        if qualifier and qualifier[1] not in question:
+            return False
     context = sentence.partition(excerpt)[0] + excerpt
     colors = set(_COLOR.findall(question))
     if colors:
@@ -1227,7 +1339,7 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
     requested = set(_REGION.findall(question))
     if not server and len(requested) == 1:
         server = 'jp' if '日服' in requested else 'intl'
-    titles = _QUOTED_WORK.findall(question)
+    titles = _QUOTED_WORK.findall(question) + _NAMED_ENTRY.findall(question)
     paired = not entity and _BOTH.search(question) and _paired_scope_for_field(question, label)
     for scope, chunk in sources:
         effective = scope.server
@@ -1488,6 +1600,15 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
         relevant = _requested_deadline(name, query)
         if relevant is not None:
             return relevant
+    # Accept field-only time and redemption questions for one explicit task.
+    if len(_NAMED_ENTRY.findall(query)) == 1:
+        if name in ('截止时间', '截止日期') and re.search(
+                r'(?:什么时候|何时|哪天|几号|几点)(?:截止|结束)|(?:截止|结束)(?:到|在|是)?(?:什么时候|何时|哪天|几号|几点)', query):
+            return True
+        if name == '完成期限' and re.search(r'最晚.*(?:完成|做完)', query):
+            return True
+        if name in ('领取次数', '领取上限') and re.search(r'(?:反复|重复|多次)领|领(?:取)?几次', query):
+            return True
     if _asked_schedule(name, query):
         return True
     latin, runs = _LATIN.findall(name), _CJK.findall(name)
@@ -1543,6 +1664,8 @@ def _unanswered_names(question, requirements, missing, asked):
         # question does not spell out the two server names.
         if len(requirements) == 2 and len(missing) == 1:
             name = missing[0]['label']
+            if name in ('截止时间', '截止日期', '完成期限', '领取次数', '领取上限') and asked(missing[0]):
+                return name
             region = _REGION.match(name)
             if region and _paired_scope_for_field(question, name):
                 field = name[region.end():]

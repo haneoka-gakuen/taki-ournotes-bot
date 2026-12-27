@@ -26,7 +26,7 @@ def _heading(c, model, region):
     left = x + min(690, measure(title, 72, True)) + 34
     c.text(left, 85, f"第 {model['season']} 赛季", 49, '#8be6d7', True, width=1215-left)
     c.text(1633, 85, model['region'] + '　' + model['zone'], 43, MUTED, align='right', width=380)
-    for line, timings in enumerate(fields for fields in (model['seasonDates'], model['times']) if fields):
+    for line, timings in enumerate(fields for fields in (model.get('seasonDates'), model['times']) if fields):
         _times(c, timings, 171 + line * 72)
 
 
@@ -145,7 +145,7 @@ def _table(c, model, y, portrait, players, art):
 
 def render_panel(sheet, model, load, portrait):
     five = model['panel'] == 'five'
-    body = (226 if model['times'] else 145) + (72 if model['seasonDates'] else 0)
+    body = (226 if model['times'] else 145) + (72 if model.get('seasonDates') else 0)
     count = len(model['rows'])
     if five:
         height = ceil(count / 20) * _COLUMNS + sum(row['height'] for row in model['rows'])

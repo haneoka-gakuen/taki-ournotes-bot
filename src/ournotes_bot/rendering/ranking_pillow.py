@@ -128,7 +128,7 @@ def _arena_head(c, page, board, art):
     left = 330 + min(584, measure(title, 69, True))
     c.text(left, 80, f"第 {event['id']} 赛季", 46, _UP, True, width=242)
     c.text(c.width - 42, 80, _scope(page), 41, MUTED, align='right', width=c.width - left - 314)
-    for line, fields in enumerate(row for row in (page['seasonDates'], page['labels']) if row):
+    for line, fields in enumerate(row for row in (page.get('seasonDates'), page['labels']) if row):
         _timings(c, 42, 166 + line * 72, c.width - 84, fields, 40)
 
 
@@ -432,7 +432,7 @@ def paint(sheet, card_face):
     columns = page['columns']
     width = (sheet.width - 32 * (columns - 1)) // columns
     if page['arena']:
-        header = (218 if page['labels'] else 146) + (72 if page['seasonDates'] else 0)
+        header = (218 if page['labels'] else 146) + (72 if page.get('seasonDates') else 0)
     else:
         header = intro(page, sheet.width)
     row_height = 174 if page['dense'] else 220

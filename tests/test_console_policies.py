@@ -8085,6 +8085,114 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.event(plan, 'ack')['recorded'])
                 self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected.rstrip('。'), seen)
 
+    async def test_unplanned_factor_requires_support_and_allows_subject_questions(self):
+        from contextlib import nullcontext
+
+        self.catalog()
+        self.backend.reference_profiles = frozenset({'fixture'})
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(
+            self, [('good', '星砂', '星砂加成为17%。', ('intl',))])
+        miss = '没查到能确认的资料'
+        question = '这个加成是多少'
+        song = '合成曲100001的得分加成是多少？'
+        refs = ['song:100001', 'song:100002']
+        requirement = dict(label='加成', knowledge=True, fields=[], entity_refs=refs, difficulty='')
+        for seq, (reason, source, draft, expected) in enumerate((
+            ('missing', '', '加成翻倍。', miss),
+            ('missing', '', '是双倍。', miss),
+            ('missing', '无关合成材料', '加成是 2.5 倍。', miss),
+            ('missing', '加成是199%。', '加成是99%。', miss),
+            ('missing', '加成是17%。', '加成是17%。', '加成是17%'),
+            ('missing', '普通日程进度99%。', '加成是99%。', miss),
+            ('missing', '蓝牌加成99%。', '红牌加成99%。', miss),
+            ('missing', '蓝牌加成99%。', '蓝牌加成99%。', miss),
+            ('missing', '蓝牌倍率99%。', '蓝牌倍率99%。', miss),
+            ('missing', '红牌倍率99%。', '红牌99%。', miss),
+            ('missing', '红牌99%倍率。', '红牌99%加成。', miss),
+            ('missing', '红牌加成99%。', '红牌99%加成。', '红牌99%加成'),
+            ('missing', '红牌加成17%。蓝牌加成99%。', '加成是99%。', miss),
+            ('missing', '红牌加成17%。蓝牌加成99%。', '红牌加成17%。', '红牌加成17%'),
+            ('missing', '加成不是99%。', '加成是99%。', miss),
+            ('missing', '红牌加成99%已作废。', '红牌加成99%。', miss),
+            ('missing', '红牌加成99%，仅限日服。', '红牌加成99%。', miss),
+            ('missing', '红牌加成99%。更正为17%。', '红牌加成99%。', miss),
+            ('missing', '红牌加成99%，仅限日服。', '红牌加成99%，仅限日服。', '红牌加成99%，仅限日服'),
+            ('missing', 'notes', '加成是99%。', miss),
+            ('tool_arguments_invalid', 'notes', '加成是 2.5 倍。', miss),
+            ('query_entity_mismatch', '', '请问是哪张牌？', '请问是哪张牌？'),
+            ('query_entity_mismatch', '', '是哪张牌？', '是哪张牌？'),
+            ('query_entity_mismatch', '', '你问的是哪张牌，还是哪首歌？', '你问的是哪张牌，还是哪首歌？'),
+            ('query_entity_mismatch', '', '你想改查哪张卡？', '你想改查哪张卡？'),
+            ('missing', '', '你是说加成99%吗？', miss),
+            ('missing', '', '这张卡加成翻倍，你问的是哪张牌？', miss),
+        ), 1):
+            with self.subTest(source=source, draft=draft):
+                if reason == 'missing':
+                    call = self.call('knowledge_search', query='绝无收录的孤岛', server='jp', version=None, date=None)
+                elif reason == 'tool_arguments_invalid':
+                    call = self.call('research_task', action='set', goal='核对加成')
+                else:
+                    call = self.call('research_task', action='set', goal='比较加成',
+                                     entity_refs=refs, requirements=[requirement])
+                calls = [call]
+                context = nullcontext()
+                if source == 'notes':
+                    calls.append(self.call('read_entity_fields', entity_refs=refs[:1], fields=['notes'], difficulty='EXPERT'))
+                elif source:
+                    raw = dict(self.request('native' + str(seq), seq), trigger='quoted_reply', quoted_text=source,
+                               reference=dict(message_id='unseen-' + str(seq), adapter_profile_version='fixture'))
+                    context = patch.object(self, 'request', return_value=raw)
+                seen = []
+
+                async def respond(profile, body, **kwargs):
+                    tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+                    if len(tools) < len(calls):
+                        return self.result(calls=(calls[len(tools)],))
+                    seen.extend(row['status'] for row in tools)
+                    return self.result(draft)
+
+                self.client.request.side_effect = respond
+                target = song if source == 'notes' else '红牌的加成是多少？' if '牌' in source else question
+                with context:
+                    plan, attempts = await self.prepare_native('/聊 ' + target, seq=seq)
+                self.assertEqual(len(attempts), len(calls) + 1)
+                self.assertEqual(seen, [reason, 'ok'] if source == 'notes' else [reason])
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
+
+    async def test_mixed_calendar_or_directions_cannot_ground_an_unrelated_percentage(self):
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+
+        self.catalog()
+        current = ActivityInfo(7, '合成当前', {}, start_at=self.now - 60, end_at=self.now + 3600)
+        self.repo.activity_calendars = {
+            'jp': ActivityCalendar((current,), 'jp-r1', 'jp-fixture', 'observation-jp')}
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(
+            self, [('good', '星砂', '星砂加成为17%。', ('intl',))])
+        bodies = self.capture_native_bodies()
+        for seq, question in enumerate((
+            '日服 Haneoka配队工具怎么选曲？这期日服活动哪天结束？红牌加成是多少？',
+            '这期日服活动还有几天结束？红牌加成是多少？',
+        ), 1):
+            with self.subTest(question=question):
+                calls = [self.call('knowledge_search', query='绝无收录的孤岛', server='jp', version=None, date=None)]
+                if seq == 2:
+                    calls.insert(0, self.call('catalog_info', kind='event', query='当前'))
+                self.client.request.side_effect = [
+                    *(self.result(calls=(call,)) for call in calls), self.result('红牌加成99%。')]
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(len(attempts), len(calls) + 1)
+                statuses = [json.loads(m['content'])['status'] for m in bodies[-1]['messages'] if m['role'] == 'tool']
+                self.assertEqual(statuses, ['missing'] if seq == 1 else ['ok', 'missing'])
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                text = plan['parts'][0]['text']
+                if seq == 1:
+                    self.assertIn('选择乐曲', text)
+                self.assertIn('没查到能确认的资料', text)
+                self.assertNotIn('99%', text)
+
     async def test_one_name_cannot_prove_two_card_identities(self):
         await self.check_first_turn_card_fields(['琥珀牌', '琥珀牌'], '角色卡10、角色卡11，琥珀牌的领取条件', False)
 
@@ -8295,6 +8403,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 ('琥珀牌的领取条件、青羽牌的领取条件和琥珀牌的归还时间', 'jp'),
                 ('说错了，我玩国际服，先说青羽牌的领取条件', 'intl'),
                 ('说错了，我玩日服', 'jp'),
+                ('不对，国际服，先说青羽牌', 'intl'),
                 ('说错了，我玩国际服，只查青羽牌的领取条件', 'intl')], 1):
             plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
             text = plan['parts'][0]['text']
@@ -8305,9 +8414,137 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             book = self.backend.model_runtime.agent.tasks
             saved = book.tasks[book.key(work.request)]
-            self.assertEqual([r['label'] for r in saved.requirements], labels if seq < 4 else labels[1:2])
+            self.assertEqual([r['label'] for r in saved.requirements], labels if seq < 5 else labels[1:2])
             self.assertEqual(saved.plan_server, server)
             self.now += .05
+
+    async def test_corrected_priority_without_prior_knowledge_lookup_requires_current_card(self):
+        snapshot = self.snapshot
+        ref = self.skill_cards()[0]
+        self.snapshot = snapshot
+        self.repo.support_cards = [replace(self.repo.support_cards[0], title='青羽牌')]
+        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('intl-blue', '青羽牌', '青羽牌的领取条件为提交紫章。', ('intl',))])
+        labels = ['琥珀牌领取条件', '青羽牌领取条件', '琥珀牌归还时间']
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                call = self.call('site_search', resource='support_cards', server=server, query='青羽牌')
+            elif len(tools) == 1 and seq == 2:
+                call = self.call('site_read', handle='item1', skill_view='text')
+            elif len(tools) == 2 and seq == 2:
+                call = self.call('knowledge_read', document_id='intl-blue', server=server)
+            elif len(tools) == (1 if seq == 1 else 3):
+                rows = [dict(label=label, knowledge=True, fields=[], difficulty='',
+                             entity_refs=[ref] if label == labels[1] else [])
+                        for label in (labels if seq == 1 else labels[1:2])]
+                if seq == 2:
+                    chunk = json.loads(tools[2]['data'])['passages'][0]['chunk_id']
+                    rows[0]['evidence'] = [dict(entity_ref=ref, chunk_id=chunk)]
+                call = self.call('research_task', action='set', goal='核实', entity_refs=[ref], requirements=rows)
+                if seq == 1:
+                    return self.result(calls=(self.call('site_read', handle='item1', skill_view='text'), call))
+            else:
+                self.assertEqual(tools[1]['data']['server'], server)
+                self.assertEqual(tools[1]['data']['entity_ref'], ref)
+                return self.result('没查到能确认的资料。')
+            return self.result(calls=(call,))
+
+        self.client.request.side_effect = respond
+        questions = [('琥珀牌的领取条件、青羽牌的领取条件和琥珀牌的归还时间', 'jp'),
+                     ('不对，国际服，先说青羽牌', 'intl')]
+        with patch('ournotes_bot.application.site_lookup.regional_catalog', side_effect=lambda view: view):
+            for seq, (question, server) in enumerate(questions, 1):
+                plan, calls = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(len(calls), seq + 3)
+                work = self.backend.works[plan['delivery_id']]
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                agent = self.backend.model_runtime.agent
+                saved = agent.tasks.tasks[agent.tasks.key(work.request)]
+                self.assertEqual(saved.entities[ref]['server'], server)
+                self.assertEqual([row['label'] for row in saved.requirements], labels)
+                if seq == 1:
+                    self.assertFalse(agent.knowledge_scopes)
+                else:
+                    self.assertEqual(saved.turn_first, (labels[1],))
+                    self.assertEqual(saved.plan_server, 'intl')
+                    self.assertEqual([r['complete'] for r in saved.coverage()['items']], [False, True, False])
+                    self.assertIn('紫章', plan['parts'][0]['text'])
+                self.now += .05
+
+    async def check_shared_card_priority(self, grouped, follow, region):
+        from ournotes_bot.sources.yatta import build_data
+        from test_query import CHARACTERS, CARDS, SONGS, META
+
+        _, cards = build_data(CHARACTERS, CARDS, SONGS, META)
+        self.repo.cards = [replace(cards[0], id=101+i, title=name, localized={})
+                           for i, name in enumerate(('青羽牌', '琥珀牌'))]
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('blue', '青羽牌', '青羽牌的领取条件为持有银章。', ('jp',)),
+            ('amber', '琥珀牌', '琥珀牌的领取条件为持有铜章。', ('jp',)),
+            ('intl-blue', '青羽牌', '青羽牌的领取条件为提交紫章。', ('intl',))])
+        blue, amber = 'card:101', 'card:102'
+        original = '青羽牌和琥珀牌各自领取条件及琥珀牌归还时间'
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=tuple(self.call('knowledge_read', document_id=doc, server=server)
+                                               for doc in docs))
+            if len(tools) == len(docs):
+                chunks = {ref: json.loads(tool['data'])['passages'][0]['chunk_id']
+                          for ref, tool in zip(refs, tools)}
+                groups = [refs] if grouped else [[ref] for ref in refs]
+                rows = [dict(label='领取条件', knowledge=True, fields=[], entity_refs=group, difficulty='',
+                             evidence=[dict(entity_ref=r, chunk_id=chunks[r]) for r in group]) for group in groups]
+                if seq == 1:
+                    rows.append(dict(label='归还时间', knowledge=True, fields=[], entity_refs=[amber],
+                                     difficulty='', evidence=[]))
+                return self.result(calls=(self.call('research_task', action='set', goal='核实',
+                                                    entity_refs=refs, requirements=rows),))
+            return self.result('都查完了。')
+
+        self.client.request.side_effect = respond
+        for seq, (question, server) in enumerate([(original, 'jp'), (follow, region),
+                ('不对，日服，只查青羽牌的领取条件', 'jp'), ('先说琥珀牌的领取条件', 'jp')], 1):
+            refs = [blue, amber] if seq == 1 else [amber if seq == 4 else blue]
+            docs = ['blue', 'amber'] if seq == 1 else ['amber' if seq == 4 else 'intl-blue' if server == 'intl' else 'blue']
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(len(attempts), 3)
+            text = plan['parts'][0]['text']
+            work = self.backend.works[plan['delivery_id']]
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            book = self.backend.model_runtime.agent.tasks
+            saved = book.tasks[book.key(work.request)]
+            self.assertEqual(saved.plan_server, server)
+            self.assertEqual([r for row in saved.requirements for r in row['entity_refs']],
+                             [blue, amber, amber] if seq <= 2 else refs)
+            self.assertEqual(('银章' in text, '铜章' in text, '紫章' in text),
+                             (server == 'jp' and seq != 4, seq in (1, 4), server == 'intl'))
+            if seq <= 2:
+                self.assertEqual(saved.plan_question, original)
+                self.assertEqual(saved.coverage()['status'], 'partial')
+                self.assertTrue(saved.requirements[-1]['label'].endswith('归还时间'))
+            if seq == 2:
+                self.assertEqual(saved.turn_first, ('青羽牌的领取条件',))
+                self.assertIn('琥珀牌的领取条件、琥珀牌归还时间没查到', text)
+                self.assertEqual([i['complete'] for i in saved.coverage()['items']], [True, False, False])
+            if seq >= 3:
+                self.assertEqual(saved.coverage()['status'], 'completed')
+            if seq == 4:
+                self.assertFalse(saved.priority_only)
+            self.now += .05
+
+    async def test_priority_preserves_split_card_owners(self):
+        await self.check_shared_card_priority(False, '先说青羽牌的领取条件', 'jp')
+
+    async def test_region_priority_preserves_grouped_card_owners(self):
+        await self.check_shared_card_priority(True, '不对，国际服，先说青羽牌', 'intl')
+
 
     def test_reduced_knowledge_field_retains_both_entity_bindings(self):
         from ournotes_bot.application.chat_tasks import ResearchTask
@@ -8368,6 +8605,88 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             self.now += .05
+
+    async def test_reported_cancellation_and_a_new_request_are_separate(self):
+        self.catalog()
+        agent = self.backend.model_runtime.agent
+        cancel = self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[])
+        for n, (question, cancelled) in enumerate([
+                ('群友说，取消任务', False),
+                ('朋友说，取消任务，再确认红色资料里的加成。', False),
+                ('他刚才说：\n取消任务', False),
+                ('举例说明：\n取消任务', False),
+                ('她之前说过：\n取消任务', False),
+                ('比如说：\n取消任务', False),
+                ('朋友刚才说：“取消任务”。请取消任务', True),
+                ('我自己决定了，取消任务', True),
+                ('别的不说，取消任务', True),
+                ('刚才查得太慢了，取消任务', True)]):
+            with self.subTest(question=question):
+                self.current_user = 'member' + str(n)
+                for seq, text, tool in [
+                        (2*n+1, '合成曲100001 的 EXPERT Note',
+                         self.task_call(['song:100001'], ['notes'], 'EXPERT')),
+                        (2*n+2, question, cancel)]:
+                    self.client.request.side_effect = [self.result(calls=(tool,))] + [self.result('合成回复。')] * 3
+                    plan, _ = await self.prepare_native('/聊 ' + text, seq=seq)
+                    work = self.backend.works[plan['delivery_id']]
+                    key = agent.tasks.key(work.request)
+                    self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                    self.assertTrue(self.event(plan, 'ack')['recorded'])
+                    self.now += .05
+                    if seq % 2:
+                        self.assertIn(key, agent.tasks.tasks)
+                events = [json.loads(data)['action'] for data, in agent.store.db.execute(
+                    "SELECT data FROM events WHERE run_id=? AND kind='task'", (plan['delivery_id'],))]
+                self.assertEqual(events.count('cancel'), int(cancelled))
+                self.assertEqual(key in agent.tasks.tasks, not cancelled)
+
+    async def test_unresolved_change_of_card_can_ask_for_a_name(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('one-doc', '青羽牌', '青羽牌的领取条件为持有铜章。', ('jp',))])
+        agent = self.backend.model_runtime.agent
+        labels = ['青羽牌的领取条件', '琥珀牌的领取条件', '琥珀牌的归还时间']
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=(self.call('knowledge_read', document_id='one-doc', server='jp'),))
+            if len(tools) == 1:
+                chunk, = json.loads(tools[0]['data'])['passages']
+                rows = [dict(label=name, knowledge=True, fields=[], entity_refs=[], difficulty='',
+                             evidence=[dict(entity_ref='', chunk_id=chunk['chunk_id'])]) for name in labels]
+                return self.result(calls=(self.call('research_task', action='set', goal='核实', entity_refs=[],
+                                                    requirements=rows),))
+            return self.result('全部查完了。')
+
+        self.client.request.side_effect = respond
+        plan, _ = await self.prepare_native('/聊 ' + '、'.join(labels), seq=1)
+        first = self.backend.works[plan['delivery_id']]
+        key = agent.tasks.key(first.request)
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+        self.assertEqual([item['complete'] for item in agent.tasks.tasks[key].coverage()['items']],
+                         [True, False, False])
+        original = agent.tasks.tasks[key]
+        for seq, question in enumerate(('改查另一张卡', '换成另外一张卡吧'), 2):
+            with self.subTest(question=question):
+                self.now += .05
+                self.client.request.side_effect = [self.result('你想改查哪张卡？' if seq == 2 else '加成是99%。')] * 3
+                plan, calls = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertEqual([row['label'] for row in agent.tasks.tasks[key].requirements], labels)
+                self.assertEqual(plan['parts'][0]['text'], '你想改查哪张卡？')
+                self.assertFalse(calls)
+                self.assertIs(agent.tasks.tasks[key], original)
+        self.now += .05
+        self.client.request.side_effect = [self.result('合成回复。')] * 3
+        plan, calls = await self.prepare_native('/聊 改查绿叶牌的领取条件', seq=4)
+        self.assertTrue(calls)
+        self.assertNotIn('铜章', plan['parts'][0]['text'])
+        self.assertNotIn('想改查哪张', plan['parts'][0]['text'])
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
 
     async def test_redirect_honors_the_request_but_not_a_quote_or_an_example(self):
         from unittest.mock import patch
@@ -8873,6 +9192,36 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('4 月 8 日', text)
                 self.assertEqual((count, complete), (1, int(link is not None)))
 
+    def test_regional_dates_keep_the_notice_owner_across_a_gap(self):
+        fact = '月灯委托奖励为露珠9枚，截止时间为4月8日。'
+        change = '日服改为4月12日，国际服不变。'
+        other = '日服星灯委托改为4月12日，国际服不变。'
+        note = '注意：以游戏内为准。'
+        for link in (None, 0):
+            for docs, server, keep in (([fact + other], 'jp', True), ([fact, other], 'jp', True),
+                                       ([fact + note + change], 'jp', False),
+                                       ([fact + '星灯委托奖励为露珠5枚。' + change], 'jp', False),
+                                       ([fact + note + change], 'intl', True),
+                                       ([fact + '月灯委托开始时间为4月5日。' + note + change], 'jp', True),
+                                       ([fact + '星灯委托截止时间为4月10日。' + note + change], 'jp', True)):
+                with self.subTest(docs=docs, link=link, server=server):
+                    text, count, complete = self._known_reply('月灯委托的奖励和截止时间分别是什么？',
+                        ['奖励', '截止时间'], docs, link=link, server=server)
+                    self.assertIn('露珠9枚', text)
+                    self.assertEqual('4月8日' in text, keep)
+                    self.assertNotIn('4月12日', text)
+                    self.assertEqual((count, complete), (1 + keep, 1 + keep if link == 0 else 0))
+
+    def test_shared_deadline_with_an_exception_names_the_surviving_region(self):
+        source = '两服月灯委托奖励为露珠9枚，截止时间为4月8日。日服改为4月12日，国际服不变。'
+        for link in (None, 0):
+            for server, region, day in (('jp', '日服', '12'), ('intl', '国际服', '8')):
+                text, count, _ = self._known_reply(region + '月灯委托的截止时间是多少',
+                    ['月灯委托截止时间'], [source], link=link, server=server)
+                self.assertEqual(count, 1)
+                self.assertIn(region + '：月灯委托截止时间为4月' + day + '日', text)
+                self.assertNotIn('两服', text)
+
     def test_changed_reward_conditions_do_not_move_to_a_neighbouring_date(self):
         source = '月灯委托奖励为露珠 9 枚，截止时间为 4月8日。奖励改为露珠 12 枚，仅限首次参加。'
         for link in (None, 0):
@@ -9023,6 +9372,43 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 text, count, done = self._known_reply(question, fields, docs, link=link, server='common')
                 self.assertEqual((count, done), (1, int(link == 0)))
                 self.assertNotIn('22%', text)
+
+    def test_shared_measure_and_intervening_reward_keep_separate_regional_scope(self):
+        reward = '月灯委托奖励为露珠9枚。'
+        note = '国际服尚未公布。'
+        for link in (None, 0):
+            def reply(body, server='intl', field='星砂加成'):
+                area = '国际服' if server == 'intl' else '日服'
+                return self._known_reply(area + field + '是多少？', [field], [body], link=link, server=server)
+
+            for shared in ('星砂加成两服均为17%。', '两服星砂加成为17%。'):
+                for middle in ('', '以上仅供参考。', reward):
+                    source = shared + middle + note
+                    self.assertEqual(reply(source)[1:], (0, 0))
+                    self.assertEqual(reply(source, 'jp'), ('日服：星砂加成为17%。', 1, int(link == 0)))
+                self.assertEqual(reply(shared + reward + note, field='月灯委托奖励'),
+                                 (reward, 1, int(link == 0)))
+                earlier = '流星砂加成为33%。' + shared + note
+                self.assertEqual(reply(earlier, field='流星砂加成'), ('流星砂加成为33%。', 1, int(link == 0)))
+                self.assertEqual(reply(earlier)[1:], (0, 0))
+                for tail in ('', '国际服月灯委托奖励尚未公布。', '月尘加成为23%。' + note, '国际服' + reward + note):
+                    self.assertIn('17%', reply(shared + tail)[0])
+
+    def test_paired_measure_value_suffix_preserves_the_requested_subject(self):
+        source = '日服星砂加成为17%，国际服为22%。'
+        for link in (None, 0):
+            for server, area, value in (('intl', '国际服', '22%'), ('jp', '日服', '17%')):
+                self.assertEqual(self._known_reply(area + '星砂加成是多少？', ['星砂加成数值'], [source],
+                                                   link=link, server=server),
+                                 (area + '：星砂加成为' + value + '。', 1, int(link == 0)))
+            for labels in (['星砂加成数值'], ['日服星砂加成数值', '国际服星砂加成数值']):
+                text, count, done = self._known_reply('两服的星砂加成各是多少？', labels, [source],
+                                                      link=link, server='common')
+                self.assertEqual(text, '日服：星砂加成为17%；国际服：星砂加成为22%。')
+                self.assertEqual((count, done), (len(labels), len(labels) if link == 0 else 0))
+            for field in ('月尘加成', '流星砂加成', '星砂速度加成', '星砂倍率', '星砂加成上限', '星砂加成持续时间'):
+                self.assertEqual(self._known_reply('国际服' + field + '是多少？', ['星砂加成数值'], [source],
+                                                   link=link, server='intl')[1:], (0, 0))
 
     def test_inline_shared_values_cannot_outlive_a_local_denial(self):
         for link in (None, 0):

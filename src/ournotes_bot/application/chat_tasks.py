@@ -565,6 +565,43 @@ _INDEPENDENT_VALUE = re.compile(
     r'(?P<field>\w{1,32}?' + _MEASURE + r')\s*(?:[为是]|' + _REPLACEMENT + r')\s*' + _MEASURE_VALUE)
 
 
+def _denied_measure(current, section):
+    # A bare regional denial can qualify a shared amount across an
+    # unrelated sentence, but never across a second regional subject.
+    target = None
+    for i in range(len(current) - 1, -1, -1):
+        part, heading = current[i]
+        if heading != section:
+            break
+        if _BOTH.match(part) or _INLINE_BOTH.search(part):
+            plain = _BOTH.sub('', part, count=1).lstrip('的:： ')
+            fact = _INDEPENDENT_VALUE.fullmatch(re.sub(r'[均都](?=[为是])', '', plain, count=1))
+            if target or not fact:
+                return None
+            target = i, _claim_key(fact['field'])
+            if i == len(current) - 1:
+                return target
+        elif _REGION.search(part) or _BOTH.search(part) or re.search(_MEASURE, part):
+            return None
+    return target
+
+
+def _measure_label(label, question=''):
+    if not label.endswith('数值'):
+        return label
+    core = label[:-2].removesuffix('的')
+    if not core.endswith(('加成', '倍率')):
+        return label
+    if not question:
+        return core
+    # Never let a shorter label turn a different modifier into this field.
+    field = _claim_key(_REGION.sub('', _BOTH.sub('', core)))
+    query = _REGION.sub('', _BOTH.sub('', question))
+    request = re.escape(field) + r'(?:数值)?(?:(?:各自?|分别)?[是为有]?(?:多少|几倍))?[?。]*'
+    return core if any(re.fullmatch(request, _claim_key(part.removeprefix('比较')))
+                       for part in _asked_items(query)) else label
+
+
 def _parallel_values(sentence, question, changed=''):
     # A changed field may share a sentence with a separate, untouched
     # measure. Only split values whose names are independently known.
@@ -725,6 +762,14 @@ _REGIONAL_DATE = re.compile(
     r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])(?:[,，]\s*(?P<same>日服|国际服)不变)?$')
 
 
+def _date_owner(text):
+    owner = _NOTICE_OWNER.match(text)
+    if not owner:
+        return ''
+    prefix = _BOTH.match(text) or _REGION.match(text)
+    return owner[0][prefix.end():].lstrip(' ：:') if prefix else owner[0]
+
+
 def _regional_date(change, section, current, withdrawn, server):
     region = change['region']
     other = (server == 'jp' and region == '国际服') or (server == 'intl' and region == '日服')
@@ -733,8 +778,8 @@ def _regional_date(change, section, current, withdrawn, server):
     start = _NOTICE_OWNER.match(previous)
     due = start and _DATE_SLOT.match(previous, start.end())
     if due and all(_POST_LIMIT.match(part) for part in re.split(r'[,，]\s*', previous[due.end():])[1:]):
-        prior_region = _REGION.match(start[0])
-        subject = start[0][prior_region.end():].lstrip(' ：:') if prior_region else start[0]
+        prior_region = None if _BOTH.match(previous) else _REGION.match(previous)
+        subject = _date_owner(previous)
         if ((not owner or _claim_key(owner) == _claim_key(subject))
                 and (not field or field[:2] == due['name'][:2])
                 and (not prior_region or prior_region[0] == region)):
@@ -745,6 +790,8 @@ def _regional_date(change, section, current, withdrawn, server):
             elif not other:
                 prefix = previous[due.start('name'):due.start('value')]
                 current[-1] = region + '：' + subject + prefix + change['date'] + previous[due.end():], section
+            elif _BOTH.match(previous):
+                current[-1] = _region_quote(previous, server), section
             return ''
     if owner and field:
         return change[0][:change.end('date')]
@@ -753,13 +800,30 @@ def _regional_date(change, section, current, withdrawn, server):
     terms = (field[:2],) if field else ('截止', '结束')
     if withdrawn is not None:
         for term in terms:
-            withdrawn.add(((term, _fact_scope(change[0], section)), other))
-    if not other and any(term in previous for term in terms) and _DATE_SLOT.search(previous):
-        current.pop()
+            withdrawn.add(((term, _fact_scope(change[0], section)), other, owner))
+    if not other:
+        # A separated change can cast doubt on one earlier deadline in
+        # this section, but cannot supply its replacement or erase a reward.
+        candidates = []
+        for index in range(len(current) - 1, -1, -1):
+            text, area = current[index]
+            if not text or area != section:
+                break
+            if owner and _claim_key(owner) != _claim_key(_date_owner(text)):
+                continue
+            if set(_REGION.findall(_BOTH.sub('', text))) - {region}:
+                continue
+            if not field and _WHEN.search(_DATE_SLOT.sub('', text)):
+                return ''  # Another date can also be the target of a bare change.
+            candidates.extend(index for slot in _DATE_SLOT.finditer(text) if slot['name'][:2] in terms)
+        if len(candidates) == 1:
+            index = candidates[0]
+            if not _AWARD_SLOT.search(current[index][0]):
+                current.pop(index)
     return ''
 
 
-def _current_statements(statements, server, withdrawn, question):
+def _current_statements(statements, server, withdrawn, question, label=''):
     """A named withdrawal can invalidate an earlier, non-adjacent fact."""
     current = []
     rescheduled = []
@@ -812,6 +876,18 @@ def _current_statements(statements, server, withdrawn, question):
                 name = re.sub(r'^(?:日服|国际服)', '', name)
                 name = re.sub(r'^(?:此前|前述|上述|该)', '', name)
                 name = re.sub('(' + _MEASURE + r')(?:规则|说法|数据|数值|说明)$', r'\1', name)
+            if (not name and not correction and len(scopes) == 1
+                    and _DENIAL.fullmatch(_REGION.sub('', claim).strip())
+                    and (target := _denied_measure(current, section))):
+                index, field = target
+                if other:
+                    current[index] = _region_quote(current[index][0], server), section
+                    continue
+                current.pop(index)
+                # A shorter name must not revoke another requested subject.
+                if field != _claim_key(_measure_label(_REGION.sub('', _BOTH.sub('', label)))):
+                    continue
+                name = field
             name = re.sub(r'^(?:随后|后来|之后)(?:日服|国际服)?(?=截止|结束|奖励)|^原(?=奖励|截止|结束)', '', name)
             name = re.sub(r'(奖励|(?:截止|结束)(?:时间|日期)?)说明$', r'\1', name)
             # A restriction followed by a cancellation cannot be discarded
@@ -820,7 +896,7 @@ def _current_statements(statements, server, withdrawn, question):
                 current.pop()
             withdrawal = name, _fact_scope(sentence, section)
             if name and withdrawn is not None:
-                withdrawn.add((withdrawal, other))
+                withdrawn.add((withdrawal, other, None))
             if other:
                 continue
             if name:
@@ -1074,13 +1150,14 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
         statements = _apply_group_limits(statements, server)
     if (_VOID_HEADING.search(body) or _DENIAL.search(body) or _SUSPENDED.search(body)
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|待定|延期|延后|推迟|提前|延长|' + _REPLACEMENT, body)):
-        statements = _current_statements(statements, server, withdrawn, question)
+        statements = _current_statements(statements, server, withdrawn, question, label)
     for sentence, section in statements:
         # Only a bare second predicate in this same sentence may reuse the
         # field. Keep the pair together until withdrawals have been applied.
         if (label.endswith(_MEASURES) and (pair := _REGIONAL_PAIR.fullmatch(sentence))
                 and pair[1] != pair[4] and not _REGION.search(pair[2])
-                and _claim_key(pair[2]) == _claim_key(_REGION.sub('', _BOTH.sub('', label)))):
+                and _claim_key(_measure_label(pair[2])) == _claim_key(
+                    _measure_label(_REGION.sub('', _BOTH.sub('', label)), question))):
             target = {'jp': '日服', 'intl': '国际服'}.get(server)
             sentence = '，'.join(area + '：' + pair[2] + value
                                 for area, value in ((pair[1], pair[3]), (pair[4], pair[5]))
@@ -1692,7 +1769,7 @@ def _resolve_claim(sources, label, entity, question, ids, *, server='', bound=Fa
             # A generic label cannot combine two differently named bonuses.
             amounts = paired_value and all(
                 text.startswith(area + '：') and (value := _INDEPENDENT_VALUE.fullmatch(text.removeprefix(area + '：')))
-                and _claim_key(value['field']) == _claim_key(field)
+                and _claim_key(_measure_label(value['field'])) == _claim_key(_measure_label(field))
                 for text, area in ((jp[0], '日服'), (intl[0], '国际服')))
             limited = _REGIONAL_LIMIT.search(jp[1].text) and any(
                 _POST_LIMIT.match(part.strip()) for text in (jp[0], intl[0]) for part in re.split('[，,]', text)[1:])
@@ -1811,7 +1888,7 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 match = excerpt, chunk
                 match_section = section
                 match_server = _field_server(label, entity, effective)
-        withdrawals.extend((chunk, item, other) for item, other in withdrawn)
+        withdrawals.extend((chunk, item, other, owner) for item, other, owner in withdrawn)
     if match and not entity and len(sources) > 1:
         # A detached regional limit or denial cannot certify an unrestricted
         # default. Do not attach it to a different document or a named object.
@@ -1832,7 +1909,9 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
     if match and withdrawals:
         # An approved correction can arrive in a *different* visible
         # passage, in either order. Local corrections were applied above.
-        for source, item, other in withdrawals:
+        for source, item, other, owner in withdrawals:
+            if owner and _claim_key(owner) != _claim_key(_date_owner(match[0])):
+                continue
             if not _withdraws(item, match[0], match_section, question):
                 continue
             if (item[0] in ('截止', '结束') and source.chunk_id != match[1].chunk_id
@@ -2044,6 +2123,8 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
             if any(_cjk_covered(left, a) and b.strip().startswith(right)
                    for a, b in zip(items, items[1:])):
                 return True
+    if '双服' in query or _REGION.search(query):
+        name = _measure_label(name, query)
     if '双服' in query and not _REGION.search(query):
         name = _REGION.sub('双服', name).removesuffix('差异')
         if name.endswith('运营例外') and any(
@@ -2573,24 +2654,32 @@ class ResearchTask:
         owner, field = _focus_parts(focus)
         matches = []
         scoped = []
-        for row in self.requirements:
-            # A field-only row can name its owner through an issued reference.
-            # Use only owners explicitly tied to the field in the original question.
-            if len(row['entity_refs']) == 1 and _PROPERTY.fullmatch(row['label']):
-                ref = row['entity_refs'][0]
+
+        def by_owner(row):
+            # Split a shared property only if the question identifies every owner.
+            # These rows describe the next turn. Never copy another owner's links.
+            refs = row['entity_refs']
+            label = row['label']
+            if not refs or not _PROPERTY.fullmatch(label):
+                return [row]
+            bound = []
+            for ref in refs:
                 entity = self.entities.get(ref, {})
                 title = entity.get('name')
-                if title:
-                    for join in ('的', ''):
-                        label = title + join + row['label']
-                        if label in self.plan_question:
-                            row = dict(row, label=label)
-                            break
-                    else:
-                        # In A和B的条件 the property also belongs to A only if
-                        # the original question unambiguously binds that ref.
-                        if title in self.plan_question and self._asked_binding(self.plan_question, row['label'], ref, entity):
-                            row = dict(row, label=title + '的' + row['label'])
+                if not title or title not in self.plan_question:
+                    return [row]
+                name = title + '的' + label
+                if name not in self.plan_question and title + label in self.plan_question:
+                    name = title + label
+                if (len(refs) > 1 or name not in self.plan_question) and not self._asked_binding(
+                        self.plan_question, label, ref, entity):
+                    return [row]
+                item = dict(row, label=name, entity_refs=[ref])
+                item.pop('evidence', None)
+                bound.append(item)
+            return bound
+
+        for row in (item for req in self.requirements for item in by_owner(req)):
             scoped.append(row)
             subject, name = _focus_parts(row['label'])
             shorthand = (not owner and len(field) == 2 and field.endswith('法')
@@ -2703,6 +2792,9 @@ class ResearchTask:
             region = _REGION.match(name)
             if region:
                 name = name[region.end():].strip()
+            if field and owners and name.endswith(('各自', '分别')) and not any(
+                    _normalize_label(obj.get('name') or '') == name for obj in self.entities.values()):
+                name = name[:-2].removesuffix('的')
             if name:
                 found = {key for key, obj in self.entities.items()
                          if _normalize_label(obj.get('name') or '') == name

@@ -326,13 +326,109 @@ _MECHANIC_RULE = re.compile(r'为(?!了)|等于|是指|指的是|达到|累计|�
 _PITY_THRESHOLD = re.compile(r'必(?:出|得)|保证|触发|兑(?:换|取)|交换|换取|(?:次数|阈值|标准)[:：]')
 
 
+_MECHANIC_FACTOR = re.compile(
+    rf'翻倍|双倍|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍]|成[零一二三四五六七八九]?)')
+
+
 def _clarifying_subject(text, question):
     """A clarification may repeat the user's title or ID without asserting a value."""
     text = text.strip().rstrip('?？')
-    if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是)?(?:哪(?:一)?(?:个|张|首|种|条)|什么)[\w ]{0,8}', text):
+    if _MECHANIC_FACTOR.search(text):
+        return False
+    subject = r'(?:哪一?(?:个|张|首|种|条)|什么)[\w ]{0,8}'
+    if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是|你想(?:改)?查|是)?'
+                    rf'{subject}(?:[，, ]?还是{subject})?', text):
         return not _MECHANIC_VALUE.search(text)
     echo = re.fullmatch(r'(?:请确认一下[，, ]*)?你(?:说|问|指)的是(.{1,60}?)吗', text)
-    return bool(echo and echo[1] in question)
+    return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
+
+
+def _visible_factor_sources(messages, seen, message_id):
+    """Only use the current preview and fields in the model's actual input."""
+    for message in messages:
+        if message['role'] == 'user' and 'quote_preview' in message['content']:
+            try:
+                data = json.loads(message['content'])
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get('message_id') == message_id and data.get('quote_preview'):
+                yield 'quote', data['quote_preview']
+        if message['role'] != 'tool' or message.get('tool_call_id') not in seen:
+            continue
+        name = seen[message['tool_call_id']][0][0]
+        if name not in ('site_read', 'read_entity_fields', 'web_search', 'song_analysis'):
+            continue
+        result = json.loads(message['content'])
+        if result.get('status') != 'ok':
+            continue
+        data = result.get('data')
+        if isinstance(data, str):
+            yield name, data
+        elif isinstance(data, dict):
+            for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
+                fields = row.get('fields', {})
+                for skill in fields.get('skills', ()):
+                    if skill.get('description'):
+                        yield name, skill['description']
+                for key in ('body', 'text', 'description'):
+                    if isinstance(fields.get(key), str):
+                        yield name, fields[key]
+
+
+def _unplanned_factor_missing(text, question, sources):
+    """Match a short claim including its object and field, not a bare number."""
+    def compact(value):
+        return re.sub(r'[\s的]', '', value).replace('％', '%')
+
+    asked = re.search(r'^(?:请问)?(?:日服|国际服)?(?:这个|这张卡)?(.{0,50}?(加成|倍率|概率|掉率|效率))'
+                      r'(?:是|有|为)?(?:多少|几倍|多高|多大)?[?？。]*$', compact(question))
+
+    def short_facts(value):
+        # A suffix, limitation or correction cannot be dropped. Allow only
+        # complete, independent short facts for differently named objects.
+        parts = compact(value).rstrip('。').split('。')
+        owners = set()
+        for part in parts:
+            item = _MECHANIC_FACTOR.search(part)
+            if (not item or item.end() != len(part) or _MECHANIC_CONDITION.search(part)
+                    or re.search(r'[，,；;！？!?]', part)):
+                return False
+            if len(parts) > 1:
+                owner = re.sub(r'(?:为|是|有|[:：])$', '', part[:item.start()])
+                if not asked or not owner.endswith(asked[2]) or owner in owners:
+                    return False
+                owners.add(owner)
+        return True
+
+    def claims(value, origin):
+        for part in re.split(r'[，。；;\n]|,(?!\d)', value):
+            clause = compact(part)
+            if origin != 'answer' and clause.endswith(('?', '？')):
+                continue
+            for item in _MECHANIC_FACTOR.finditer(clause):
+                subject = re.sub(r'(?:为|是|有|[:：])$', '', clause[:item.start()])
+                suffix = re.match(r'(加成|倍率|概率|掉率|效率)', clause[item.end():])
+                if suffix:
+                    subject += suffix[0]
+                if asked and origin != 'song_analysis':
+                    owner = asked[1].removesuffix(asked[2])
+                    if origin == 'answer' and subject in ('', owner, asked[2]):
+                        subject = asked[1]
+                    elif not owner and not subject:
+                        subject = asked[1]
+                    elif origin != 'answer' and subject != asked[1]:
+                        continue
+                yield subject, item[0]
+
+    required = set(claims(text, 'answer'))
+    if not required:
+        return False
+    draft = compact(re.sub(r'\[W\d+\]', '', text)).rstrip('。')
+    for name, source in sources:
+        if name != 'song_analysis' and compact(source).rstrip('。') != draft and not short_facts(source):
+            continue
+        required.difference_update(claims(source, name))
+    return bool(required)
 
 
 def _mechanic_passage_covers(text, body, mechanic, question):
@@ -455,8 +551,9 @@ _CANCEL_PROHIBITION = re.compile(
 
 
 _CANCEL_QUOTE = re.compile(
-    r'举(?:一?个)?例(?:子)?|比如|例如|比方说|示例|原话是|有人说|[他她]说|'
-    r'(?:群主|对方|管理员|公告|原文|引文|通知|消息)(?:里|中)?(?:说(?:道)?|写着|写道|提到|表示)|'
+    r'举(?:一?个)?例(?:子)?|比如|例如|比方说|示例|原话是|'
+    r'(?:有人|[他她]们?|群友|朋友|群主|对方|管理员|公告|原文|引文|通知|消息)(?:里|中)?'
+    r'(?:刚才|之前|刚刚)?(?:说(?:道|过)?|写着|写道|提到|表示)|'
     r'(?:原文|引文|引用|原话)(?:是|如下)?(?=[:：,，]|$)')
 _STOP_LOOKUP = re.compile(r'(?:请)?(?:不要|别)查[这那](?:一)?(?:张|个|条|首|项)了')
 _NEW_LOOKUP = re.compile(r'(?:再|然后|接着|接下来|另外|改)?(查(?:询|一下)?|核对|确认)\s*(.{2,64}?)\s*吧?[?？]?')
@@ -480,7 +577,7 @@ def _task_cancel_instruction(question):
         if cue := _CANCEL_QUOTE.search(sentence):
             # An introduction can be separated from its example by a full
             # stop or a line break. A completed quote must not veto a new ask.
-            quoted_next = bool(re.fullmatch(r'(?:上面说的|如下|这样)?[:：,，]?', sentence[cue.end():]))
+            quoted_next = bool(re.fullmatch(r'(?:上面说的|如下|这样|说明|说)?[:：,，]?', sentence[cue.end():]))
             continue
         if quoted:
             continue
@@ -537,7 +634,7 @@ def _replacement_lookup(question):
     return instruction[0] if instruction else ''
 
 
-def _correction_task(tasks, request, delivery, valid_source, question, server):
+def _correction_task(tasks, request, delivery, valid_source, question, server, history_ids):
     # A correction can specify a priority in the same pending task. Background
     # information and a new topic must not change the selected server.
     focus = None if server else re.fullmatch(
@@ -545,6 +642,13 @@ def _correction_task(tasks, request, delivery, valid_source, question, server):
     if not server and not focus:
         return None
     previous = tasks.knowledge_plan(request, valid_source)
+    if not delivery:
+        # A pending task may have no prior knowledge lookup. Only its
+        # current, acknowledged labels can be reused, never its evidence.
+        if (not focus or not previous or not previous.delivery
+                or previous.plan_server or previous.delivery not in history_ids):
+            return None
+        delivery = previous.delivery
     if (not previous or previous.delivery != delivery or not previous.plan_question
             or len(previous.requirements) < 2 or previous.coverage()['status'] == 'completed'
             or len(previous.source_messages) >= 40):
@@ -552,6 +656,8 @@ def _correction_task(tasks, request, delivery, valid_source, question, server):
     if server:
         return server, ''
     server = knowledge_server_correction(focus[1])
+    if not server and re.fullmatch(r'不对[，,。；;：:]\s*(?:日服|国际服|國際服|台服|臺服)', focus[1]):
+        server = requested_server(focus[1])
     if server and deepcopy(previous).focus_question(focus[2])[1]:
         return server, focus[2]
     return None
@@ -2334,12 +2440,15 @@ class ChatAgent:
                     if background_only else '')
         correction_focus = None
         saved_scope=self.knowledge_scopes.get((self.context.scope(request),request.user_id))
-        if explicit_text and not has_quote and not route and saved_scope and saved_scope[0] in history_ids:
-            work.knowledge_correction=knowledge_server_correction(user_question)
+        if explicit_text and not has_quote and not route and (not saved_scope or saved_scope[0] in history_ids):
+            if saved_scope:
+                work.knowledge_correction=knowledge_server_correction(user_question)
             if retain_turn and not (transition or standalone or topics):
-                corrected = _correction_task(self.tasks, request, saved_scope[0], valid_source,
-                                             user_question, work.knowledge_correction)
-                if corrected:
+                corrected = _correction_task(self.tasks, request, saved_scope[0] if saved_scope else None,
+                                             valid_source, user_question, work.knowledge_correction, history_ids)
+                if corrected and (not saved_scope or not corrected[1] or (
+                        runtime.backend.knowledge is not None
+                        and runtime.backend.knowledge.validate_current(saved_scope[2]))):
                     work.knowledge_correction, correction_focus = corrected
             if work.knowledge_correction:
                 work.knowledge_scope_at_start=saved_scope
@@ -2348,7 +2457,10 @@ class ChatAgent:
                 scoped_question=_REGION_NAME[work.knowledge_correction]+' '+scoped_question
                 scope_note=(f'玩家将上一条资料问题的区服更正为{_REGION_NAME[work.knowledge_correction]}。'
                             '用 knowledge_search 按新服重查原问题，日期和版本按本轮确认的范围处理。')
-            elif (play_server:=personal_play_server(user_question)) and play_server!=saved_scope[1].server:
+                if not saved_scope:
+                    scope_note=(f'玩家更正了待查任务的区服。按{_REGION_NAME[work.knowledge_correction]}'
+                                '重查指定对象和资料，不沿用旧服证据。')
+            elif saved_scope and (play_server:=personal_play_server(user_question)) and play_server!=saved_scope[1].server:
                 # This may just be small talk. Only a model-selected follow-up can bind it to the prior lookup.
                 work.knowledge_scope_at_start=saved_scope
                 scope_note=('玩家提到自己的游玩区服。若承接刚才的资料问题，用 knowledge_search 按玩家的区服重查原题；'
@@ -2917,6 +3029,14 @@ class ChatAgent:
                                 note = {'role':'system','content':guide}
                                 if runtime.input_bound(work,[*messages,note],initial_tools)<=work.model_snapshot.profile.max_input_tokens:
                                     messages.append(note)
+            # An unnamed replacement is not permission to pick a card or
+            # to overwrite the speaker's pending comparison on delivery.
+            if (plain_request and not (transition or named or request.attachments or work.chat_additions)
+                    and work.chat_task.goal
+                    and re.fullmatch(r'(?:请)?(?:改查|换查|换成)另(?:外)?一张卡(?:片)?[吧。！!？?]*', user_question.strip())
+                    and (pending := self.tasks.knowledge_plan(request, valid_source)) is not None
+                    and pending.coverage()['status'] != 'completed'):
+                settings_reply = '你想改查哪张卡？'
             self.audit(self.store.begin,work,context)
             if cancel_now:
                 # The new task already excludes the old plan. Record the cancellation
@@ -3548,14 +3668,17 @@ class ChatAgent:
                     cancelled = work.chat_task.turn_cancelled
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif (not work.chat_task.goal and not (has_local_answer or site.source_notes
-                              or web_citations or activity_result or work.quote_turn_only)
+                    elif (not work.chat_task.goal
                           and (marker or work.chat_task.turn_evidence_rejected
                                or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
                           and (_MECHANIC_QUANTITY.search(work.public_question)
                                or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question)
-                          and (marker or _MECHANIC_VALUE.search(text))
-                          and not _clarifying_subject(text, work.public_question)):
+                          and not _clarifying_subject(text, work.public_question)
+                          and ((not (has_local_answer or activity_result or site.source_notes
+                                     or web_citations or work.quote_turn_only)
+                                and (marker or _MECHANIC_VALUE.search(text)))
+                               or _unplanned_factor_missing(text, work.public_question,
+                                    _visible_factor_sources(messages, seen, request.message_id)))):
                         # Another attempted tool or an unrelated hit cannot
                         # support a quantity. A direct lookup can still quote
                         # a matching, visible source without creating a task.

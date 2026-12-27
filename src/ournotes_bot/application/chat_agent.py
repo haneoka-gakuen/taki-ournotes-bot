@@ -480,7 +480,20 @@ def _task_cancel_instruction(question):
                         sentences[index+1] if index+1 < len(sentences) else '').strip()
                 new = _NEW_LOOKUP.fullmatch(rest)
                 if new:
-                    return new[2].strip(), new[1].startswith('查') or rest.startswith('改')
+                    target = new[2].strip()
+                    if new[1] in ('确认', '核对'):
+                        target = re.sub(r'^一下\s*', '', target)
+                        if not target or re.fullmatch(r'(?:是否)?(?:已(?:经)?)?取消(?:了)?(?:原任务|任务)?', target):
+                            return '', True
+                    # Keep a leading server qualifier for both the read and the
+                    # visible evidence check. A server in the new ask wins.
+                    if i and re.fullmatch(r'日服|国际服|國際服|台服|臺服|jp|intl', clauses[i-1], re.I):
+                        try:
+                            if not requested_server(target):
+                                target = _REGION_NAME[requested_server(clauses[i-1])] + target
+                        except ModelError:
+                            pass  # The read must still reject an unsupported server.
+                    return target, True
                 return '', False
     return None
 
@@ -2558,10 +2571,10 @@ class ChatAgent:
         # Only the user's own instruction counts, never text in the quote preview.
         instruction = (_task_cancel_instruction(question) if explicit_text and retain_turn
                        and not transition and not topics and not work.chat_additions else None)
-        replacement, redirect = instruction or ('', False)
+        replacement, cancel_now = instruction or ('', False)
         work.chat_task=(self.tasks.begin(request,valid_source,
                             question=user_question if explicit_text and not has_quote else '',
-                            inherit=not (replacement or card_correction or public_check.kind or just_evidence) and (follow or not (
+                            inherit=not (cancel_now or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
                             transition=transition,catalog_version=cat_ver)
                         if retain_turn and task_enabled else ResearchTask())
@@ -2837,7 +2850,7 @@ class ChatAgent:
                                 if runtime.input_bound(work,[*messages,note],initial_tools)<=work.model_snapshot.profile.max_input_tokens:
                                     messages.append(note)
             self.audit(self.store.begin,work,context)
-            if replacement:
+            if cancel_now:
                 # The new task already excludes the old plan. Record the cancellation
                 # once the run exists, still before the first model call.
                 self.cancel_task(work)
@@ -3462,8 +3475,7 @@ class ChatAgent:
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
                     if cancelled:
-                        text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server,
-                                                         text, recheck=not redirect)
+                        text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
                     elif (work.chat_task.goal and not quote_only) or marker:
                         text, reply = grounded_knowledge_reply(
                             work.chat_task, visible_knowledge,

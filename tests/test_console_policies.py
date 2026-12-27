@@ -7599,6 +7599,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('取消任务，改查红券的领取条件。还是别取消了。', False),
             ('他说，取消任务，再查红色资料。', False),
             ('取消任务，再查红券的领取条件。别把任务取消了。', False),
+            ('再确认一下', False), ('再确认是否取消', False), ('取消任务，再确认是否取消', False),
             ('别取消，先说领法', False), ('不要取消，先告诉我领取条件', False),
             ('先别查这张的价格', False), ('先别查这张的价格，改查蓝牌的领取条件', False),
             ('不要查这张了，改查蓝牌的领取条件', True), ('取消这个任务，改查蓝牌的领取条件吧', True),
@@ -7924,6 +7925,111 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             self.now += .05
 
+    async def check_first_turn_card_fields(self, names, question, confirmed):
+        from ournotes_bot.sources.yatta import build_data
+        from test_query import CHARACTERS, CARDS, SONGS, META
+
+        _, cards = build_data(CHARACTERS, CARDS, SONGS, META)
+        self.repo.cards = [replace(cards[0], id=10+i, title=name, localized={}) for i, name in enumerate(names)]
+        docs = [('amber', '琥珀牌', '琥珀牌的领取条件为持有铜章。', ('jp',))]
+        if names[0] != names[1]:
+            docs.append(('blue', '青羽牌', '青羽牌的领取条件为持有银章。', ('jp',)))
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, docs)
+        refs = ['card:10', 'card:11']
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=tuple(self.call('knowledge_read', document_id=doc[0], server='jp')
+                                               for doc in docs))
+            if len(tools) == len(docs):
+                chunks = [json.loads(tool['data'])['passages'][0]['chunk_id'] for tool in tools]
+                items = [dict(label='领取条件', knowledge=True, fields=[], entity_refs=[ref], difficulty='',
+                              evidence=[dict(entity_ref=ref, chunk_id=chunks[i % len(chunks)])])
+                         for i, ref in enumerate(refs)]
+                return self.result(calls=(self.call('research_task', action='set', goal='核实',
+                                                    entity_refs=refs, requirements=items),))
+            return self.result('全都查完了。')
+
+        self.client.request.side_effect = respond
+        plan, _ = await self.prepare_native('/聊 ' + question)
+        task = self.backend.works[plan['delivery_id']].chat_task
+        self.assertEqual([task.entities[ref]['name'] for ref in refs], names)
+        self.assertEqual([row['complete'] for row in task.coverage()['items']], [confirmed, confirmed])
+        text = plan['parts'][0]['text']
+        self.assertEqual(('铜章' in text, '银章' in text), (confirmed, confirmed))
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
+    async def test_first_turn_distinguishes_explicit_owners_of_the_same_field(self):
+        await self.check_first_turn_card_fields(['琥珀牌', '青羽牌'], '琥珀牌的领取条件和青羽牌的领取条件', True)
+
+    async def test_one_name_cannot_prove_two_card_identities(self):
+        await self.check_first_turn_card_fields(['琥珀牌', '琥珀牌'], '角色卡10、角色卡11，琥珀牌的领取条件', False)
+
+    async def test_priority_keeps_owner_labels_without_particle_and_replies_in_requested_order(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('amber', '琥珀牌', '琥珀牌的领取条件为持有铜章。', ('jp',)),
+            ('blue', '青羽牌', '青羽牌的领取条件为持有银章。', ('jp',)),
+            ('clock', '归还', '琥珀牌的归还时间为每天18点。', ('jp',))])
+        labels = ['琥珀牌领取条件', '青羽牌领取条件', '琥珀牌归还时间']
+        docs = ['amber', 'blue', 'clock']
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools:
+                return self.result(calls=tuple(self.call('knowledge_read', document_id=docs[i], server='jp')
+                                               for i in reads))
+            if len(tools) == len(reads):
+                chunks = {i: json.loads(tool['data'])['passages'][0]['chunk_id'] for i, tool in zip(reads, tools)}
+                items = [dict(label=labels[i], knowledge=True, fields=[], entity_refs=[], difficulty='',
+                              evidence=[dict(entity_ref='', chunk_id=chunks.get(i, chunks[reads[0]]))])
+                         for i in (range(3) if seq == 1 else reads)]
+                return self.result(calls=(self.call('research_task', action='set', goal='核实', entity_refs=[],
+                                                    requirements=items),))
+            return self.result('全部查完了。')
+
+        self.client.request.side_effect = respond
+        for seq, (question, reads, expected) in enumerate([
+                ('琥珀牌的领取条件、青羽牌的领取条件和琥珀牌的归还时间', [0, 1], [True, True, False]),
+                ('别取消，先说领法', [1], [False, True, False]),
+                ('先说青羽牌的领取条件', [1], [False, True, False]),
+                ('先说青羽牌的领取条件', [0, 1, 2], [True, True, True])], 1):
+            plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+            task = self.backend.works[plan['delivery_id']].chat_task
+            self.assertEqual([i['complete'] for i in task.coverage()['items']], expected)
+            text = plan['parts'][0]['text']
+            if seq in (2, 3):
+                self.assertIn('琥珀牌领取条件、琥珀牌归还时间没查到', text)
+            if seq == 4:
+                self.assertLess(text.index('银章'), text.index('铜章'))
+                self.assertIn('18点', text)
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            self.now += .05
+
+    def test_reduced_knowledge_field_retains_both_entity_bindings(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask
+
+        task = ResearchTask(goal='核实', plan_question='甲券的领取条件、乙券的领取条件和甲券的归还时间')
+        first = task.record_entity('card', 10, '甲券')
+        second = task.record_entity('card', 11, '乙券')
+        task.targets = [first, second]
+        items = [dict(label=label, knowledge=True, fields=[], entity_refs=[ref], difficulty='')
+                 for label, ref in [('甲券的领取条件', first), ('乙券的领取条件', second), ('甲券的归还时间', first)]]
+        task.requirements = items
+        task.turn_question, task.priority_only = task.focus_question('只查领取条件')
+        for proposed in (items[1:2], items):
+            task.set_requirements('核实', [second], proposed, [], question=task.turn_question)
+            self.assertEqual(task.requirements, items[:2])
+            self.assertEqual(task.targets, [first, second])
+
+        task.requirements = [dict(row, label=row['label'].split('的')[-1]) for row in items]
+        task.turn_planned = False
+        task.turn_question, task.priority_only = task.focus_question('先说乙券的领取条件')
+        task.set_requirements('核实', [second], [dict(items[1], label='领取条件')], [], question=task.turn_question)
+        self.assertEqual(task.requirements, items)
+
     async def test_explicit_redirect_is_independent_of_model_cancel(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('new-doc', '红券', '红券的领取条件为完成登记。', ('jp',))])
@@ -7989,6 +8095,35 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bool(agent.tasks.tasks), not cancelled)
                 if cancelled:
                     self.assertIn('没查到', plan['parts'][0]['text'])
+
+    async def test_cancel_recheck_reports_only_new_visible_evidence(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('jp-red', '红券', '红券的领取条件为完成登记。', ('jp',)),
+            ('intl-red', '红券', '红券的领取条件为提交紫章。', ('intl',)),
+            ('blue', '蓝券', '蓝券的领取条件为提交灰章。', ('jp',))])
+        jp = self.call('knowledge_read', document_id='jp-red', server='jp')
+        intl = self.call('knowledge_read', document_id='intl-red', server='intl')
+        blue = self.call('knowledge_read', document_id='blue', server='jp')
+        ask = '取消任务，再确认红券的领取条件'
+        done = '已取消原任务。'
+        missing = '新问题没查到能确认的资料'
+        for seq, (question, calls, draft, answer) in enumerate([
+                (ask, (jp,), done, '红券的领取条件为完成登记'),
+                (ask, (), done, missing),
+                (ask, (blue,), done, missing),
+                (ask + '和归还时间', (jp,), done, '红券的领取条件为完成登记。归还时间没查到能确认的资料'),
+                ('国际服，' + ask, (jp,), done, missing),
+                ('国际服，' + ask, (intl,), done, '红券的领取条件为提交紫章'),
+                ('国际服，取消任务，再确认一下日服红券的领取条件', (jp,), done, '红券的领取条件为完成登记'),
+                ('取消任务，再确认一下', (), '红券的领取条件为提交灰章。', ''),
+                ('取消任务，再确认取消任务', (), '合成草稿。', '')], 1):
+            with self.subTest(seq=seq, question=question):
+                self.client.request.side_effect = ([self.result(calls=calls)] if calls else []) + [self.result(draft)]
+                plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.now += .05
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), (done + answer).rstrip('。'))
 
     async def test_cancel_discards_the_old_knowledge_draft(self):
         NativeRuntimeTests.reviewed_fixture(self, '蓝牌的领取条件为持有签条。')
@@ -8396,6 +8531,122 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(old in text, server == 'intl')
                         self.assertIn('4月8日' if '奖励' in update else '露珠9枚', text)
 
+    def test_reward_and_deadline_share_only_the_requested_notice_and_server(self):
+        question = '两服月灯委托的奖励和截止时间分别是什么？'
+        source = ('日服：月灯委托奖励为露珠9枚。日服：月灯委托截止时间为4月8日。'
+                  '国际服：月灯委托奖励为露珠6枚。国际服：月灯委托截止时间为4月9日。')
+        labels = [region + '月灯委托' + field for region in ('日服', '国际服') for field in ('奖励', '截止时间')]
+        for link in (None, 0):
+            for prefix, server, dates in (('两服', 'common', ['4月8日', '4月9日']),
+                                          ('日服', 'jp', ['4月8日']), ('国际服', 'intl', ['4月9日'])):
+                with self.subTest(link=link, prefix=prefix):
+                    text, count, done = self._known_reply(question.replace('两服', prefix), labels, [source],
+                                                           link=link, server=server)
+                    self.assertEqual((count, done), (2 * len(dates), 2 * len(dates) if link == 0 else 0))
+                    for date in ('4月8日', '4月9日'):
+                        self.assertEqual(date in text, date in dates)
+            for other in ('云塔委托的截止时间', '国际服月灯委托的截止时间', '截止时间的出处'):
+                with self.subTest(link=link, other=other):
+                    text, count, done = self._known_reply(question.replace('截止时间', other),
+                                                           [labels[1]], [source], link=link, server='common')
+                    self.assertEqual((count, done), (0, 0))
+                    self.assertNotIn('4月8日', text)
+
+    def test_other_sources_cannot_relabel_a_claim_to_bypass_its_owner_or_purpose(self):
+        unrelated = '云塔委托奖励为风铃6枚，截止时间为5月9日。日服：以上仅限首次参加。'
+        for question, label, source in (
+                ('两服蓝牌的领取条件分别是什么？', '领取条件', '## 红牌\n领取条件为签字。'),
+                ('两服「月灯」委托的截止时间各是什么？', '截止时间', '「月灯」委托报名截止时间为4月8日。'),
+                ('两服的星砂加成各是多少？', '星砂加成', '星砂加成为17%。国际服尚未公布。')):
+            for link in (None, 0):
+                for docs in ([source], [source, unrelated], [source + '日服：雨天停用。']):
+                    with self.subTest(question=question, docs=docs, link=link):
+                        answer, n, done = self._known_reply(question, [label], docs, link=link, server='common')
+                        self.assertEqual((n, done), (0, 0), answer)
+                        self.assertIn('没查到', answer)
+
+    def test_local_exception_replaces_the_shared_wording_only_for_the_affected_field(self):
+        question = '两服的星砂加成各是多少？'
+        labels = ['日服星砂加成', '国际服星砂加成']
+        for link in (None, 0):
+            for note in ('尚未公布', '：此项已撤回', '星砂加成不适用'):
+                source = '两服星砂加成均为17%，国际服' + note + '。'
+                text, n, done = self._known_reply(question, labels, [source], link=link, server='common')
+                with self.subTest(source=source, link=link):
+                    self.assertEqual((n, done), (1, int(link == 0)), text)
+                    self.assertEqual(text, '日服：星砂加成为17%。国际服星砂加成没查到。')
+            text, n, done = self._known_reply(question, ['星砂加成'],
+                ['星砂加成为17%。国际服：星砂加成为22%。'], link=link, server='common')
+            self.assertEqual((n, done), (0, 0), text)
+            text, n, done = self._known_reply(question, labels,
+                ['星砂加成为17%。日服和国际服雨天停用。国际服月尘加成雨天停用。'], link=link, server='common')
+            self.assertEqual((n, done), (2, 2 if link == 0 else 0), text)
+            self.assertNotIn('月尘', text)
+            self.assertIn('雨天停用', text)
+
+    def test_local_suspension_cannot_be_reported_as_a_shared_value(self):
+        question = '两服的星砂加成各是多少？'
+        label = '星砂加成'
+        for region, other in (('日服', '国际服'), ('国际服', '日服')):
+            for link in (None, 0):
+                for note in ('尚未公布', '星砂加成已停用', '星砂加成不适用', '：此条已撤销'):
+                    source = '星砂加成为17%。' + region + '：仅限晴天。' + other + note + '。'
+                    for fields in ([label], [region + label, other + label]):
+                        with self.subTest(source=source, fields=fields, link=link):
+                            text, n, done = self._known_reply(question, fields, [source], link=link, server='common')
+                            self.assertEqual(n, len(fields) - 1, text)
+                            self.assertEqual(done, n if link == 0 else 0)
+                            self.assertNotIn(other + '：星砂加成为17%', text)
+                            if n:
+                                self.assertIn(region + '：星砂加成为17%，仅限晴天', text)
+
+    def test_local_postconditions_keep_their_own_scope_across_a_line_break(self):
+        for link in (None, 0):
+            for sep in ('', '\n'):
+                for second in ('', '国际服：维护期间不生效。'):
+                    source = '星砂加成为17%。\n日服：' + sep + '雨天停用。' + second
+                    text, n, done = self._known_reply('两服的星砂加成各是多少？', ['星砂加成'], [source],
+                                                      link=link, server='common')
+                    with self.subTest(source=source, link=link):
+                        self.assertEqual((n, done), (1, int(link == 0)), text)
+                        self.assertEqual(text, '日服：星砂加成为17%，雨天停用；国际服：星砂加成为17%'
+                                         + ('，维护期间不生效' if second else '') + '。')
+
+    def test_regional_terms_and_dates_keep_both_answers_distinct(self):
+        original = '月灯委托奖励为露珠9枚，截止时间为4月8日。'
+        fields = ['月灯委托奖励', '月灯委托截止时间']
+        question = '月灯委托的奖励和截止时间分别是什么？'
+        for link in (None, 0):
+            for region, other in (('日服', '国际服'), ('国际服', '日服')):
+                term = region + '：以上仅限首次参加。'
+                source = original + term + region + '改为4月12日，' + other + '不变。'
+                both = [area + field for area in (region, other) for field in fields]
+                for labels, query in ((both, '两服' + question), (both[::-1], '两服' + question), (fields, question)):
+                    with self.subTest(region=region, labels=labels, link=link):
+                        text, count, complete = self._known_reply(query, labels, [source], server='common', link=link)
+                        self.assertEqual((count, complete), (len(labels), len(labels) if link == 0 else 0))
+                        self.assertCountEqual(text.rstrip('。').split('；'), [
+                            region + '：月灯委托奖励为露珠9枚，仅限首次参加',
+                            region + '：月灯委托截止时间为4月12日，仅限首次参加',
+                            other + '：月灯委托奖励为露珠9枚',
+                            other + '：月灯委托截止时间为4月8日'])
+                text, count, complete = self._known_reply('两张霞券的兑换地点和兑换上限分别是什么？',
+                    ['兑换地点', '兑换上限'], ['霞券可在东廊兑换。每人限兑2张。' + term], server='common', link=link)
+                self.assertEqual((count, complete), (2, 2 if link == 0 else 0))
+                self.assertIn(region + '：每人限兑2张，仅限首次参加', text)
+                self.assertIn(other + '：霞券可在东廊兑换', text)
+                self.assertNotIn(other + '：每人限兑2张，仅限首次参加', text)
+
+    def test_adjacent_suspension_qualifies_the_fact_it_follows(self):
+        from ournotes_bot.application.chat_tasks import _reply_excerpt
+
+        fact = 'LUCK 抽选权重与续抽概率在青色模式分别为 19 和 37%'
+        label = 'LUCK 抽选权重与续抽概率'
+        for note in ('雨天停用', '维护期间不可用', '组队时不生效'):
+            with self.subTest(note=note):
+                self.assertEqual(_reply_excerpt(fact + '。' + note + '。', label, None, 'jp'), fact + '，' + note)
+        self.assertEqual(_reply_excerpt(fact + '。另一活动已结束。', label, None, 'jp'), fact)
+
     def test_group_conditions_keep_their_original_server(self):
         source = '月灯委托奖励为露珠 9 枚。月灯委托截止时间为4月8日。日服：以上仅限首次参加。'
         for link in (None, 0):
@@ -8549,6 +8800,22 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((count, done), (0, 0))
                     self.assertIn('没查到', text)
                     self.assertNotIn('张', text)
+
+    def test_notice_names_are_not_suffix_aliases(self):
+        question = '两服月灯委托的奖励和截止时间分别是什么？'
+        fact = '双服共用：月灯委托奖励为露珠9枚。'
+        for link in (None, 0):
+            for label in ('日服月灯委托奖励', '日服月灯委托的奖励'):
+                for query, body, count in (
+                    (question, fact, 1),
+                    (question.replace('两服', '日服和国际服'), fact, 1),
+                    (question.replace('月灯', '残月灯'), fact, 0),
+                    (question, fact.replace('月灯', '残月灯'), 0),
+                ):
+                    with self.subTest(label=label, link=link, query=query, body=body):
+                        text, n, done = self._known_reply(query, [label], [body], link=link, server='common')
+                        self.assertEqual((n, done), (count, count if link == 0 else 0))
+                        self.assertEqual('露珠9枚' in text, bool(count))
 
     def test_another_task_cannot_supply_a_missing_deadline(self):
         question = '日服「星河」活动的奖励和截止时间是什么？'

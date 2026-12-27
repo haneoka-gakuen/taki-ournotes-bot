@@ -272,12 +272,17 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         # missing. Only a complete board establishes an exit for the record log.
         if day == today - 1:
             prior = frame
-        comparable = item.comparison_score(limit) if item else None
+        if frame.unreliable:
+            # A disputed or stale frame can be displayed, but cannot establish
+            # a score or lineup change on either side of the observation.
+            previous_score = None
+            gap = True
+        comparable = item.comparison_score(limit) if item and not frame.unreliable else None
         if not arena and comparable is not None and previous_score is not None and comparable < previous_score:
             comparable = None
         daily[day] = frame.stamp, comparable
         if not item:
-            if frame.complete:
+            if frame.complete and not frame.unreliable:
                 crossed = True
                 points.append((frame.stamp, None))
             continue
@@ -298,7 +303,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
                 changes.append(Change(frame.stamp, item, delta, previous.rank, crossed, swapped))
         if comparable is not None:
             previous_score = comparable
-        previous, visible, crossed, gap = item, frame.stamp, False, False
+        previous, visible, crossed, gap = item, frame.stamp, False, frame.unreliable
     if previous is None:
         return placement(board, last, profile)
     prior_at = prior.stamp if prior else None

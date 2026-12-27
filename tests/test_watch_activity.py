@@ -100,6 +100,21 @@ class RankingInsightsTests(TestCase):
         answer = resolve_command('/查榜线 查岗 总榜 id7 T10 记录 涨幅>=30', repo).watch
         self.assertEqual([c.delta for c in answer.sections[0].records], [54])
 
+    def test_records_exclude_stale_and_disputed_changes_before_taking_latest(self):
+        frames = (frame(-10, 300, 1), frame(-5, 340, 1), frame(0, 410, 1))
+        for issue in ('stale', 'conflict'):
+            repo = arena_repository(frames)
+            if issue == 'stale':
+                page = repo.public_queries.board.return_value
+                repo.public_queries.board.return_value = replace(page, freshness='stale')
+            else:
+                repo.arena_history.player_frames.return_value = frames[:-1] + (frame(0, 411, 1),)
+            result = resolve_command('/查激奏榜线 查岗 MyGO T1 涨幅>=30 最近1次', repo).watch
+            self.assertEqual([r.delta for r in result.sections[0].records], [40])
+            self.assertNotIn('+70', result.text)
+        broken = (frames[0], replace(frames[1], unreliable=True), frames[2])
+        self.assertFalse(any(c.delta for c in report(broken, mode='records').records))
+
     def test_main_and_whole_season_have_different_time_denominators(self):
         frames = tuple(frame(i, 2000 + i//5, 1) for i in range(-2880, 1, 5))
         repo = arena_repository(frames)

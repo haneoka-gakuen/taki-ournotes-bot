@@ -9094,6 +9094,39 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn('4月12日', hit[0])
 
 
+    def test_isolated_regional_correction_questions_only_a_unique_same_source_deadline(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import _resolve_claim
+        from ournotes_bot.domain.knowledge import Applicability, EvidenceChunkV1, SourceRef
+
+        ref = SourceRef('schedule', 'notice', 'fixture://schedule', 'event', '2026-02-01')
+        scope = SimpleNamespace(server='common')
+        fact = EvidenceChunkV1('a', 'a' * 64, 1, 'a:s0:p1:' + 'a' * 16, 'a' * 64,
+                               '月灯委托奖励为露珠 9 枚，截止 4 月 8 日。', (ref,),
+                               Applicability('current', None, None, None, '活动'), 'notice', (), ('jp', 'intl'))
+        change = replace(fact, doc_id='b', chunk_id='b:s0:p1:' + 'b' * 16, text='日服改为 4 月 12 日，国际服不变。')
+        other = replace(fact, doc_id='c', chunk_id='c:s0:p1:' + 'c' * 16, text='云塔委托截止 5 月 9 日。')
+        cases = [([fact, change], 'jp', True), ([change, fact], 'jp', True), ([fact, change], 'intl', False),
+                 ([fact, other, change], 'jp', False), ([fact, change, change], 'jp', True),
+                 ([fact, replace(change, source_refs=())], 'jp', False),
+                 ([fact, replace(change, source_refs=(replace(ref, locator='music'),))], 'jp', False),
+                 ([fact, replace(change, source_refs=(replace(ref, uri='fixture://music'),))], 'jp', False),
+                 ([fact, replace(change, doc_id='a', chunk_id='a:s0:p3:' + 'b' * 16)], 'jp', False),
+                 ([fact, replace(change, text='日服云塔委托改为4月12日。')], 'jp', False)]
+        for docs, server, blocked in cases:
+            question = ('日服' if server == 'jp' else '国际服') + '月灯委托的奖励和截止时间分别是什么？'
+            sources = [(scope, chunk) for chunk in docs]
+            for ids in (None, {fact.chunk_id}):
+                with self.subTest(text=docs[-1].text, server=server, ids=ids, blocked=blocked):
+                    reward = _resolve_claim(sources, '奖励', None, question, ids, server=server)
+                    self.assertIn('露珠 9 枚', reward[0])
+                    deadline = _resolve_claim(sources, '截止时间', None, question, ids, server=server)
+                    self.assertEqual(deadline is None, blocked)
+                    if deadline:
+                        self.assertIn('4 月 8 日', deadline[0])
+                        self.assertNotIn('12 日', deadline[0])
+
     def test_regional_terms_and_dates_keep_both_answers_distinct(self):
         original = '月灯委托奖励为露珠9枚，截止时间为4月8日。'
         fields = ['月灯委托奖励', '月灯委托截止时间']

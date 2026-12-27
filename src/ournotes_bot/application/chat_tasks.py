@@ -1736,6 +1736,31 @@ def _may_follow(match, second):
     return True
 
 
+def _shared_deadline_notice(match, update, sources):
+    """An isolated date correction can disqualify a unique deadline, never supply one."""
+    excerpt, original = match
+    refs = getattr(original, 'source_refs', ())
+    if (len(refs) != 1 or not refs[0].uri or not refs[0].locator
+            or getattr(update, 'source_refs', ()) != refs or original.doc_id == update.doc_id
+            or original.applicability != update.applicability or original.servers != update.servers):
+        return False
+    change = _REGIONAL_DATE.fullmatch(update.text.strip().rstrip('。！!；;'))
+    owner = _NOTICE_OWNER.match(_scope_parts(excerpt)[1])
+    if not owner or not change or change['owner']:
+        return False
+    # A common citation may cover a whole event calendar. Only a single
+    # visible deadline at that location provides a possible antecedent.
+    candidates = set()
+    for _, chunk in sources:
+        if (getattr(chunk, 'source_refs', ()) != refs or chunk.applicability != original.applicability
+                or chunk.servers != original.servers):
+            continue
+        for index, sentence in enumerate(_SENTENCE_BREAK.split(chunk.text)):
+            for due in _DATE_SLOT.finditer(sentence.strip()):
+                candidates.add((chunk.chunk_id, index, due.start()))
+    return len(candidates) == 1 and next(iter(candidates))[0] == original.chunk_id
+
+
 def _scope_claim(sources, label, entity, question, ids, server, *, projection=False, bound=False):
     automatic = ids is None
     match = None
@@ -1811,7 +1836,7 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if not _withdraws(item, match[0], match_section, question):
                 continue
             if (item[0] in ('截止', '结束') and source.chunk_id != match[1].chunk_id
-                    and not _may_follow(match, source)):
+                    and not _may_follow(match, source) and not _shared_deadline_notice(match, source, sources)):
                 continue
             if not other and source.chunk_id != match[1].chunk_id:
                 return None

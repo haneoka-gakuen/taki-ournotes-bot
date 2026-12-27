@@ -9,6 +9,9 @@ main.broad.watch section:first-of-type {margin-top:0}
 .watch .plus,.watch .w-seq,.watch .w-total {color:var(--green)}
 .watch .minus {color:var(--pink)}
 .watch .flat {color:#dee3f3}
+.watch .stage>div>b {font-size:48px}
+.watch .stage~section .w-head {flex-wrap:wrap; gap:10px 30px; min-height:96px; padding:18px 47px}
+.watch .stage~section .w-head>span {font-size:39px; color:var(--muted)}
 .watch .w-page {font-size:.66em; margin-left:24px; color:var(--green); white-space:nowrap}
 .watch .w-filter {color:var(--green); overflow-wrap:anywhere}
 .watch .w-profile-head {

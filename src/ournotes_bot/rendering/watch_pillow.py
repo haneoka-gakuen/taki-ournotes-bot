@@ -54,18 +54,24 @@ def _season_header(page, c=None):
     from .night_board import measure, wrap
     event = page['event']
     filters = wrap(page['filter'], 1584, 40)
-    height = 228 + len(filters)*72
+    height = 226 + len(filters)*72
     if c is not None:
         c.rig(220)
-        name = '激奏 · ' + _heading(page)
+        name = _heading(page)
         if page['pages']:
             name += '  ' + page['pages']
-        c.text(48, 78, name, 68, INK, True)
-        c.text(82+measure(name, 68, True), 80, f"第 {event['id']} 赛季", 48, UP, True)
-        state = '尚未开始' if page['now'] < event['start'] else '已结束' if page['now'] > event['end'] else '进行中'
-        c.text(1632, 80, f"{page['region']} {page['timezone']}　{state}", 42, MUTED, align='right')
+        c.text(48, 74, event['title'], 48, INK, True)
+        left = 84 + measure(event['title'], 48, True)
+        c.text(left, 74, name, 68, INK, True)
+        c.text(left+34+measure(name, 68, True), 74, f"第 {event['id']} 赛季", 48, UP, True)
+        state = ''
+        if event.get('start') and event.get('end'):
+            state = '尚未开始' if page['now'] < event['start'] else '已结束' if page['now'] > event['end'] else '进行中'
+        c.text(1632, 74, '  '.join(filter(None, (page['region'], page['timezone'], state))), 42, MUTED, align='right')
         zone = timezone(timedelta(hours=page['zone']))
         for key, label in (('start', '赛季开始'), ('end', '赛季结束')):
+            if not event.get(key):
+                continue
             value = datetime.fromtimestamp(event[key]/1000, zone).strftime('%Y/%m/%d %H:%M')
             x = 48 if key == 'start' else 1632-measure(value, 42, True)-176
             c.text(x, 166, label, 40, MUTED)

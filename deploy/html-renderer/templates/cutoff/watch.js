@@ -19,8 +19,8 @@ async function renderWatch(main) {
     if(!page.arena)return header(event,kind,state)
     const dates=[['开始',event.start],['结束',event.end]].filter(d=>d[1]).map(([key,value])=>
       '<span>赛季'+key+' <b>'+fullDate(value)+'</b></span>').join('')
-    return '<header class="stage"><div><h1>激奏 · '+kind+pageNumber+'</h1><strong>第 '+event.id+
-      ' 赛季</strong><span>'+zone+'　'+state+'</span></div><div class="labels">'+dates+'</div>'+
+    return '<header class="stage"><div><b>'+esc(event.title)+'</b><h1>'+kind+pageNumber+'</h1><strong>第 '+esc(event.id)+
+      ' 赛季</strong><span>'+[zone,state].filter(Boolean).join('　')+'</span></div><div class="labels">'+dates+'</div>'+
       (filter?'<div class="labels">'+filter+'</div>':'')+'</header>'
   }
 

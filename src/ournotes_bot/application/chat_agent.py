@@ -441,16 +441,23 @@ _CANCEL_PROHIBITION = re.compile(
     r'(?:不要|别了?|切?勿|禁止|不许)[啊呀吧啦]?', re.I)
 
 
-def _requests_task_cancel(question):
+_STOP_LOOKUP = re.compile(r'(?:请)?(?:不要|别)查[这那](?:一)?(?:张|个|条|首|项)了')
+_NEW_LOOKUP = re.compile(r'(?:再|然后|接着|接下来|另外|改)?(查(?:询|一下)?|核对|确认)\s*(.{2,64}?)\s*吧?[?？]?')
+
+
+def _task_cancel_instruction(question):
     # Only a complete instruction can cancel a plan. Gameplay questions can
     # start with the same words, e.g. “取消任务会退还体力吗？”.
-    for sentence in re.split(r'[。；;！!\n]', chat_query_question(question)):
-        sentence = re.sub(r'\s+', '', sentence)
+    sentences = re.split(r'[。；;！!\n]', chat_query_question(question))
+    for index, raw in enumerate(sentences):
+        sentence = re.sub(r'\s+', '', raw)
         if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
             continue
         clauses = re.split('[,，]', sentence)
         for i, part in enumerate(clauses):
-            if not _CANCEL_TASK.fullmatch(part):
+            if not (_CANCEL_TASK.fullmatch(part) or (
+                    _STOP_LOOKUP.fullmatch(part) and i+1 < len(clauses)
+                    and clauses[i+1].startswith('改查') and _NEW_LOOKUP.fullmatch(clauses[i+1]))):
                 continue
             # A detached prohibition can govern the next clause. A negative
             # substring within a reason (e.g. “特别慢”) cannot.
@@ -461,23 +468,28 @@ def _requests_task_cancel(question):
             # a gameplay statement. Require a request or a clear next step.
             if (i + 1 == len(clauses) or re.search(r'请|麻烦|帮我|吧$', part)
                     or re.match(r'再|然后|接着|接下来|另外|改查|换成', clauses[i+1])):
-                return True
-    return False
+                remaining = re.split('[，,]', raw, maxsplit=i+1)
+                rest = (remaining[-1] if i+1 < len(clauses) else
+                        sentences[index+1] if index+1 < len(sentences) else '').strip()
+                new = _NEW_LOOKUP.fullmatch(rest)
+                if new:
+                    return new[2].strip(), new[1].startswith('查') or rest.startswith('改')
+                return '', False
+    return None
+
+
+def _requests_task_cancel(question):
+    return _task_cancel_instruction(question) is not None
 
 
 def _research_task_fields(task):
     return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
 
 
-def _replacement_lookup(question):
-    # "取消任务，再查…" explicitly asks for a second, independent lookup.
-    parts = re.split(r'[,，。;；!！\n]', chat_query_question(question))
-    for index, clause in enumerate(parts[:-1]):
-        if _CANCEL_TASK.fullmatch(re.sub(r'\s+', '', clause)):
-            new = re.fullmatch(r'(?:再|然后|接着|接下来|另外|改)?(?:查(?:询|一下)?|核对|确认)\s*(.{2,64}?)\s*[?？]?',
-                               parts[index + 1].strip())
-            if new:
-                return new[1].strip()
+def _replacement_lookup(question, *, redirect=False):
+    instruction = _task_cancel_instruction(question)
+    if instruction and (not redirect or instruction[1]):
+        return instruction[0]
     return ''
 
 
@@ -1353,21 +1365,27 @@ class ChatAgent:
             self.audit(self.store.event,work.delivery,'task/'+uuid.uuid4().hex,'task',data)
         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'task',self.runtime.backend.clock(),**data)
 
+    def cancel_task(self, work):
+        task = work.chat_task
+        if not work.quote_turn_only and task.transition!='switch':
+            self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
+            task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
+        task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+        task.verified_knowledge.clear()
+        task.turn_cancelled = True
+        task.input_limited=False
+        self.task_event(work,'cancel')
+
     async def research(self,work,name,args,site,deadline,turn_deadline,leases,*,visible_knowledge=None,answer_server=''):
         task=work.chat_task
         if name=='research_task':
             if args['action']=='cancel':
+                if task.turn_cancelled:
+                    return {'status':'ok','data':{'task':'already_cancelled'}}
                 if not _requests_task_cancel(work.public_question):
                     return {'status':'task_cancel_denied','retryable':False,
                             'data':'请保留当前任务并说明未核实的部分。'}
-                if not work.quote_turn_only and task.transition!='switch':
-                    self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
-                    task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
-                task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
-                task.verified_knowledge.clear()
-                task.turn_cancelled = True
-                task.input_limited=False
-                self.task_event(work,'cancel')
+                self.cancel_task(work)
                 return {'status':'ok','data':{'task':'cancelled'}}
             if task.turn_cancelled:
                 return {'status':'task_cancelled','retryable':False}
@@ -1382,11 +1400,12 @@ class ChatAgent:
                         'data':'每项只能关联本轮已读的 chunk_id 和该项指定的对象。'}
             proofs = work.knowledge_scope_leases if visible_knowledge is None else visible_knowledge
             narrowed = task.set_requirements(args['goal'], args['entity_refs'], args['requirements'],
-                                             proofs, question=work.public_question, server=answer_server)
+                                             proofs, question=task.turn_question or work.public_question,
+                                             server=answer_server)
             self.task_event(work,'set')
             context = task.context()
             if narrowed:
-                context['note'] = '同轮不可删减或改名。已保留原要求，请按实际覆盖说明缺口。'
+                context['note'] = '已保留原要求，请按实际覆盖说明缺口。'
             if work.proactive is None and task.verified_knowledge:
                 context['note'] += REPLY_EVIDENCE_NOTE
             return {'status':'ok','data':context}
@@ -2531,11 +2550,18 @@ class ChatAgent:
         card_correction = re.match(
             r'^不是[这那](?:一)?张[，,、。！!：:\s]+(?:我(?:说|指)的(?:是)?|是|换成)',
             user_question.strip()) is not None
+        redirect = (_replacement_lookup(work.public_question, redirect=True)
+                    if explicit_text and retain_turn and not has_quote and not transition else '')
         work.chat_task=(self.tasks.begin(request,valid_source,
-                            inherit=not (card_correction or public_check.kind or just_evidence) and (follow or not (
+                            question=user_question if explicit_text and not has_quote else '',
+                            inherit=not (redirect or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
                             transition=transition,catalog_version=cat_ver)
                         if retain_turn and task_enabled else ResearchTask())
+        if redirect:
+            # The user's instruction takes effect before the first model call.
+            self.cancel_task(work)
+            work.knowledge_scope_at_start = saved_scope
         if follow and not work.chat_task.analysis:
             if proactive_evidence:
                 return skip_proactive_evidence('context_expired')
@@ -2622,7 +2648,7 @@ class ChatAgent:
         chapter_lookup=None
         story_tools_prepared=set()
         answer_server = ''
-        replacement = ''
+        replacement = redirect
 
         def project_knowledge(inputs):
             nonlocal visible_knowledge, answer_server
@@ -2630,9 +2656,13 @@ class ChatAgent:
                 return
             proofs = _visible_knowledge(inputs, issued_knowledge)
             applicable, answer_server = _applicable_knowledge(work, replacement or scoped_question, proofs)
+            task = work.chat_task
+            if task.priority_only and task.plan_server and task.plan_server != answer_server:
+                applicable = ()
             if applicable != visible_knowledge:
                 visible_knowledge = applicable
-                work.chat_task.refresh_knowledge(applicable, work.public_question, server=answer_server)
+                task.refresh_knowledge(applicable, task.turn_question or work.public_question,
+                                       server=answer_server)
 
         def evidence_reply(text,status='success'):
             decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')
@@ -3425,10 +3455,12 @@ class ChatAgent:
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
                     if cancelled:
-                        text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server, text)
+                        text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server,
+                                                         text, recheck=not redirect)
                     elif (work.chat_task.goal and not quote_only) or marker:
                         text, reply = grounded_knowledge_reply(
-                            work.chat_task, visible_knowledge, work.public_question,
+                            work.chat_task, visible_knowledge,
+                            work.chat_task.turn_question or work.public_question,
                             text, work.text_limit - len(reply_prefix), server=answer_server)
                     if site.source_notes and not (reply or cancelled):
                         # Replace standalone model-written Haneoka labels with the verified footer.
@@ -3576,7 +3608,7 @@ class ChatAgent:
                     trace = traces[idx]
                     trace.started = time.monotonic()
                     if work.chat_task.turn_cancelled and (
-                            not replacement or calls[idx].name not in ('knowledge_search', 'knowledge_read')):
+                            not replacement or calls[idx].name not in ('knowledge_search', 'knowledge_read', 'research_task')):
                         trace.reject('task_cancelled')
                         trace.ended = time.monotonic()
                         return {'status':'task_cancelled','retryable':False}, current_leases

@@ -8011,6 +8011,98 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             with self.subTest(after=after):
                 self.assertEqual(self._known_reply(q, labels, [body.replace(before, after)], link=0, server='intl')[1:], (0, 0))
 
+    def test_list_restrictions_follow_their_items_across_line_breaks(self):
+        q = '国际服星灯任务获得星石需要完成几次演出？'
+        row = '星灯任务：\n1. 完成3次演出可获得星石30个。'
+        for link in (None, 0):
+            def reply(body):
+                return self._known_reply(q, ['星石'], [body], link=link, server='intl')
+
+            for gap in ('', '\n', '\n\n'):
+                with self.subTest(link=link, gap=gap):
+                    self.assertEqual(reply(row + gap + '仅限日服。')[1:], (0, 0))
+                    text, count, done = reply(row + gap + '仅限首次参加的玩家。')
+                    self.assertEqual((count, done), (1, int(link is not None)))
+                    self.assertIn('3次演出可获得星石30个', text)
+                    self.assertIn('仅限首次参加的玩家', text)
+            group = row + '\n2. 完成6次演出可获得金币200枚。'
+            for note in ('以上内容已作废。', '以上两项仅限日服。'):
+                self.assertEqual(reply(group + '\n' + note)[1:], (0, 0))
+            self.assertEqual(reply('国际服' + row + '\n仅限日服。')[1:], (0, 0))
+            self.assertEqual(reply(row + '\n进阶任务：\n1. 需演出7次。\n仅限日服。')[1], 1)
+
+    def test_one_deadline_cannot_drop_a_condition_on_both_dates(self):
+        base = '海星季报名截止为5月12日，兑换截止为5月26日。'
+        labels = ['海星季报名截止时间', '海星季兑换截止时间']
+        for link in (None, 0):
+            for label, action, day, other in [(labels[0], '报名', '12日', '26日'),
+                                               (labels[1], '兑换', '26日', '12日')]:
+                q = f'海星季{action}几号截止？'
+                text, count, _ = self._known_reply(q, [label], [base + '以上两项仅限持有金券的玩家。'], link=link)
+                self.assertEqual(count, 1)
+                self.assertIn(day, text)
+                self.assertIn('仅限持有金券的玩家', text)
+                self.assertNotIn(other, text)
+                self.assertEqual(self._known_reply(q, [label], [base + '上述两条仅限国际服。'], link=link)[1:], (0, 0))
+            text, count, _ = self._known_reply('海星季报名和兑换分别几号截止？', labels, [base], link=link)
+            self.assertEqual(count, 2)
+            self.assertIn('12日', text)
+            self.assertIn('26日', text)
+
+    def test_separate_server_dates_do_not_quote_the_other_servers_stale_value(self):
+        update = '国际服星灯祭开放时间已调整为4月12日。'
+        for link in (None, 0):
+            for both in ('日服和国际服星灯祭开放时间分别为4月3日、4月5日。',
+                         '国际服与日服星灯祭开放时间分别为4月5日、4月3日。',
+                         '日服和国际服星灯祭开放时间均为4月3日。'):
+                for server, prefix, day, other in [('jp', '日服', '3日', '12日'), ('intl', '国际服', '12日', '3日')]:
+                    for label in ['开放时间', '星灯祭开放时间']:
+                        q = prefix + '星灯祭的开放时间是哪天？'
+                        text, count, _ = self._known_reply(q, [label], [both + update], link=link, server=server)
+                        self.assertEqual(count, 1, (both, q, label))
+                        self.assertIn(prefix, text)
+                        self.assertIn(day, text)
+                        self.assertNotIn(other, text)
+                        self.assertNotIn('5日', text)
+
+    def test_server_and_item_names_cannot_supply_a_different_owner(self):
+        q = '日服星灯祭的兑换截止时间和奖励领取时间是什么时候？'
+        labels = ['兑换截止时间', '奖励领取时间']
+        body = '日服星灯祭兑换截止时间为4月18日。仅限持有金券的玩家。'
+        for link in (None, 0):
+            text, count, _ = self._known_reply(q, labels, [body], link=link)
+            self.assertEqual(count, 1)
+            self.assertIn('仅限持有金券的玩家', text)
+            self.assertIn('奖励领取时间没查到', text)
+            for changed in [body.replace('星灯祭', '星灯祭复刻'), body.replace('日服', '国际服')]:
+                self.assertEqual(self._known_reply(q, labels, [changed], link=link)[1:], (0, 0))
+            ask = '签到奖励里的星石和抽奖券各有多少？'
+            rewards = '签到奖励：\n1. 星石30个\n2. 金币200枚'
+            text, count, _ = self._known_reply(ask, ['星石', '抽奖券'], [rewards], link=link)
+            self.assertEqual(count, 1)
+            self.assertIn('星石30个', text)
+            self.assertIn('抽奖券没查到', text)
+            self.assertNotIn('200', text)
+            for changed in [rewards.replace('签到', '挑战'), rewards.replace('星石', '星石碎片')]:
+                self.assertEqual(self._known_reply(ask, ['星石'], [changed], link=link)[1:], (0, 0))
+
+    def test_an_excluded_server_or_void_reward_cannot_confirm_a_number(self):
+        q = '日服青果季的报名截止时间是什么时候？'
+        event = '青果季报名截止时间为5月3日，兑换截止时间为5月22日'
+        task = '青果委托：\n1. 完成3次演出可获得银币30枚。'
+        for link in (None, 0):
+            for note in ('，以上两项仅限国际服。', '。上述两项不适用日服。'):
+                result = self._known_reply(q, ['报名截止时间'], [event + note], link=link)
+                self.assertEqual(result[1:], (0, 0))
+            open_time = '日服与国际服青果季开放时间分别为5月3日、'
+            for end in ('某日。', '5月6日，不适用日服。'):
+                result = self._known_reply('日服青果季开放时间是哪天？', ['青果季开放时间'],
+                                           [open_time + end], link=link)
+                self.assertEqual(result[1:], (0, 0))
+            result = self._known_reply('日服青果委托获得银币需要完成几次演出？', ['银币'],
+                                       [task + '\n仅限日服，但该奖励已取消。'], link=link)
+            self.assertEqual(result[1:], (0, 0))
+
     def test_visible_corrections_and_qualifiers_apply_to_bound_and_unbound_answers(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, grounded_knowledge_reply

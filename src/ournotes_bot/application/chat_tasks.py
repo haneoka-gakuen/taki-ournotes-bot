@@ -246,7 +246,11 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
         # A longer name can contain the requested name verbatim.
         schedule = _schedule_name(clause)
         wanted = _schedule_name(text)
-        if schedule and schedule != wanted:
+        # "兑换截止时间" specifies a complete action but leaves the
+        # event name in the question. Its owner is checked separately.
+        deadline = _DEADLINE.fullmatch(text)
+        if schedule and schedule != wanted and not (deadline and not deadline['title']
+                                                   and schedule.endswith(wanted)):
             # A later field can complete an explicit subject from the
             # same sentence ("pass purchase …, claim reward …").
             prefix = sentence.partition(clause)[0]
@@ -357,8 +361,10 @@ _DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|未确认|尚�
 
 # A server-specific amendment is a separate sentence even after a comma.
 # Ordinary parallel values still share their subject and stay together.
+_GROUP_LIMIT = re.compile(r'(?:以上|上述|前述)(?:[两二2][项条])?(?:均|都)?(?=' + _POST_LIMIT.pattern + ')')
 _SENTENCE_BREAK = re.compile(
     r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
+    r'|[,，]\s*(?=' + _GROUP_LIMIT.pattern + ')'
     r'|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
     + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern +
     r'|[^，,。;；!！\n]{1,40}?(?:' + _VOID_HEADING.pattern + '|' + _DENIAL.pattern +
@@ -386,6 +392,30 @@ _DEADLINE = re.compile(
     r'(?P<title>[\w《》]{0,32}?)(?P<verb>报名|申请|购买|领取(?:奖励)?|使用|兑换|参与)截止(?:时间|日期|时刻)?')
 _DEADLINE_VALUE = re.compile(_DEADLINE.pattern + r'(?:[为是]\s*' + _WHEN.pattern +
                              r'|(?:尚|暂)?未(?:公布|确定|确认))$')
+
+
+_DATED_SERVERS = re.compile(
+    r'(?P<one>日服|国际服)\s*[与和及、]\s*(?P<two>日服|国际服)'
+    r'(?P<field>[\w《》]{2,36}?' + _ACTION + r'(?:时间|日期|时刻)?)分别[为是]\s*')
+_DATE_PAIR = re.compile(r'(' + _WHEN.pattern + r')\s*、\s*(' + _WHEN.pattern + r')(.*)')
+
+
+def _server_date(sentence, server):
+    # Match both subjects and both complete dates in their source order.
+    # A later correction must only retire the date for that server.
+    row = _DATED_SERVERS.match(sentence)
+    if not row:
+        return sentence
+    wanted = {'jp': '日服', 'intl': '国际服'}.get(server)
+    if (not wanted or row['one'] == row['two'] or _REGION.search(row['field'])
+            or _NAMED_LIST.search(row['field'])):
+        return ''
+    dates = _DATE_PAIR.fullmatch(sentence, row.end())
+    if not dates or dates[3] and not (dates[3].startswith((',', '，'))
+                                     and _POST_LIMIT.match(dates[3][1:].strip())):
+        return ''
+    value = dates[1] if row['one'] == wanted else dates[2]
+    return wanted + '：' + row['field'] + '为' + value + dates[3]
 
 
 def _parallel_dates(sentence):
@@ -416,6 +446,8 @@ def _schedule_name(value):
     # “A原定于11月9日开放” and “A11月9日开放计划” name the same event.
     name = re.sub(r'(?:原定|预计|计划)?于?(?:' + _WHEN.pattern + ')', '', name)
     name = re.sub(r'(?:已(?:经)?|现已)?(?:调整|更正|改)?[为是]$', '', name)
+    if _BOTH.match(body):
+        name = re.sub(r'[均都]$', '', name)
     field = _SCHEDULE.fullmatch(_claim_key(name))
     return field['subject'] + field['action'] if field else ''
 
@@ -535,6 +567,10 @@ def _current_statements(statements, server, withdrawn, question):
                 name = re.sub(r'^(?:日服|国际服)', '', name)
                 name = re.sub(r'^(?:此前|前述|上述|该)', '', name)
                 name = re.sub('(' + _MEASURE + r')(?:规则|说法|数据|数值|说明)$', r'\1', name)
+            # A restriction followed by a cancellation cannot be discarded
+            # while leaving its qualified claim behind.
+            if name and current and current[-1][1] == section and _POST_LIMIT.match(claim):
+                current.pop()
             withdrawal = name, _fact_scope(sentence, section)
             if name and withdrawn is not None:
                 withdrawn.add((withdrawal, other))
@@ -572,6 +608,26 @@ _NUMBERED = re.compile(r'^\d{1,3}[.、)）]\s*(?!\d)')
 _LIST_HEADING = re.compile(r'^([\w《》]{2,32}(?:任务|委托|挑战|活动|奖励))[:：]$')
 
 
+def _apply_group_limits(statements):
+    """Apply an explicit group condition before selecting one of its items."""
+    group = []
+    for sentence, section in statements:
+        if group and (not sentence or group[-1][1] != section):
+            yield from group
+            group = []
+        _, claim = _scope_parts(sentence)
+        note = _GROUP_LIMIT.match(claim)
+        if note and group:
+            start = max(0, len(group) - 2) if re.search('[两二2][项条]', note[0]) else 0
+            for i in range(start, len(group)):
+                group[i] = group[i][0] + '，' + claim[note.end():], section
+        elif sentence:
+            group.append((sentence, section))
+        else:
+            yield sentence, section
+    yield from group
+
+
 def _scoped_sentences(body, label):
     """Carry section scope through subordinate headings and blank lines."""
     ranking = False
@@ -584,7 +640,10 @@ def _scoped_sentences(body, label):
     list_title = ''
     for line in body.splitlines():
         line = line.strip()
-        if list_title and line and not _NUMBERED.match(line):
+        # A line break before a restriction or withdrawal does not close a list.
+        if (list_title and line and not _NUMBERED.match(line)
+                and not (_POST_LIMIT.match(line) or _GROUP_LIMIT.match(line)
+                         or _CORRECTION.match(line) or _PREVIOUS_FACT.match(_SENTENCE_BREAK.split(line, 1)[0]))):
             list_title = ''
             yield '', ''
         if not line:
@@ -638,7 +697,8 @@ def _scoped_sentences(body, label):
             if scope:
                 regions = set(_REGION.findall(scope))
                 named = set(_REGION.findall(sentence))
-                if regions and named and not named.issubset(regions):
+                if (regions and named and not named.issubset(regions)
+                        and not (_POST_LIMIT.match(sentence) or _GROUP_LIMIT.match(sentence))):
                     continue
                 if not named and not _BOTH.search(sentence):
                     sentence = scope.rstrip('：:') + '：' + sentence
@@ -698,13 +758,20 @@ def _with_followup(previous, sentence, label, server):
     return previous + '，' + tail, True
 
 
+_EXCLUDED_REGION = re.compile(r'不适用(?:于)?\s*(?:日服|国际服)|(?:日服|国际服)\s*除外')
+
+
 def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, question=''):
     # Read one sentence ahead: a correction invalidates a stale amount and
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
+    if '分别' in body and '日服' in body and '国际服' in body:
+        statements = ((_server_date(s, server), section) for s, section in statements)
     if '截止' in label and body.count('截止') > 1:
         statements = ((part, section) for s, section in statements for part in _parallel_dates(s))
+    if _GROUP_LIMIT.search(body):
+        statements = _apply_group_limits(statements)
     if (_VOID_HEADING.search(body) or _DENIAL.search(body)
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question)
@@ -725,12 +792,12 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
                 continue
         if previous:
             value = _current_value(previous)
-            if not _RETRACTED.search(value):
+            if not (_RETRACTED.search(value) or _EXCLUDED_REGION.search(value)):
                 yield previous if original else value, prior_section
         previous, prior_section = sentence, section
     if previous:
         value = _current_value(previous)
-        if not _RETRACTED.search(value):
+        if not (_RETRACTED.search(value) or _EXCLUDED_REGION.search(value)):
             yield previous if original else value, prior_section
 
 
@@ -957,17 +1024,22 @@ def _check_adjacent_subject(previous, field, source, section):
 def _positive_award(claim, field):
     return (re.search(r'(?:可(?:以)?领(?:取)?|可获得|奖励为)' + re.escape(field)
                       + r'\s*[0-9]+\s*(?:个|张|枚|份|次)(?:$|[,，])', claim)
-            and not re.search(r'不|无|取消|失效|尚未|并非|仅限|除外', claim))
+            and not re.search(r'不|无|取消|失效|尚未|并非|除外|(?<![,，])仅限', claim))
 
 
 def _list_owner(claim, section, field, expected):
     # “Task X 拿 Y” can ask for the item after a completion condition.
     # Require an explicit list header and an amount right on that row.
     award = re.fullmatch(r'(.{2,20}?)(?:拿到?|领取?|获得|获取)', expected)
-    if not award or not field or not _NUMBERED.match(claim):
+    number = _NUMBERED.match(claim)
+    if not field or not number:
         return False
     header = _REGION.sub('', section.splitlines()[-1])
-    return header == award[1] and _positive_award(claim, field)
+    if award:
+        return header == award[1] and _positive_award(claim, field)
+    # An inventory list can give the exact requested item and its quantity.
+    return (header == re.sub(r'(?:里面|里|中|内)$', '', expected)
+            and re.fullmatch(re.escape(field) + r'\s*\d+\s*(?:个|张|枚|份|次)', claim[number.end():]))
 
 
 def _matches_owner(question, label, claim, context, section):
@@ -996,6 +1068,8 @@ def _matches_owner(question, label, claim, context, section):
     source = owner[1] if owner else prefix.removesuffix('的') if present else ''
     if _REGION.fullmatch(source):
         source = ''
+    elif not owner and _WHEN.search(claim) and _schedule_name(re.split('[,，]', claim, 1)[0]):
+        source = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)', '', source)
     requested = _SUBJECT.match(label)
     candidates = set()
     for group in re.split(r'[,，;；]', query):
@@ -1131,7 +1205,8 @@ def _supersedes_default(update, section, default, prior_section, question):
     if len(regions) != 1 or _current_value(update) == update or _current_value(default) != default:
         return False
     if not _BOTH.match(default) and set(_REGION.findall(default)) != regions:
-        return False
+        if _REGION.search(default) or not re.fullmatch(r'[\w《》]{2,42}为' + _WHEN.pattern, default):
+            return False
     _, body = _scope_parts(update)
     change = _REVISED_FACT.match(re.sub(r'^(?:更正|勘误)[:：] *', '', body))
     if not change or not _WHEN.fullmatch(_UNCHANGED.sub('', change['value'])):
@@ -1210,7 +1285,9 @@ def _resolve_claim(sources, label, entity, question, ids, *, server=''):
                 if not region:
                     return None
                 rest = _scope_parts(match[0])[1]
-                match = region + '：' + (_BOTH.sub('', rest, count=1) if _BOTH.match(rest) else rest), match[1]
+                if _BOTH.match(rest):
+                    rest = re.sub(r'[均都](?=[为是])', '', _BOTH.sub('', rest, count=1), count=1)
+                match = region + '：' + rest, match[1]
     if match and _BOTH.match(match[0]) and _REGION.search(label) and _schedule_name(label):
         # If one server also supplies a conflicting date, this default is
         # usable only for the surviving server, never as a shared assertion.
@@ -1343,6 +1420,7 @@ def _requested_deadline(name, query):
         if not mark:
             continue
         owner = ''
+        before = re.sub(r'(?:几号|几时|几点|哪天|什么时候|何时)$', '', before)
         for term in _asked_items(before.removeprefix('/聊').strip().removesuffix('分别')):
             item = _DEADLINE.fullmatch(re.sub('领奖$', '领取奖励', term.removesuffix('的')) + '截止')
             if not item:

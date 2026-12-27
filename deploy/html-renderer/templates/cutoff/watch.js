@@ -120,10 +120,10 @@ async function renderWatch(main) {
       lines+=line(L,y(value),R,y(value),'w-rule')
       labels+=text(L-15,y(value)+10,rank(value),'w-axis')
     }
-    const count=wide?8:3
+    const count=row.recent!=null?4:wide?8:3
     for(let i=0;i<=count;i++){
       const at=startTime+(endTime-startTime)*i/count
-      labels+=text(x(at),H-20,time(at,endTime-startTime<day?'clock':'date'))
+      labels+=text(x(at),H-20,row.recent!=null?short(at):time(at,endTime-startTime<day?'clock':'date'))
     }
     let previous=null,exited=false
     for(const p of points){
@@ -132,7 +132,13 @@ async function renderWatch(main) {
       if(previous){
         const x0=x(previous[0]),y0=y(previous[1])
         lines+=line(x0,y0,xx,yy,exited?'w-gap':'w-rank')
-        if(exited)labels+=text((x0+xx)/2,(y0+yy)/2+9,'榜外','w-out')
+        if(exited){
+          let mid=(y0+yy)/2
+          // A brief absence on a season-wide axis can be narrower than the label itself.
+          if(row.recent!=null&&xx-x0<96&&Math.abs(yy-y0)<72)
+            mid=mid<(T+B)/2?Math.max(yy,y0)+42:Math.min(yy,y0)-42
+          labels+=text((x0+xx)/2,mid+9,'榜外','w-out')
+        }
       }else if(exited)labels+=text((L+x(firstPoint[0]))/2,(T+B)/2,'榜外','w-out')
       dots+='<circle cx="'+xx+'" cy="'+yy+'" r="'+(p===lastPoint?10:7)+'"/>'
       previous=p
@@ -153,9 +159,11 @@ async function renderWatch(main) {
       const line=(y,color)=>'<path d="M230 '+y+' H1540" stroke="'+color+'" stroke-width="2"/>'
       const text=(x,y,t,anchor)=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+esc(t)+'</text>'
       html+='<svg class="w-dots" viewBox="0 0 1680 290">'+line(34,'#414766')+line(214,'#414766')+
-        line(34+180*p.zero,'#adbfdd')+text(211,44,p.high,'end')+text(211,224,p.low,'end')+
+        (p.zero==null?'':line(34+180*p.zero,'#adbfdd'))+text(211,44,p.high,'end')+text(211,224,p.low,'end')+
         p.ticks.map((t,i)=>text(230+1310*i/4,266,t,'middle')).join('')+
-        p.dots.map(([x,y,up])=>'<circle cx="'+(230+1310*x)+'" cy="'+(34+180*y)+
+        (p.paths||[]).map(path=>'<polyline fill="none" stroke="var(--green)" stroke-width="5" points="'+
+          path.map(([x,y])=>(230+1310*x)+','+(34+180*y)).join(' ')+'"/>').join('')+
+        (p.dots||[]).map(([x,y,up])=>'<circle cx="'+(230+1310*x)+'" cy="'+(34+180*y)+
           '" r="8" fill="'+(up?'var(--green)':'var(--pink)')+'"/>').join('')+'</svg>'
     }
     for(const table of row.tables){
@@ -171,6 +179,14 @@ async function renderWatch(main) {
     if(row.player&&full)content+=table(row.records)
     else if(row.player&&page.kind==='main'){
       const trend=row.points.filter(p=>p[1]!=null).length>1
+      if(row.recent!=null){
+        if(trend)content+='<div class="w-detail w-wide">'+graph(row,true)+'</div>'
+        const n=row.recent
+        if(!n)content+='<div class="w-detail w-wide"><div class="w-line w-was">AP 变化　暂无</div></div>'
+        else if(n===row.records.length)content+='<div class="w-detail w-wide">'+table(row.records)+'</div>'
+        else content+='<div class="w-detail w-recent">'+table(row.records.slice(0,n))+table(row.records.slice(n))+'</div>'
+        return '<section>'+content+'</section>'
+      }
       const wide=!trend||row.records.length<2
       if(trend||row.records.length)content+='<div class="w-detail'+(wide?' w-wide':'')+'">'+
         (trend?graph(row,wide):'')+(row.records.length?table(row.records):'')+'</div>'

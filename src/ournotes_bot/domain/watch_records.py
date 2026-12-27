@@ -5,13 +5,14 @@
 # Effects: None.
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 
 from .player_watch import Entry, Frame
 from .ranking_changes import prior_movement
 from .regions import REGIONS
-from .watch_activity import Measurement, activity, rates, samples
+from .watch_activity import RECENT_LIMIT, REST_MINUTES, Measurement, activity, confirmed_pairs, rates, rest, samples
 
 _DAY = 86_400_000
 
@@ -118,7 +119,7 @@ class WatchAnswer:
     @property
     def heading(self):
         return {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
-                'activity': '稼动统计', 'speed': '分速表'}[self.mode]
+                'activity': '稼动统计', 'speed': '分速表', 'rest': '查睡觉'}[self.mode]
 
     @property
     def text(self):
@@ -149,6 +150,8 @@ class WatchAnswer:
                 lines.append('  '.join(f'{label} {value}' for label, value in data.metrics))
             if data.rows:
                 lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+            if self.arena and self.mode == 'main':
+                lines.append('观测时间  AP 变化  AP  名次' if row.records else 'AP 变化  暂无')
             for change in row.records:
                 time = datetime.fromtimestamp(change.stamp / 1000, region.tz).strftime('%m/%d %H:%M')
                 delta = ('首次观测' if change.initial else '—' if change.delta is None else f'{change.delta:+,}' if change.delta else '0')
@@ -219,7 +222,7 @@ def _trend(points, offset, end):
 
 
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
-              mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24) -> Standing:
+              mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
     last = frames[-1] if frames else None
     if not last or not profile:
@@ -266,7 +269,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         if previous is None:
             if mode == 'records':
                 changes.append(Change(frame.stamp, item, None))
-        else:
+        elif not arena or mode == 'records':
             delta = (comparable - previous_score
                      if comparable is not None and previous_score is not None else None)
             swapped = _deck_change(previous, item) if mode == 'records' and not gap else ()
@@ -289,13 +292,21 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     state = '榜外' if crossed else '暂无数据' if profile not in last.rows else ''
 
     measurement = Measurement()
-    if arena and mode in ('main', 'activity'):
+    if arena and mode in ('main', 'activity', 'rest'):
         observations = samples(frames, profile, period)
-        measurement = rates(observations, last.stamp) if mode == 'main' else activity(observations, hours, region)
-    if mode == 'main':
+        if mode == 'main':
+            measurement = rates(observations, last.stamp)
+            recent = deque(((a[0], b[0], delta) for a, b, delta in confirmed_pairs(observations) if delta),
+                           maxlen=RECENT_LIMIT)
+            stamps = {t for a, b, _ in recent for t in (a, b)}
+            entries = {f.stamp: f.rows[profile] for f in frames if f.stamp in stamps}
+            changes = [Change(b, entries[b], delta, entries[a].rank) for a, b, delta in recent]
+        elif mode == 'rest':
+            measurement = rest(observations, rest_minutes, region)
+        else:
+            measurement = activity(observations, hours, region)
+    elif mode == 'main':
         changes = changes[-5:]
-    elif mode == 'activity':
-        changes = []
     return Standing(board, profile, last.stamp, previous, state, visible, best, prior_rank,
                     prior_at, tuple(gains), _trend(points, offset, end), tuple(reversed(changes)), marker,
                     any(c.changes for c in changes), measurement)

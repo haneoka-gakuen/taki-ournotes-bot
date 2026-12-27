@@ -232,10 +232,14 @@ class WatchActivityTests(TestCase):
             store.exchange('jp', 1, [season], (), pages[:2], race=False, start_ms=None, end_ms=None)
             result = resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch
             self.assertEqual(result.sections[0].measurement.rows[0][3], '-20')
+            recent = resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.sections[0].records
+            self.assertEqual([r.delta for r in recent], [30, -50])
             # Conflicting at -5 min. Neither private history nor race may bridge the disputed point.
             bad = replace(pages[1], slots=pages[0].slots)
             store.exchange('jp', 1, [season], (), [bad], race=False, start_ms=None, end_ms=None)
             self.assertFalse(resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch.sections[0].measurement.dots)
+            self.assertFalse(resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch.sections[0].records)
+            self.assertFalse(resolve_command('/查激奏榜线 查睡觉 MyGO T1', repo).watch.sections[0].measurement.paths)
             table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
             self.assertEqual([r[1] for r in table.rows], ['暂无', '暂无'])
             self.assertNotIn(PLAYER.encode(), path.read_bytes())
@@ -288,7 +292,7 @@ class WatchActivityTests(TestCase):
             if '查岗' not in action:
                 self.assertIn('近 3 小时', result.filter_label)
             sheet = build_watch(result, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
-            self.assertEqual(sheet.template, 'cutoff-ap')
+            self.assertEqual(sheet.template, 'cutoff-ap-detail' if '查岗' in action else 'cutoff-ap')
             with patch('ournotes_bot.application.replies._capture', side_effect=HtmlRenderError), \
                     patch('ournotes_bot.rendering.watch_pillow.render', return_value=b'local') as draw:
                 self.assertEqual(_capture_ranking(sheet), b'local')
@@ -332,3 +336,98 @@ class WatchActivityTests(TestCase):
                 with patch('ournotes_bot.rendering.watch_pillow.render', side_effect=ValueError):
                     fallback = prepare_reply(command, repo, None)
                 self.assertEqual((fallback.text, fallback.image), (result.text, None))
+
+    def test_recent_twenty_signed_pairs_and_separate_complete_log(self):
+        frames = tuple(frame(i, 1200 + (i//5 % 2)*50, 1) for i in range(-115, 1, 5))
+        repo = arena_repository(frames)
+        answer = resolve_command('/查激奏榜线 查岗 MyGO T1', repo).watch
+        repo.public_queries.board.assert_called_once()
+        repo.arena_history.player_frames.assert_called_once()
+        self.assertEqual([r.delta for r in answer.sections[0].records], [-50, 50]*10)
+        self.assertEqual(answer.sections[0].records[-1].stamp, NOW - 95*MINUTE)
+        self.assertEqual(answer.text.count('观测时间'), 1)
+        sheet = build_watch(answer, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
+        self.assertEqual(sheet.model['sections'][0]['recent'], 10)
+        log = resolve_command('/查激奏榜线 查岗 MyGO T1 记录', repo).watch.sections[0].records
+        self.assertEqual(len(log), len(frames))
+        self.assertTrue(log[-1].initial)
+        for n in (0, 1, 2, 5, 9, 11, 19, 20):
+            self.assertEqual(len(report(frames[-n-1:], mode='main').records), n)
+        series = (frame(0, 1000), frame(5, 1100), frame(10, 1100),
+                  Frame(NOW+15*MINUTE, {}, True), frame(20, 1300))
+        self.assertEqual([r.delta for r in report(series, mode='main').records], [100])
+        self.assertEqual(report(series, mode='records').records[0].delta, 200)
+
+    def test_confirmed_plateaus_only_and_no_cross_gap_delta(self):
+        frames = tuple(frame(i, 1300) for i in range(-30, 1, 5))
+        self.assertEqual(report(frames, mode='rest').measurement.rows[0][-1], '0:30:00')
+        short = report(frames[1:], mode='rest').measurement
+        self.assertFalse(short.rows)
+        self.assertEqual(dict(short.metrics)['累计时长'], '0:00:00')
+        self.assertEqual(dict(report(frames[:1], mode='rest').measurement.metrics)['累计时长'], '暂无')
+        zero = replace(frames[3], rows={PLAYER: replace(frames[3].rows[PLAYER], source_zero=True)})
+        for middle in ((), (zero,), (frame(-15, 0),), (frame(-15, 1300, profile='11000000011'),),
+                       (frame(-15, None),), (Frame(NOW-15*MINUTE, {}, True),),
+                       (frame(-15, 1300, unreliable=True),), (frame(-15, 1300, legacy_archive=True),),
+                       (frame(-15, 1300, truncated=True),), (frame(-15, 1300), frame(-15, 1200))):
+            broken = frames[:3] + middle + frames[4:]
+            data = report(broken, mode='rest').measurement
+            self.assertFalse(data.rows)
+            self.assertEqual(len(data.paths), 2)
+            changed = frames[:3] + middle + (frame(-10, 1280),)
+            self.assertFalse(report(changed, mode='main').records)
+        downs = frames + (frame(5, 1250), frame(10, 1280), frame(15, 1280))
+        self.assertEqual([r.delta for r in report(downs, mode='main').records], [30, -50])
+        self.assertEqual(dict(report(downs, mode='rest').measurement.metrics)['累计时长'], '0:30:00')
+        ended = replace(PERIOD, end=NOW-5*MINUTE)
+        self.assertFalse(report(downs, mode='rest', period=ended).measurement.rows)
+        self.assertFalse(report(downs, mode='main', period=ended).records)
+        self.assertEqual(len(report((frame(-6, 1100), frame(0, 1110)), mode='main').records), 1)
+        self.assertFalse(report((frame(-7, 1100), frame(0, 1110)), mode='main').records)
+
+    def test_rest_midnight_full_local_days_and_threshold(self):
+        frames = tuple(frame(i, 1300, 1) for i in range(-735, -704, 5))
+        for region in REGIONS:
+            repo = arena_repository(frames, region)
+            cmd = f'/查激奏榜线 查睡觉 {region} MyGO 赛季=2 T1'
+            answer = resolve_command(cmd, repo).watch
+            repo.public_queries.board.assert_called_once()
+            repo.arena_history.player_frames.assert_called_once()
+            self.assertEqual(answer.mode, 'rest')
+            self.assertIn('AP 持平超过 25 分钟', answer.text)
+            self.assertIn('完整日均 暂无', answer.text)
+            self.assertNotIn('AP/h', answer.text)
+            self.assertEqual('12/23–12/24' in answer.text, region in ('jp', 'kr'))
+            alias = cmd.replace('查睡觉', '查睡眠').replace('T1', PLAYER)
+            self.assertEqual(answer.text, resolve_command(alias, repo).watch.text)
+            self.assertFalse(resolve_command(cmd+' 30分', repo).watch.sections[0].measurement.rows)
+            self.assertIn('0:30:00', resolve_command(cmd+' 29分钟', repo).watch.text)
+        full = tuple(frame(i, 1100, 1) for i in range(-2175, -704, 5))
+        data = report(full, mode='rest').measurement
+        self.assertEqual(dict(data.metrics)['完整日均'], '24:00:00')
+        self.assertEqual(dict(data.metrics)['累计时长'], '24:30:00')
+        self.assertEqual(dict(report(full[:55]+full[56:], mode='rest').measurement.metrics)['完整日均'], '暂无')
+
+    def test_rest_syntax_aliases_help_and_fallback(self):
+        repo = arena_repository(tuple(frame(i, 1100, 1) for i in range(-30, 1, 5)))
+        for args in ('MyGO 查睡觉 T1', '查岗 查睡眠 MyGO T1', '查睡觉 稼动 MyGO T1', '查睡觉 MyGO',
+                     '查睡觉 MyGO T1 记录', '查睡觉 MyGO T1 历史', '查睡觉 MyGO T1 0分',
+                     '查睡觉 MyGO T1 1441分', '查睡觉 MyGO T1 近1小时', '查睡觉 T1 10分 20分'):
+            with self.subTest(args=args):
+                self.assertEqual(resolve_command('/查激奏榜线 '+args, repo).status, 'invalid_arguments')
+        self.assertFalse(repo.public_queries.board.called)
+        self.assertIn('查睡觉 MyGO T10 25分', command_help('/帮助 查激奏榜线').text())
+        self.assertNotIn('查睡觉', command_help('/帮助 查榜线').text())
+        self.assertIsNone(resolve_command('/查榜线 查睡觉 T1', repository((frame(0, 1100),))).watch)
+        for cmd in ('/查激奏榜线查睡覺T1 MyGO', '/查激奏榜线 查睡眠 MyGO T1'):
+            answer = resolve_command(cmd, repo).watch
+            self.assertIn('0:30:00', answer.text)
+            sheet = build_watch(answer, catalogs=({}, {}), assets={}, load=lambda *_: None, thumbnails={})
+            self.assertEqual(sheet.template, 'cutoff-ap-detail')
+            self.assertEqual(len(sheet.model['sections'][0]['plot']['paths']), 1)
+            with patch.dict(os.environ, {'OURNOTES_HTML_SOCKET': ''}):
+                result = prepare_reply(cmd, repo, None)
+                with Image.open(BytesIO(result.image)) as image:
+                    image.verify()
+                with patch('ournotes_bot.rendering.watch_pillow.render', side_effect=ValueError):
+                    self.assertEqual(prepare_reply(cmd, repo, None).text, answer.text)

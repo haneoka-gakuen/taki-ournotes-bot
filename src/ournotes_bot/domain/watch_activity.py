@@ -9,12 +9,17 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
-from itertools import pairwise
+from itertools import groupby, pairwise
 
 from .ranking_changes import HOUR
 from .regions import REGIONS
 
 MINUTE = 60_000
+# Player history is irregular. Confirm at most one normal five-minute interval
+# plus one minute of jitter, even when the AP at both ends is identical.
+CONFIRM_GAP = 6 * MINUTE
+REST_MINUTES = 25
+RECENT_LIMIT = 20
 MAX_PAIR = 15 * MINUTE
 SESSION_GAP = 25 * MINUTE
 WINDOWS = (1, 3, 12, 24)
@@ -29,6 +34,7 @@ class Measurement:
     dots: tuple[tuple[int, int], ...] = ()
     bounds: tuple[int, int] | None = None
     limited: bool = False
+    paths: tuple[tuple[tuple[int, int], ...], ...] = ()
 
 
 def _signed(n):
@@ -60,6 +66,8 @@ def _interval(a, b, region, *, date):
 
 
 def _elapsed(ms):
+    if ms == 0:
+        return '0:00:00'
     minutes, seconds = divmod(ms // 1000, 60)
     return f'{minutes // 60}:{minutes % 60:02}:{seconds:02}' if ms >= 1000 else '<1秒'
 
@@ -114,12 +122,54 @@ def rates(points, observed):
     return Measurement(tuple(cells))
 
 
-def _delta(left, right):
+def _delta(left, right, limit=MAX_PAIR):
     start, before, _ = left
     end, after, broken = right
-    if broken or before is None or after is None or not 0 < end - start <= MAX_PAIR:
+    if broken or before is None or after is None or not 0 < end - start <= limit:
         return None
     return after - before
+
+
+def confirmed_pairs(points):
+    for left, right in pairwise(points):
+        change = _delta(left, right, CONFIRM_GAP)
+        if change is not None:
+            yield left, right, change
+
+
+def rest(points, minutes, region):
+    """Only join confirmed pairs. Count whole local days, even when a plateau crosses midnight."""
+    paths = []
+    for left, right, _ in confirmed_pairs(points):
+        if not paths or paths[-1][-1] != left[:2]:
+            paths.append([left[:2]])
+        paths[-1].append(right[:2])
+    offset = int(REGIONS[region].tz.utcoffset(None).total_seconds() * 1000)
+    day = 24 * HOUR
+    rows = []
+    total = covered = days = 0
+    for path in paths:
+        start = ((path[0][0] + offset + day - 1) // day) * day - offset
+        end = ((path[-1][0] + offset) // day) * day - offset
+        days += max(0, end - start) // day
+        for _, group in groupby(path, key=lambda point: point[1]):
+            stamps = [stamp for stamp, _ in group]
+            first, last = stamps[0], stamps[-1]
+            if last - first <= minutes * MINUTE:
+                continue
+            total += last - first
+            covered += max(0, min(end, last) - max(start, first))
+            date = _clock(first, region, '%m/%d')
+            finish = _clock(last, region, '%m/%d')
+            if finish != date:
+                date += '–' + finish
+            rows.append((date, _interval(first, last, region, date=False), _elapsed(last - first)))
+
+    metrics = (('未变时段', str(len(rows)) if paths else '暂无'),
+               ('累计时长', _elapsed(total) if paths else '暂无'),
+               ('完整日均', _elapsed(covered // days) if days else '暂无'))
+    return Measurement(metrics, ('日期', 'AP 未变时段', '时长'), tuple(reversed(rows)),
+                       paths=tuple(map(tuple, paths)))
 
 
 def activity(points, hours, region):

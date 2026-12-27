@@ -1,5 +1,5 @@
 # L3
-# Input: Arguments following the 查岗, 稼动 or 分速表 subcommand.
+# Input: Arguments following the 查岗, 稼动, 查睡觉 or 分速表 subcommand.
 # Output: One region, target, anchor period, scope and optional history filters.
 # Pos: Query / Personal ranking requests.
 # Effects: None.
@@ -11,7 +11,7 @@ import re
 
 from ..domain.query_dates import DateFilter, extract_dates
 from ..domain.regions import REGION_ALIASES, REGIONS, ranking_tokens
-from ..domain.watch_activity import WINDOWS
+from ..domain.watch_activity import REST_MINUTES, WINDOWS
 from .entity_lexicon import band_id
 from .ranking_periods import SONG_SCOPES, extract_period_ids
 
@@ -30,6 +30,7 @@ class WatchRequest:
     scope: str = 'all'
     band: int | None = None
     hours: int = 24
+    rest_minutes: int = REST_MINUTES
 
     @property
     def command(self):
@@ -54,7 +55,7 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
     text = ranking_tokens(arguments)
     if not arena and action not in ('查岗', '查崗'):
         raise ValueError(usage())
-    if arena and {'稼动', '稼動', '查岗', '查崗', '分速表', '前十竞速', '前十競速'}.intersection(text.split()):
+    if arena and {'稼动', '稼動', '查岗', '查崗', '分速表', '查睡觉', '查睡覺', '查睡眠', '前十竞速', '前十競速'}.intersection(text.split()):
         raise ValueError('请只写一个二级指令，并紧跟主命令。')
     regions, parts = [], []
     for token in text.split():
@@ -68,24 +69,31 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
              datetime.fromtimestamp(now, REGIONS[region].tz)).date()
     text = ' '.join(parts).replace('歷史', '历史').replace('記錄', '记录')
     action = action.replace('稼動', '稼动')
+    sleep = action in ('查睡觉', '查睡覺', '查睡眠')
+    rest_minutes = REST_MINUTES
     speed = action == '分速表'
     hours = 1 if speed else 24
-    if action in ('稼动', '分速表'):
+    if sleep or action in ('稼动', '分速表'):
         if '历史' in text or '记录' in text:
             raise ValueError('记录和历史请用查岗。')
         windows = _WINDOW.findall(text)
         if windows:
             amount, unit = windows[0]
             minutes = int(amount) * (1 if unit.startswith('分') else 60)
-            if len(windows) != 1 or minutes % 60 or minutes // 60 not in WINDOWS:
-                raise ValueError('请选择 1、3、12 或 24 小时。')
-            hours = minutes // 60
+            if sleep:
+                if len(windows) != 1 or not 1 <= minutes <= 1440 or '近' in text:
+                    raise ValueError('请指定一个 1 至 1440 分钟的未变分阈值，例如 25分。')
+                rest_minutes = minutes
+            else:
+                if len(windows) != 1 or minutes % 60 or minutes // 60 not in WINDOWS:
+                    raise ValueError('请选择 1、3、12 或 24 小时。')
+                hours = minutes // 60
             text = _WINDOW.sub(' ', text)
     if text.count('历史') + text.count('记录') > 1:
         raise ValueError('请保留一种查询方式，记录或历史。')
     mode = 'history' if '历史' in text else 'records' if '记录' in text else 'main'
-    if action in ('稼动', '分速表'):
-        mode = 'speed' if speed else 'activity'
+    if sleep or action in ('稼动', '分速表'):
+        mode = 'rest' if sleep else 'speed' if speed else 'activity'
     before, _, after = text.replace('记录', ' ').partition('历史')
     before, anchors = extract_period_ids(before, arena=arena)
     if len(anchors) > 1 or anchors and anchors[0][0] != anchors[0][1]:
@@ -131,8 +139,8 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
             raise ValueError('分速表按末次观测的前十位选人，请去掉名次或玩家 ID。')
         targets.append((None, None))
     if len(targets) != 1:
-        if mode == 'activity':
-            example = '/查激奏榜线 稼动 MyGO T10'
+        if mode in ('activity', 'rest'):
+            example = f'/查激奏榜线 {action} MyGO T10'
             raise ValueError(f'请指定一个名次或玩家 ID，例如 {example}。')
         raise ValueError(usage(arena))
     scope = _one(scopes, '请保留一种榜单选择。') or 'all'
@@ -142,11 +150,11 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
     if arena and terms:
         band = band_id(' '.join(terms))
         if band is None:
-            if mode in ('speed', 'activity'):
+            if mode in ('speed', 'activity', 'rest'):
                 raise ValueError(f'请指定一个乐队，例如 /查激奏榜线 {action} MyGO ' + ('60分。' if speed else 'T10。'))
             raise ValueError('请指定一个乐队。' + usage(True))
     elif terms:
         if scope == 'song' or any(t.startswith(('曲ID', '歌曲ID', '歌名')) for t in terms):
             raise ValueError('单曲榜会一起展示本期全部课题曲，请去掉歌名或曲 ID。')
         raise ValueError(usage())
-    return WatchRequest(arena, region, mode, *targets[0], anchor, ranges, dates, anchor_dates, scope, band, hours)
+    return WatchRequest(arena, region, mode, *targets[0], anchor, ranges, dates, anchor_dates, scope, band, hours, rest_minutes)

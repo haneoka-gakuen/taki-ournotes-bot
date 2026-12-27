@@ -56,7 +56,7 @@ def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
         for part in _chunks(row.measurement.rows, lambda _: 1, 24):
             table = replace(row.measurement, rows=part)
             yield replace(answer, sections=(replace(row, measurement=table),))
-    elif answer.mode == 'activity':
+    elif answer.mode in ('activity', 'rest'):
         def height(row):
             return 1050 + 90 * len(row.measurement.rows)
         for rows in _chunks(answer.sections, height, limit):
@@ -121,14 +121,25 @@ def _measurements(data, region, speed):
             group = 10 if longest <= 5 else 5 if longest <= 10 else 2
         for i in range(1, len(data.columns), group):
             tables.append([(row[0], *row[i:i+group]) for row in (data.columns, *data.rows)])
+    def ticks(start, end):
+        return [datetime.fromtimestamp((start + (end-start)*i/4) / 1000, region.tz).strftime('%m/%d %H:%M')
+                for i in range(5)]
+
     plot = None
-    if data.dots:
+    if data.paths:
+        start, end = data.paths[0][0][0], data.paths[-1][-1][0]
+        values = [v for path in data.paths for _, v in path]
+        low, high = min(values), max(values)
+        if low == high:
+            low, high = low - 1, high + 1
+        plot = {'ticks': ticks(start, end), 'high': f'{high:,} AP', 'low': f'{low:,} AP',
+                'paths': [[((t-start)/(end-start), (high-v)/(high-low)) for t, v in path]
+                          for path in data.paths]}
+    elif data.dots:
         start, end = data.bounds
         low = min(0, min(v for _, v in data.dots))
         high = max(0, max(v for _, v in data.dots))
-        def clock(t):
-            return datetime.fromtimestamp(t / 1000, region.tz).strftime('%m/%d %H:%M')
-        plot = {'ticks': [clock(start + (end-start) * i / 4) for i in range(5)],
+        plot = {'ticks': ticks(start, end),
                 'high': f'{high:,}', 'low': f'{low:,}', 'zero': high / (high-low),
                 'dots': [((t-start) / (end-start), (high-v) / (high-low), v > 0) for t, v in data.dots]}
     return {'metrics': data.metrics, 'tables': tables, 'plot': plot}
@@ -183,12 +194,19 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
 
     def section(row):
         changed = row.deck_changed
+        recent = None
+        if answer.arena and answer.mode == 'main' and row.entry:
+            recent = len(row.records)
+            if recent > 5 and all(abs(r.delta) < 100_000 and r.entry.score < 1_000_000
+                                  and (r.previous or 0) <= 100 and (r.entry.rank or 0) <= 100 for r in row.records):
+                recent = (recent + 1) // 2
         return {**standing(row), **_measurements(row.measurement, region, answer.mode == 'speed'),
                 'player': player(row.profile, row.entry) if row.entry else None,
                 'visible': row.visible, 'observed': row.observed, 'best': row.best, 'prior': row.prior,
                 'marker': row.marker,
                 'priorStamp': row.prior_stamp, 'gains': [(at, _exact(v)) for at, v in row.gains],
-                'points': () if answer.mode == 'activity' else row.points,
+                'points': () if answer.mode in ('activity', 'rest') else row.points,
+                'recent': recent,
                 'records': [record(item, changed) for item in row.records]}
 
     def past(period, rows):
@@ -204,5 +222,7 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins,
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
     # Older cutoff templates accept watch payloads but silently omit all AP measurements.
-    needs_ap = answer.arena and answer.mode in ('main', 'activity', 'speed')
+    if answer.arena and answer.mode in ('main', 'rest'):
+        return HtmlSheet('cutoff-ap-detail', model, files, 1680, 1)
+    needs_ap = answer.arena and answer.mode in ('activity', 'speed')
     return HtmlSheet('cutoff-ap' if needs_ap else 'cutoff', model, files, 1680, 1)

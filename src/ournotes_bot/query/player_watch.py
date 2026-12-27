@@ -284,8 +284,9 @@ class _Reader:
             if r.arena:
                 raise PublicQueryError('empty', '该赛季没有对应的乐队联赛。')
             raise PublicQueryError('empty', '本期没有开放所选榜单。' if data.songs else '本期没有歌榜。')
-        if r.mode in ('speed', 'activity'):
-            label = '　'.join(filter(None, (answer.filter_label, f'近 {r.hours} 小时')))
+        if r.mode in ('speed', 'activity', 'rest'):
+            window = f'AP 持平超过 {r.rest_minutes} 分钟' if r.mode == 'rest' else f'近 {r.hours} 小时'
+            label = '　'.join(filter(None, (answer.filter_label, window)))
             answer = replace(answer, filter_label=label)
         if r.mode == 'speed':
             if len(boards) != 1:
@@ -326,7 +327,8 @@ class _Reader:
                 window = replace(period, start=target.effective_start_ms or period.start,
                                  end=target.effective_end_ms or period.end)
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
-                                      hours=r.hours, score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
+                                      hours=r.hours, rest_minutes=r.rest_minutes,
+                                      score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
         if not any(s.entry for s in sections):
             if r.profile:
                 raise PublicQueryError('not_found', f'本期没有查到该玩家的上榜记录，可用 {r.command} {r.region} {r.profile} 历史。')

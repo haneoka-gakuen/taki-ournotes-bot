@@ -32,7 +32,7 @@ class Guide:
             return t("条件可乱序，英文不分大小写", "Any order, case-insensitive",
                      "条件は順不同、英字の大小は不問")
         if self.topic == "查激奏榜线":
-            return t("查岗、稼动、分速表紧跟指令名", "Subcommand first, then options", "サブコマンドを先に指定")
+            return t("二级指令紧跟指令名", "Subcommand first, then options", "サブコマンドを先に指定")
         if self.show_watch:
             return t("查岗紧跟指令名", "Put 查岗 after the command", "コマンドの直後に 查岗")
         return t("可选参数", "Options", "オプション")
@@ -54,7 +54,9 @@ class Guide:
         period = (t("开放时间", "Open", "開催期間"), "当前    历史    全部    11月")
         rank = (t("名次", "Ranks", "順位"), "T50    1-20    T1 T10 T50")
         watch = (t("查玩家", "Player", "プレイヤー"), "查岗 T10    查岗 T10 记录")
-        analysis = ((t("稼动", "Activity", "稼働"), "稼动 MyGO T10 3小时"),
+        analysis = ((t("AP近20次", "Last 20", "直近20"), "查岗 MyGO T10"),
+                    (t("查睡觉", "Flat AP", "AP 不変"), "查睡觉 MyGO T10 25分"),
+                    (t("稼动", "Activity", "稼働"), "稼动 MyGO T10 3小时"),
                     (t("分速表", "Intervals", "区間差"), "分速表 MyGO 60分")) if self.topic == "查激奏榜线" else ()
         if self.show_watch:
             return (server, (t("选手", "Player", "プレイヤー"), t("T10    玩家 ID", "T10    Player ID", "T10    プレイヤーID")),

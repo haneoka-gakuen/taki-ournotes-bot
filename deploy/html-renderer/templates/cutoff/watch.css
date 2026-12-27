@@ -81,6 +81,8 @@ main.broad.watch section:first-of-type {margin-top:0}
 .watch .w-trend circle:last-of-type {fill:#ffda88}
 .watch .w-table {display:flex; flex-direction:column}
 .watch .w-line {display:grid; grid-template-columns:1.16fr 1fr 1.27fr 1.13fr; gap:10px; min-height:68px; padding:9px 16px; align-items:center; font-size:34px; flex:auto}
+.watch .w-detail.w-recent {grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start}
+.watch .w-recent .w-line {grid-template-columns:1.36fr .84fr .94fr 1.36fr}
 .watch .w-line:nth-child(even) {background:#252644}
 .watch .w-line>* {text-align:right; white-space:nowrap; min-width:0}
 .watch .w-line>time,.watch .w-line>:first-child {text-align:left}

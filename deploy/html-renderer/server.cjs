@@ -47,7 +47,9 @@ async function readRequest(socket) {
   }
   const size = (await read(4)).readUInt32BE()
   check(size > 0 && size <= 16_000_000, 'header')
-  const {protocol, template, model, width, scale, media} = JSON.parse((await read(size)).toString('utf8'))
+  const {protocol, template: requested, model, width, scale, media} = JSON.parse((await read(size)).toString('utf8'))
+  const template = requested === 'cutoff-period' || requested === 'arena-rank-period'
+    ? requested.slice(0, -'-period'.length) : requested
   check(protocol === VERSION && typeof template === 'string' && /^[a-z][a-z0-9-]{0,60}$/.test(template), 'template')
   check(Number.isInteger(width) && width >= 100 && width <= 32768 && Number.isFinite(scale) && scale >= 0.25 && scale <= 4, 'viewport')
   check(Array.isArray(media) && media.length <= 4096 && model && typeof model === 'object', 'media')

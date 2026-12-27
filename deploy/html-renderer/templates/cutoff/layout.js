@@ -54,28 +54,28 @@ function portrait(favorite){
 }
 
 // Each board has its own clock and scale. Rows never borrow data from a different song or league.
-function header(){
- const mark=(label,ms)=>{
-   if(!ms)return ''
-   const t=time(ms,'long')
-   return '<div class="epoch"><span>'+label+'</span><time>'+t.slice(0,10)+' <b>'+t.slice(11,16)+'</b></time></div>'
- }
- const src=e.banner||page.logo
- const image=src?'<img class="banner" src="'+esc(src)+'" alt="">':''
- const kind=page.arena?'激奏舞台':'挑战演出'
- const number=page.arena?'第 '+e.id+' 赛季':'#'+esc(e.id)
- const extra=[page.filter,page.pages].filter(Boolean).map(t=>'<span class="filter">'+esc(t)+'</span>').join('')
- return '<header class="mast">'+image+'<div class="identity"><h1>'+esc(e.title)+'</h1>'+
-   '<div class="spec"><strong>'+kind+'</strong><b>'+number+'</b><span>'+esc(region)+' '+esc(page.timezone)+'</span>'+
-   '<span class="'+(e.active?'plus':'')+'">'+esc(e.state)+'</span>'+extra+'</div></div>'+
-   '<div class="range">'+mark(page.arena?'赛季开始':'活动开始',e.start)+mark(page.arena?'赛季结束':'活动结束',e.end)+'</div></header>'
+function rankingBoosters(event){
+ return (event.boosters||[]).map(group=>({
+   type:group.type==='logos'?'logos':'colors',rate:group.rate==null?null:esc(group.rate),
+   items:group.items.map(item=>({id:esc(item.id),src:item.src?esc(item.src):'',label:esc(item.label)}))
+ }))
+}
+function header(event,heading='',state=event.state){
+ const local=ms=>ms?time(ms,'long').slice(0,16):''
+ const extra=[heading,page.filter,page.pages].filter(Boolean).map(v=>'<strong>'+esc(v)+'</strong>').join('')
+ const data={ranking:true,id:esc(event.id),title:esc(event.title),originalTitle:esc(event.originalTitle||''),
+   banner:event.banner?esc(event.banner):'',mode:'挑战演出',server:esc(region),zone:esc(page.timezone),
+   status:esc(state||''),start:local(event.start),end:local(event.end),boosters:rankingBoosters(event)}
+ const offset=(zone<0?'-':'+')+pad(Math.abs(zone))+':00'
+ return '<header class="list ranking-intro">'+eventIntro(data,offset,extra)+'</header>'
 }
 function arenaHeader(){
  const mark=page.logo?'<img src="'+esc(page.logo)+'" alt="'+esc(e.title)+'">':'<b>'+esc(e.title)+'</b>'
  const where=[region,page.timezone,page.filter].filter(Boolean).map(esc).join('　')
- const labels=page.labels.map(([k,v])=>'<span>'+esc(k)+' <b>'+esc(v)+'</b></span>').join('')
+ const labels=fields=>fields?.length?'<div class="labels">'+
+    fields.map(([k,v])=>'<span>'+esc(k)+' <b>'+esc(v)+'</b></span>').join('')+'</div>':''
  return '<header class="stage"><div>'+mark+'<h1>'+esc(page.title)+'</h1><strong>第 '+e.id+' 赛季</strong>'+
-    '<span>'+where+'</span></div><div class="labels">'+labels+'</div></header>'
+    '<span>'+where+'</span></div>'+labels(page.seasonDates)+labels(page.labels)+'</header>'
 }
 function apPlot(data){
  const points=data.points
@@ -175,7 +175,7 @@ function board(b){
 async function renderRanking(main){
  main.className='broad standings cols-'+page.columns+(page.dense?' dense':'')+(page.arena?' arena':'')
  if(page.arena)main.style.setProperty('--band',page.color)
- main.innerHTML=(page.arena?arenaHeader():header())+page.boards.map(board).join('')+
+ main.innerHTML=(page.arena?arenaHeader():header(e))+page.boards.map(board).join('')+
     (page.plots||[]).map(apPlot).join('')+page.notes.map(t=>'<p class="notice">'+esc(t)+'</p>').join('')
  await document.fonts.ready
  const nodes=[...main.querySelectorAll('.name,.pid,.traits,.local,.score,.gap,h2,.rail .slot,.rank-ring > span,.move')]

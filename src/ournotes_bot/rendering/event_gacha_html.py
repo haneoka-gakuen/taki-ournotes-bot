@@ -118,6 +118,12 @@ def _track(song, src):
                         for n in (levels.get(k) for k in ("EASY", "NORMAL", "HARD", "EXPERT"))])
 
 
+def event_boosters(groups, src):
+    return [dict(type="colors" if color else "logos", rate=rate,
+                 items=[_color(t) if color else _band(*t, src) for t in targets])
+            for (color, rate), targets in groups]
+
+
 def _event(view, row, record, src, locale):
     sheet, schedule = view.activity_sheet, row.schedule
     start, end = times(schedule)
@@ -127,9 +133,7 @@ def _event(view, row, record, src, locale):
                 mode=mode(record), zone=zone(sheet), server=sheet.server, start=start, end=end,
                 status=status(schedule) if sheet.has_status and not sheet.stale else "")
     if view.layout == "list":
-        boosters = [dict(type="colors" if color else "logos", rate=rate,
-                         items=[_color(t) if color else _band(*t, src) for t in targets])
-                    for (color, rate), targets in shared_targets(record)]
+        boosters = event_boosters(shared_targets(record), src)
         return dict(base, banner=src(record.image_url), boosters=boosters, cards=_event_cards(record, src))
     tracks = [_track(song, src) for song in record.trial_songs or record.challenge_songs] if record else []
     tracks.extend(dict(id=r.song_id, title=r.title, cover=src(r.image_url), regular="", event="", levels=[])

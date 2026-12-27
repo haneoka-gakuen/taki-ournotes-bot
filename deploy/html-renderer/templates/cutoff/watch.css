@@ -6,24 +6,17 @@ main.broad.watch {
 }
 main.broad.watch section {margin:34px 0 0}
 main.broad.watch section:first-of-type {margin-top:0}
-.watch .plus,.watch .w-kind,.watch .w-seq,.watch .w-total {color:var(--green)}
+.watch .plus,.watch .w-seq,.watch .w-total {color:var(--green)}
 .watch .minus {color:var(--pink)}
 .watch .flat {color:#dee3f3}
 .watch .w-page {font-size:.66em; margin-left:24px; color:var(--green); white-space:nowrap}
 .watch .w-filter {color:var(--green); overflow-wrap:anywhere}
-.watch .w-hero,.watch .w-profile-head {
+.watch .w-profile-head {
   display:flex; align-items:center; gap:52px; padding:38px 43px;
   background:linear-gradient(110deg,#293456,#222644);
 }
-.watch .w-banner {width:760px; height:326px; object-fit:contain; flex:none}
-.watch .w-hero>div {flex:1; min-width:0}
-.watch h1 {font:700 60px/1.23 var(--number); color:#fff; overflow-wrap:anywhere}
-.watch .w-spec {display:flex; gap:14px 22px; flex-wrap:wrap; align-items:center; font-size:36px; color:#d0e8fa; margin:13px 0 28px}
-.watch .w-zone {margin-left:auto}
-.watch .w-date {display:flex; justify-content:space-between; gap:15px; color:var(--soft); font-size:36px; padding:7px 0}
-.watch .w-date time {font-size:40px; color:#fff; font-weight:590; white-space:nowrap}
-.watch .w-head {display:flex; align-items:center; justify-content:space-between; gap:34px; padding:14px 32px; min-height:125px; background:#2b314e}
-.watch .w-head>span {flex:none; color:var(--soft); font-size:32px}
+.watch .w-head {display:flex; align-items:center; justify-content:space-between; gap:34px; padding:14px 48px; min-height:125px; background:#2b314e}
+.watch .w-head>span {flex:none; color:var(--soft); font-size:36px}
 .watch .w-head b {font-weight:535; color:#fff}
 .watch .w-key {display:flex; align-items:center; gap:22px; min-width:0}
 .watch .w-key>div {min-width:0}
@@ -103,6 +96,8 @@ main.broad.watch.w-history {padding:0}
 .watch .w-term {display:grid; grid-template-columns:465px minmax(0,1fr); padding:30px 44px; gap:56px; align-items:center}
 .watch .w-term:nth-child(even) {background:#252643}
 .watch .w-poster {width:420px; height:180px; object-fit:contain; display:block; flex:none}
+.watch .w-boost {width:308px; zoom:1.5; font-size:23px}
+.watch .w-boost img {display:block; object-fit:contain}
 .watch .w-event-name {display:grid; gap:7px; margin-top:12px; min-width:0}
 .watch .w-event-name>div {display:flex; flex-wrap:wrap; gap:6px 20px; color:var(--soft); font-size:30px; align-items:center}
 .watch .w-seq {font-size:36px; font-weight:660}

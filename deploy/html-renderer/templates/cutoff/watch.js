@@ -12,16 +12,16 @@ async function renderWatch(main) {
   const pageNumber=page.pages?label(esc(page.pages),'w-page'):''
   const zone=esc(page.region+' '+page.timezone)
   const filter=page.filter?label(esc(page.filter),'w-filter'):''
-  const category=page.arena?'激奏舞台':'挑战演出'
   const who='<div class="w-who"><strong>'+kind+pageNumber+'</strong>'+label(zone)+filter+'</div>'
 
   function heading(event){
     const state=!event.start||!event.end?'':page.now<event.start?'尚未开始':page.now>event.end?'已结束':'进行中'
+    if(!page.arena)return header(event,kind,state)
     const dates=[['开始',event.start],['结束',event.end]].filter(d=>d[1]).map(([key,value])=>
-      '<div class="w-date">'+(page.arena?'赛季':'活动')+key+'<time>'+fullDate(value)+'</time></div>').join('')
-    return '<header class="w-hero">'+img(event.banner,'w-banner')+'<div><h1>'+esc(event.title)+pageNumber+'</h1>'+
-      '<div class="w-spec">'+(page.arena?'赛季':category)+' #'+event.id+label(kind,'w-kind')+
-      label(zone,'w-zone')+label(state)+filter+'</div>'+dates+'</div></header>'
+      '<span>赛季'+key+' <b>'+fullDate(value)+'</b></span>').join('')
+    return '<header class="stage"><div><h1>激奏 · '+kind+pageNumber+'</h1><strong>第 '+event.id+
+      ' 赛季</strong><span>'+zone+'　'+state+'</span></div><div class="labels">'+dates+'</div>'+
+      (filter?'<div class="labels">'+filter+'</div>':'')+'</header>'
   }
 
   function identity(player,sub=''){
@@ -159,7 +159,9 @@ async function renderWatch(main) {
     const show=[period.start,period.end].some(t=>t&&year(t)!==page.year)
     const date=t=>t?(show?time(t,'long').slice(0,10):time(t,'date')):'—'
     const duration=(period.start||period.end)?date(period.start)+'–'+date(period.end):''
-    const title=img(period.banner,'w-poster')+'<div class="w-event-name"><div>'+label('#'+period.id,'w-seq')+
+    const bonuses=!period.outside&&period.boosters?.length?
+      '<div class="list w-boost">'+eventBoosts(rankingBoosters(period))+'</div>':''
+    const title=img(period.banner,'w-poster')+bonuses+'<div class="w-event-name"><div>'+label('#'+period.id,'w-seq')+
       label(duration)+'</div><strong>'+esc(period.title)+'</strong></div>'
     const values=period.outside?label('全部榜外','w-away'):period.rows.map(r=>{
       const song=!!(r.music||r.band)

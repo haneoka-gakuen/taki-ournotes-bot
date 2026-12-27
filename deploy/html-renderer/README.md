@@ -73,7 +73,11 @@ docker run -d --init --name "$name" --pull never --network none \
   --mount "type=bind,src=$release/ipc,dst=/run/taki-render" "$image"
 ```
 
+活动列表和挑战演出榜单共用 `controls/event-intro.js` 与 `controls/event-intro.css`。修改后运行 `python deploy/html-renderer/build_controls.py`，将两个模板生成的 JS 和 CSS 一起提交。
+
 ## 启用与回退
+
+带活动或赛季信息的榜图使用 `cutoff-period` 与 `arena-rank-period` 请求名。更新渲染镜像和模板时请保持版本一致。旧镜像无法识别这两个请求名时，后端会在剩余时间允许的情况下用同一份榜单数据在本地绘制。
 
 先检查容器仅有上述三处挂载，没有端口映射，网络为 `none`，日志出现 `ready 1`，套接字 `$release/ipc/render.sock` 仅供运行用户访问。准备独立缓存，在不带账号的测试进程设置 `OURNOTES_HTML_SOCKET` 为该套接字的绝对路径。至少核对两类全列表、五团详情、短图和超长图、普通和镜像谱面、活动与卡池、人物、激奏舞台和两类榜线。检查图尾、跨块接缝、格式、预算和容器内存，再随通过验证的 Taki 版本启用同一配置。渲染服务不需要监听 TCP。
 

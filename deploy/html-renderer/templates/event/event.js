@@ -1,9 +1,4 @@
 const view = readSheet()
-const photo=(src,alt='',cls='')=>src ? `<img src="${src}" alt="${alt}" class="${cls}">`:'<span class="unknown">暂无图像</span>'
-const idTag=id=>`<b class="id">#${id}</b>`
-const badge=v=>!v?'':`<span class="state ${v==='进行中'?'on':''}">${v || '状态未知'}</span>`
-const logo=b=>b.src?photo(b.src,b.label,'band band'+b.id):'<span>'+b.label+'</span>'
-const orb=(src,label)=>photo(src,label,'orb')
 function activityHeader(e){
  const server=e.server
  const status=e.status&&e.status!=='时间窗内'?badge(e.status):''
@@ -120,13 +115,6 @@ function detail(e){
  <div class="songs">${e.tracks.map(playlistTrack).join('')}</div></section>`:''}
  ${e.pools.length?`<section class="linked-pools adjacent"><h2>关联卡池 <span>${e.zone}</span></h2>${e.pools.map(linkedPool).join('')}</section>`:''}`
 }
-function eventDate(s){
- if(!s)return '<span>时间未知</span>'
- return '<time datetime="'+s.replaceAll("/","-").replace(" ","T")+view.utcOffset+'">'+s.slice(0,10)+'<b>'+s.slice(11)+'</b></time>'
-}
-function percent(n){
- return '<strong class="rate"><span>+</span>'+n+'<span>%</span></strong>'
-}
 function cardFace(c){
  const label=(c.kind==='member'?'成员卡':'留影卡')+' #'+c.id+' '+c.rarity
  return '<div class="mini '+c.kind+'" data-digits="'+String(c.id).length+'" data-card="'+c.id+'" data-rarity="'+c.rarity+'">'+
@@ -156,20 +144,9 @@ function cardLine({featured,rewards}){
  return '<div class="related">'+(picked?'<div class="picked">'+picked+'</div>':'')+
   (earned?'<div class="earned">'+earned+'</div>':'')+'</div>'
 }
-function booster(items,cls,make,rate){
- if(!items.length)return ''
- return '<div class="'+cls+'">'+items.map(make).join('')+(rate==null?'':percent(rate))+'</div>'
-}
 function issue(r){
- const title=r.title,cards=r.cards
- const boost=r.boosters.map(b=>booster(b.items,b.type,b.type==='logos'?logo:a=>orb(a.src,a.label),b.rate)).join('')
- const bonuses=boost?'<div class="boost">'+boost+'</div>':''
- const date=(v,k)=>'<div class="when"><span>'+k+'</span>'+eventDate(v)+'</div>'
- const times='<div class="schedule">'+date(r.start,'开始')+date(r.end,'结束')+'</div>'
- const words='<div class="meta">'+idTag(r.id)+'<span>'+r.mode+'</span><span class="region">'+r.server+' <span>'+r.zone+'</span></span>'+badge(r.status)+'</div>'+
-  '<strong class="eventname" lang="'+(title===r.originalTitle?'ja':'zh-Hans')+'">'+title+'</strong>'
- return '<article class="'+(r.status==='进行中'?'active':'')+'" data-id="'+r.id+'"><div class="intro">'+
-  '<div class="front">'+photo(r.banner,r.title,'banner')+bonuses+'</div><div class="desc">'+words+times+'</div></div>'+cardLine(cards)+'</article>'
+ return '<article class="'+(r.status==='进行中'?'active':'')+'" data-id="'+r.id+'">'+
+  eventIntro(r,view.utcOffset)+cardLine(r.cards)+'</article>'
 }
 function listing(scene){
  const entries=scene.entries

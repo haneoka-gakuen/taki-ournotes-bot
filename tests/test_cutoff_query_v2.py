@@ -201,6 +201,17 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual(stale.board_label(boards[1]), '')
         self.assertEqual(_with_movements(replace(answer, boards=(empty,)), self.source, None).status, 'data_unavailable')
 
+    def test_period_headers_require_matching_templates_without_changing_the_sheet(self):
+        from ournotes_bot.application import replies
+        from ournotes_bot.rendering.html_sheet import HtmlSheet
+
+        for template in ('cutoff', 'arena-rank'):
+            sheet = HtmlSheet(template, {'mode': 'list'}, {}, 1680)
+            with patch.object(replies, '_capture', return_value=b'image') as capture:
+                self.assertEqual(replies._capture_ranking(sheet), b'image')
+                capture.assert_called_once_with(replace(sheet, template=template + '-period'))
+                self.assertEqual(sheet.template, template)
+
     def test_template_mismatch_falls_back_on_the_same_sheet_except_after_timeout(self):
         from ournotes_bot.application import replies
         from ournotes_bot.rendering.html_sheet import HtmlRenderError, HtmlSheet

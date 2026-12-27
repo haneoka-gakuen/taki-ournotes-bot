@@ -13,6 +13,7 @@ from .haneoka_theme import prepared_render_assets
 from .image_output import canvas_budget, encode_image, reclaim_after_render
 from .night_board import DIM, INK, MUTED, Sheet, measure, number, wrap
 from .night_plot import _ticks
+from .ranking_intro import intro
 
 _UP, _DOWN, _GRAY = '#83e7cd', '#ff9eaf', '#aebbd4'
 _BASE, _STRIPE = '#1c1b33', '#252541'
@@ -81,44 +82,6 @@ def _extent(page):
     return '指定名次'
 
 
-def _mast(c, page, art, height):
-    event = page['event']
-    wide = page['columns'] > 1
-    c.gradient(0, 0, c.width, height, '#293357', '#1b1b35')
-    edge = c.width - 42
-    banner = event.get('banner')
-    image_width = 1080 if page['columns'] == 3 else 825 if wide else 766
-    left = 42
-    if banner and art.paste(c, banner, left, 35, image_width, height - 70):
-        left += image_width + (74 if wide else 52)
-    beside = wide or left == 42
-    date_width = min(1220, max(680, round(c.width * .27)))
-    date_x = edge - date_width if beside else left
-    name_width = date_x - left - 48 if beside else edge - left
-    size = 116 if page['columns'] == 3 else 86 if wide else 57
-    title = event.get('title') or ''
-    lines = wrap(title, name_width, size, True)
-    if len(lines) > 2:
-        size = max(18, size * 2 // len(lines))
-        lines = wrap(title, name_width, size, True)
-        if len(lines) > 2:
-            lines = (title,)
-    y = (height / 2 if beside else 143) - 35
-    c.paragraph(left, y, lines or (), size, size * 1.05, INK, True, width=name_width)
-    y += (size * .65 if len(lines) < 2 else size * 1.15) + (25 if wide or not beside else 13)
-    label = '挑战演出  #' + str(event['id'])
-    c.text(left, y, label, 43 if wide else 35, '#bfdeed', True, width=name_width * .36)
-    scope = '  '.join(v for v in (_scope(page), event.get('state')) if v)
-    c.text(left + name_width, y, scope, 40 if wide else 34, MUTED, align='right', width=name_width * .62)
-    center = height / 2 if beside else height - 119
-    for shift, name, key in ((-1, '活动开始', 'start'), (1, '活动结束', 'end')):
-        if event.get(key) is not None:
-            cy = center + shift * (49 if wide else 31)
-            c.text(date_x, cy, name, 45 if wide else 35, MUTED)
-            c.text(edge, cy, _date(page, event[key], '%Y/%m/%d %H:%M'),
-                   54 if wide else 40, INK, True, 'right', (edge - date_x) * .71)
-
-
 def _period(page, board):
     step, end = board.get('step'), board.get('endAt')
     if not step or not end:
@@ -165,7 +128,8 @@ def _arena_head(c, page, board, art):
     left = 330 + min(584, measure(title, 69, True))
     c.text(left, 80, f"第 {event['id']} 赛季", 46, _UP, True, width=242)
     c.text(c.width - 42, 80, _scope(page), 41, MUTED, align='right', width=c.width - left - 314)
-    _timings(c, 42, 166, c.width - 84, page['labels'], 40)
+    for line, fields in enumerate(row for row in (page['seasonDates'], page['labels']) if row):
+        _timings(c, 42, 166 + line * 72, c.width - 84, fields, 40)
 
 
 def _arena_plot(c, page, plot, y):
@@ -468,10 +432,9 @@ def paint(sheet, card_face):
     columns = page['columns']
     width = (sheet.width - 32 * (columns - 1)) // columns
     if page['arena']:
-        header = 218 if page['labels'] else 146
+        header = (218 if page['labels'] else 146) + (72 if page['seasonDates'] else 0)
     else:
-        header = 528 if columns == 3 else 421 if columns == 2 else (
-            406 if page['event'].get('banner') in sheet.assets else 244)
+        header = intro(page, sheet.width)
     row_height = 174 if page['dense'] else 220
     groups = []
     y = header
@@ -508,7 +471,7 @@ def paint(sheet, card_face):
             if page['arena']:
                 _arena_head(c, page, boards[0], art)
             else:
-                _mast(c, page, art, header)
+                intro(page, sheet.width, c=c, art=lambda *args: art.paste(c, *args))
             for top, group in groups:
                 for j, board in enumerate(group):
                     _board(c, page, board, art, card_face, j * (width + 32), top, width, row_height)

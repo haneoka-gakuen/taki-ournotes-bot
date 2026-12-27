@@ -3,12 +3,13 @@
 // Work only with the requested sheet. No client-side ranking or recapture.
 async function drawArenaPanel(d, main) {
   const logo = band => '<img src="' + safe(d.logoPrefix) + band + '.png" alt="">'
+  const timings = fields => fields?.length ? '<div class="av-times">' +
+    fields.map(([label, value]) => '<span>' + safe(label) + '<b>' + safe(value) + '</b></span>').join('') +
+    '</div>' : ''
   const header = '<div class="av-head"><div class="av-title">' +
     (d.band ? logo(d.band) : '') + '<strong>' + safe(d.title) + '</strong>' +
     '<span>第 ' + d.season + ' 赛季</span><div>' + safe(d.region) + '　' + safe(d.zone) +
-    '</div></div>' + (d.times.length ? '<div class="av-times">' +
-      d.times.map(([label, value]) => '<span>' + safe(label) + '<b>' + safe(value) + '</b></span>').join('') +
-      '</div>' : '') + '</div>'
+    '</div></div>' + timings(d.seasonDates) + timings(d.times) + '</div>'
 
   function position(tier, rank, suffix) {
     const tied = rank != null && rank !== tier

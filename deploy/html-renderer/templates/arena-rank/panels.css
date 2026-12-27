@@ -13,10 +13,10 @@ main.av-sheet .notice { margin:12px 47px 0; font-size:46px; line-height:1.3; col
 .av-title, .av-times { display:flex; align-items:baseline; gap:34px }
 .av-title { align-items:center; min-height:91px }
 .av-title img { width:204px; height:105px; object-fit:contain }
-.av-title strong { font-size:72px; line-height:1.19; letter-spacing:2px }
-.av-title span { color:#8be6d7; font-size:49px; font-weight:570 }
-.av-title>div { margin-left:auto; color:#e1e9fa; font-size:43px }
-.av-times { justify-content:space-between; gap:14px; margin-top:24px; flex-wrap:wrap }
+.av-title strong { font-size:68px; line-height:1.2; font-weight:650 }
+.av-title span { color:#8be6d7; font-size:48px; font-weight:570 }
+.av-title>div { margin-left:auto; color:#e1e9fa; font-size:42px }
+.av-times { justify-content:space-between; font-variant-numeric:tabular-nums; gap:14px; margin-top:24px; flex-wrap:wrap }
 .av-times span { color:#bdcbe5; font-size:40px; font-weight:455; display:flex; align-items:baseline; gap:16px }
 .av-times b { color:#f3f6ff; font-size:42px; font-weight:510 }
 .av-band-row, .av-grid { display:grid; margin:0 20px; align-items:stretch }

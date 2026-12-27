@@ -36,8 +36,10 @@ def _record_height(record):
 
 
 def _period_height(pair):
-    _, rows = pair
-    return 155 if all(r.state == '未进前百' for r in rows) else 120 + 100 * len(rows)
+    period, rows = pair
+    if all(r.state == '未进前百' for r in rows):
+        return 155
+    return max(510 if period.art else 240, 120 + 100 * len(rows))
 
 
 def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):

@@ -13,6 +13,7 @@ from .catalog_layout import card_level
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet
 from .night_board import rank_suffix
+from .ranking_header import decorate_event
 from .ranking_profiles import profile_budget, roster_profiles
 from .ranking_html_assets import attach, region_hours, resolve
 
@@ -132,7 +133,7 @@ def _sheet(model, files):
     return HtmlSheet("cutoff", model, files, width, scale)
 
 
-def _event_page(answer, boards, *, assets, load, server_label, catalogs,
+def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog,
                 song_bands, load_profile, pages, budget):
     event = answer.event
     ranks = answer.ranks
@@ -161,6 +162,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
         "positions": list(ranks), "selection": answer.request.target_rank, "boards": [],
         "mode": {"near": "near", "range": "list", "trend": "overview", "discrete": "detail"}[answer.request.mode],
     }
+    decorate_event(model["event"], catalog, event.server, event.source, event.metadata_version, files, load)
     for board, group in zip(boards, details):
         total = board is answer.total
         stats = answer.movement(board)
@@ -193,7 +195,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs,
 
 
 def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, timezone_label=None,
-                  catalogs=({}, {}), song_bands=None, load_profile=None):
+                  catalogs=({}, {}), song_bands=None, load_profile=None, catalog=None):
     boards = ((answer.total,) if answer.total else ()) + answer.boards
     visible = [b for b in boards if any(b.score(i) is not None for i in answer.ranks)
                or answer.unavailable_song(b)]
@@ -203,7 +205,7 @@ def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, time
     budget = profile_budget()
     for i in range(count):
         yield _event_page(answer, visible[i * per_page:(i + 1) * per_page], assets=assets, load=load, catalogs=catalogs,
-                          song_bands=song_bands, server_label=server_label, load_profile=load_profile, budget=budget,
+                          catalog=catalog, song_bands=song_bands, server_label=server_label, load_profile=load_profile, budget=budget,
                           pages=f"{i + 1}/{count}" if count > 1 else "")
 
 

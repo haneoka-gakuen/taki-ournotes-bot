@@ -78,6 +78,13 @@ def _meter(value, axis, scale):
     return (axis, height, FALL) if value < 0 else (axis - height, height, None)
 
 
+def season_dates(sheet):
+    """Use the selected season's local calendar, independently of observation times."""
+    return [(label, stamp(value, sheet.region, '%Y/%m/%d %H:%M'))
+            for label, value in (('赛季开始', getattr(sheet, 'start', None)),
+                                 ('赛季结束', getattr(sheet, 'end', None))) if value is not None]
+
+
 def _five(sheet):
     boards = sheet.all_bands
     observed, prior, rows = [], [], []
@@ -109,7 +116,7 @@ def _five(sheet):
         change = any(c.get('change') for c in values)
         rows.append(dict(position=position, suffix=rank_suffix(position), cells=values, change=change, meter=bool(gains),
                          height=108 + 48 * change + 57 * bool(gains)))
-    times = [('赛季截止', stamp(sheet.end, sheet.region))]
+    times = []
     if prior:
         times.append(('AP 对比', _span(prior, sheet.region)))
     if observed:
@@ -292,7 +299,8 @@ def arena_panel(sheet):
         return None
     region = REGIONS[sheet.region]
     panel.update(region=region.label, zone='UTC' + format(region_hours(region), '+d'),
-                 season=sheet.season, band=None if panel['panel'] == 'five' else result.band,
+                 season=sheet.season, seasonDates=season_dates(sheet),
+                 band=None if panel['panel'] == 'five' else result.band,
                  logoPrefix='assets/' + ('' if region.catalog == 'jp' else 'intl-') + 'logo-')
     if 'columns' in panel:
         total = sum(width for _, width in panel['columns'])
@@ -339,7 +347,6 @@ def solo_summary(sheet):
     labels = []
     if compare:
         title = f'T{result.rows[0].position} 榜线' if singles else '激奏榜线'
-        labels.append(('赛季截止', stamp(sheet.end, region)))
         if comparisons:
             labels.append(('AP 对比' if singles else '档位 AP 对比', _span(comparisons, region)))
     else:
@@ -354,5 +361,6 @@ def solo_summary(sheet):
         labels.append(('分差基准', base))
     if observed:
         labels.append(('观测', _span(observed, region)))
-    return dict(title=title, labels=labels, plots=_single_plots(result, region) if singles else [],
+    return dict(title=title, labels=labels, seasonDates=season_dates(sheet),
+                plots=_single_plots(result, region) if singles else [],
                 color=BAND_COLORS[result.band - 1]), rows

@@ -915,6 +915,9 @@ def _capture(sheet, *, candidate=None, locale=None, catalog=None, chart_version=
 def _capture_ranking(sheet, *, arena=None):
     """A separately deployed renderer may still have the previous leaderboard templates."""
     try:
+        # Only a renderer with these headers can consume the additional period fields.
+        if sheet.template in {"cutoff", "arena-rank"}:
+            return _capture(replace(sheet, template=sheet.template + "-period"))
         return _capture(sheet)
     except (html_sheet.HtmlRenderError, ConnectionError, FileNotFoundError) as exc:
         from ..rendering.ranking_html_assets import artwork_time
@@ -1348,14 +1351,15 @@ def render_prepared_inner(reply, result, repository, locale, candidate=None):
             if answer.message or answer.request.numeric_only or not answer.event:
                 return PreparedReply(reply, complete_text=True)
             capture=getattr(repository, 'capture_catalog', None)
-            saved=capture().source_snapshot if capture is not None else None
+            catalog = capture() if capture is not None else None
+            saved = catalog.source_snapshot if catalog else None
             from ..data import Card, SupportCard
             from ..sources.moenotes_events import display_time, zone_label
             records=cards_for(saved,answer.event.server)
             catalogs=tuple({key:cls(**value) for key,value in rows.items()} for cls,rows in zip((Card,SupportCard),records))
             assets=load_artwork(repository.event_cutoffs,answer.event,(answer.event.banner,*(b.song.jacket for b in answer.boards)))
             try:
-                options = dict(assets=assets, catalogs=catalogs, load_profile=profile_thumbnail,
+                options = dict(assets=assets, catalogs=catalogs, catalog=catalog, load_profile=profile_thumbnail,
                                song_bands=bands_for(saved, answer.event.server),
                                display_time=display_time, server_label=answer.total_region_label,
                                timezone_label=zone_label(answer.event.server))

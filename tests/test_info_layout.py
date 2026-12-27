@@ -264,6 +264,37 @@ class InformationLayoutTests(unittest.TestCase):
 
 
 class ArenaPanelTests(unittest.TestCase):
+    def test_ranking_boosters_use_only_matching_challenge_and_region(self):
+        from types import SimpleNamespace
+        from ournotes_bot.domain.info_catalog import ActivityFact, ActivityInfo, ActivitySection, CHALLENGE_EVENT
+        from ournotes_bot.rendering.ranking_header import decorate_event
+
+        bonus = ActivityFact('蓝', bonus_attribute=2, simple_target=True, bonus_constraint=2,
+                             bonus_tiers=(('活动 PT 加成', (15, 18)),))
+        activity = ActivityInfo(7, '同名', {}, event_type_id=CHALLENGE_EVENT, release='v1',
+                                details=(ActivitySection('加成', (bonus,)),))
+        calendar = SimpleNamespace(records=(activity,), release='v1')
+        row = {'startAt': [100, 200, 300, None, 500], 'endAt': [110, 210, 310, None, 510]}
+        doc = {'events': {'7': row}}
+        catalog = SimpleNamespace(activity_calendars={'intl': calendar},
+                                  source_snapshot={'documents': {'intl': doc}})
+        def build(region='tw', ident=7, start=300, end=310, source='haneoka', release='v1'):
+            event = dict(id=ident, title='同名', start=start, end=end)
+            decorate_event(event, catalog, region, source, release, {}, None)
+            return event.get('boosters')
+        for server, start in [('tw', 300), ('kr', 500), ('en', 200)]:
+            group, = build(server, start=start, end=start+10)
+            self.assertEqual((group['items'][0]['label'], group['rate']), ('蓝', 18))
+        for other in (build('jp', start=100, end=110), build('kr'), build(ident=8), build(end=311),
+                      build(source='moenotes'), build(release='v2')):
+            self.assertIsNone(other)
+        from dataclasses import replace
+        row.update(startAt=[300, None, None, None, None], endAt=[310, None, None, None, None])
+        calendar.records = (replace(activity, start_at=.3, end_at=.31),)
+        self.assertEqual(build()[0]['rate'], 18)
+        self.assertIsNone(build('en', start=301))
+        self.assertIsNone(build('jp'))
+
     def panel(self, result, *, bands=()):
         from ournotes_bot.query.contracts.info import ArenaView
         sheet = ArenaView('jp', 2, 1795957200000, 1798437540000, '进行中', False, (), result, all_bands=bands)
@@ -289,6 +320,7 @@ class ArenaPanelTests(unittest.TestCase):
 
         bands = (board(1, None), board(2, 131), board(3, 141), board(4, 0, 'source_zero'), board(5, 121))
         data = self.panel(bands[0], bands=bands)
+        self.assertEqual(data['seasonDates'], [('赛季开始', '2026/11/29 22:00'), ('赛季结束', '2026/12/28 14:59')])
         self.assertIn(('AP 对比', '12/08 23:59'), data['times'])
         missing, first, second, zero, flat = data['rows'][0]['cells']
         self.assertEqual((missing['text'], zero['text'], flat['change']['text']), ('—', '0', '+1'))

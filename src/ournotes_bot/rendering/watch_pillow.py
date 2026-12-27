@@ -9,6 +9,7 @@ from io import BytesIO
 from PIL import Image
 
 from ..domain.watch_records import rank_text
+from .ranking_intro import bonus_rows, draw_bonuses, intro
 from .image_output import canvas_budget, reclaim_after_render
 from .night_board import CYAN, DIM, DOWN, INK, MUTED, RAIL, ROW, UP, Sheet, number
 
@@ -33,7 +34,8 @@ def _section_height(row, full):
 def _term_height(period, dual):
     if period['outside']:
         return 195 if dual else 122
-    return (175 if dual else 48) + max(0 if dual else 287, len(period['rows']) * 78)
+    boost = 66*len(bonus_rows(period))
+    return (175 + boost if dual else 48) + max(0 if dual else 287 + boost, len(period['rows']) * 78)
 
 
 def _groups(group, dual):
@@ -44,10 +46,40 @@ def _groups(group, dual):
         yield terms, max(_term_height(p, len(terms) > 1) for p in terms)
 
 
+def _heading(page):
+    return page.get('heading') or {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩'}[page['kind']]
+
+
+def _season_header(page, c=None):
+    from .night_board import measure, wrap
+    event = page['event']
+    filters = wrap(page['filter'], 1584, 40)
+    height = 228 + len(filters)*72
+    if c is not None:
+        c.rig(220)
+        name = '激奏 · ' + _heading(page)
+        if page['pages']:
+            name += '  ' + page['pages']
+        c.text(48, 78, name, 68, INK, True)
+        c.text(82+measure(name, 68, True), 80, f"第 {event['id']} 赛季", 48, UP, True)
+        state = '尚未开始' if page['now'] < event['start'] else '已结束' if page['now'] > event['end'] else '进行中'
+        c.text(1632, 80, f"{page['region']} {page['timezone']}　{state}", 42, MUTED, align='right')
+        zone = timezone(timedelta(hours=page['zone']))
+        for key, label in (('start', '赛季开始'), ('end', '赛季结束')):
+            value = datetime.fromtimestamp(event[key]/1000, zone).strftime('%Y/%m/%d %H:%M')
+            x = 48 if key == 'start' else 1632-measure(value, 42, True)-176
+            c.text(x, 166, label, 40, MUTED)
+            c.text(x+176, 166, value, 42, INK, True)
+        for i, line in enumerate(filters):
+            c.text(48, 238+i*72, line, 40, UP)
+    return height
+
+
 def _height(page, dual):
     if page['histories']:
         return sum(240 + sum(h for _, h in _groups(group, dual)) for group in page['histories'])
-    return 336 + sum(_section_height(row, page['kind'] == 'records') for row in page['sections'])
+    header = _season_header(page) if page['arena'] else intro(page, 1680, heading=_heading(page))
+    return header + sum(_section_height(row, page['kind'] == 'records') for row in page['sections'])
 
 
 @reclaim_after_render
@@ -221,12 +253,15 @@ def _draw(c, sheet, dual):
                                            (term['start'], term['end'])) else '%m/%d'
                     c.text(tx, ty, f"#{term['id']}  {at(term['start'], fmt)}–{at(term['end'], fmt)}", 31, CYAN, width=464)
                     c.text(tx, ty+46, term['title'], 36, INK, True, width=470)
+                    bonuses = bonus_rows(term) if not term['outside'] else []
+                    if bonuses:
+                        draw_bonuses(c, art, bonuses, x, y + (137 if two else 299), .56)
                     right = x + (774 if two else 1615)
                     if term['outside']:
                         c.text(right, y+h-36, '全部榜外', 31, DIM, align='right')
                         continue
                     for j, row in enumerate(term['rows']):
-                        ry = y + (190 if two else 62) + j*78
+                        ry = y + (190 + 66*len(bonuses) if two else 62) + j*78
                         start = x if two else x + 493
                         art(row['cover'], start, ry-32, 64, 64)
                         c.text(start+79, ry, row['title'], 33, INK, width=321 if two else 610)
@@ -237,13 +272,7 @@ def _draw(c, sheet, dual):
                             c.text(right, ry, number(int(row['score']))+suffix, 35, INK, True, 'right', 222)
                 y += h
         return
-    event = page['event']
-    art(event['banner'], 42, 24, 655, 282)
-    x = 740 if event['banner'] else 42
-    c.text(x, 70, event['title'], 58, INK, True, width=1605-x)
-    c.text(x, 151, f"#{event['id']}  {title}  {scope}", 36, UP, width=1605-x)
-    c.text(x, 237, at(event['start'], '%Y/%m/%d %H:%M')+' – '+at(event['end'], '%Y/%m/%d %H:%M'), 37, MUTED)
-    y = 336
+    y = _season_header(page, c) if page['arena'] else intro(page, sheet.width, c=c, art=art, heading=title)
     for row in page['sections']:
         c.rect(0, y, 1680, y+114, RAIL)
         art(row['cover'], 27, y+10, 94, 94)

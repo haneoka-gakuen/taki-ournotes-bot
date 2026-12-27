@@ -318,7 +318,7 @@ _MECHANIC_HEADING = re.compile(r'(?:#{1,4} [^\n]*\n)+')
 _MECHANIC_QUANTITY = re.compile(r'(?:多少|几)\s*(分钟|抽|次|分|点|倍|秒|张|个)|多少|多大|多高')
 _MECHANIC_NUMBER = r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万点]+)'
 _MECHANIC_VALUE = re.compile(
-    rf'(?:\d+|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒成]|分钟|次(?!要))'
+    rf'(?:双倍|翻倍|\d+|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒成]|分钟|次(?!要))'
     rf'|(?:加成|倍率|概率|掉率|上限|数值|保底)\s*(?:大概|约)?(?:为|是|有|等于|[=：:])?\s*{_MECHANIC_NUMBER})')
 _MECHANIC_CONDITION_QUESTION = re.compile(r'条件|限制|适用|前提|什么情况|什么时候|(?:能|可|会)否|跨期|跨池|继承')
 _MECHANIC_CONDITION = re.compile(r'仅限|只(?:能|在|限)|才|必须|须|限于|适用于|不能|不(?:跨|继承|计入|累计)|(?:达到|满足).+后|(?:各|每)(?:期|个卡池).+单独')
@@ -328,6 +328,13 @@ _PITY_THRESHOLD = re.compile(r'必(?:出|得)|保证|触发|兑(?:换|取)|交�
 
 _MECHANIC_FACTOR = re.compile(
     rf'翻倍|双倍|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍]|成[零一二三四五六七八九]?)')
+
+
+# Match points or bare amounts only in a claim about a factor. IDs, dates,
+# note counts and unrelated calculations can occur in the same answer.
+_FACTOR_FIELD = re.compile(r'(?:加成|倍率|概率|掉率|效率)$')
+_FACTOR_VALUE = re.compile(_MECHANIC_FACTOR.pattern +
+    r'|(?P<amount>[+-]?(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)(?:点|分)?)')
 
 
 def _clarifying_subject(text, question):
@@ -343,16 +350,13 @@ def _clarifying_subject(text, question):
     return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
 
 
-def _visible_factor_sources(messages, seen, message_id):
-    """Only use the current preview and fields in the model's actual input."""
+def _visible_factor_sources(messages, seen, question):
+    """Only current tool evidence can support a rule. A preview is not a verified message."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return
     for message in messages:
-        if message['role'] == 'user' and 'quote_preview' in message['content']:
-            try:
-                data = json.loads(message['content'])
-            except ValueError:
-                continue
-            if isinstance(data, dict) and data.get('message_id') == message_id and data.get('quote_preview'):
-                yield 'quote', data['quote_preview']
         if message['role'] != 'tool' or message.get('tool_call_id') not in seen:
             continue
         name = seen[message['tool_call_id']][0][0]
@@ -363,9 +367,12 @@ def _visible_factor_sources(messages, seen, message_id):
             continue
         data = result.get('data')
         if isinstance(data, str):
-            yield name, data
+            if not server or (server in ('jp', 'intl') and data.startswith(_REGION_NAME[server])):
+                yield name, data
         elif isinstance(data, dict):
             for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
+                if server and row.get('server') != server:
+                    continue
                 fields = row.get('fields', {})
                 for skill in fields.get('skills', ()):
                     if skill.get('description'):
@@ -389,7 +396,7 @@ def _unplanned_factor_missing(text, question, sources):
         parts = compact(value).rstrip('。').split('。')
         owners = set()
         for part in parts:
-            item = _MECHANIC_FACTOR.search(part)
+            item = _MECHANIC_FACTOR.search(part) or _FACTOR_VALUE.search(part)
             if (not item or item.end() != len(part) or _MECHANIC_CONDITION.search(part)
                     or re.search(r'[，,；;！？!?]', part)):
                 return False
@@ -405,18 +412,19 @@ def _unplanned_factor_missing(text, question, sources):
             clause = compact(part)
             if origin != 'answer' and clause.endswith(('?', '？')):
                 continue
-            for item in _MECHANIC_FACTOR.finditer(clause):
+            for item in _FACTOR_VALUE.finditer(clause):
                 subject = re.sub(r'(?:为|是|有|[:：])$', '', clause[:item.start()])
                 suffix = re.match(r'(加成|倍率|概率|掉率|效率)', clause[item.end():])
                 if suffix:
                     subject += suffix[0]
-                if asked and origin != 'song_analysis':
+                if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|约|等于|[=≈])$', '', subject)):
+                    if not (asked and not subject and item.end() == len(clause)):
+                        continue
+                if asked:
                     owner = asked[1].removesuffix(asked[2])
                     if origin == 'answer' and subject in ('', owner, asked[2]):
                         subject = asked[1]
-                    elif not owner and not subject:
-                        subject = asked[1]
-                    elif origin != 'answer' and subject != asked[1]:
+                    elif origin != 'answer' and (not owner or subject != asked[1]):
                         continue
                 yield subject, item[0]
 
@@ -424,10 +432,10 @@ def _unplanned_factor_missing(text, question, sources):
     if not required:
         return False
     draft = compact(re.sub(r'\[W\d+\]', '', text)).rstrip('。')
-    for name, source in sources:
-        if name != 'song_analysis' and compact(source).rstrip('。') != draft and not short_facts(source):
+    for _, source in sources:
+        if compact(source).rstrip('。') != draft and not short_facts(source):
             continue
-        required.difference_update(claims(source, name))
+        required.difference_update(claims(source, 'source'))
     return bool(required)
 
 
@@ -3037,6 +3045,11 @@ class ChatAgent:
                     and (pending := self.tasks.knowledge_plan(request, valid_source)) is not None
                     and pending.coverage()['status'] != 'completed'):
                 settings_reply = '你想改查哪张卡？'
+                # Preserve the original receipt without extending its lifetime.
+                # A delayed clarification cannot restore a replaced scope.
+                if saved_scope and saved_scope[0] == pending.delivery and saved_scope[0] in history_ids:
+                    work.knowledge_context = saved_scope
+                    work.knowledge_target = saved_scope[3] if len(saved_scope)>3 else None
             self.audit(self.store.begin,work,context)
             if cancel_now:
                 # The new task already excludes the old plan. Record the cancellation
@@ -3678,12 +3691,23 @@ class ChatAgent:
                                      or web_citations or work.quote_turn_only)
                                 and (marker or _MECHANIC_VALUE.search(text)))
                                or _unplanned_factor_missing(text, work.public_question,
-                                    _visible_factor_sources(messages, seen, request.message_id)))):
+                                    _visible_factor_sources(messages, seen, work.public_question)))):
                         # Another attempted tool or an unrelated hit cannot
                         # support a quantity. A direct lookup can still quote
                         # a matching, visible source without creating a task.
                         text, reply = unplanned_quantity_reply(
                             work.chat_task, visible_knowledge, work.public_question, answer_server)
+                        if mixed_countdown and activity_result in ('ok', 'partial') and not reply['reply_confirmed']:
+                            # Retain only the calendar the host supplied for this request.
+                            for message in messages:
+                                call_id = message.get('tool_call_id')
+                                if (message['role'] == 'tool' and call_id in seen
+                                        and seen[call_id][0][0] == 'catalog_info'):
+                                    schedule, status = self.calendar_reply(
+                                        json.loads(message['content']), confirm_day, queried_day)
+                                    if status == 'success':
+                                        text = schedule + '\n' + text
+                                        break
                     elif ((work.chat_task.goal and not quote_only) or marker
                           or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected
                               and not _clarifying_subject(text, work.public_question))):
@@ -4618,7 +4642,16 @@ class ChatAgent:
                 if work.knowledge_correction:
                     scope_question=_REGION_NAME[work.knowledge_correction]+' '+scope_question
                     background_only=False
-                    args={**args,'followup':True}
+                    # Pending labels can exist before the first knowledge read.
+                    # They authorize a fresh lookup, never a previous answer.
+                    if (work.knowledge_scope_at_start is None and work.chat_task.turn_corrected
+                            and work.chat_task.priority_only):
+                        if (self.context.scope(work.request),work.request.user_id) in self.knowledge_scopes:
+                            return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                             'data':'之前的资料问题已变更，请说明要查的规则。'})
+                        args={**args,'server':work.knowledge_correction,'followup':False}
+                    else:
+                        args={**args,'followup':True}
                 elif background_only:args={**args,'server':'jp'}
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,

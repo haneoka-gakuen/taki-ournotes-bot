@@ -521,6 +521,10 @@ def _fact_scope(sentence, section):
 def _withdraws(withdrawal, sentence, section, question):
     name, scope = withdrawal
     key = _claim_key(sentence)
+    # A change to the amount does not amend a separately stated cap.
+    if (name.endswith(_MEASURES) and name in key
+            and name not in key.replace(name + '上限', '').replace(name + '下限', '')):
+        return False
     if (name not in key and not (name == '奖励' and _AWARD_SLOT.search(sentence))
             and not (name in ('截止时间', '截止日期', '结束时间', '结束日期')
                      and (due := _DATE_SLOT.search(sentence)) and due['name'][:2] == name[:2])
@@ -560,7 +564,8 @@ def _current_value(sentence):
 _MEASURE_VALUE = r'[+-]?\d+(?:\.\d+)?\s*[%％倍点]'
 _REGIONAL_PAIR = re.compile(
     r'(日服|国际服)[:： ]*(\w{1,24}' + _MEASURE + r')([为是]\s*' + _MEASURE_VALUE + r')'
-    r'[,，]\s*(日服|国际服)[:： ]*([为是]\s*' + _MEASURE_VALUE + r')')
+    r'[,，]\s*(日服|国际服)[:： ]*([为是]\s*' + _MEASURE_VALUE + r')'
+    r'(?=$|[,，]\s*(?:' + _POST_LIMIT.pattern + '))')
 _INDEPENDENT_VALUE = re.compile(
     r'(?P<field>\w{1,32}?' + _MEASURE + r')\s*(?:[为是]|' + _REPLACEMENT + r')\s*' + _MEASURE_VALUE)
 
@@ -813,8 +818,9 @@ def _regional_date(change, section, current, withdrawn, server):
                 continue
             if set(_REGION.findall(_BOTH.sub('', text))) - {region}:
                 continue
-            if not field and _WHEN.search(_DATE_SLOT.sub('', text)):
-                return ''  # Another date can also be the target of a bare change.
+            if (not field and _WHEN.search(_DATE_SLOT.sub('', text))
+                    and (_date_owner(text) or _schedule_name(text))):
+                return ''  # A named event or another scheduled action intervenes.
             candidates.extend(index for slot in _DATE_SLOT.finditer(text) if slot['name'][:2] in terms)
         if len(candidates) == 1:
             index = candidates[0]
@@ -1154,12 +1160,17 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     for sentence, section in statements:
         # Only a bare second predicate in this same sentence may reuse the
         # field. Keep the pair together until withdrawals have been applied.
-        if (label.endswith(_MEASURES) and (pair := _REGIONAL_PAIR.fullmatch(sentence))
+        if (label.endswith(_MEASURES) and (pair := _REGIONAL_PAIR.match(sentence))
                 and pair[1] != pair[4] and not _REGION.search(pair[2])
                 and _claim_key(_measure_label(pair[2])) == _claim_key(
                     _measure_label(_REGION.sub('', _BOTH.sub('', label)), question))):
+            # Do not leave a trailing restriction behind when projecting a pair.
+            tail = sentence[pair.end():]
+            if tail and (_REGION.search(tail)
+                         or not all(_POST_LIMIT.match(p) for p in re.split(r'[,，]\s*', tail)[1:])):
+                continue
             target = {'jp': '日服', 'intl': '国际服'}.get(server)
-            sentence = '，'.join(area + '：' + pair[2] + value
+            sentence = '，'.join(area + '：' + pair[2] + value + tail
                                 for area, value in ((pair[1], pair[3]), (pair[4], pair[5]))
                                 if not target or area == target)
             if not original:
@@ -1816,15 +1827,32 @@ def _may_follow(match, second):
 def _shared_deadline_notice(match, update, sources):
     """An isolated date correction can disqualify a unique deadline, never supply one."""
     excerpt, original = match
-    refs = getattr(original, 'source_refs', ())
-    if (len(refs) != 1 or not refs[0].uri or not refs[0].locator
-            or getattr(update, 'source_refs', ()) != refs or original.doc_id == update.doc_id
+    change = _REGIONAL_DATE.fullmatch(update.text.strip().rstrip('。！!；;'))
+    owner = _date_owner(excerpt)
+    if (not owner or not change or not hasattr(original, 'applicability') or not hasattr(update, 'applicability')
             or original.applicability != update.applicability or original.servers != update.servers):
         return False
-    change = _REGIONAL_DATE.fullmatch(update.text.strip().rstrip('。！!；;'))
-    owner = _NOTICE_OWNER.match(_scope_parts(excerpt)[1])
-    if not owner or not change or change['owner']:
+    if change['owner']:
+        return _claim_key(change['owner']) == _claim_key(owner)
+    refs = original.source_refs
+    if len(refs) != 1 or not refs[0].uri or not refs[0].locator or update.source_refs != refs:
         return False
+    if original.doc_id == update.doc_id:
+        # Require a fully visible gap in this section of the same revision.
+        a, b = (_PASSAGE_PART.fullmatch(c.chunk_id) for c in (original, update))
+        if not (a and b and a[1] == b[1] and original.key == update.key):
+            return False
+        start, end = int(a[2]), int(b[2])
+        seen = set()
+        for _, chunk in sources:
+            part = _PASSAGE_PART.fullmatch(chunk.chunk_id)
+            if (part and part[1] == a[1] and start < int(part[2]) < end
+                    and getattr(chunk, 'key', None) == original.key):
+                if _WHEN.search(chunk.text) or _NOTICE_OWNER.search(chunk.text) or _REGION.search(chunk.text):
+                    return False
+                seen.add(int(part[2]))
+        if not seen or len(seen) != end - start - 1:
+            return False
     # A common citation may cover a whole event calendar. Only a single
     # visible deadline at that location provides a possible antecedent.
     candidates = set()
@@ -2654,13 +2682,44 @@ class ResearchTask:
         owner, field = _focus_parts(focus)
         matches = []
         scoped = []
+        query = re.sub(r'[\r\n]+', '，', self.plan_question)
+
+        def owners(label):
+            suffix = _PROPERTY.search(label)
+            if not suffix:
+                return (), ''
+            names = _NAMED_LIST.split(label[:suffix.start()].removesuffix('的'))
+            if len(set(names)) != len(names) or any(len(n) < 2 for n in names):
+                return (), ''
+            return names, suffix[0]
+
+        # Expand only exact lists from the user's question. Rebuild this view
+        # on every reorder, even after the original shared row has been split.
+        subjects = {}
+        for row in self.requirements:
+            if not row['entity_refs']:
+                names, prop = owners(row['label'])
+                subjects.setdefault(prop, set()).update(names)
+        for prop, names in subjects.items():
+            if not 2 <= len(names) <= 6:
+                continue
+            name = '(?:' + '|'.join(map(re.escape, sorted(names))) + ')'
+            group = name + '(?:(?:' + _NAMED_LIST.pattern + ')' + name + ')+'
+            query = re.sub(r'(^|[,，;；、])(' + group + ')的?' + prop + r'(?=$|[,，;；、。？！?!])',
+                           lambda m: m[1] + '、'.join(n + '的' + prop for n in _NAMED_LIST.split(m[2])), query)
+        asked = {_focus_parts(term) for term in _asked_items(query.rstrip('。？！?!'))}
 
         def by_owner(row):
             # Split a shared property only if the question identifies every owner.
             # These rows describe the next turn. Never copy another owner's links.
             refs = row['entity_refs']
             label = row['label']
-            if not refs or not _PROPERTY.fullmatch(label):
+            if not refs:
+                names, prop = owners(label)
+                if len(names) < 2 or not all((_normalize_label(n), prop) in asked for n in names):
+                    return [row]
+                return [dict(row, label=n + '的' + prop, evidence=[]) for n in names]
+            if not _PROPERTY.fullmatch(label):
                 return [row]
             bound = []
             for ref in refs:
@@ -2672,7 +2731,7 @@ class ResearchTask:
                 if name not in self.plan_question and title + label in self.plan_question:
                     name = title + label
                 if (len(refs) > 1 or name not in self.plan_question) and not self._asked_binding(
-                        self.plan_question, label, ref, entity):
+                        query, label, ref, entity):
                     return [row]
                 item = dict(row, label=name, entity_refs=[ref])
                 item.pop('evidence', None)
@@ -2688,6 +2747,9 @@ class ResearchTask:
             if focus == subject or (not owner or owner == subject) and (field == name or shorthand):
                 matches.append(row)
         if matches:
+            if len(scoped) > 6:
+                # Keep the unsplit plan instead of discarding pending owners.
+                return self.plan_question, True
             later = order['later']
             if later and later not in ('其他', '其余', '剩下的') and not any(
                     _focus_parts(later) == _focus_parts(row['label']) for row in scoped):
@@ -2700,7 +2762,7 @@ class ResearchTask:
             else:
                 self.requirements = scoped
                 self.turn_first = tuple(row['label'] for row in matches)
-            return self.plan_question, True
+            return query, True
         return order[3], False
 
     def _restated_field(self, row, sources, server):

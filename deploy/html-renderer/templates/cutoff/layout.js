@@ -177,6 +177,7 @@ async function renderRanking(main){
  if(page.arena)main.style.setProperty('--band',page.color)
  main.innerHTML=(page.arena?arenaHeader():header())+page.boards.map(board).join('')+
     (page.plots||[]).map(apPlot).join('')+page.notes.map(t=>'<p class="notice">'+esc(t)+'</p>').join('')
+ if(page.insights)main.insertAdjacentHTML('beforeend','<img style="display:block;width:100%" alt="" src="'+esc(page.insights)+'">')
  await document.fonts.ready
  const nodes=[...main.querySelectorAll('.name,.pid,.traits,.local,.score,.gap,h2,.rail .slot,.rank-ring > span,.move')]
  // One read pass followed by one write pass, even for a complete 400-player sheet.

@@ -55,7 +55,7 @@ async function renderWatch(main) {
     const prior=row.priorStamp&&!row.state?label('名次对比 <b>'+short(row.priorStamp)+'</b>'):''
     const head='<div class="w-head">'+title+(row.player?prior+dates+(row.observedLabel?label(esc(row.observedLabel)):label(when+' <b>'+short(at)+'</b>')):
       label(esc(row.state)))+'</div>'
-    if(page.kind==='speed')return '<div class="w-head">'+title+label('观测于 <b>'+time(row.observed)+'</b>')+'</div>'
+    if(page.kind==='speed'||page.kind==='periods')return '<div class="w-head">'+title+label('观测于 <b>'+time(row.observed)+'</b>')+'</div>'
     if(!row.player)return head
     const old=row.prior,current=row.rank,move=old&&current?old-current:null
     const change=move===0?label('→','w-was'):move?label((move>0?'↑':'↓')+Math.abs(move),move>0?'plus':'minus'):label(esc(row.marker||''),'plus')
@@ -177,6 +177,7 @@ async function renderWatch(main) {
       html+='<div class="w-intervals">'+table.map((cells,i)=>
         '<div>'+cells.map((v,j)=>label(esc(v),i&&j?tone(v):'')).join('')+'</div>').join('')+'</div>'
     }
+    if(row.insights)html+='<img style="display:block;width:100%" alt="" src="'+esc(row.insights)+'">'
     return page.personal?html+chart:html
   }
 

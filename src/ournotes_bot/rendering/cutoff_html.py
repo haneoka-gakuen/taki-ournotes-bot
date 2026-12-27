@@ -213,6 +213,7 @@ def build_cutoff(answer, **options) -> HtmlSheet | None:
 
 def build_arena_roster(view, load, load_profile):
     from .arena_panels import solo_summary
+    from .ranking_insights import artwork
     from .night_assets import icon
 
     sheet = view.arena
@@ -271,5 +272,6 @@ def build_arena_roster(view, load, load_profile):
         "server": sheet.region, "region": region.label, "zone": region_hours(region), "timezone": region.zone_label,
         "positions": [r.position for r in result.rows], "selection": result.target, "boards": [board],
         "mode": {"lines": "detail", "board": "list"}.get(result.view, result.view), "notes": [],
+        **artwork(result.blocks, files),
     }
     return _sheet(model, files)

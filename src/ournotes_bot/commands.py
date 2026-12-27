@@ -609,7 +609,13 @@ def resolve_command(content: str, repository: SongRepository, *,
     if head in RANKING_HEADS:
         arguments = parts[1] if len(parts) > 1 else ""
         subcommand = arguments.split(None, 1)
-        if subcommand and is_watch_command(head, subcommand[0]):
+        if head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff":
+            from .query.watch_request import comparison_request
+            comparison = comparison_request(arguments, head == "查激奏榜线")
+        else:
+            comparison = None
+        if comparison or subcommand and is_watch_command(head, subcommand[0]):
+            subcommand = comparison or subcommand
             from .query.player_watch import execute_watch
             answer = execute_watch(subcommand[1] if len(subcommand) > 1 else "", repository, action=subcommand[0],
                                    arena=head == "查激奏榜线",

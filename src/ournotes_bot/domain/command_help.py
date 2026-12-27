@@ -23,6 +23,11 @@ class Guide:
         if options:
             lines.append(self.rule)
             lines.extend(f"{label}  {values}" for label, values in options)
+        if self.topic in ("查榜线", "查激奏榜线"):
+            lines.append("查岗 T10 第2天 最近10次 涨幅>=30    查岗 T10 >=30 -c 10 -d 2")
+        if self.topic == "查激奏榜线":
+            lines.extend(("查岗 MyGO T10 最近10次 掉分", "稼动 MyGO T10 3小时",
+                          "MyGO 双人竞速 T1 T2    MyGO T1vsT2"))
         return "\n".join(lines)
 
     @property
@@ -54,14 +59,19 @@ class Guide:
         period = (t("开放时间", "Open", "開催期間"), "当前    历史    全部    11月")
         rank = (t("名次", "Ranks", "順位"), "T50    1-20    T1 T10 T50")
         watch = (t("查玩家", "Player", "プレイヤー"), "查岗 T10    查岗 T10 记录")
-        analysis = ((t("AP近20次", "Last 20", "直近20"), "查岗 MyGO T10"),
-                    (t("查睡觉", "Flat AP", "AP 不変"), "查睡觉 MyGO T10 25分"),
-                    (t("稼动", "Activity", "稼働"), "稼动 MyGO T10 3小时"),
-                    (t("分速表", "Intervals", "区間差"), "分速表 MyGO 60分")) if self.topic == "查激奏榜线" else ()
+        filters = ((t("筛记录", "Filter", "絞り込み"), "T10 第2天 最近10次 掉分" if self.topic == "查激奏榜线"
+                    else "T10 12月24日 最近10次"),
+                   (t("涨幅", "Change", "増分"), "T10 涨幅>=30    T10 20-50"),
+                   (t("简写", "Short", "短縮"), "T10 <0 -c 10 -d 2" if self.topic == "查激奏榜线"
+                    else "T10 >=30 -c 10 -d 2"))
+        analysis = ((t("查睡觉", "Flat AP", "AP 不変"), "查睡觉 MyGO T10 25分"),
+                    (t("稼动", "Activity", "稼働"), "稼动 MyGO T10 整季"),
+                    (t("分速表", "Intervals", "区間差"), "分速表 MyGO 60分"),
+                    (t("双人", "Duel", "対決"), "MyGO 对比 T1 T2 60分"))
         if self.show_watch:
             return (server, (t("选手", "Player", "プレイヤー"), t("T10    玩家 ID", "T10    Player ID", "T10    プレイヤーID")),
                     (t("变动", "Changes", "変動"), "T10 记录"),
-                    (t("战绩", "Results", "戦績"), "T10 历史 11月"), *analysis)
+                    (t("战绩", "Results", "戦績"), "T10 历史 11月"), *filters)
         return {
             "查曲": (song, colors, (t("曲种", "Genre", "曲種"), "原创   翻唱   J-POP   动画"),
                      difficulty, (t("整数等级", "Level", "整数Lv"), "EX24    25-27    25以下"),
@@ -85,10 +95,13 @@ class Guide:
                       (t("任选", "Either", "いずれか"), "灯 爱音"), (t("同池", "Both", "同時"), "灯+爱音"),
                       (t("UP 卡", "Pickup", "対象カード"), "成员卡86    留影卡89")),
             "查榜线": (server, (t("活动", "Event", "イベント"), "id7    id3-7    11月"),
-                      (t("榜别", "Board", "対象"), "总榜    单曲"), rank, watch),
+                      (t("榜别", "Board", "対象"), "总榜    单曲"), rank, watch,
+                      (t("历届", "History", "過去"), "总榜 单档 T10 历史 id3-7"),
+                      (t("筛记录", "Filter", "絞り込み"), "查岗 T10 最近10次 涨幅>=30")),
             "查激奏榜线": (server, (t("赛季", "Season", "シーズン"), "赛季=2    11月"),
                          rank, (t("走势", "Trend", "推移"), "单档 100    单档 100 历史"),
-                         (t("竞速", "Race", "競争"), "前十竞速 30分 对比 T3"), watch, *analysis),
+                         (t("竞速", "Race", "競争"), "前十竞速 30分 对比 T3"),
+                         (t("查玩家", "Player", "プレイヤー"), "查岗 MyGO T10 最近10次 掉分"), *analysis),
             "查激奏舞台": (server, (t("乐队", "Band", "バンド"), "MyGO    Ave Mujica")),
             "查竞技场": (server, (t("模式", "Mode", "モード"), "总览    榜单")),
             "一图流": (server,), "主服务器": (server,),

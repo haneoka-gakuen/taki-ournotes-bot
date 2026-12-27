@@ -120,7 +120,8 @@ class WatchAnswer:
     @property
     def heading(self):
         return {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
-                'activity': '稼动统计', 'speed': '分速表', 'rest': '查睡觉'}[self.mode]
+                'activity': '稼动统计', 'speed': '分速表', 'rest': '查睡觉', 'duel': '双人竞速',
+                'periods': '历届对比'}[self.mode]
 
     @property
     def text(self):
@@ -132,10 +133,13 @@ class WatchAnswer:
             lines.append(f'#{self.period.identity} {self.period.title}')
         for row in self.sections:
             data = row.measurement
-            if self.mode == 'speed':
+            if self.mode in ('speed', 'periods'):
                 at = datetime.fromtimestamp(row.observed / 1000, region.tz).strftime('%m/%d %H:%M:%S')
                 lines.append(f'{row.board.title}  观测于 {at}')
-                lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+                if data.columns:
+                    lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+                for block in data.blocks:
+                    lines.extend(block.lines())
                 continue
             if not row.entry:
                 lines.append(f'{row.board.title}  {row.state}')
@@ -151,6 +155,8 @@ class WatchAnswer:
                 lines.append('  '.join(f'{label} {value}' for label, value in data.metrics))
             if data.rows:
                 lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+            for block in data.blocks:
+                lines.extend(block.lines())
             if self.arena and self.mode == 'main':
                 lines.append('观测时间  AP 变化  AP  名次' if row.records else 'AP 变化  暂无')
             for change in row.records:

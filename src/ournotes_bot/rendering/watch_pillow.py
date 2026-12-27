@@ -16,7 +16,7 @@ from .night_board import CYAN, DIM, DOWN, INK, MUTED, RAIL, ROW, UP, Sheet, numb
 def _personal_height(row):
     if not row['player']:
         return 100
-    h = 370 + (66 if row['gains'] else 0) + (160 if row['metrics'] else 0)
+    h = 370 + row.get('insightHeight', 0) + (66 if row['gains'] else 0) + (160 if row['metrics'] else 0)
     n = row['recent']
     if n is None:
         return h + sum(96*len(t)+18 for t in row['tables']) + (312 if row['plot'] else 0)
@@ -38,6 +38,10 @@ def _single_observation(row):
 
 
 def _section_height(row, full):
+    return _base_height(row, full) + row.get('insightHeight', 0)
+
+
+def _base_height(row, full):
     extra = (65 + sum(map(_change_height, row['records'])) if full
              else 0 if _single_observation(row) and not row['records'] else 388)
     if row.get('tables') or row.get('plot'):
@@ -197,6 +201,9 @@ def _draw(c, sheet, dual):
                 c.text(x, y + (44 if personal else 32), label, 42 if personal else 38, MUTED, align='center')
                 c.text(x, y + (104 if personal else 85), value, 52 if personal else 44, tone(value), True, 'center', step-14)
             y += 160 if personal else 136
+        if personal and row.get('insights'):
+            art(row['insights'], 0, y, 1680, row['insightHeight'])
+            y += row['insightHeight']
         if personal:
             for table in row['tables']:
                 for i, cells in enumerate(table):
@@ -238,6 +245,8 @@ def _draw(c, sheet, dual):
                            tone(value) if i else MUTED, bool(i), 'center', step-8)
                 y += 76
             y += 18
+        if row.get('insights'):
+            art(row['insights'], 0, y, 1680, row['insightHeight'])
 
     def trend(row, y):
         points = row['points']
@@ -349,7 +358,7 @@ def _draw(c, sheet, dual):
         measurements(row, y)
         if row['recent'] is None:
             return
-        y += 160 if row['metrics'] else 0
+        y += (160 if row['metrics'] else 0) + row.get('insightHeight', 0)
         n = row['recent']
         records = row['records']
         beside = n and n == len(records) and not _single_observation(row)
@@ -443,7 +452,7 @@ def _draw(c, sheet, dual):
         c.rect(0, y, 1680, y+114, RAIL)
         art(row['cover'], 27, y+10, 94, 94)
         c.text(145 if row['cover'] else 35, y+57, row['title'], 44, INK, True, width=920)
-        if page['kind'] == 'speed':
+        if page['kind'] in ('speed', 'periods'):
             c.text(1640, y+57, '观测于 ' + at(row['observed'], '%m/%d %H:%M:%S'), 34, MUTED, align='right')
             measurements(row, y+124)
         else:
@@ -469,7 +478,7 @@ def _draw(c, sheet, dual):
             grade(row, y+133)
             deck(row['player']['cards'], 1120, y+144)
             top = y + 341
-            if row['metrics']:
+            if row['metrics'] or row.get('insights'):
                 measurements(row, top)
                 top += 136
             chart = page['kind'] == 'main' and not _single_observation(row)

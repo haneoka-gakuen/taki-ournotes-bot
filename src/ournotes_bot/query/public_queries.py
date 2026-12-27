@@ -360,6 +360,8 @@ def _arena_standings(request, result):
             yield InfoRow(position, (detail,), kind='standing',
                           position=row.position, point_state=row.state, table=(header, values),
                           highlight=row.position == request.target)
+    for block in result.blocks:
+        yield InfoRow(block.title, tuple(block.lines())[1:])
     yield from arena_notes(result)
     if result.rows and result.view != 'seasons':
         stamps = [row.observed_ms for row in result.rows if row.observed_ms is not None]

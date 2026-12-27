@@ -103,6 +103,7 @@ async function drawArenaPanel(d, main) {
   main.parentElement.classList.add('av-canvas')
   main.className = 'av-sheet av-' + d.panel
   main.innerHTML = header + (d.panel === 'five' ? overview() : table() + plot(d.plot))
+  if(d.insights)main.insertAdjacentHTML('beforeend','<img style="display:block;width:100%" alt="" src="'+safe(d.insights)+'">')
   // AP digit counts and names vary. Measure after loading the same fonts used by the sheet.
   await document.fonts.ready
   const shrink = []

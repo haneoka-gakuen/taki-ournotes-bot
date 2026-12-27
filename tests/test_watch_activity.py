@@ -78,6 +78,120 @@ def arena_repository(frames, region='jp'):
     return SimpleNamespace(public_queries=public, arena_history=store)
 
 
+class RankingInsightsTests(TestCase):
+    def test_filtered_records_count_after_condition_with_local_day(self):
+        frames = tuple(frame(k, v, 1) for k, v in
+                       ((-20, 300), (-15, 240), (-10, 260), (-5, 220), (0, 270)))
+        repo = arena_repository(frames)
+        prefix = '/查激奏榜线 查岗 MyGO T1 赛季=2 '
+        for text in ('记录 第3天 最近1次 掉分', '<0 -c 1 -d 3', '2026年12月24日 掉分 最近1次'):
+            answer = resolve_command(prefix+text, repo).watch
+            self.assertEqual([c.delta for c in answer.sections[0].records], [-40])
+        self.assertEqual(resolve_command(prefix+'<0 -d 2', repo).status, 'not_found')
+        month = parse_watch('MyGO T10 2026-12', arena=True)
+        self.assertEqual(month.mode, 'main')
+        self.assertIsNotNone(month.anchor_dates)
+        for text in ('涨幅>=30', '30-50', '>=30', '≥30'):
+            row, = resolve_command(prefix+text, repo).watch.sections
+            self.assertEqual([c.delta for c in row.records], [50])
+        for text in ('-d 0', '-c 0', '20-10', '掉分 >0', '掉分 历史'):
+            self.assertEqual(resolve_command(prefix+text, repo).status, 'invalid_arguments')
+        repo = repository((frame(-10, 330), frame(-5, 351), frame(0, 405)))
+        answer = resolve_command('/查榜线 查岗 总榜 id7 T10 记录 涨幅>=30', repo).watch
+        self.assertEqual([c.delta for c in answer.sections[0].records], [54])
+
+    def test_main_and_whole_season_have_different_time_denominators(self):
+        frames = tuple(frame(i, 2000 + i//5, 1) for i in range(-2880, 1, 5))
+        repo = arena_repository(frames)
+        whole = resolve_command('/查激奏榜线 稼动 MyGO T1 整季 赛季=2', repo).watch
+        self.assertIn('48:00:00  1  24:00:00', whole.text)
+        self.assertIn('涨分  576', whole.text)
+        daily = resolve_command('/查激奏榜线 稼动 MyGO T1', repo).watch
+        self.assertIn('24:00:00  0  —', daily.text)
+        self.assertEqual(resolve_command('/查激奏榜线 稼动 MyGO T1 整季 1小时', repo).status,
+                         'invalid_arguments')
+        blocks = report((frame(-30, 300), frame(-25, 330), frame(-5, 310), frame(0, 300)),
+                        mode='main').measurement.blocks
+        self.assertEqual(blocks[0].rows[0], ('1', '1', '—', '+10'))
+
+    def test_duel_aliases_follow_people_across_a_swap_and_stop_at_a_break(self):
+        one, two = '11000000001', '11000000002'
+
+        def pair(k, first, second):
+            a, b = (1, 2) if first >= second else (2, 1)
+            return Frame(NOW+k*MINUTE, {one: Entry(a, a, first, '同名'), two: Entry(b, b, second, '同名')}, False)
+
+        frames = (pair(-10, 80, 120), pair(-5, 110, 110), pair(0, 140, 100))
+        for args in ('T1vsT2', 't1VSt2', '双人竞速 T1 T2', '对比 T1 T2 60分', f'对比 {one} {two}'):
+            result = resolve_command('/查激奏榜线 MyGO 赛季=2 '+args, arena_repository(frames)).watch
+            self.assertEqual(result.status, 'success')
+            a, b = result.sections
+            self.assertEqual((a.profile, b.profile), (one, two))
+            self.assertIn('反超 1 次', result.text)
+            self.assertEqual(b.measurement.blocks[0].rows[0][-2:], ('+60', '+360'))
+        separate = (pair(-25, 80, 120), pair(0, 140, 100))
+        result = resolve_command('/查激奏榜线 MyGO T1vsT2', arena_repository(separate)).watch
+        self.assertIn('反超 0 次', result.text)
+        self.assertTrue(result.sections[1].measurement.blocks[1].curves[0][-1][2])
+        self.assertEqual(resolve_command('/查激奏榜线 MyGO T1vsT1', arena_repository(frames)).status,
+                         'invalid_arguments')
+
+    def test_speed_reports_verified_entries_and_exits_only(self):
+        ids = [str(11000000000+i) for i in range(1, 12)]
+        frames = tuple(Frame(NOW+k*MINUTE, {key: Entry(p, p, 1000-p+k, f'选手{key[-2:]}')
+                       for p, key in enumerate(order, 1)}, False)
+                       for k, order in ((-5, ids), (0, ids[:9]+[ids[10], ids[9]])))
+        selected = {entry.position: key for key, entry in frames[-1].rows.items() if entry.position <= 10}
+        table = speed_table(frames, PERIOD, 1, 'jp', selected=selected)
+        self.assertEqual(table.blocks[0].rows[-1], ('T10', '选手11', '990', '+6'))
+        self.assertEqual({r[1] for r in table.blocks[1].rows}, {'进入', '退出'})
+        bad = (replace(frames[0], unreliable=True), frames[1])
+        self.assertEqual(len(speed_table(bad, PERIOD, 1, 'jp', selected=selected).blocks), 1)
+
+    def test_relative_race_at_fixed_positions_and_historical_fallback(self):
+        from ournotes_bot.query.arena_history import read_arena
+        from ournotes_bot.domain.public_queries import PublicQueryError
+
+        def pair(k, a, b):
+            return Frame(NOW+k*MINUTE, {'11000000001': Entry(1, 1, a, '甲'),
+                                         '11000000002': Entry(2, 2, b, '乙')}, False)
+        repo = arena_repository((pair(-60, 120, 80), pair(-5, 130, 90), pair(0, 132, 95)))
+        src = repo.public_queries
+        season = json.loads(src.arena('jp').body)['entries']['2']
+        args = dict(region='jp', band=1, season=season, store=repo.arena_history, max_gap_ms=3600000)
+        result = read_arena(src, view='race', **args)
+        self.assertEqual(result.blocks[0].rows[1], ('T2', 'T1', '+3', '1', '0:00:00'))
+        self.assertEqual(read_arena(src, view='race', target=2, **args).blocks[0].rows[0][2], '-3')
+        src.board.side_effect = PublicQueryError('not_found', '无榜页')
+        src.clock = lambda: (PERIOD.end + 1000)/1000
+        old = read_arena(src, view='race', now_ms=PERIOD.end+1000, **args)
+        self.assertEqual(old.end_ms, NOW)
+        self.assertEqual(old.blocks[0].rows[1][2], '+3')
+        by_id = resolve_command('/查激奏榜线 MyGO 对比 11000000001 11000000002 赛季=2', repo).watch
+        self.assertEqual(by_id.status, 'success')
+        for query in ('分速表 MyGO', '查岗 MyGO T1', 'MyGO T1vsT2'):
+            answer = resolve_command('/查激奏榜线 '+query+' 赛季=2', repo).watch
+            self.assertEqual(answer.status, 'success')
+            self.assertNotIn('11000000001', answer.text)
+
+    def test_daily_net_and_elapsed_comparisons_do_not_extrapolate(self):
+        from ournotes_bot.domain.ranking_insights import compare_periods, daily_scores
+        from ournotes_bot.domain.ranking_changes import HOUR, DAY
+
+        series = {NOW-DAY: 100, NOW-HOUR*12: 110, NOW: 125}
+        today, daily = daily_scores(series, NOW-DAY, NOW, 'jp')
+        self.assertEqual(today.rows[0][-1], '+15')
+        self.assertEqual(today.rows[2][1], '+25')
+        self.assertEqual(daily.rows[-1][-1], '+15')
+        periods = [(2, NOW-DAY, NOW, series), (1, NOW-3*DAY, NOW-2*DAY-HOUR, {NOW-2*DAY-HOUR: 98})]
+        self.assertEqual(compare_periods(periods, arena=True)[-1].rows[-1], ('第1天', '125', '—'))
+        repo = repository((frame(-10, 300), frame(0, 330)))
+        result = resolve_command('/查榜线 总榜 单档 T10 历史 id3-7', repo).watch
+        self.assertEqual(result.status, 'success')
+        self.assertIn('总榜  T10', result.text)
+        self.assertEqual(repo.event_cutoffs.player_observations.read.call_args.args[1], None)
+
+
 class WatchActivityTests(TestCase):
     def test_irregular_window_uses_real_elapsed_and_closed_period(self):
         frames = tuple(frame(i, 5000 + (i+62)*10) for i in (-62, -59, -45, -30, -15, -5, 0))

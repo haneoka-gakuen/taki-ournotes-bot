@@ -140,6 +140,9 @@ def _table(c, model, y, portrait, players, art):
 
 
 def render_panel(sheet, model, load, portrait):
+    from .ranking_insights import layout, draw
+
+    sections = layout(sheet.standings.blocks)
     five = model['panel'] == 'five'
     body = 226 if model['times'] else 145
     count = len(model['rows'])
@@ -150,7 +153,7 @@ def render_panel(sheet, model, load, portrait):
         if plot := model.get('plot'):
             height += 571 + 61 * (ceil(len(plot['lines']) / 4) - 1)
     notes = [line for note in model['notes'] for line in wrap(note, WIDTH - 94, 46)]
-    c = Sheet(body + height + len(notes) * 62 + 22, width=WIDTH)
+    c = Sheet(body + height + sum(s[-1] for s in sections) + len(notes) * 62 + 22, width=WIDTH)
     _heading(c, model, sheet.region)
     if five:
         _five(c, model, sheet.region, body)
@@ -162,4 +165,5 @@ def render_panel(sheet, model, load, portrait):
             _table(c, model, body, portrait, players, art)
     for i, note in enumerate(notes):
         c.text(47, body + height + 39 + i * 62, note, 46, MUTED, width=WIDTH - 94)
+    draw(c, sections, body + height + len(notes) * 62)
     return c.encode()

@@ -5,6 +5,8 @@
 # Effects: None.
 from dataclasses import dataclass, field
 
+from .ranking_insights import Block
+
 
 # Haneoka's cutoffs[].scores follows displayed ranks, not row offsets.
 ARENA_HISTORY_RANKS = (1, 10, 50, 100)
@@ -101,6 +103,7 @@ class ArenaResult:
     archive_errors: tuple[tuple[int, str], ...] = ()
     unmatched_ranks: tuple[int, ...] = ()
     disputed_ranks: tuple[int, ...] = ()
+    blocks: tuple[Block, ...] = ()
 
 
 @dataclass(frozen=True)

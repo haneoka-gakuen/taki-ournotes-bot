@@ -500,7 +500,7 @@ def paint(sheet, card_face):
     plots = ()
     if page['arena']:
         plots = [chart for chart in page.get('plots', ()) if any(v is not None for _, v in chart['points'])]
-    height = y + len(plots) * 605 + len(notes) * line_height + 22
+    height = y + len(plots) * 605 + len(notes) * line_height + 22 + page.get('insightHeight', 0)
     with prepared_render_assets((), None, set(_badges(page))) as tiles, canvas_budget(sheet.width, height):
         art = _Artwork(sheet.assets, tiles)
         c = Sheet(height, width=sheet.width)
@@ -517,6 +517,8 @@ def paint(sheet, card_face):
                 y += 605
             for i, note in enumerate(notes):
                 c.text(47, y + i * line_height + note_size - 5, note, note_size, DIM, width=sheet.width - 94)
+            if page.get('insights'):
+                art.paste(c, page['insights'], 0, y + len(notes)*line_height, sheet.width, page['insightHeight'])
             # Release per-card tiles before the encoder allocates its working buffers.
             for tile in tiles.values():
                 tile.close()

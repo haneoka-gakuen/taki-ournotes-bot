@@ -12,6 +12,7 @@ from ..domain.query_images import MAX_IMAGE_EDGE
 from ..domain.regions import REGIONS
 from .cutoff_html import _card, _exact, _requests, _slots
 from .html_sheet import HtmlSheet
+from .ranking_insights import artwork
 from .ranking_html_assets import attach, region_hours, resolve
 
 
@@ -51,20 +52,31 @@ def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
                     yield replace(answer, histories=(replace(players[0], periods=part),))
             else:
                 yield replace(answer, histories=players)
+    elif answer.mode == 'periods':
+        for row in answer.sections:
+            yield replace(answer, sections=(row,))
     elif answer.mode == 'speed':
         row, = answer.sections
-        for part in _chunks(row.measurement.rows, lambda _: 1, 24):
-            table = replace(row.measurement, rows=part)
+        data = row.measurement
+        groups = list(_chunks(data.rows, lambda _: 1, 24))
+        changes = data.blocks[1] if len(data.blocks) > 1 else None
+        extra = list(_chunks(changes.rows, lambda _: 1, 24)) if changes else []
+        for i in range(max(len(groups), len(extra))):
+            blocks = data.blocks[:1] if i == 0 else ()
+            if i < len(extra):
+                blocks += (replace(changes, rows=extra[i]),)
+            table = replace(data, rows=groups[i] if i < len(groups) else (), blocks=blocks)
             yield replace(answer, sections=(replace(row, measurement=table),))
     elif answer.mode in ('activity', 'rest'):
         height_per_row = 100 if answer.mode == 'rest' else 90
+        overhead = 1050 if answer.mode == 'rest' else 1850
 
         def height(row):
-            return 1050 + height_per_row * len(row.measurement.rows)
+            return overhead + height_per_row * len(row.measurement.rows)
         for rows in _chunks(answer.sections, height, limit):
             if len(rows) == 1 and height(rows[0]) > limit and rows[0].measurement.rows:
                 row = rows[0]
-                for part in _chunks(row.measurement.rows, lambda _: height_per_row, limit - 1050):
+                for part in _chunks(row.measurement.rows, lambda _: height_per_row, limit - overhead):
                     table = replace(row.measurement, rows=part)
                     yield replace(answer, sections=(replace(row, measurement=table),))
             else:
@@ -215,6 +227,7 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
         changed = row.deck_changed
         recent = None
         measured = _measurements(row.measurement, region, answer.mode == 'speed')
+        measured.update(artwork(row.measurement.blocks, files))
         gains = () if resting else row.gains
         if personal and row.entry:
             if resting:
@@ -270,6 +283,8 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'sections': [section(row) for row in answer.sections],
              'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins,
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
+    if any(row.get('insights') for row in model['sections']):
+        model['hasInsights'] = True
     # Older cutoff templates accept watch payloads but silently omit all AP measurements.
     if personal:
         period = answer.period

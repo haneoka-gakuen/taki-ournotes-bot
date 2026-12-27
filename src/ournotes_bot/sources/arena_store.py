@@ -273,8 +273,8 @@ def _decode(sid, first, record, positions, race, aliases=None):
                     raise ValueError("invalid stored Arena identity")
                 if aliases is not None:
                     player = aliases.get(player)
-        # Long races can span thousands of first pages. Only the ten end players can
-        # contribute to the result. Preserve even an empty frame so it breaks the line.
+        # Limit identity matching to the requested finishers. The speed table also
+        # requests positions 11–100 to verify exits. Keep empty frames as breaks.
         if aliases is not None and player is None and not conflict:
             continue
         slots.append(ArenaSlot(ArenaRow(p, rank, name, ap, observed, state), player))
@@ -368,7 +368,7 @@ class ArenaHistory:
                         if race:
                             # Translate only identities actually present in this trusted end page.
                             aliases = {_token(public_key, s.profile): _token(key, s.profile)
-                                       for s in page.slots if s.row.position <= 10 and s.profile}
+                                       for s in page.slots if s.row.position in positions and s.profile}
                 lower = start_ms if start_ms is not None else season["startAt"]
                 upper = end_ms if end_ms is not None else season["endAt"]
                 scopes.append((sid, board, shared, lower, upper, aliases, live))

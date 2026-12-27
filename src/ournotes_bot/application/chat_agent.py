@@ -10,6 +10,7 @@ import ipaddress
 import time
 import uuid
 import unicodedata
+from copy import deepcopy
 from dataclasses import dataclass, replace, asdict
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -48,7 +49,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
                          read_entity_fields, task_transition, cancelled_knowledge_reply, grounded_knowledge_reply,
-                         REPLY_EVIDENCE_NOTE)
+                         unplanned_quantity_reply, REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -317,12 +318,21 @@ _MECHANIC_HEADING = re.compile(r'(?:#{1,4} [^\n]*\n)+')
 _MECHANIC_QUANTITY = re.compile(r'(?:多少|几)\s*(分钟|抽|次|分|点|倍|秒|张|个)|多少|多大|多高')
 _MECHANIC_NUMBER = r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万点]+)'
 _MECHANIC_VALUE = re.compile(
-    rf'(?:百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒]|分钟|次(?!要))'
-    rf'|(?:加成|倍率|概率|掉率|上限|数值|保底)\s*(?:为|是|等于|[=：:])?\s*{_MECHANIC_NUMBER}(?=\s|[，,。！!；;]|$))')
+    rf'(?:\d+|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒成]|分钟|次(?!要))'
+    rf'|(?:加成|倍率|概率|掉率|上限|数值|保底)\s*(?:大概|约)?(?:为|是|有|等于|[=：:])?\s*{_MECHANIC_NUMBER})')
 _MECHANIC_CONDITION_QUESTION = re.compile(r'条件|限制|适用|前提|什么情况|什么时候|(?:能|可|会)否|跨期|跨池|继承')
 _MECHANIC_CONDITION = re.compile(r'仅限|只(?:能|在|限)|才|必须|须|限于|适用于|不能|不(?:跨|继承|计入|累计)|(?:达到|满足).+后|(?:各|每)(?:期|个卡池).+单独')
 _MECHANIC_RULE = re.compile(r'为(?!了)|等于|是指|指的是|达到|累计|触发|兑换|判定为|计为|按.+(?:计算|计分)|[=×÷]')
 _PITY_THRESHOLD = re.compile(r'必(?:出|得)|保证|触发|兑(?:换|取)|交换|换取|(?:次数|阈值|标准)[:：]')
+
+
+def _clarifying_subject(text, question):
+    """A clarification may repeat the user's title or ID without asserting a value."""
+    text = text.strip().rstrip('?？')
+    if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是)?(?:哪(?:一)?(?:个|张|首|种|条)|什么)[\w ]{0,8}', text):
+        return not _MECHANIC_VALUE.search(text)
+    echo = re.fullmatch(r'(?:请确认一下[，, ]*)?你(?:说|问|指)的是(.{1,60}?)吗', text)
+    return bool(echo and echo[1] in question)
 
 
 def _mechanic_passage_covers(text, body, mechanic, question):
@@ -444,6 +454,10 @@ _CANCEL_PROHIBITION = re.compile(
     r'(?:不要|别了?|切?勿|禁止|不许)[啊呀吧啦]?', re.I)
 
 
+_CANCEL_QUOTE = re.compile(
+    r'举(?:一?个)?例(?:子)?|比如|例如|比方说|示例|原话是|有人说|[他她]说|'
+    r'(?:群主|对方|管理员|公告|原文|引文|通知|消息)(?:里|中)?(?:说(?:道)?|写着|写道|提到|表示)|'
+    r'(?:原文|引文|引用|原话)(?:是|如下)?(?=[:：,，]|$)')
 _STOP_LOOKUP = re.compile(r'(?:请)?(?:不要|别)查[这那](?:一)?(?:张|个|条|首|项)了')
 _NEW_LOOKUP = re.compile(r'(?:再|然后|接着|接下来|另外|改)?(查(?:询|一下)?|核对|确认)\s*(.{2,64}?)\s*吧?[?？]?')
 
@@ -457,11 +471,20 @@ def _task_cancel_instruction(question):
                  rf'(?:(?:把|将){_TASK_OBJECT})?(?:取消|停止|结束)', re.sub(r'\s+', '', text)):
         return None
     sentences = re.split(r'[。；;！!\n]', text)
+    quoted_next = False
     for index, raw in enumerate(sentences):
         sentence = re.sub(r'\s+', '', raw)
-        if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
+        if not sentence:
             continue
-        if re.search(r'举(?:一?个)?例|比如|例如|比方说|示例|原话是|有人说|[他她]说', sentence):
+        quoted, quoted_next = quoted_next, False
+        if cue := _CANCEL_QUOTE.search(sentence):
+            # An introduction can be separated from its example by a full
+            # stop or a line break. A completed quote must not veto a new ask.
+            quoted_next = bool(re.fullmatch(r'(?:上面说的|如下|这样)?[:：,，]?', sentence[cue.end():]))
+            continue
+        if quoted:
+            continue
+        if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
             continue
         clauses = re.split('[,，]', sentence)
         for i, part in enumerate(clauses):
@@ -512,6 +535,26 @@ def _research_task_fields(task):
 def _replacement_lookup(question):
     instruction = _task_cancel_instruction(question)
     return instruction[0] if instruction else ''
+
+
+def _correction_task(tasks, request, delivery, valid_source, question, server):
+    # A correction can specify a priority in the same pending task. Background
+    # information and a new topic must not change the selected server.
+    focus = None if server else re.fullmatch(
+        r'(.+?)[，,。；;：:]\s*((?:请)?(?:先|优先|只).+)', question.strip())
+    if not server and not focus:
+        return None
+    previous = tasks.knowledge_plan(request, valid_source)
+    if (not previous or previous.delivery != delivery or not previous.plan_question
+            or len(previous.requirements) < 2 or previous.coverage()['status'] == 'completed'
+            or len(previous.source_messages) >= 40):
+        return None
+    if server:
+        return server, ''
+    server = knowledge_server_correction(focus[1])
+    if server and deepcopy(previous).focus_question(focus[2])[1]:
+        return server, focus[2]
+    return None
 
 
 def _applicable_knowledge(work, question, proofs):
@@ -2289,12 +2332,19 @@ class ChatAgent:
         background_only=chat_background_only(tool_question,scoped_question)
         scope_note=('用户的游玩服务器只是背景，未要求跨服核对。图鉴按实际读到的条目回答，玩法机制默认核对日服。来源尾注由程序添加。'
                     if background_only else '')
+        correction_focus = None
         saved_scope=self.knowledge_scopes.get((self.context.scope(request),request.user_id))
         if explicit_text and not has_quote and not route and saved_scope and saved_scope[0] in history_ids:
             work.knowledge_correction=knowledge_server_correction(user_question)
+            if retain_turn and not (transition or standalone or topics):
+                corrected = _correction_task(self.tasks, request, saved_scope[0], valid_source,
+                                             user_question, work.knowledge_correction)
+                if corrected:
+                    work.knowledge_correction, correction_focus = corrected
             if work.knowledge_correction:
                 work.knowledge_scope_at_start=saved_scope
-                lookup='knowledge_search'
+                if not correction_focus:
+                    lookup='knowledge_search'
                 scoped_question=_REGION_NAME[work.knowledge_correction]+' '+scoped_question
                 scope_note=(f'玩家将上一条资料问题的区服更正为{_REGION_NAME[work.knowledge_correction]}。'
                             '用 knowledge_search 按新服重查原问题，日期和版本按本轮确认的范围处理。')
@@ -2577,12 +2627,25 @@ class ChatAgent:
         instruction = (_task_cancel_instruction(question) if explicit_text and retain_turn
                        and not transition and not topics and not work.chat_additions else None)
         replacement, cancel_now = instruction or ('', False)
+        bare_cancel = False
+        if (plain_request and instruction == ('', False)
+                and _CANCEL_TASK.fullmatch(user_question.strip().rstrip('。！!'))):
+            # A whole-turn instruction may stand alone. Never guess between
+            # two plans or clear another speaker's task.
+            bare_cancel = cancel_now = self.tasks.knowledge_plan(request, valid_source, include_paused=True) is not None
         work.chat_task=(self.tasks.begin(request,valid_source,
-                            question=user_question if explicit_text and not has_quote else '',
+                            question=(correction_focus or user_question) if explicit_text and not has_quote else '',
                             inherit=not (cancel_now or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
                             transition=transition,catalog_version=cat_ver)
                         if retain_turn and task_enabled else ResearchTask())
+        if correction_focus is not None and work.chat_task.plan_question:
+            task = work.chat_task
+            if not correction_focus:
+                task.turn_question, task.priority_only = task.plan_question, True
+            if task.priority_only:
+                task.turn_corrected = True
+                task.plan_server = work.knowledge_correction
         if follow and not work.chat_task.analysis:
             if proactive_evidence:
                 return skip_proactive_evidence('context_expired')
@@ -2862,9 +2925,13 @@ class ChatAgent:
                 work.knowledge_scope_at_start = saved_scope
             self.bind_memory(work,[json.loads(item['content']) for item in context if 'message_id' in json.loads(item['content'])])
             self.audit(self.store.bind_sources,work.delivery,work.request.scope,list(work.memory_sources))
-            if settings_reply:
+            if bare_cancel:
+                # Keep the cancelled task on the work so its ACK retires the saved scope.
+                settings_reply = '已取消原任务。'
+            elif settings_reply:
                 # This ACK must not replace or extend the previous field comparison.
                 work.chat_task = None
+            if settings_reply:
                 runtime.check(work, deadline, leases)
                 self.audit(self.store.generated,work.delivery,settings_reply)
                 return PreparedReply(settings_reply, parse_origin='policy', processing_route='local',
@@ -3481,19 +3548,22 @@ class ChatAgent:
                     cancelled = work.chat_task.turn_cancelled
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif (not work.chat_task.goal and seen and not (visible_knowledge or has_local_answer
-                              or site.source_notes or web_citations or activity_result or work.quote_turn_only)
+                    elif (not work.chat_task.goal and not (has_local_answer or site.source_notes
+                              or web_citations or activity_result or work.quote_turn_only)
+                          and (marker or work.chat_task.turn_evidence_rejected
+                               or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
                           and (_MECHANIC_QUANTITY.search(work.public_question)
                                or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question)
-                          and all(sig[0] in ('knowledge_search', 'knowledge_read')
-                                  and row.get('status') in ('missing', 'no_results', 'not_available', 'source_unavailable')
-                                  for sig, row in seen.values())
-                          and _MECHANIC_VALUE.search(text)):
-                        # A failed lookup alone cannot justify a new quantity.
-                        text = '没查到能确认的资料。'
-                        reply = dict(reply_confirmed=0, reply_source='unverified')
+                          and (marker or _MECHANIC_VALUE.search(text))
+                          and not _clarifying_subject(text, work.public_question)):
+                        # Another attempted tool or an unrelated hit cannot
+                        # support a quantity. A direct lookup can still quote
+                        # a matching, visible source without creating a task.
+                        text, reply = unplanned_quantity_reply(
+                            work.chat_task, visible_knowledge, work.public_question, answer_server)
                     elif ((work.chat_task.goal and not quote_only) or marker
-                          or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected)):
+                          or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected
+                              and not _clarifying_subject(text, work.public_question))):
                         text, reply = grounded_knowledge_reply(
                             work.chat_task, visible_knowledge,
                             work.chat_task.turn_question or work.public_question,
@@ -4249,8 +4319,9 @@ class ChatAgent:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':args['server']}},leases
                 scope_question=chat_query_question(question)
-                background_only=chat_background_only(question,scope_question)
-                if background_only:
+                if work.knowledge_correction:
+                    scope_question = _REGION_NAME[work.knowledge_correction] + ' ' + scope_question
+                elif chat_background_only(question,scope_question):
                     args={**args,'server':'jp'}
                 context_version=evidence_version(runtime.backend.settings,args['server'])
                 scope=scope_for(scope_question,{'server':args['server'],'version':args.get('version'),'date':args.get('date')},

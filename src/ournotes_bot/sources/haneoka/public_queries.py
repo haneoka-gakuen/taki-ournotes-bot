@@ -21,7 +21,7 @@ from ...domain.query_policy import CURRENT_CONTENT_DEADLINE
 from ..errors import ChartDataError
 from ..json_validation import decode_json
 from .identity import release_identity, GAME_REGIONS
-from .transport import ORIGIN, public_http_scope, public_response, response_failure
+from .transport import ORIGIN, RELEASE_PATHS, public_http_scope, public_response, release_retry_after, response_failure
 from .catalog_assets import asset_url
 from .arena_profiles import arena_entry, arena_players
 from .ranking_art import cards_for
@@ -206,26 +206,33 @@ class PublicQueries:
                 if not background:
                     self._foreground_waiters -= 1
 
-    def read(self, path, *, ttl=60, project=None, deadline=None, limited=None, background=False):
+    def _check_cooldown(self, path):
+        failure = self.cooldowns.get(path)
+        if failure:
+            remaining = failure[0] - self.clock()
+            if remaining > 0:
+                raise PublicQueryError(failure[1], failure[2], max(1, int(remaining)))
+            del self.cooldowns[path]
+
+    def read(self, path, *, ttl=60, project=None, deadline=None, limited=None, background=False, cache_key=None):
         deadline = time.monotonic()+_TIMEOUT if deadline is None else deadline
+        key = path if cache_key is None else cache_key
         while True:
             _remaining(deadline)
             with self.lock:
-                cached = self.cache.get(path)
+                cached = self.cache.get(key)
                 if cached is not None and 0 <= self.clock() - cached.fetched_at < ttl:
-                    self.cache.move_to_end(path)
+                    self.cache.move_to_end(key)
                     break
-                failure = self.cooldowns.get(path)
-                if failure and failure[0] > self.clock():
-                    raise PublicQueryError(failure[1], failure[2], max(1, int(failure[0] - self.clock())))
-                future = self.pending.get(path)
+                self._check_cooldown(path)
+                future = self.pending.get(key)
                 if future is None:
-                    future = self.pending[path] = Future()
+                    future = self.pending[key] = Future()
                     owner = True
                 else:
                     owner = False
             if owner:
-                return self._transfer(path, project, deadline, limited, background, future)
+                return self._transfer(path, project, deadline, limited, background, key, future)
             while not future.done():
                 wait((future,), timeout=min(.1, _remaining(deadline)))
             _remaining(deadline)
@@ -238,34 +245,45 @@ class PublicQueries:
         _remaining(deadline)
         return result
 
-    def _transfer(self, path, project, deadline, limited, background, future):
+    def _download(self, path, project, deadline, limited, background):
+        self._acquire(deadline, limited, background)
         try:
-            self._acquire(deadline, limited, background)
-            try:
-                if limited is not None and limited.is_set():
-                    raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
-                cached, result = self._fetch_checked(path, project, deadline)
-            except PublicQueryError as exc:
-                if limited is not None and exc.status == 'rate_limited':
-                    limited.set()
-                raise
-            finally:
-                with self._capacity:
-                    self.network.release()
-                    self._capacity.notify_all()
-        except _ReadStopped:
+            if limited is not None and limited.is_set():
+                raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
             with self.lock:
-                del self.pending[path]
-                future.set_result(None)
+                self._check_cooldown(path)
+            return self._fetch_checked(path, project, deadline)
+        except PublicQueryError as exc:
+            if limited is not None and exc.status == 'rate_limited':
+                limited.set()
+            raise
+        finally:
+            with self._capacity:
+                self.network.release()
+                self._capacity.notify_all()
+
+    def _transfer(self, path, project, deadline, limited, background, key, future):
+        try:
+            cached, result = self._download(path, project, deadline, limited, background)
+            with self.lock:
+                _time_left(deadline)
+                if self.pending.get(key) is future:
+                    self.cache[key] = cached
+                    self.cache.move_to_end(key)
+                    while len(self.cache) > 128 or sum(len(s.body) for s in self.cache.values()) > 16_000_000:
+                        self.cache.popitem(last=False)
+        except _ReadStopped:
+            future.set_result(None)
             raise
         except BaseException as exc:
-            with self.lock:
-                del self.pending[path]
-                future.set_exception(exc)
+            future.set_exception(exc)
             raise
-        with self.lock:
-            del self.pending[path]
+        else:
             future.set_result(cached)
+        finally:
+            with self.lock:
+                if self.pending.get(key) is future:
+                    del self.pending[key]
         _remaining(deadline)
         return result
 
@@ -276,12 +294,16 @@ class PublicQueries:
             raise PublicQueryError('data_unavailable', '公开资料读取失败，请稍后重试。') from exc
         if status != 200:
             code, retry = response_failure(status, body, headers)
+            if code == 'rate_limited' and retry is None and path in RELEASE_PATHS.values():
+                retry = 60
             message = {'pending': '统计尚未就绪，请稍后重新查询。',
                        'not_found': '该服没有找到对应的公开资料。',
                        'rate_limited': '来源限流，请稍后重新查询。'}.get(code, '来源暂不可用，请稍后重试。')
             if retry is not None and code in ('pending', 'rate_limited'):
                 with self.lock:
-                    self.cooldowns[path] = (self.clock() + retry, code, message)
+                    until = self.clock() + retry
+                    if path not in self.cooldowns or until >= self.cooldowns[path][0]:
+                        self.cooldowns[path] = (until, code, message)
                     self.cooldowns.move_to_end(path)
                     while len(self.cooldowns) > 128:
                         self.cooldowns.popitem(last=False)
@@ -299,19 +321,34 @@ class PublicQueries:
         snapshot = PublicSnapshot(body, self.clock(), path)
         # Validate the resource before replacing the last successful snapshot.
         result = project(snapshot, value) if project is not None else snapshot
-        with self.lock:
-            _time_left(deadline)
-            self.cache[path] = snapshot
-            self.cooldowns.pop(path, None)
-            self.cache.move_to_end(path)
-            while len(self.cache) > 128 or sum(len(s.body) for s in self.cache.values()) > 16_000_000:
-                self.cache.popitem(last=False)
+        _time_left(deadline)
         return snapshot, result
 
+    def release_delay(self):
+        with self.lock:
+            now = self.clock()
+            delay = release_retry_after()
+            for path in RELEASE_PATHS.values():
+                if path in self.cooldowns:
+                    delay = max(delay, self.cooldowns[path][0] - now)
+            return delay
+
+    def catalog_published(self, before, after):
+        with self.lock:
+            for server, path in RELEASE_PATHS.items():
+                if before.get(server) != after.get(server):
+                    self.cache.pop(path, None)
+                    self.pending.pop(path, None)
+
     def _release(self, server, deadline, *, background=False):
-        return self.read(f'/api/v1/servers/{server}/release?projection=identity',
-                         project=lambda snapshot, value: release_identity(value, server),
-                         ttl=0 if background else 60, deadline=deadline, background=background)
+        path = RELEASE_PATHS[server]
+
+        def project(snapshot, value):
+            return release_identity(value, server)
+
+        if background:
+            return self._download(path, project, deadline, None, True)[1]
+        return self.read(path, project=project, deadline=deadline)
 
     def catalog_releases(self):
         """Anonymous change hints only. The catalog owner verifies and publishes both releases."""
@@ -335,7 +372,7 @@ class PublicQueries:
         if notify is not None:
             notify(identity)
         path = f'/api/v1/servers/{server}/arena?' + urlencode({'release': identity['releaseId'], 'projection': 3})
-        return self.read(path, ttl=1800, deadline=read_limit(),
+        return self.read(path, ttl=1800, deadline=read_limit(), cache_key=(path, identity['sourceId']),
                          project=partial(self._arena_view, identity=identity, server=server, region=region))
 
     @staticmethod

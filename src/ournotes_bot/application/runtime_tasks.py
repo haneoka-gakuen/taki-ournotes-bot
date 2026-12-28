@@ -17,12 +17,14 @@ class _CatalogWatch:
     """Wake the existing catalog loop, never run a second publisher."""
 
     interval = 60
+    retry_interval = 120
 
     def __init__(self, repository):
         self.repository = repository
         self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
         self.retry_at = 0
+        self.deferred = False
 
     def differs(self, identities):
         saved = self.repository.capture_catalog().source_snapshot or {}
@@ -40,8 +42,19 @@ class _CatalogWatch:
                     raise
 
     def changed(self):
+        if self.repository.capture_catalog().cache_state == 'unsaved':
+            return True
         identities = self.repository.public_queries.catalog_releases()
         return self.differs(identities.values())
+
+    def refreshed(self, result):
+        code = result['code']
+        if code in ('fresh', 'cached'):
+            self.deferred = False
+            return
+        if code in ('unsaved', 'rate_limited'):
+            self.deferred = True
+        self.retry_at = time.monotonic() + result.get('retry_after', self.retry_interval)
 
     async def wait(self, delay, owner):
         due = time.monotonic() + delay
@@ -53,6 +66,8 @@ class _CatalogWatch:
             if now < self.retry_at:
                 await asyncio.sleep(min(due, self.retry_at) - now)
                 continue
+            if self.deferred:
+                return
             if now < poll:
                 try:
                     await asyncio.wait_for(self.wake.wait(), min(poll, due) - now)
@@ -215,15 +230,15 @@ class RuntimeTasks:
                 try:
                     if function == self.refresh_catalog and self._catalog_pool is not None:
                         result = await finish_thread(self.execute, function, executor=self._catalog_pool)
-                        if watch and result['code'] not in ('fresh', 'cached'):
-                            watch.retry_at = time.monotonic() + 120
+                        if watch:
+                            watch.refreshed(result)
                     elif function == self.refresh_practice:
                         await finish_thread(self.execute, function, executor=self._practice_pool)
                     else:
                         await finish_thread(lambda:self.execute(function))
                 except Exception as exc:
                     if watch:
-                        watch.retry_at = time.monotonic() + 120
+                        watch.retry_at = time.monotonic() + watch.retry_interval
                     logger.error('Background refresh failed type=%s',type(exc).__name__)
                 if not aligned and not fixed_rate:
                     with self.observation_lock:
@@ -257,6 +272,9 @@ class RuntimeTasks:
 
     def refresh_catalog(self):
         if self._catalog_pool is not None:
+            public = getattr(self.repository, 'public_queries', None)
+            if public is not None and (retry := public.release_delay()):
+                return {'code': 'rate_limited', 'retry_after': retry}
             self.repository.refresh(scheduled=True)
         else:
             self.repository.refresh()

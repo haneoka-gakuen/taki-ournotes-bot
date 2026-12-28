@@ -823,6 +823,67 @@ class CatalogConcurrencyTests(unittest.TestCase):
         self.assertEqual(self.repo.cache_state, "fresh")
         self.assertTrue(self.source.path.exists())
 
+    def test_release_watch_retries_unsaved_catalog_without_another_switch(self):
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        self.repo.load()
+        before = self.source.path.read_bytes()
+        self.advance(withdraw=False)
+        self.repo.public_queries.fetch = lambda url, *args: (200, *self.fetch_catalog(url, *args))
+        save = self.source._write
+        recovered = threading.Event()
+
+        def write(candidate):
+            if write_mock.call_count == 1:
+                raise OSError("temporary failure")
+            digest = save(candidate)
+            recovered.set()
+            return digest
+
+        async def scenario():
+            owner = RuntimeTasks(self.repo, SimpleNamespace(cutoff_sampling_enabled=False))
+            try:
+                owner.tasks.append(asyncio.create_task(owner.loop(owner.refresh_catalog, 10**10, True)))
+                self.assertTrue(await asyncio.to_thread(recovered.wait, 8))
+            finally:
+                await owner.close()
+
+        with patch.object(self.source, '_write', side_effect=write) as write_mock, \
+                patch.object(_CatalogWatch, 'interval', .05), patch.object(_CatalogWatch, 'retry_interval', .05):
+            asyncio.run(scenario())
+        self.assertEqual(write_mock.call_count, 2)
+        self.assertNotEqual(before, self.source.path.read_bytes())
+        self.assertEqual(self.source._read()['identities'], self.saved['identities'])
+        self.assertEqual(self.repo.cache_state, 'fresh')
+
+    def test_release_switch_discards_cached_and_late_arena_identity(self):
+        import time
+        self.repo.load()
+        public = self.repo.public_queries
+        started, resume = threading.Event(), threading.Event()
+        old = self.saved['identities']['jp']
+
+        def fetch(url, *args):
+            raw, headers = self.fetch_catalog(url, *args)
+            if threading.current_thread().name == 'old-query':
+                started.set()
+                self.assertTrue(resume.wait(8))
+            return 200, raw, headers
+
+        public.fetch = fetch
+        def read():
+            return public._release('jp', time.monotonic() + 10)
+
+        worker = self.start(read, name='old-query')
+        try:
+            self.assertTrue(started.wait(3))
+            self.advance(withdraw=False)
+            self.repo.refresh(scheduled=True)
+            self.assertEqual(read(), self.saved['identities']['jp'])
+        finally:
+            resume.set()
+        self.assertEqual(self.finish(worker), old)
+        self.assertEqual(read(), self.saved['identities']['jp'])
+
     def test_unsaved_publication_keeps_last_success_and_disk_recovers(self):
         self.repo.load()
         old = self.repo.capture_catalog()
@@ -1136,8 +1197,11 @@ class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_release_timer_bypasses_cached_identity_and_detects_source_change(self):
         from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        import time
         owner, repo = self.release_fixture()
         watch = _CatalogWatch(repo)
+        repo.public_queries._release('jp', time.monotonic() + 3)
+        self.seen.clear()
         self.assertFalse(watch.changed())
         self.remote['jp']['sourceId'] = 'new-source'
         with patch.object(_CatalogWatch, 'interval', .05):
@@ -1147,10 +1211,48 @@ class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
         repo.refresh.assert_called_once_with(scheduled=True)
         self.assertEqual(self.seen[:4], ['jp', 'intl', 'jp', 'intl'])
 
-    async def test_release_rate_limit_does_not_publish_or_block_regular_refresh(self):
+    async def test_poll_does_not_seed_arena_cache_or_share_failed_requests(self):
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        owner, repo = self.release_fixture()
+        public = repo.public_queries
+        started, resume = threading.Event(), threading.Event()
+
+        def fetch(url, limit, timeout):
+            server = url.split('/')[-2]
+            if '/arena?' in url:
+                ident = dict(server=server, sourceId=self.remote[server]['sourceId'],
+                             releaseId=parse_qs(urlsplit(url).query)['release'][0])
+                body = dict(schema='haneoka-arena-v1', identity=ident, entries={
+                    '1': dict(seasonId=1, title='test', startAt=1, endAt=2, leagues=[])})
+                return 200, json.dumps(body).encode(), {}
+            if server == 'intl' and not started.is_set():
+                started.set()
+                self.assertTrue(resume.wait(5))
+                raise OSError('probe timeout')
+            return 200, json.dumps(self.remote[server]).encode(), {}
+
+        public.fetch = fetch
+        task = asyncio.create_task(asyncio.to_thread(public.catalog_releases))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            self.remote['jp']['releaseId'] = 'r-' + 'd' * 20
+            for region, server in [('jp', 'jp'), ('hk', 'intl')]:
+                arena = await asyncio.wait_for(asyncio.to_thread(public.arena, region), 2)
+                self.assertEqual(arena.release, self.remote[server]['releaseId'])
+            previous = copy.deepcopy(self.remote)
+            self.remote['intl']['sourceId'] = 'replacement'
+            public.catalog_published(previous, self.remote)
+            self.assertEqual(public.arena('hk').source_id, 'replacement')
+        finally:
+            resume.set()
+            with self.assertRaises(PublicQueryError):
+                await task
+
+    async def test_release_rate_limit_defers_regular_refresh_until_retry(self):
         from ournotes_bot.application.runtime_tasks import _CatalogWatch
         owner, repo = self.release_fixture()
         public = repo.public_queries
+        public.clock = Mock(return_value=1000)
         public.fetch = Mock(return_value=(429, b'', {'retry-after': '120'}))
         watch = _CatalogWatch(repo)
         watch.wake.set()
@@ -1158,8 +1260,41 @@ class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
             await watch.wait(.25, owner)
         self.assertGreater(watch.retry_at, 0)
         self.assertIn('/api/v1/servers/jp/release?projection=identity', public.cooldowns)
+        result = owner.refresh_catalog()
+        self.assertEqual(result, {'code': 'rate_limited', 'retry_after': 120})
         repo.refresh.assert_not_called()
         self.assertEqual(public.fetch.call_count, 1)
+        public.clock.return_value += 120
+        self.assertEqual(owner.refresh_catalog()['code'], 'fresh')
+        repo.refresh.assert_called_once_with(scheduled=True)
+
+    async def test_release_backoff_shared_by_both_transports_and_scoped_by_server(self):
+        from ournotes_bot.sources.haneoka import transport
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        owner, repo = self.release_fixture()
+        jp = transport.ORIGIN + transport.RELEASE_PATHS['jp']
+        intl = transport.ORIGIN + transport.RELEASE_PATHS['intl']
+        clock = SimpleNamespace(monotonic=Mock(return_value=1000))
+        with patch.dict(transport._release_until), patch.object(transport, 'time', clock), \
+                patch.object(transport, '_response', side_effect=[
+                    (429, b'', {'retry-after': '120'}), (200, b'other', {}), (200, b'ok', {}),
+                    (429, b'', {'retry-after': '60'})]) as fetch:
+            with self.assertRaises(transport.TemporaryFetchError):
+                transport.public_get(jp, 8192, 2)
+            self.assertEqual(transport.public_get(intl, 8192, 2)[0], b'other')
+            with self.assertRaises(PublicQueryError) as failure:
+                PublicQueries().arena('jp')
+            self.assertEqual(failure.exception.retry_after, 120)
+            self.assertEqual(owner.refresh_catalog()['code'], 'rate_limited')
+            self.assertEqual(fetch.call_count, 2)
+            clock.monotonic.return_value += 120
+            self.assertEqual(transport.public_get(jp, 8192, 2)[0], b'ok')
+            with self.assertRaises(PublicQueryError):
+                PublicQueries().catalog_releases()
+            with self.assertRaises(transport.TemporaryFetchError):
+                transport.public_get(jp, 8192, 2)
+            self.assertEqual(fetch.call_count, 4)
 
     async def test_rate_refresh_requires_guest_publication_and_checks_for_replacement(self):
         publication = SimpleNamespace(snapshot=dict(

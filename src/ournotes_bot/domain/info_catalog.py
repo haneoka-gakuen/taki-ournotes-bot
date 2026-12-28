@@ -174,6 +174,7 @@ class GachaInfo:
         return self.single_draw_rates or (self.category != 'ticket' and self.show_prize_ratio)
 
 
+ANOTHER_CATEGORY = 6
 CHALLENGE_EVENT = 1
 TRIAL_EVENT = 2
 ACTIVITY_ATTRIBUTES = ATTRIBUTE_NAMES

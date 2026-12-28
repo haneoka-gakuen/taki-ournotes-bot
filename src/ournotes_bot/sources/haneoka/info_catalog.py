@@ -134,7 +134,7 @@ def _event_songs(document, event, start, release):
         except ValueError:
             logger.warning('歌曲 %s 活动关联资料无效，跳过活动曲关联', key)
             continue
-        matches = [link for link in links if link.get('id') == str(event['id'])
+        matches = [link for link in links if str(link.get('id')) == str(event['id'])
                    and link.get('startAt') == start_ms]
         if not matches:
             continue

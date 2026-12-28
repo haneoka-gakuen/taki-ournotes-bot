@@ -1,6 +1,8 @@
 """Regional availability dates and event-specific attributes, from one catalog snapshot."""
 from datetime import datetime, timedelta, timezone
 
+from ...domain.info_catalog import ANOTHER_CATEGORY, CHALLENGE_EVENT
+
 _JST = timezone(timedelta(hours=9))
 
 # Launch roster, checked against the JP and intl titles and all four game levels.
@@ -102,6 +104,19 @@ def launch_song(row, levels):
     return _LAUNCH.get(row["musicId"]) == (row["musicTitle"][0], levels)
 
 
+def music_categories(row):
+    values = row.get("musicCategories")
+    if not isinstance(values, list) or not all(type(c) is int and c > 0 for c in values):
+        return ()
+    return (ANOTHER_CATEGORY,) if ANOTHER_CATEGORY in values else tuple(values)
+
+
+def early_release_candidate(row, event):
+    """After matching the event link, also admit Another tracks outside the featured song slot."""
+    return (event.get("musicId") == row["musicId"]
+            or (event.get("eventType") == CHALLENGE_EVENT and ANOTHER_CATEGORY in music_categories(row)))
+
+
 def availability(row, charts, events, activities, *, zone=None, server='jp'):
     """Use only same-server links matched by ID and raw start in convert_info.
 
@@ -124,7 +139,7 @@ def availability(row, charts, events, activities, *, zone=None, server='jp'):
         if not track or not window.start_at or not window.end_at:
             continue
         raw = events[str(event.id)]
-        early = bool(normal and window.end_at < normal and raw.get('musicId') == ident
+        early = bool(normal and window.end_at < normal and early_release_candidate(row, raw)
                      and row.get('eventPublishedAt') == round(event.start_at*1000))
         if early:
             first = min(first, window.start_at)

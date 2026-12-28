@@ -11295,6 +11295,39 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn('17秒', reply)
                         self.assertNotIn('29%', reply)
 
+    async def test_unplanned_quantity_lookup_verifies_the_named_measure(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('pair', '红色资料', '红色资料，角色技能冷却未公布，该道具冷却为5秒。', ('jp',))])
+        call = self.call('knowledge_read', document_id='pair', server='jp')
+        self.client.request.side_effect = [self.result(calls=(call,)), self.result('角色技能冷却为5秒，道具冷却为5秒。')]
+        plan, attempts = await self.prepare_native('/聊 请说明红色资料里的角色技能冷却、道具冷却。')
+        self.assertEqual(len(attempts), 2)
+        text = plan['parts'][0]['text']
+        self.assertIn('该道具冷却为5秒', text)
+        self.assertNotIn('角色技能冷却为5秒', text)
+        self.assertIn('角色技能冷却没查到', text)
+
+    def test_named_measure_does_not_borrow_a_prefix_in_first_position(self):
+        for question in ('只问道具冷却。', '道具冷却是多少？', '请说明道具冷却、角色技能冷却。',
+                         '请说明角色技能冷却、道具冷却。'):
+            for prefix, expected in (('乙', False), ('该', True), ('', True), ('日服', True),
+                                     ('提示：', True), ('在战斗时', True), ('两服通用', True), ('国际服', False)):
+                with self.subTest(question=question, prefix=prefix):
+                    source = '角色技能冷却未公布，' + prefix + '道具冷却为5秒。'
+                    text, _, _ = self._known_reply(question, ['道具冷却'], [source], link=0)
+                    self.assertEqual('5秒' in text, expected, text)
+
+    def test_a_demonstrative_preserves_an_independently_named_field(self):
+        question = '请说明红色资料里的角色技能冷却、道具冷却。'
+        for prefix, valid in (('该', True), ('此', True), ('本', True), ('', True),
+                              ('乙', False), ('A', False), ('其他', False)):
+            with self.subTest(prefix=prefix):
+                source = '红色资料，角色技能冷却未公布，' + prefix + '道具冷却为5秒。'
+                text, n, done = self._known_reply(question, ['角色技能冷却', '道具冷却'], [source], link=0)
+                self.assertEqual((n, done), (int(valid),) * 2, text)
+                self.assertEqual('5秒' in text, valid)
+                self.assertNotIn('角色技能冷却为5秒', text)
+
     def test_a_single_character_owner_cannot_supply_an_independent_claim_limit(self):
         from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
 

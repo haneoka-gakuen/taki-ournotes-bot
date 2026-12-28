@@ -1705,8 +1705,20 @@ def _asked_items(phrase):
             yield item
 
 
+def _measure_lead_in(prefix):
+    # Regional scope, restrictions and reporting verbs do not name an owner.
+    modifier = re.sub(r'^(?:日服|国际服)[:： ]*', '', prefix).rstrip('：: ').removesuffix('的').strip()
+    return (modifier in ('', '该', '此', '本') or _SCOPE_LINE.fullmatch(modifier) or modifier.endswith(_REPORTS)
+            or _CONTINUATION.fullmatch(modifier) or modifier.endswith(('期间', '状态下', '模式下', '时', '后')))
+
+
 def _check_adjacent_subject(previous, field, source, section):
     if not re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous):
+        return False
+    # A demonstrative can introduce a separately named field, without
+    # turning it into a property of the previous item in the question.
+    if (not section and source and _measure_lead_in(source)
+            and not _PROPERTY.fullmatch(field) and not _PROPERTY.search(previous)):
         return False
     if section or (source and not _NAMED_LIST.search(source)):
         return True
@@ -1786,8 +1798,8 @@ def _matches_owner(question, label, claim, context, section):
     document = _SUBJECT.match(query)
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
+    query = re.sub(r'^(?:我)?只(?:说|要|问|查|看)', '', query)
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
-        query = re.sub(r'^只(?:说|要|问|查)', '', query)
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
         target = _normalize_label(slot[1])
@@ -1868,6 +1880,12 @@ def _matches_owner(question, label, claim, context, section):
             if subject and not subject.endswith(('资料', '资料里', '模式', '模式下')):
                 candidates.add(subject)
     if not candidates:
+        # For a standalone measure, require the full name even when it
+        # comes first. A demonstrative is not a different named owner.
+        edge = _DIRECT_RULE_FIELD.search(field)
+        if present and edge and edge.start() >= 2 and not _EFFECT_HEAD.fullmatch(effect_label):
+            if not _measure_lead_in(prefix) and re.fullmatch(r'[\w-]+', prefix.removesuffix('的').strip()):
+                return False
         return True
     if requested and requested[1] in candidates:
         candidates = {requested[1]}
@@ -2861,9 +2879,9 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
 
 _DIRECT_RULE_FIELD = re.compile(
     r'(?:(?:每[日周月年次])?(?:领取|购买|兑换|叠加|使用)上限|伤害倍率|触发概率|触发条件|持续时间|持续时长|'
-    r'加成|倍率|概率|上限|下限|阈值|消耗|间隔|数量|价格|次数|时长)$')
+    r'冷却(?:时间|时长)?|加成|倍率|概率|上限|下限|阈值|消耗|间隔|数量|价格|次数|时长)$')
 _DIRECT_ASK = re.compile(
-    r'(?:(?:分别|各自|各|都)?(?:是|有|为)?(?:多少|多高|多大|几倍|几点|几次|几抽|什么|呢))?[？?。！!\s]*$')
+    r'(?:(?:分别|各自|各|都)?(?:是|有|为)?(?:多少秒|几秒|多久|多少|多高|多大|几倍|几点|几次|几抽|什么|呢))?[？?。！!\s]*$')
 
 
 def _direct_fields(label):
@@ -2932,6 +2950,15 @@ def _adjacent_cap_owner(query):
 
 def requests_skill_effects(question):
     return bool(_effect_requests(_ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())))
+
+
+def requests_quantity_field(question):
+    # The user can name a measure without asking "how much". Use the
+    # same field boundaries as the direct lookup, never the draft.
+    if re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
+        return False
+    query = _DIRECT_ASK.sub('', unicodedata.normalize('NFKC', question).strip())
+    return bool(_DIRECT_RULE_FIELD.search(query))
 
 
 def requests_skill_values(question):

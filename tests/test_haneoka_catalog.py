@@ -1234,10 +1234,10 @@ class CatalogTests(unittest.TestCase):
         bot.load(refresh=True)
         first = resolve_command("/查卡池 71", bot).info.text
         second = resolve_command("/查卡池 72", bot).info.text
-        self.assertIn("可抽 · 25%", first)
-        self.assertIn("可抽 · 75%", first)
+        self.assertIn("可抽 25%", first)
+        self.assertIn("可抽 75%", first)
         self.assertIn("42 SP 贴纸", first)
-        self.assertEqual(second.count("可抽 · 50%"), 2)
+        self.assertEqual(second.count("可抽 50%"), 2)
         self.assertNotIn("42 SP 贴纸", second)
         bot.load(refresh=True)
         self.assertEqual(calls, ["gacha", "exchange", "exchange"])

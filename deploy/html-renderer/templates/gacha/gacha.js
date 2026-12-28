@@ -66,25 +66,41 @@ function card(p,showName=true){
  const caption=showName?`<figcaption class="${p.name.endsWith('！')?'end-mark':''}">${p.name}</figcaption>`:''
  return `<figure class="${p.kind}" data-id="${p.kind}${p.id}">${cardArt(p)}${caption}</figure>`
 }
-function showcase(g){
- const sections=new Map()
- for(const group of g.picks){
-  const title=group[0].pickupTitle||'UP 卡'
-  if(!sections.has(title))sections.set(title,[])
-  sections.get(title).push(group)
- }
- return Array.from(sections,([title,picks])=>pickupSection(title,picks)).join('')
+function pickupHeader(p){
+ const rate=p.prob?'<b>每张 <strong>'+p.prob+'</strong></b>':''
+ const grade=p.up?gradeMark(p.rarity):''
+ return `<div class="sub"><b>${grade}${kinds[p.kind]}</b>${rate}</div>`
 }
-function pickupSection(title,picks){
- const both=picks.length===2&&picks[0][0].kind!==picks[1][0].kind
- const html=picks.map(group=>{
-  const p=group[0],k=p.kind
-  const rate=p.prob?'<b>每张 <strong>'+p.prob+'</strong></b>':''
-  const grid=group.map(item=>card(item)).join('')
-  const grade=p.up?gradeMark(p.rarity):''
-  return `<div class="cast ${k}"><div class="sub"><b>${grade}${kinds[k]}</b>${rate}</div><div class="gallery">${grid}</div></div>`
- }).join('')
- return block(title,'',`<div class="showcase ${both?'duet':'solo'}">${html}</div>`)
+function pickupGrid(cards){
+ return '<div class="gallery">'+cards.map(item=>card(item)).join('')+'</div>'
+}
+function showcase(g){
+ if(!g.picks.length)return ''
+ const both=g.picks.length===2&&g.picks[0][0].kind!==g.picks[1][0].kind
+ const titles=g.pickupTitles
+ let html=''
+ if(titles&&both){
+  html=g.picks.map(group=>pickupHeader(group[0])).join('')
+  for(const title of titles){
+   html+='<h3>'+title+'</h3>'
+   for(const group of g.picks){
+    const cards=group.filter(p=>p.pickupTitle===title)
+    html+=`<div class="cast ${group[0].kind}">${pickupGrid(cards)}</div>`
+   }
+  }
+ }else{
+  for(const group of g.picks){
+   html+=`<div class="cast ${group[0].kind}">${pickupHeader(group[0])}`
+   if(titles){
+    for(const title of titles){
+     const cards=group.filter(p=>p.pickupTitle===title)
+     if(cards.length)html+='<h3>'+title+'</h3>'+pickupGrid(cards)
+    }
+   }else html+=pickupGrid(group)
+   html+='</div>'
+  }
+ }
+ return block('UP 卡','',`<div class="showcase ${both?'duet':'solo'}${titles?' grouped':''}">${html}</div>`)
 }
 function priceRow(name,r,unit,many=false){
  const max=cap(r,many)

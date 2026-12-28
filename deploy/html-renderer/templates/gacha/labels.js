@@ -29,7 +29,7 @@ function renderLabels(root,locale){
     "红色":["赤","Red"],"蓝色":["青","Blue"],"绿色":["緑","Green"],"黄色":["黄","Yellow"],"紫色":["紫","Purple"],
     "星钻招募":["スターガチャ","Star gacha"],"票券招募":["チケットガチャ","Ticket gacha"],"通行证招募":["パスガチャ","Pass gacha"],
     "广告招募":["広告ガチャ","Ad gacha"],"限定":["限定","Limited"],"UP 卡":["ピックアップ","Featured"],"全池构成":["ラインナップ","Lineup"],
-    "UP 卡 · Fes限定":["フェス限定ピックアップ","Featured · Fes Limited"],"UP 卡 · 限定":["限定ピックアップ","Featured · Limited"],
+    "Fes限定":["フェス限定","Fes Limited"],
     "每张":["各","Each"],"十连第 10 抽":["10連の10回目","10th slot"],"及以上":["以上","or above"],
     "兑换":["交換","Exchange"],"单价":["単価","Cost"],"限换":["上限","Limit"],"招募点数":["ガチャポイント","Gacha points"],
     "招募点数兑换":["ガチャポイント交換","Point exchange"],"SP 贴纸":["SPシール","SP seals"],"SP 贴纸交换所":["SPシール交換所","SP shop"],

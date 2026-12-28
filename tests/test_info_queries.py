@@ -926,12 +926,15 @@ class InformationQueryTests(unittest.TestCase):
         result = execute_gacha('8', repo, now=NOW)
         view = result.views[0]
         detail = build_event_gacha(view, lambda _: None).model['detail']
-        self.assertEqual([(p['pickupTitle'], p['kind'], p['id'], p['prob']) for group in detail['picks'] for p in group],
-                         [('UP 卡 · Fes限定', 'MemberCard', 2, '0.5%'), ('UP 卡 · Fes限定', 'SupportCard', 1, '1%'),
-                          ('UP 卡 · 限定', 'MemberCard', 1, '0.5%'), ('UP 卡 · 限定', 'SupportCard', 2, '1%')])
+        self.assertNotIn('·', result.public_text)
+        self.assertEqual(detail['pickupTitles'], ['Fes限定', '限定'])
+        self.assertEqual([[(p['pickupTitle'], p['kind'], p['id'], p['prob']) for p in group]
+                          for group in detail['picks']],
+                         [[('Fes限定', 'MemberCard', 2, '0.5%'), ('限定', 'MemberCard', 1, '0.5%')],
+                          [('Fes限定', 'SupportCard', 1, '1%'), ('限定', 'SupportCard', 2, '1%')]])
         self.assertEqual([[p['id'] for p in group] for group in detail['rest']], [[3]])
         self.assertEqual([r.label for r in view.rows if r.tags == ('UP',)],
-                         ['UP · Fes限定 · 1%', 'UP · Fes限定 · 0.5%', 'UP · 限定 · 1%', 'UP · 限定 · 0.5%'])
+                         ['UP Fes限定 1%', 'UP Fes限定 0.5%', 'UP 限定 1%', 'UP 限定 0.5%'])
         self.assertEqual(repo.captures, 1)
 
     def test_gacha_single_or_incomplete_pickup_sources_keep_one_showcase(self):
@@ -952,6 +955,7 @@ class InformationQueryTests(unittest.TestCase):
                 self.assertEqual([[p['id'] for p in group] for group in picks], [[1, 2, 3]])
                 self.assertNotIn('pickupTitle', picks[0][0])
                 self.assertNotIn('Fes限定', result.public_text)
+                self.assertNotIn('·', result.public_text)
 
     def test_gacha_missing_up_mapping_differs_from_known_empty(self):
         missing = gacha(1, '缺字段')

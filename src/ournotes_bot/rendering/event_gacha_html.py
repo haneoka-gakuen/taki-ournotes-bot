@@ -172,13 +172,17 @@ def _lineup(pool, sheet, faces, src, locale):
         for p in prizes:
             face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
             prob = "" if ticket else percent(p.rate)
-            if sheet.pickup_groups:
+            if title:
                 face["pickupTitle"] = title
-            groups[title, face["kind"], p.rarity, prob].append(dict(face, up=p.card in pool.pickup_cards, prob=prob))
+            groups[face["kind"], p.rarity, prob].append(dict(face, up=p.card in pool.pickup_cards, prob=prob))
     for p in others:
         face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
         rest[face["kind"], p.rarity].append(face)
-    return dict(picks=list(groups.values()), rest=list(rest.values()))
+    lineup = dict(picks=list(groups.values()), rest=list(rest.values()))
+    if sheet.pickup_groups:
+        lineup["pickupTitles"] = [title for title, _ in sections]
+        lineup["picks"].sort(key=lambda group: group[0]["kind"])
+    return lineup
 
 
 def _offer(o, offset):

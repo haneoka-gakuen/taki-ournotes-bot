@@ -37,6 +37,10 @@ section:has(.showcase):before{content:"";position:absolute;inset:0;z-index:-1;ba
 .gallery,.compact{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .duet .cast{display:grid;grid-template-rows:max-content 1fr;min-width:0}
 .duet .cast.SupportCard .gallery{grid-template-columns:minmax(0,1fr);align-content:space-between;gap:5px}
+.showcase.grouped h3{grid-column:1/-1;font-size:19px;line-height:30px;margin:12px 0 10px}
+.showcase.duet.grouped{row-gap:0}
+.showcase.duet.grouped .cast{grid-template-rows:1fr}
+.showcase.duet.grouped .sub{margin-bottom:0}
 .duet .MemberCard figure{display:flex;flex-direction:column;justify-content:space-between}
 figure{min-width:0}
 figcaption{margin-top:4px;text-align:center;font-size:17px;line-height:25px;font-weight:455;overflow-wrap:anywhere;text-wrap:balance}

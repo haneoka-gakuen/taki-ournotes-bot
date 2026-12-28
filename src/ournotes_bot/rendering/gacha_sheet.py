@@ -228,37 +228,51 @@ def split_lineup(pool, sheet):
         elif sheet.show_all:
             rest.append(prize)
     if not sheet.pickup_groups:
-        return [('UP 卡', picks)] if picks else [], rest
-    sections = [('UP 卡 · ' + title, [p for p in picks if p.card in refs])
-                for title, refs in sheet.pickup_groups]
+        return ([('', picks)] if picks else []), rest
+    sections = [(title, [p for p in picks if p.card in refs]) for title, refs in sheet.pickup_groups]
     return sections, rest
 
 
-def showcase(c, y, title, prizes, faces, *, with_rates, actual):
-    if not prizes:
+def _pickup_rows(items, faces, kind, both):
+    n = 1 if both and kind == 3 else 2
+    w = (232 if kind == 2 else 106) if both else 354
+    card_w = 137 if not both and kind == 2 else (w - (n-1)*9) / n
+    card_h = card_w * (298/228 if kind == 2 else 182/324)
+    lines = [(p, wrap(faces[p.card].title, card_w, 12.4)) for p in items]
+    rows = []
+    for row in batches(lines, n):
+        h = card_h + 8 + 16 * max(len(t) for _, t in row)
+        if both and len(items) == 2 and kind == 3 and not rows:
+            h += 2
+        rows.append((row, card_w, card_h, h))
+    return rows
+
+
+def showcase(c, y, sections, faces, *, with_rates, actual):
+    if not sections:
         return y
-    groups = defaultdict(list)
-    for p in prizes:
-        groups[p.card.resource_type, p.rarity, p.rate if with_rates else None].append(p)
-    y = c.title(y+3, title, size=17.3)
+    groups = defaultdict(lambda: defaultdict(list))
+    for title, prizes in sections:
+        for p in prizes:
+            groups[p.card.resource_type, p.rarity, p.rate if with_rates else None][title].append(p)
+    y = c.title(y+3, 'UP 卡', size=17.3)
     both = len(groups) == 2 and len({key[0] for key in groups}) == 2
+    columns = {key: {title: _pickup_rows(items, faces, key[0], both) for title, items in values.items()}
+               for key, values in groups.items()}
+    # A shared row starts below the taller of the two galleries.
+    heights = {}
+    if both and len(sections) > 1:
+        for title, _ in sections:
+            heights[title] = max(sum(row[-1] for row in col.get(title, ())) for col in columns.values())
     end = y
-    for (kind, rarity, rate), items in sorted(groups.items(), key=lambda it: (it[0][0], -it[0][1], -(it[0][2] or 0))):
+    for kind, rarity, rate in sorted(columns, key=lambda k: (k[0], -k[1], -(k[2] or 0))):
+        column = columns[kind, rarity, rate]
         left = 266 if both and kind == 3 else 18
         w = (232 if kind == 2 else 106) if both else 354
-        n = 1 if both and kind == 3 else 2
-        card_w = (w - (n-1)*9) / n
-        if not both and kind == 2:
-            card_w = 137
-        card_h = card_w * (298/228 if kind == 2 else 182/324)
-        lines = [(p, wrap(faces[p.card].title, card_w, 12.4)) for p in items]
-        rows = list(batches(lines, n))
-        label_h = 53 if rate is not None and both else 32
-        heights = [card_h + 8 + 16 * max(len(t) for _, t in row) for row in rows]
-        if both and len(items) == 2 and kind == 3:
-            heights[0] += 2
+        label_h = 53 if both and (rate is not None or heights and any(key[2] is not None for key in columns)) else 32
         top = y if both else end
-        h = label_h + sum(heights) + 9
+        sizes = heights or {title: sum(r[-1] for r in rows) for title, rows in column.items()}
+        h = label_h + sum(size + (28 if title else 0) for title, size in sizes.items()) + 9
         lo = left - (8 if both and kind == 3 else 18)
         bg = (132 if kind == 3 else 258) if both else 390
         mid = '#354771' if kind == 3 else '#52416f'
@@ -274,13 +288,20 @@ def showcase(c, y, title, prizes, faces, *, with_rates, actual):
             c.text(cx if both else left + w, top+(34 if both else 12),
                    '每张 ' + percent(rate), 14, PALE, align='m' if both else 'r', space=w)
         row_y = top + label_h
-        for row, rh in zip(rows, heights):
-            for j, (p, captions) in enumerate(row):
-                x = left + (j+.5)*w/len(row) - card_w/2
-                c.card(faces[p.card], x, row_y, card_w, card_h)
-                for k, text in enumerate(captions):
-                    c.text(x+card_w/2, row_y+card_h+12+16*k, text, 12.4, align='m', space=card_w)
-            row_y += rh
+        for title, size in sizes.items():
+            if title:
+                if not both or kind == 2:
+                    c.text(left, row_y+11, title, 14)
+                row_y += 28
+            bottom = row_y + size
+            for row, card_w, card_h, rh in column.get(title, ()):
+                for j, (p, captions) in enumerate(row):
+                    x = left + (j+.5)*w/len(row) - card_w/2
+                    c.card(faces[p.card], x, row_y, card_w, card_h)
+                    for k, text in enumerate(captions):
+                        c.text(x+card_w/2, row_y+card_h+12+16*k, text, 12.4, align='m', space=card_w)
+                row_y += rh
+            row_y = bottom
         end = max(end, top+h)
     return end + 12
 
@@ -300,8 +321,7 @@ def grid(c, y, cards, n):
 
 def lineup(c, y, pool, faces, sheet):
     sections, rest = split_lineup(pool, sheet)
-    for title, prizes in sections:
-        y = showcase(c, y, title, prizes, faces, with_rates=pool.category != 'ticket', actual=bool(pool.pickup_cards))
+    y = showcase(c, y, sections, faces, with_rates=pool.category != 'ticket', actual=bool(pool.pickup_cards))
     others = defaultdict(list)
     for p in rest:
         if p.card in faces:

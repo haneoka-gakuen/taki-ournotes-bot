@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 from .activity_infographic import exact_id, nonnegative, source_date, source_name
-from .info_catalog import ACTIVITY_ATTRIBUTES, TRIAL_EVENT
+from .info_catalog import ACTIVITY_ATTRIBUTES, CHALLENGE_EVENT, TRIAL_EVENT, activity_ranking_modes
 
 SR_MEMBER_TICKET = 57
 ITEM, MEMBER, SUPPORT, STAMP, STICKER, IMMERSIVE_HOME = 1, 2, 3, 9, 17, 19
@@ -310,6 +310,17 @@ def guide_achievements(event):
 
 
 
+def _checked_reward(row):
+    raw, ref, item = row['raw'], row['resourceRaw'], row['reward']
+    reward_id = positive(row['rewardId'])
+    key = (positive(ref['_resourceType']), positive(ref['_resourceId']), positive(ref['_resourceCount']))
+    if (raw['_id'] != row['sourceId'] or reward_id not in raw['_rewardIds'] or reward_id != ref['_id']
+            or (row['resourceType'], row['resourceId'], row['resourceCount']) != key
+            or (item['resourceType'], item['resourceId'], item['count']) != key):
+        raise ValueError('unmatched event special reward')
+    return reward_id
+
+
 def event_special_rewards(event, *, region=None):
     """Validated global thresholds and PT rank rewards for one game region.
 
@@ -323,19 +334,16 @@ def event_special_rewards(event, *, region=None):
         table = row['sourceTable']
         if table not in ('MasterEventGlobalAchievementReward', 'MasterEventRankingReward'):
             continue
-        raw, ref, item = row['raw'], row['resourceRaw'], row['reward']
+        raw, item = row['raw'], row['reward']
         # Only the event PT ranking sticker rail is supported here; preserve
         # unrelated rank reward types for their existing consumers.
         if table == 'MasterEventRankingReward' and item.get('resourceType') != STICKER:
             continue
-        reward_id = positive(row['rewardId'])
-        if (raw['_eventId'] != int(event['id']) or raw['_id'] != row['sourceId']
-                or reward_id not in raw['_rewardIds'] or reward_id != ref['_id']
-                or (row['resourceType'], row['resourceId'], row['resourceCount']) !=
-                   (ref['_resourceType'], ref['_resourceId'], ref['_resourceCount'])
-                or (item['resourceType'], item['resourceId'], item['count']) !=
-                   (ref['_resourceType'], ref['_resourceId'], ref['_resourceCount'])):
-            raise ValueError('unmatched event special reward')
+        reward_id = _checked_reward(row)
+        if raw['_eventId'] != int(event['id']):
+            raise ValueError('foreign event reward')
+        if table == 'MasterEventRankingReward' and event.get('rankingDisabled') is True:
+            continue
         # A global PT target is a signed 64-bit game counter, not a personal
         # point threshold. Retain exact integer values above the old int32 limit.
         if table == 'MasterEventGlobalAchievementReward':
@@ -369,6 +377,147 @@ def event_special_rewards(event, *, region=None):
             rank_rows[key] = (first, last, item)
     return (tuple(global_rows[k] for k in sorted(global_rows)) if regional_complete else (),
             tuple(rank_rows[k] for k in sorted(rank_rows)))
+
+
+def challenge_base_rewards(event):
+    """Pair one-unit challenge PT and badges by score grade, not by reward group number."""
+    currency = event['eventItem']
+    if currency['resourceType'] != ITEM:
+        raise ValueError('unsupported challenge reward')
+    unit = [r.consumed for r in rates(event['boosts']['challenge']) if r.points == r.rewards == 1]
+    if len(unit) != 1:
+        raise ValueError('unknown challenge cost')
+    grades = {}
+    for row in event['rankings']:
+        if row['kind'] != 'challenge':
+            continue
+        grade = positive(row['scoreRank'])
+        points = positive(row['pointValue'])
+        raw, groups = row['raw'], event['rewardGroups']
+        if (grade in grades or grade != raw['_scoreRank'] or raw['_value'] != points
+                or raw['_group'] != row['group'] or row['group'] != groups['challengeLiveEventPoint']
+                or row['pointSourceId'] != raw['_id'] or len(row['rewards']) != 1):
+            raise ValueError('invalid challenge point tier')
+        prize = row['rewards'][0]
+        fact = prize['raw']
+        badges = positive(prize['resourceCount'])
+        if (prize['sourceTable'] != 'MasterChallengeLiveEventReward' or prize['sourceId'] != fact['_id']
+                or fact['_probability'] != 10000 or fact['_scoreRank'] != grade
+                or fact['_eventGroup'] != groups['challengeLiveEventReward']
+                or fact['_resourceType'] != ITEM or prize['resourceType'] != ITEM
+                or fact['_resourceId'] != currency['resourceId'] or prize['resourceId'] != currency['resourceId']
+                or fact['_resourceCount'] != badges):
+            raise ValueError('invalid challenge badge tier')
+        grades[grade] = (points, badges)
+    if sorted(grades) != list(range(2, 8)):
+        raise ValueError('incomplete challenge grades')
+    return unit[0], tuple(grades[i] for i in sorted(grades))
+
+
+@dataclass(frozen=True)
+class RankingRewards:
+    songs: int
+    stickers: int
+    cutoff: int
+    ranks: dict[tuple[int, int], str]
+    # Inclusive position range, hope prisms and the corresponding band prisms.
+    prisms: tuple[tuple[int, int, int, int], ...]
+
+
+def _prism_tiers(prizes, band):
+    rows = []
+    for (first, last), rewards in sorted(prizes.items()):
+        items = [item for item in rewards if item['resourceType'] == ITEM]
+        if not items:
+            continue
+        if type(band) is not int or not 1 <= band <= 5 or len(items) != 2:
+            return ()
+        amounts = {item['resourceId']: item['count'] for item in items}
+        if set(amounts) != {33, 27+band}:
+            return ()
+        counts = amounts[33], amounts[27+band]
+        if rows and rows[-1][1]+1 == first and rows[-1][2:] == counts:
+            rows[-1] = (rows[-1][0], last, *counts)
+        else:
+            rows.append((first, last, *counts))
+    return tuple(rows)
+
+
+def ranking_rewards(event, master):
+    """Cross-check mixed challenge boards by music reward group, never track order."""
+    if event.get('eventType') != CHALLENGE_EVENT or event.get('rankingDisabled') is not False:
+        return None
+    modes = activity_ranking_modes(event) or ()
+    if '挑战歌曲单曲榜' not in modes or '挑战歌曲总榜' not in modes:
+        return None
+    event_id = int(event['id'])
+    single = 'MasterChallengeMusicRankingReward'
+    total = 'MasterChallengeMusicTotalRankingReward'
+    tables = master['events'][event['id']]['tables']
+    songs = {}
+    for track in master['challengeMusicTable']['rows']:
+        if track['eventId'] == event_id:
+            group = positive(track['rankingRewardGroup'])
+            music = positive(track['liveMusicId'])
+            if group in songs or music in songs.values():
+                raise ValueError('ambiguous music ranking group')
+            songs[group] = music
+    if not songs:
+        raise ValueError('missing ranked tracks')
+    # A rank interval can pay several rewards. Match the entire set of IDs
+    # against the same-release scoring projection before publishing totals.
+    expected = {}
+    for table in (single, total, 'MasterEventRankingReward'):
+        for tier in tables[table]:
+            board = songs[tier['group']] if table == single else (0 if table == total else -1)
+            if table != single and tier['eventId'] != event_id:
+                raise ValueError('foreign ranking interval')
+            first, last = positive(tier['rankStart']), positive(tier['rankEnd'])
+            for key in tier['rewardIds']:
+                identity = table, positive(tier['id']), positive(key)
+                if identity in expected or first > last:
+                    raise ValueError('invalid reward interval')
+                expected[identity] = board, first, last
+
+    boards = {key: {} for key in (*songs.values(), 0, -1)}
+    for row in event['rewards']:
+        table = row['sourceTable']
+        if table not in (single, total, 'MasterEventRankingReward'):
+            continue
+        raw = row['raw']
+        board, first, last = expected.pop((table, row['sourceId'], _checked_reward(row)))
+        if ((first, last) != (raw['_rankStart'], raw['_rankEnd'])
+                or (table == single and (row['musicId'] != board or songs[raw['_group']] != board))
+                or (table != single and raw['_eventId'] != event_id)):
+            raise ValueError('mismatched challenge ranking')
+        boards[board].setdefault((first, last), []).append(row['reward'])
+    if expected:
+        raise ValueError('incomplete ranking rewards')
+
+    ranks, cutoffs, stickers, prisms = {}, set(), set(), set()
+    for board, tiers in boards.items():
+        previous = limit = 0
+        for (first, last), prizes in sorted(tiers.items()):
+            if first != previous+1:
+                raise ValueError('overlapping or missing rank interval')
+            previous = last
+            for item in prizes:
+                if item['resourceType'] != STICKER:
+                    continue
+                if (limit+1 != first or item['count'] != 1 or item['resourceId'] in stickers
+                        or item.get('kind') not in ('Degree', 'Sticker')):
+                    raise ValueError('ambiguous ranking sticker')
+                limit = last
+                stickers.add(item['resourceId'])
+                if board >= 0:
+                    ranks[board, last] = item.get('image') or ''
+        if not limit:
+            raise ValueError('missing ranking sticker')
+        cutoffs.add(limit)
+        if board > 0:
+            prisms.add(_prism_tiers(tiers, master['songs'][str(board)]['bandId']))
+    return RankingRewards(len(songs), len(stickers), cutoffs.pop() if len(cutoffs) == 1 else 0,
+                          ranks, prisms.pop() if len(prisms) == 1 else ())
 
 
 def event_special_rewards_pending(event, *, region=None):

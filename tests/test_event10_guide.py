@@ -55,6 +55,84 @@ def regional_reward_event():
 
 
 class Event10BonusTests(unittest.TestCase):
+    def test_rankings_use_track_groups_and_require_every_same_release_reward(self):
+        from ournotes_bot.domain.activity_guide import ranking_rewards
+        event = regional_reward_event()
+        event.update(rankingDisabled=False, musicRankingDisabled=False, totalMusicRankingEnabled=True)
+        single, total, points = ('MasterChallengeMusicRankingReward', 'MasterChallengeMusicTotalRankingReward',
+                                 'MasterEventRankingReward')
+        tables = {single: [], total: [], points: []}
+        for row in event['rewards'][-4:]:
+            raw = row['raw']
+            tables[points].append({k[1:]: v for k, v in raw.items()})
+        master = {'events': {'10': {'tables': tables}}, 'challengeMusicTable': {'rows': [
+            dict(eventId=10, liveMusicId=78, rankingRewardGroup=5),
+            dict(eventId=10, liveMusicId=21, rankingRewardGroup=9)]},
+            'songs': {'78': {'bandId': 2}, '21': {'bandId': 1}}}
+        for sid, mid, group, band in ((1, 0, 0, 0), (2, 21, 9, 1), (3, 78, 5, 2)):
+            table = single if group else total
+            selector = dict(group=group) if group else dict(eventId=10)
+            ids = [sid*10, sid*10+1, sid*10+2] if group else [sid*10]
+            tier = dict(id=sid, rankStart=1, rankEnd=40, rewardIds=ids, **selector)
+            tables[table].append(tier)
+            for index, rid in enumerate(ids):
+                kind, key, count = ((17, sid, 1), (1, 33, 7), (1, 27+band, 80))[index]
+                event['rewards'].append(dict(
+                    sourceTable=table, sourceId=sid, musicId=mid, raw={'_'+k: v for k, v in tier.items()},
+                    rewardId=rid, resourceType=kind, resourceId=key, resourceCount=count,
+                    resourceRaw=dict(_id=rid, _resourceType=kind, _resourceId=key, _resourceCount=count),
+                    reward=dict(resourceType=kind, resourceId=key, count=count, image=str(sid),
+                                kind='Degree' if kind == 17 else 'Item')))
+        result = ranking_rewards(event, master)
+        self.assertEqual((result.songs, result.stickers, result.cutoff), (2, 7, 40))
+        self.assertEqual(result.ranks, {(0, 40): '1', (21, 40): '2', (78, 40): '3'})
+        self.assertEqual(result.prisms, ((1, 40, 7, 80),))
+        for band in (True, None, 3):
+            other = deepcopy(master)
+            other['songs']['21']['bandId'] = band
+            self.assertEqual(ranking_rewards(event, other).prisms, ())
+        self.assertIsNone(ranking_rewards(dict(event, totalMusicRankingDisabled=True), master))
+        self.assertIsNone(ranking_rewards(dict(event, rankingDisabled=True), master))
+        self.assertEqual(event_special_rewards(dict(event, rankingDisabled=True))[1], ())
+        for change in ('group', 'song', 'duplicate', 'missing', 'count', 'wrong total'):
+            bad = deepcopy(event)
+            row = bad['rewards'][-1]
+            if change == 'group':
+                row['raw']['_group'] = 9
+            elif change == 'song':
+                row['musicId'] = 21
+            elif change == 'missing':
+                bad['rewards'].pop()
+            elif change == 'count':
+                row['reward']['count'] = 1
+            elif change == 'wrong total':
+                bad['rewards'][12]['raw']['_eventId'] = 11
+            else:
+                bad['rewards'].append(row)
+            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
+                ranking_rewards(bad, master)
+
+    def test_challenge_basic_yields_match_independent_groups_without_scaling(self):
+        from ournotes_bot.domain.activity_guide import challenge_base_rewards
+        from ournotes_bot.rendering.guide_rewards import _global_target
+        self.assertEqual([_global_target(n) for n in (0, 1250000000, 40000000000)], ['0', '12.5 亿', '400 亿'])
+        event = dict(eventItem=dict(resourceType=1, resourceId=71), rankings=[],
+                     boosts=dict(challenge=[dict(consumed=200, pointRate=1, rewardRate=1)]),
+                     rewardGroups=dict(challengeLiveEventPoint=4, challengeLiveEventReward=7))
+        for grade in range(7, 1, -1):
+            raw = dict(_id=grade, _group=4, _scoreRank=grade, _value=grade*100)
+            badge = dict(_id=grade, _eventGroup=7, _scoreRank=grade, _resourceType=1, _resourceId=71,
+                         _probability=10000, _resourceCount=grade*200)
+            event['rankings'].append(dict(kind='challenge', raw=raw, group=4, scoreRank=grade, pointSourceId=grade,
+                                          pointValue=grade*100, rewards=[dict(
+                                              sourceTable='MasterChallengeLiveEventReward', sourceId=grade,
+                                              resourceId=71, resourceType=1, raw=badge, resourceCount=grade*200)]))
+        cost, values = challenge_base_rewards(event)
+        self.assertEqual((cost, values[0], values[-1]), (200, (200, 400), (700, 1400)))
+        event['rankings'][0]['rewards'][0]['raw']['_eventGroup'] = 4
+        with self.assertRaises(ValueError):
+            challenge_base_rewards(event)
+
     def test_complete_axes_in_each_card_role(self):
         rows = effect_set()
         self.assertEqual(len(bonus_levels(rows)), 20)
@@ -82,6 +160,66 @@ class Event10BonusTests(unittest.TestCase):
         self.assertNotIn((2, 'band'), full_bonus_targets(changed, range(1, 6), 10))
         changed = rows+[deepcopy(rows[0])]
         self.assertNotIn((2, 'band'), full_bonus_targets(changed, range(1, 6), 10))
+
+    def test_campaign_dates_and_starter_goals_are_separate_from_event_missions(self):
+        from ournotes_bot.domain.guide_missions import new_year_campaign, starter_missions
+        event = dict(startAt=[1000], endAt=[500000000])
+        master = dict(bands={str(n): dict(bandId=n, bandName=[f'Band{n}']) for n in range(1, 6)},
+                      members={'11': dict(id=11, characterId=8, rarity=3)},
+                      characters={'8': dict(characterId=8, characterName=['fixture'])})
+        entries = {}
+        for i in (3, 1, 2):
+            key = f'start-{i}'
+            entries[key] = dict(kind='limited-mission', id=key, groupId=3, groupCategory=17, category=17,
+                                missionType=167, startAt=[500], endAt=[0], goal=i, priority=len(entries),
+                                rewards=[dict(resourceType=1, resourceId=2000005 if i == 3 else 2000002,
+                                              count=1 if i == 3 else 5)])
+        for day in range(5, 0, -1):
+            band = 6-day
+            steps = [(2, 8*day), (1, day), (125, 1)] + [(79, n) for n in range(1, 7)]
+            for i, (kind, goal) in enumerate(steps):
+                key = f'day-{day}-{i}'
+                entries[key] = dict(event, kind='limited-mission', id=key, groupId=4, groupCategory=2,
+                                    releaseDay=day, staggered=True, missionType=kind, goal=goal,
+                                    title=[f'「Band{band}」のメンバーのみでスコアランクD以上'],
+                                    rewards=[dict(resourceType=2, resourceId=11, rarity=3, count=1)] if i == 0 else [])
+        entries['other'] = dict(kind='event-mission', groupId=4)
+        tasks = new_year_campaign(entries, event, master)
+        self.assertEqual([r.band for r in tasks.days], [5, 4, 3, 2, 1])
+        self.assertEqual([r.completed for r in tasks.days], [8, 16, 24, 32, 40])
+        self.assertEqual(tasks.days[-1].unlock, 1000+4*86400000)
+        self.assertEqual(tasks.closes, event['endAt'][0])
+        self.assertEqual([r[0] for r in starter_missions(entries, event)], [1, 2, 3])
+        for field in (dict(releaseDay=5), dict(goal=9), dict(staggered=False), dict(endAt=[0])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                new_year_campaign({**entries, 'day-1-0': dict(entries['day-1-0'], **field)}, event, master)
+        master['members']['11']['__contentPreview'] = True
+        with self.assertRaises(ValueError):
+            new_year_campaign(entries, event, master)
+
+    def test_event_ticket_counts_require_confirmed_item_pool_and_complete_goals(self):
+        from ournotes_bot.domain.guide_missions import event_tickets
+        event = dict(id='10', startAt=[1000], endAt=[9000], missions=[])
+        pool = dict(id='49', startAt=[1000], endAt=[10000], category='ticket', ticketItem=dict(id=2000025))
+        for kind, place, count in ((1, 0, 1), (76, 0, 45), (137, 0, 30), (139, 3, 20), (139, 2, 10), (139, 1, 5)):
+            for goal in range(1, count+1):
+                key = len(event['missions'])+1
+                raw = dict(_id=key, _eventId=10, _missionType=kind, _value=place,
+                           _achievementCount=goal, _missionRewardIds=[15])
+                prize = dict(sourceId=key, sourceTable='MasterEventMission', resourceType=1,
+                             resourceCount=1, resourceId=2000025, rewardId=15,
+                             resourceRaw=dict(_id=15, _resourceId=2000025, _resourceType=1, _resourceCount=1),
+                             reward=dict(resourceId=2000025, resourceType=1, count=1))
+                event['missions'].append(dict(sourceId=key, sourceTable='MasterEventMission', raw=raw, rewards=[prize]))
+        self.assertEqual(sum(n for _, n in event_tickets(event, pool).goals), 111)
+        for bad in (dict(pool, ticketItem=dict(id=1)), dict(pool, endAt=[1001]), dict(pool, startAt=[999])):
+            with self.assertRaises(ValueError):
+                event_tickets(event, bad)
+        with self.assertRaises(ValueError):
+            event_tickets(dict(event, missions=event['missions'][:-1]), pool)
+        event['missions'][0]['rewards'][0]['reward']['resourceId'] = 91
+        with self.assertRaises(ValueError):
+            event_tickets(event, pool)
 
     def test_universe_and_condition_guards(self):
         rows = effect_set()
@@ -145,6 +283,23 @@ class Event10BonusTests(unittest.TestCase):
         self.assertTrue(guide_extras(data, source, lambda: None).pending)
         event['id'] = '9'
         self.assertFalse(guide_extras(data, source, lambda: None).pending)
+
+    def test_future_public_preview_cannot_break_an_earlier_event_or_become_a_scoring_card(self):
+        from ournotes_bot.sources.errors import ChartDataError
+        from ournotes_bot.sources.haneoka.activity_infographic import _scoring_cards
+        for prefix in ('m', 's'):
+            rows = {'1': {'id': 1, 'catalogMetadata': {'releasedAt': [1000]}},
+                    '2': {'id': 2, '__contentPreview': True, 'releasedAt': [2000]}}
+            self.assertEqual(_scoring_cards(rows, prefix, 1000), [{'key': prefix+'1', 'cardId': 1}])
+            with self.assertRaises(ChartDataError):
+                _scoring_cards(rows, prefix, 2000)
+            for stamp in (None, [], [True], ['2000'], [0], [-1]):
+                with self.assertRaises(ChartDataError):
+                    _scoring_cards({'2': dict(rows['2'], releasedAt=stamp)}, prefix, 1000)
+            with self.assertRaises(ChartDataError):
+                _scoring_cards({'2': dict(rows['2'], __contentPreview=False)}, prefix, 1000)
+            rows['2'] = {'id': 2, 'catalogMetadata': {'releasedAt': [2000]}}
+            self.assertEqual(len(_scoring_cards(rows, prefix, 2000)), 2)
 
     def test_old_pinned_engine_never_ignores_selected_context(self):
         from ournotes_bot.sources.haneoka.activity_infographic import _check_pinned_engine_conditions
@@ -368,8 +523,15 @@ class Event10BonusTests(unittest.TestCase):
             'conditionSets': [{'group': 2, 'conditionIds': [1]}]},
             'skills': {'live': {'3': {'effects': [{'conditionGroup': 2}]}}},
             'members': {'4': {'liveSkillId': 3}}}, 'members': [{'cardId': 4}]}
+        self.assertEqual(source.CONTEXTUAL_ORDINARY_ENGINE_SHA256, {source.ENGINE_SHA256})
+        source._check_pinned_engine_conditions(payload, source.ENGINE_SHA256)
+        for unsupported in (legacy, future, None):
+            with self.subTest(unsupported=unsupported), self.assertRaises(ChartDataError):
+                source._check_pinned_engine_conditions(payload, unsupported)
+        incomplete = deepcopy(payload)
+        incomplete['master']['skillReference']['conditionSets'] = []
         with self.assertRaises(ChartDataError):
-            source._check_pinned_engine_conditions(payload, future)
+            source._check_pinned_engine_conditions(incomplete, source.ENGINE_SHA256)
         with patch.object(source, 'CONTEXTUAL_ORDINARY_ENGINE_SHA256', frozenset({future})):
             source._check_pinned_engine_conditions(payload, future)
             with self.assertRaises(ChartDataError):

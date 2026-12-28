@@ -124,10 +124,15 @@ def arena_document(value):
                 integer(song.get('musicId'), minimum=1)
                 localized_value(song.get('musicTitle'))
                 integer(song.get('musicType'))
-                if not isinstance(song.get('arenaMissions'), list) or len(song['arenaMissions']) != 3:
-                    raise PublicQueryError('invalid_source', '歌曲激奏任务格式异常。')
-                for mission in song['arenaMissions']:
-                    integer(mission)
+                # Unassigned song missions must not invalidate unrelated seasons.
+                missions = song.get('arenaMissions')
+                if missions is None and song.get('arenaPublishedAt') is None:
+                    continue
+                if missions is not None:
+                    if not isinstance(missions, list) or len(missions) != 3:
+                        raise PublicQueryError('invalid_source', '歌曲激奏任务格式异常。')
+                    for mission in missions:
+                        integer(mission)
                 integer(song.get('arenaPublishedAt'))
                 timestamp(song['arenaPublishedAt'])
             for rank in objects(league.get('ranks')):

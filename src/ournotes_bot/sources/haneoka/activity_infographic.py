@@ -45,6 +45,12 @@ ENGINE_LIMIT = 16_000_000
 CONTEXTUAL_ORDINARY_ENGINE_SHA256 = frozenset()
 
 
+def scoring_pin_revision():
+    """Both selectable exact pins and their reviewed capability policy."""
+    return [ENGINE_PATH, ENGINE_SHA256, PREVIOUS_ENGINE_SHA256,
+            sorted(CONTEXTUAL_ORDINARY_ENGINE_SHA256)]
+
+
 def check_cancelled():
     flag = thread_cancel_event.get()
     if flag is not None and flag.is_set():

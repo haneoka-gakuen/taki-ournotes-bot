@@ -15,7 +15,7 @@ from ..rendering.image_output import encode_query_image, MAX_IMAGE_BYTES
 from ..rendering.haneoka_theme import game_assets
 from ..rendering.song_detail_layout import judged_times
 from ..sources.activity_infographic_store import ActivityInfographicStore, ActivityPeriod
-from ..sources.haneoka.activity_infographic import InfographicSource, ScoreUnavailable, check_cancelled, event_display_period
+from ..sources.haneoka.activity_infographic import InfographicSource, ScoreUnavailable, check_cancelled, event_display_period, scoring_pin_revision
 from ..sources.haneoka.game_assets import asset_bytes
 from ..sources.haneoka.schedule_notices import event_opening_unconfirmed
 from ..sources.haneoka.transport import public_http_scope
@@ -90,6 +90,12 @@ class ActivityInfographic:
                 return {'code': 'pending'}
         period = ActivityPeriod(event.event_id, event.title, start, end, server)
         schedule = (period.image_name, event.metadata_version)
+        # The tracker revision is observable before an expensive capture. Keep
+        # it separate from the actual resource identity returned by capture.
+        revision = [event.metadata_version if event.metadata_version != 'unknown' else '', scoring_pin_revision()]
+        retry_key = (period.image_name, revision)
+        previous_retry, retry_until = self.retry_after.get(server, (None, 0))
+        throttled = previous_retry == retry_key and retry_until > self.clock()
         confirmed, opening = self.openings.get(server, (None, None))
         if period.start / 1000 > self.clock() or (confirmed == schedule and opening > self.clock()):
             return {'code': 'empty'}
@@ -102,13 +108,15 @@ class ActivityInfographic:
         if last and period.start < last.start:
             return {'code': 'stale'}
         if last and last.image_name == period.image_name and store.ready(last) and not rebuild:
-            if store.current_layout(last) or self.retry_after.get(server, 0) > self.clock():
+            if store.current_layout(last, revision=revision):
                 return {'code': 'cached', 'event_id': period.event_id}
+            if throttled:
+                return {'code': 'incomplete', 'event_id': period.event_id}
             # Refresh a previous layout once, keeping its complete JPEG if the
             # new capture fails. Avoid retrying the solver at every worker tick.
-            self.retry_after[server] = self.clock() + 900
+            self.retry_after[server] = (retry_key, self.clock() + 900)
         elif (not rebuild and last and last.image_name == period.image_name
-                and self.retry_after.get(server, 0) > self.clock() and store.ready(period, preview=True)):
+                and throttled and store.ready(period, preview=True)):
             return {'code': 'preview', 'event_id': period.event_id}
         changed = last is None or (last.event_id, last.start) != (period.event_id, period.start)
         if changed and not needs_confirmation and not wait_for_notice:
@@ -169,10 +177,15 @@ class ActivityInfographic:
                                        and last.start == period.start and store.ready(last)):
                 return {'code': 'incomplete', 'event_id': period.event_id}
             store.publish(period, image, preview=True)
-            self.retry_after[server] = self.clock() + 900
+            self.retry_after[server] = (retry_key, self.clock() + 900)
         else:
-            store.publish(period, image)
-            self.retry_after.pop(server, None)
+            store.publish(period, image, revision=revision, capture_identity=getattr(data, 'identity', None))
+            if revision[0]:
+                self.retry_after.pop(server, None)
+            else:
+                # A release-pinned capture can succeed before tracker metadata
+                # arrives. Continue serving it, but do not cache it indefinitely.
+                self.retry_after[server] = (retry_key, self.clock() + 900)
         if store.period() != period:
             store.observe(period)
         return {'code': 'preview' if preview else 'ready', 'event_id': period.event_id, 'size': len(image)}

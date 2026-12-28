@@ -256,6 +256,107 @@ class Event10BonusTests(unittest.TestCase):
         self.assertEqual(result, {'tw':'ready', 'en':'preview', 'kr':'ready'})
         source.capture.assert_called_once()
 
+    def test_ready_image_revision_rebuild_and_curated_png(self):
+        import json
+        from ournotes_bot.application.activity_infographic import ActivityInfographic
+        from ournotes_bot.sources.haneoka import activity_infographic as source_module
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData, ScoreUnavailable
+        from ournotes_bot.sources.activity_infographic_store import ActivityPeriod
+        start, end = 1_798_000_000_000, 1_799_000_000_000
+        live = Mock(foreground_active=False)
+        event = SimpleNamespace(event_id='5', title='fixture', server='tw', start_ms=start,
+                                end_ms=end, songs=(), metadata_version='tracker-old')
+        live.event.return_value = event
+        data = InfographicData({'id': '5', 'eventType': 1, 'rewards': []}, None, (), None,
+                               {'server':'intl','releaseId':'r-'+'1'*20,'sourceId':'master-v1'}, {})
+        source = Mock()
+        source.capture.return_value = data
+        old, new = b'\xff\xd8old\xff\xd9', b'\xff\xd8new\xff\xd9'
+        render = Mock(return_value=old)
+        clock = Mock(return_value=start/1000+90)
+        period = ActivityPeriod('5','fixture',start,end,'tw')
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('ournotes_bot.application.activity_infographic.event_opening_unconfirmed', return_value=False), \
+             patch('ournotes_bot.application.activity_infographic.event_display_period', side_effect=lambda raw, *_: raw):
+            worker = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                source=source, render=render, clock=clock)
+            store = worker.stores['tw']
+            # Old generated JPEG and v2 marker migrate once; curated PNGs stay authoritative.
+            store.observe(period)
+            store.publish(period, old)
+            self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+            record = json.loads(store.generated_revision.read_text())
+            self.assertEqual(record['capture'], data.identity)
+            self.assertEqual(record['revision'][0], 'tracker-old')
+            self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+            self.assertEqual(source.capture.call_count, 1)
+            # Tracker and captured releases can differ. This must not itself trigger a retry.
+            restarted = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                source=source, render=render, clock=clock)
+            self.assertEqual(restarted.refresh(server='tw')['code'], 'cached')
+            # A changed metadata version retries, retaining the complete JPEG on failure.
+            event.metadata_version = 'tracker-new'
+            source.capture.side_effect = ScoreUnavailable(data)
+            self.assertEqual(worker.refresh(server='tw')['code'], 'incomplete')
+            self.assertEqual(store.image(period), old)
+            self.assertEqual(worker.refresh(server='tw')['code'], 'incomplete')
+            self.assertEqual(source.capture.call_count, 2)
+            # A different exact engine pin/config bypasses the prior revision's throttle.
+            source.capture.side_effect = None
+            render.return_value = new
+            with patch.object(source_module, 'ENGINE_SHA256', 'f'*64):
+                self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+                self.assertEqual(store.image(period), new)
+                self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+                self.assertEqual(source.capture.call_count, 3)
+            # A new tracker version alone also refreshes successful revisions.
+            event.metadata_version = 'tracker-next'
+            self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+            self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+            self.assertEqual(source.capture.call_count, 4)
+            # Missing tracker revision is not proof of stability: permit the
+            # release-pinned result, then retain it under bounded retry.
+            event.metadata_version = ''
+            self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+            self.assertEqual(worker.refresh(server='tw')['code'], 'incomplete')
+            self.assertEqual(store.image(period), new)
+            self.assertEqual(source.capture.call_count, 5)
+            event.metadata_version = 'unknown'
+            self.assertEqual(worker.refresh(server='tw')['code'], 'incomplete')
+            self.assertEqual(source.capture.call_count, 5)
+            clock.return_value += 901
+            self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+            self.assertEqual(source.capture.call_count, 6)
+            event.metadata_version = 'tracker-recovered'
+            self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
+            self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+            self.assertEqual(source.capture.call_count, 7)
+            png = b'\x89PNG\r\n\x1a\nimageIEND\xaeB\x60\x82'
+            store.publish(period, png)
+            event.metadata_version = 'tracker-curated'
+            with patch.object(source_module,'ENGINE_SHA256','e'*64):
+                self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+            self.assertEqual(store.image(period), png)
+            self.assertEqual(source.capture.call_count, 7)
+
+    def test_generated_revision_must_match_capture_catalog_and_provenance(self):
+        import json
+        from ournotes_bot.sources.activity_infographic_store import ActivityInfographicStore, ActivityPeriod
+        period = ActivityPeriod('5','fixture',100_000,200_000,'tw')
+        revision = ['tracker', ['pin']]
+        image = b'\xff\xd8fixture\xff\xd9'
+        with tempfile.TemporaryDirectory() as directory:
+            store = ActivityInfographicStore(directory, 'tw')
+            valid = {'server':'intl','releaseId':'r-'+'1'*20,'sourceId':'master'}
+            store.publish(period, image, revision=revision, capture_identity=valid)
+            self.assertTrue(store.current_layout(period, revision=revision))
+            original = json.loads(store.generated_revision.read_text())
+            for capture in ({}, dict(valid, server='jp'), dict(valid, releaseId=''), dict(valid, sourceId='')):
+                self.assertFalse(store.current_layout(period, revision=['unknown', ['pin']]))
+                store.generated_revision.write_text(json.dumps(dict(original, capture=capture)))
+                self.assertFalse(store.current_layout(period, revision=revision))
+                self.assertEqual(store.image(period), image)
+
     def test_contextual_engine_capability_is_exact_selected_pin(self):
         from pathlib import Path
         from ournotes_bot.sources.haneoka import activity_infographic as source

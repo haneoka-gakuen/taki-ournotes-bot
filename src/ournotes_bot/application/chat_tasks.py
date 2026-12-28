@@ -210,14 +210,20 @@ def _effect_notice_only(clause):
     # a separate value or a predicate with its own object on either side
     # of the date. A connector before the date cannot bind words after it.
     tail = clause.partition('效果')[2]
-    parts = _NOTICE_STAMP.split(tail)
+    # A clock or a zone can be a separate parenthesis after a date.
+    # Only split a clock at a time boundary, not the points in 恢复12点.
+    compact = re.sub(r'\s+', '', tail)
+    if re.search(_HOUR + r'\((?:' + _CLOCK.pattern + r')\)\Z', compact, re.I):
+        return True
+    parts = [part for item in _NOTICE_STAMP.split(compact) for part in _EFFECT_CLOCK.split(item)]
     if len(parts) == 1 and _NOTICE_ACTION.search(tail):
         parts = re.split(_HOUR + _ZONE, tail)
     if len(parts) == 1 and not _PUBLICATION.search(tail):
         return False
     # Treat a publication label as a whole. A qualifier before a label
     # (for example, the publisher or the region) is not an effect value.
-    return not any(_EFFECT_VALUE.search(part) and not _PUBLICATION.search(part) for part in parts)
+    return not any(_EFFECT_VALUE.search(value) and not _PUBLICATION.search(value) and not _CLOCK.search(value)
+                   for part in parts for value in re.split(r'[()]', part))
 
 
 
@@ -273,6 +279,12 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
     if ('国际服' in label or server == 'intl') and regions == {'日服'}:
         return False
     text = label.replace('国际服', '').replace('日服', '')
+    if text.endswith('效果') and '效果' not in clause:
+        # An explicit recovery amount can be the effect itself. Require
+        # the entire subject and value, without replacing the quoted text.
+        owner = text[:-2].removesuffix('的')
+        if (recovery := _RECOVERY_EFFECT.fullmatch(clause)) and owner == recovery[1]:
+            text = owner
     # A field mentioned in the *value* of another field has no
     # independent predicate, e.g. "领取条件为在归还地点出示签条".
     # A UI property of the rule (a label, icon, etc.) is not the rule.
@@ -303,6 +315,12 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
         # A longer name can contain the requested name verbatim.
         schedule = _schedule_name(clause)
         wanted = _schedule_name(text)
+        # A rendered activity column can add 活动 to a bare event name.
+        # Match the complete owner and action before using the source label.
+        if (schedule and schedule != wanted and schedule.endswith(('截止', '结束'))
+                and wanted.endswith(schedule[-2:]) and _DATE_SLOT.search(clause)
+                and _date_key(schedule[:-2]) == _date_key(wanted[:-2])):
+            text = wanted = schedule
         # "兑换截止时间" specifies a complete action but leaves the
         # event name in the question. Its owner is checked separately.
         deadline = _DEADLINE.fullmatch(text)
@@ -577,6 +595,11 @@ def _fact_scope(sentence, section):
 def _withdraws(withdrawal, sentence, section, question, *, explicit_owner=False):
     name, scope = withdrawal
     key = _claim_key(sentence)
+    if '恢复' in key and (recovery := _RECOVERY_EFFECT.fullmatch(_normalize_label(sentence))):
+        # The same owner's bare amount must also respect a withdrawn effect.
+        owner = _claim_key(recovery[1])
+        if name in ('效果', owner + '效果') or re.fullmatch(re.escape(owner) + r'恢复(?:量|数值)?(?:仍然?)?', name):
+            key = name
     # A change to the amount does not amend a separately stated cap.
     if (name.endswith(_MEASURES) and name in key
             and name not in key.replace(name + '上限', '').replace(name + '下限', '')):
@@ -694,6 +717,8 @@ _ZONE = r'(?:\s*[(（](?:北京|日本|当地|东京|服务器|本地)时间[)�
 _DATE_VALUE = _WHEN.pattern + _ZONE
 _NOTICE_STAMP = re.compile(
     r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE)
+_EFFECT_CLOCK = re.compile(
+    r'(?:^|[(为是于:]|每天|每日|' + _CLOCK.pattern + r')' + _HOUR + _ZONE, re.I)
 _NOTICE_ACTION = re.compile(r'公告|通知|维护|检修|日期|时间|时刻|公布|发布|调整|更新|变更|开放|生效|上线|开始|结束')
 _PUBLICATION = re.compile(r'公告|通知|通告|公示|公布|发布|公开|维护|检修|说明|日期|(?:更新|上线|实装)时间')
 _EFFECT_VALUE = re.compile(r'\d+(?:\.\d+)?\s*(?:[%％倍点次层秒]|分钟|小时|回合)|(?:为|是|使|让|令)\s*\w{2,}')
@@ -836,7 +861,7 @@ def _notice_update(current, section, sentence, claim, server):
 _REGIONAL_DATE = re.compile(
     r'(?P<region>日服|国际服)\s*[:：]?\s*(?P<owner>' + _NOTICE_OWNER.pattern + r'|[\w《》]{2,36}?)??'
     r'(?P<field>(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r')\s*'
-    r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])(?:[,，]\s*(?P<same>日服|国际服)不变)?$')
+    r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])(?:[,，、]\s*(?P<same>日服|国际服)不变)?$')
 
 
 # Bare event names have no mandatory suffix. Only a literal time field
@@ -995,6 +1020,12 @@ def _current_statements(statements, server, withdrawn, question, label=''):
     values = ((part, h) for text, h in statements for part in _parallel_values(text, question))
     for sentence, section in values:
         last_update, amended = amended, None
+        # An event name may precede its server in a correction.
+        if _REGION.search(sentence) and not _REGION.match(sentence) and (named := re.fullmatch(
+                r'([\w《》]{2,36}?)\s*(日服|国际服)\s*[:：]?\s*'
+                r'((?:(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r').+)', sentence)):
+            if not _REGION.search(named[1]) and _REGIONAL_DATE.fullmatch(named[2] + named[1] + named[3]):
+                sentence = named[2] + named[1] + named[3]
         if date := _REGIONAL_DATE.fullmatch(sentence):
             sentence = _regional_date(date, section, current, withdrawn, server)
             if date['owner'] and (date['field'] or not sentence):
@@ -1029,6 +1060,8 @@ def _current_statements(statements, server, withdrawn, question, label=''):
         if not correction:
             correction = _REGION_LIMIT.fullmatch(claim)
         denial = _DENIAL.search(claim)
+        if not denial and label.endswith('效果') and '恢复' in claim:
+            denial = _UNRESOLVED.search(claim)
         if not denial and (not _POST_LIMIT.match(claim) or _SUSPENDED.fullmatch(claim)):
             denial = _SUSPENDED.search(claim)
         if correction or denial:
@@ -1154,15 +1187,15 @@ def _deadline_rows(text, uncertain=None):
         return text
 
     def statement(line):
-        cells = re.split('[；;]', line.strip())
-        events = [cell[3:] for cell in cells if cell.startswith(('活动：', '活动:'))]
+        cells = [cell.strip() for cell in re.split('[；;]', line)]
+        events = [cell[3:].strip() for cell in cells if cell.startswith(('活动：', '活动:'))]
         dates = [cell for cell in cells if re.match(r'(?:截止|结束)(?:日期|时间)[:：]', cell)]
         if not events or not dates:
             return line
         name, field = events[0], dates[0][:4]
         if len(cells) == 2 and re.fullmatch(r'[\w《》]{2,24}', name) and not (_REGION.search(name) or _BOTH.search(name)):
             subject = name.removesuffix('活动') + '活动' + field
-            due = re.fullmatch('(' + _DATE_VALUE + r')(?:[（(](.+)[）)])?', dates[0][5:])
+            due = re.fullmatch('(' + _DATE_VALUE + r')(?:[（(](.+)[）)])?', dates[0][5:].strip())
             if due and not due[2]:
                 return subject + '为' + due[1]
             # An inline exception names this row. A separate, ownerless
@@ -1368,6 +1401,7 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     if _GROUP_LIMIT.search(body):
         statements = _apply_group_limits(statements, server)
     if (_VOID_HEADING.search(body) or _DENIAL.search(body) or _SUSPENDED.search(body)
+            or label.endswith('效果') and '恢复' in body and _UNRESOLVED.search(body)
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|待定|延期|延后|推迟|提前|延长|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question, label)
     for sentence, section in statements:
@@ -1754,7 +1788,7 @@ def _check_adjacent_subject(previous, field, source, section):
         return False
     # A demonstrative can introduce a separately named field, without
     # turning it into a property of the previous item in the question.
-    if (not section and source and _measure_lead_in(source)
+    if (source and _measure_lead_in(source)
             and not _PROPERTY.fullmatch(field) and not _PROPERTY.search(previous)):
         return False
     if section or (source and not _NAMED_LIST.search(source)):
@@ -1836,6 +1870,18 @@ def _matches_owner(question, label, claim, context, section):
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
     query = re.sub(r'^(?:我)?只(?:说|要|问|查|看)', '', query)
+    # In a shared list the final predicate belongs to each named item.
+    # Derive the same names as a direct lookup, regardless of the label's 的.
+    if effect_label.endswith('兑换上限') and _NAMED_LIST.search(query):
+        target = effect_label.removesuffix('兑换上限').removesuffix('的')
+        fields = _direct_fields(_DIRECT_ASK.sub('', _EXCHANGE_REGION.sub('', query)))
+        names = {key.removesuffix('兑换上限') for key, _ in fields if key.endswith('兑换上限')}
+        if target and len(names) > 1:
+            # Match the complete subject, not a substring of another item.
+            clause = _EXCHANGE_REGION.sub('', _exclusive_clause(claim))
+            prefix, present, _ = clause.partition('兑换上限')
+            if present and prefix:
+                return target in names and target in _NAMED_LIST.split(prefix.removesuffix('的'))
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
@@ -2137,7 +2183,7 @@ def _calendar_amendments(match, sources):
     refs = getattr(origin, 'source_refs', ())
     anchor = _PASSAGE_PART.fullmatch(origin.chunk_id)
     if (not owner or not anchor or not getattr(origin, 'key', None)
-            or len(refs) != 1 or not refs[0].uri or not refs[0].locator):
+            or not refs or not all(ref.uri and ref.locator for ref in refs)):
         return
     field = _DATE_SLOT.search(excerpt)['name'][:2]
     pages = {}
@@ -2195,7 +2241,8 @@ def _shared_deadline_notice(match, update, sources):
             or original.applicability != update.applicability or original.servers != update.servers):
         return False
     refs = original.source_refs
-    if len(refs) != 1 or not refs[0].uri or not refs[0].locator or update.source_refs != refs:
+    if (not refs or not all(ref.uri and ref.locator for ref in refs) or update.source_refs != refs
+            or original.doc_id != update.doc_id and len(refs) != 1):
         return False
     calendar = False
     if original.doc_id == update.doc_id:
@@ -2546,6 +2593,9 @@ _DIRECT_PROPERTY = re.compile(r'(?:奖励|报酬|奖品|步骤|' + _REQUEST_FIEL
 _EFFECT_FIELD = r'(伤害倍率|持续时间|触发概率|触发条件|倍率|概率|加成|效果)'
 _EFFECT_LABEL = re.compile(r'([\w-]{2,24}?)的?\s*' + _EFFECT_FIELD)
 _EFFECT_SEPARATOR = r'\s*(?:的|[:：])?\s*'
+_RECOVERY_AMOUNT = r'恢复\s*(?:生命值?\s*)?\d+(?:\.\d+)?\s*点(?:生命值?)?'
+_RECOVERY_EFFECT = re.compile(r'(?:(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*)?([\w-]{2,24}?)'
+                              + _EFFECT_SEPARATOR + r'(?:效果(?:为|是)?)?' + _RECOVERY_AMOUNT)
 _EFFECT_HEAD = re.compile(r'([\w-]{2,32}?)' + _EFFECT_SEPARATOR + _EFFECT_FIELD)
 
 
@@ -3004,12 +3054,23 @@ def requests_skill_effects(question):
     return bool(_effect_requests(_ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())))
 
 
+_DEADLINE_LABELS = ('截止时间', '截止日期', '结束时间', '结束日期')
+
+
 def requests_quantity_field(question):
     # The user can name a measure without asking "how much". Use the
     # same field boundaries as the direct lookup, never the draft.
     if re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
         return False
     query = _DIRECT_ASK.sub('', unicodedata.normalize('NFKC', question).strip())
+    if query.endswith(_DEADLINE_LABELS):
+        subject = _ASK_PREFIX.sub('', query)
+        subject = re.sub(r'^(?:日服|国际服)[:：\s]*的?', '', subject)
+        # A server alone still calls for checking a numeric draft, but
+        # it cannot establish which event the user means.
+        if subject in _DEADLINE_LABELS:
+            return bool(_REGION.search(query))
+        return bool(_SCHEDULE.fullmatch(subject) and not _REGION.search(subject))
     return bool(_DIRECT_RULE_FIELD.search(query))
 
 
@@ -3036,8 +3097,12 @@ def requests_skill_values(question):
 
 def _effect_fields(sources, owner, field):
     pattern = re.compile(re.escape(owner) + _EFFECT_SEPARATOR + _EFFECT_FIELD)
-    return dict.fromkeys(m[1] for _, chunk in sources for m in pattern.finditer(chunk.text)
-                         if field == '效果' or m[1].endswith(field))
+    fields = dict.fromkeys(m[1] for _, chunk in sources for m in pattern.finditer(chunk.text)
+                           if field == '效果' or m[1].endswith(field))
+    if field == '效果' and any(re.search(re.escape(owner) + _EFFECT_SEPARATOR + _RECOVERY_AMOUNT, chunk.text)
+                             for _, chunk in sources):
+        fields['效果'] = None
+    return fields
 
 
 def _effect_reply(sources, question, server, requests):
@@ -3079,7 +3144,7 @@ def _direct_list_result(parts, missing, total):
 
 def duration_question(question):
     return re.sub(r'(?:(?<!技)能|会|可)?持续(?:(?:多少秒|几秒(?:钟)?|几分钟|多少分钟|多久|多长时间)(?:呢)?'
-                  r'|(?:时间)?(?:为|是)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)(?:吗|(?=[?？])))(?=[?？。!！]*$)',
+                  r'|(?:时间)?(?:为|是)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)(?:(?:对|是真的|是)?吗|(?=[?？])))(?=[?？。!！]*$)',
                   '持续时间', question)
 
 
@@ -3115,6 +3180,8 @@ def _quantity_from_sources(task, sources, question, server):
         query = _document_field(query)
         if area := _REGION.match(query):
             query = query[area.end():].strip().removeprefix('的').lstrip(':： ')
+            if _DIRECT_ASK.sub('', query).strip() in _DEADLINE_LABELS:
+                return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
         query = re.sub(r'^[\u3400-\u9fff]色资料[里中]', '', query).strip()
         query = re.sub(r'^(?:我)?(?:只说|只要|只看|只问)', '', query).strip()
         query = duration_question(query)

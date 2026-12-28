@@ -46,10 +46,10 @@ function mix(g){
   }).join('')
   return `<tr><td>${gradeMark(i)}</td>${cells}</tr>`
  }).join('')
- const composition=g.groups.filter(r=>r.kind!=='Item'&&r.prob).reduce((value,r)=>value+parseFloat(r.prob),0)
+ const composition=g.groups.filter(r=>kinds[r.kind]&&r.prob).reduce((value,r)=>value+parseFloat(r.prob),0)
  const last=g.minimum?`<tfoot><tr><td colspan="5"><div class="minimum">十连第 10 抽${gradeMark(3)}及以上</div></td></tr></tfoot>`:''
  const head='<thead><tr><th></th><th colspan="2">成员卡</th><th colspan="2">留影卡</th></tr></thead>'
- return block(g.items.length?'卡牌':'全池构成',g.items.length&&g.category!=='ticket'?Number(composition.toFixed(4))+'%':'','<table class="mix">'+head+'<tbody>'+rows+'</tbody>'+last+'</table>')
+ return block(g.items.length?'卡牌':'全池构成',g.items.length&&g.category!=='ticket'&&g.showPrizeRatio!==false?Number(composition.toFixed(4))+'%':'','<table class="mix">'+head+'<tbody>'+rows+'</tbody>'+last+'</table>')
 }
 const colorName={Red:'红色',Blue:'蓝色',Green:'绿色',Yellow:'黄色',Purple:'紫色'}
 function cardArt(p,placeholder=false){
@@ -101,7 +101,7 @@ function groupedPoints(goods,compact){
    return h+smallGrid(group,r.kind)
   }
   const art=kinds[r.kind]?'<div class="trade-pair">'+group.map(p=>cardArt(p)).join('')+batch+'</div>':
-    '<div class="trade-item">'+img(r.src,'sticker')+'<span><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.name)+batch+'</span></div>'
+    '<div class="trade-item">'+img(r.src,'sticker')+'<span><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.kind==='Background'?('背景 '+(r.name||'')).trim():r.name)+batch+'</span></div>'
   return priceRow(art,r,'点',group.length>1)
  })
  return (compact?'':priceHead('招募点数','point'))+rows.join('')
@@ -179,12 +179,15 @@ function rest(g){
  }).join('')
 }
 function adLoot(g){
- const share=g.groups.find(r=>r.kind==='Item')
- const rewards=g.items
- const same=rewards.length>1&&rewards[0].prob&&rewards.every(p=>p.prob===rewards[0].prob)
- const label=same?'<span class="each">每种 '+rewards[0].prob+'</span>':''
- const rows=rewards.map(p=>'<div>'+img(p.src)+'<b>'+p.name+'</b><div>×'+p.quantity+'</div>'+(same?'':'<strong>'+p.prob+'</strong>')+'</div>').join('')
- return block('道具',label+'<strong>'+(share?.prob||'')+'</strong>','<div class="items">'+rows+'</div>')
+ return [['Item','道具'],['Degree','贴纸'],['Background','背景']].map(([kind,title])=>{
+  const rewards=g.items.filter(p=>(p.kind||'Item')===kind)
+  if(!rewards.length)return ''
+  const share=g.groups.find(r=>r.kind===kind)
+  const same=rewards.length>1&&rewards[0].prob&&rewards.every(p=>p.prob===rewards[0].prob)
+  const label=same?'<span class="each">每种 '+rewards[0].prob+'</span>':''
+  const rows=rewards.map(p=>'<div>'+img(p.src)+'<b>'+p.name+'</b><div>×'+p.quantity+'</div>'+(same?'':'<strong>'+p.prob+'</strong>')+'</div>').join('')
+  return block(title,label+'<strong>'+(share?.prob||'')+'</strong>','<div class="items">'+rows+'</div>')
+ }).join('')
 }
 function detail(g){
  const odds=g.items.length?'<div class="odds">'+mix(g)+adLoot(g)+'</div>':mix(g)

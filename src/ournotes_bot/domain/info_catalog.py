@@ -54,6 +54,7 @@ class GachaRate:
     rarity: int
     count: int
     weight: int
+    total_weight: int = 10000
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class GachaItem:
     count: int
     rate: float | None
     names: dict[str, str] = field(default_factory=dict)
+    resource_type: int = 1
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ class GachaInfo:
     special_draws: tuple[str, ...] = ()
     ticket_sale: NoticePeriod | None = None
     ticket_reward_count: int | None = None
+    show_prize_ratio: bool = True
 
 
 CHALLENGE_EVENT = 1

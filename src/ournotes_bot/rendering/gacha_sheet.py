@@ -287,7 +287,7 @@ def lineup(c, y, pool, faces, show_all):
     four = guaranteed_lineup(pool)
     ordered = sorted(pool.prizes, key=lambda p: p.card)
     picks = [p for p in ordered if four or p.card in pool.pickup_cards]
-    y = showcase(c, y, picks, faces, with_rates=pool.category != 'ticket', actual=not four)
+    y = showcase(c, y, picks, faces, with_rates=pool.category != 'ticket' and pool.show_prize_ratio, actual=not four)
     if not show_all:
         return y
     others = defaultdict(list)
@@ -305,7 +305,7 @@ def composition(c, y, pool):
     rates = {(r.resource_type, r.rarity): r for r in pool.rates if r.resource_type in KINDS}
     if not rates or (pool.category == 'ticket' and pool.pool_size and pool.pool_size.all_ssr):
         return y
-    hint = percent(Decimal(sum(r.weight for r in rates.values()))/10000) if pool.items and pool.category != 'ticket' else ''
+    hint = percent(sum(Decimal(r.weight)/r.total_weight for r in rates.values())) if pool.items and pool.category != 'ticket' and pool.show_prize_ratio else ''
     rarities = sorted({k[1] for k in rates})
     tens = [d for d in pool.draws if d.count == 10]
     minimum = (tens and pool.pickup_cards and '10回目は確定枠' in pool.slot_rule
@@ -329,11 +329,11 @@ def composition(c, y, pool):
             if not entry:
                 continue
             x = 149 + 149*i
-            if pool.category == 'ticket':
+            if pool.category == 'ticket' or not pool.show_prize_ratio:
                 c.text(x, y+15, f'{entry.count} 张', 14.4, align='m')
             else:
                 c.text(x-15, y+15, f'{entry.count} 张', 13.5, PALE, False, 'r', 59)
-                c.text(x+55, y+15, percent(Decimal(entry.weight)/10000), 15, align='r', space=65)
+                c.text(x+55, y+15, percent(Decimal(entry.weight)/entry.total_weight), 15, align='r', space=65)
         y += 30
     if minimum:
         c.text(116, y+15, '十连第 10 抽', 13, PALE)
@@ -344,17 +344,22 @@ def composition(c, y, pool):
 
 
 def items(c, y, pool):
-    rewards = sorted(pool.items, key=lambda p: -p.id)
-    if not rewards:
-        return y
+    for kind in (1, 17, 18):
+        rewards = sorted((p for p in pool.items if p.resource_type == kind), key=lambda p: -p.id)
+        if rewards:
+            y = _item_group(c, y, pool, kind, rewards)
+    return y
+
+
+def _item_group(c, y, pool, kind, rewards):
     names = {'メンバーEXP': '成员经验', 'スナップEXP': '留影经验', 'コイン': '金币'}
-    odds = pool.category != 'ticket'
+    odds = pool.category != 'ticket' and pool.show_prize_ratio
     same = odds and len(rewards) > 1 and rewards[0].rate is not None and all(p.rate == rewards[0].rate for p in rewards)
-    totals = [r.weight for r in pool.rates if r.resource_type == 1]
+    totals = [Decimal(r.weight)/r.total_weight for r in pool.rates if r.resource_type == kind]
     hint = '每种 ' + percent(rewards[0].rate) + '   ' if same else ''
     if totals and odds:
-        hint += percent(Decimal(sum(totals))/10000)
-    y = c.title(y+5, '道具', hint, height=44)
+        hint += percent(sum(totals))
+    y = c.title(y+5, {1: '道具', 17: '贴纸', 18: '背景'}[kind], hint, height=44)
     for row in batches(rewards, 3):
         h = 0
         for index, prize in enumerate(row):
@@ -429,17 +434,17 @@ def points(c, y, offers, faces, compact):
     for item in offers:
         card = faces.get(CardRef(item.reward_type, item.reward_id))
         key = (item.reward_type, item.cost, item.limit, item.reset_type, item.quantity,
-               card.rarity if card else None, item.reward_id if item.reward_type == 17 else None)
+               card.rarity if card else None, item.reward_id if item.reward_type in (17, 18) else None)
         groups[key].append(item)
     if not compact:
         y = price_bar(c, y, '招募点数')
     for key, values in groups.items():
         kind, cost, _, _, quantity, rarity, _ = key
         batch = f' ×{quantity}' if quantity != 1 else ''
-        if kind == 17:
+        if kind in (17, 18):
             offer = values[0]
             c.picture(offer.image_url, 23, y+3, 47, 40)
-            c.text(74, y+23, f'#{offer.reward_id} 装饰贴纸{batch}', 12.5, PALE, space=145)
+            c.text(74, y+23, f'#{offer.reward_id} '+('装饰贴纸' if kind == 17 else ('背景 '+offer.title).strip())+batch, 12.5, PALE, space=145)
             price(c, y+23, offer)
             y += 46
         else:

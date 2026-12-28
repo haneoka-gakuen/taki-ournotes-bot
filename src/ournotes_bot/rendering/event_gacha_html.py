@@ -14,7 +14,7 @@ from .html_sheet import HtmlSheet, register_artwork
 from .night_assets import icon
 
 _LANES = {2: "member", 3: "support"}
-_KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree"}
+_KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree", 18: "Background"}
 
 
 def _title(record, locale):
@@ -176,7 +176,7 @@ def _lineup(pool, sheet, faces, src, locale):
             continue
         face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
         if complete or up:
-            prob = "" if ticket else percent(p.rate)
+            prob = "" if ticket or not pool.show_prize_ratio else percent(p.rate)
             picks[face["kind"], p.rarity, prob].append(dict(face, up=up, prob=prob))
         else:
             rest[face["kind"], p.rarity].append(face)
@@ -237,11 +237,11 @@ def _pool(view, src, locale, offset):
     faces = {(f.kind, f.id): f for f in sheet.cards}
     ticket = pool.category == "ticket"
     groups = [dict(kind=_KINDS[r.resource_type], count=r.count, rarity=r.rarity,
-                   prob="" if ticket else percent(Decimal(r.weight) / 10000))
-              for r in pool.rates if r.resource_type in (1, 2, 3)]
+                   prob="" if ticket or not pool.show_prize_ratio else percent(Decimal(r.weight) / r.total_weight))
+              for r in pool.rates if r.resource_type in _KINDS]
     names = {"メンバーEXP": "成员经验", "スナップEXP": "留影经验", "コイン": "金币"} if locale == "zh" else {}
-    items = [dict(id=p.id, name=names.get(p.title, _title(p, locale)) or f"#{p.id}", src=src(p.image_url),
-                  quantity=p.count, prob="" if ticket else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
+    items = [dict(id=p.id, kind=_KINDS[p.resource_type], name=names.get(p.title, _title(p, locale)) or f"#{p.id}", src=src(p.image_url),
+                  quantity=p.count, prob="" if ticket or not pool.show_prize_ratio else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
     tens = [d for d in pool.draws if d.count == 10]
     minimum = bool(tens and pool.pickup_cards and "10回目は確定枠" in pool.slot_rule
                    and all(d.guarantee_count == 1 and d.guarantee_rarity == 3 and d.guarantee_type in (1, 4)
@@ -249,7 +249,7 @@ def _pool(view, src, locale, offset):
     events = [dict(id=a.id, title=_title(a, locale), banner=src(a.image_url), **_period(a, offset)) for a in sheet.events
               if pool.category != "ticket" or pool.ticket_from_event]
     draws = [dict(drawCount=d.count, price=d.price, resetType=d.reset_type, limitCount=d.limit) for d in pool.draws]
-    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items,
+    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items, showPrizeRatio=pool.show_prize_ratio,
                 draws=draws, minimum=minimum, events=events, groups=groups, campaign=pool.ticket_from_event,
                 hideMix=bool(pool.category == "ticket" and pool.pool_size and pool.pool_size.all_ssr),
                 ticket=_ticket(pool, sheet.events, src, locale, offset),

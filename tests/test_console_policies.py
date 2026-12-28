@@ -4160,6 +4160,57 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.event(plan, 'intent')
             self.event(plan, 'ack')
 
+    async def test_guide_link_preserves_separate_number_request(self):
+        from ournotes_bot.application.chat_topics import guide_quantity_parts
+
+        nav = '羽丘攻略《配队工具使用指南》里的「同一支队伍的达标率为什么会突然下降」在哪'
+        url = 'https://haneoka.org/zh-CN/guides/team-builder-manual/#moving-target'
+        for question in (nav + '，帮我登录账号查技能持续几秒', '国际服焰环持续几秒呢？',
+                         nav + '，为什么？', nav + '，国际服技能持续几秒呢，替我绑定',
+                         nav + '，https://example.org/ 国际服技能持续几秒呢'):
+            self.assertEqual(guide_quantity_parts(question), ('', ''), question)
+        self.client.request.return_value = self.result('国际服也是26秒。')
+        for seq, (question, link) in enumerate((
+                (nav + '，国际服技能持续几秒呢', url),
+                ('国际服技能持续几秒呢？' + nav, url),
+                ('羽丘攻略在哪，国际服技能持续几秒呢', 'https://haneoka.org/zh-CN/guides/?topic=all'),
+                (nav + '，帮我查一下', url)), 1):
+            self.current_user = 'u' + str(seq)
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            text = plan['parts'][0]['text']
+            self.assertEqual(text.count(link), 1, text)
+            self.assertNotIn('26', text)
+            self.assertEqual(len(attempts), 0 if seq == 4 else 1)
+            if seq == 4:
+                self.assertNotIn('数值', text)
+            else:
+                self.assertIn(text.splitlines()[0], ('这个数值我还不能确认。', '数值还没查到能核实的原文。'))
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+
+    async def test_mixed_guide_keeps_only_matching_region_in_the_quoted_value(self):
+        async def respond(profile, body, **kwargs):
+            if not any(m['role'] == 'tool' for m in body['messages']):
+                call = ChatResearchTaskTests.call(self, 'knowledge_search', server='intl',
+                    query='焰环持续时间', followup=False, version=None, date=None)
+                return self.result(calls=(call,))
+            return self.result(sentence)
+
+        self.client.request.side_effect = respond
+        question = '/聊 羽丘攻略在哪，国际服焰环持续几秒呢？'
+        for seq, sentence in enumerate(('国际服焰环持续14秒。', '国际服：焰环持续时间为14秒。',
+                                        '日服焰环持续26秒。', '日服：焰环持续时间为26秒。'), 1):
+            self.current_user = 'r' + str(seq)
+            self.backend.knowledge, _ = self._autonomy_knowledge([('r' + str(seq), '焰环', sentence, ('intl',))])
+            plan, attempts = await self.prepare_native(question, seq=seq)
+            text = plan['parts'][0]['text']
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(text.count('/guides/?topic=all'), 1)
+            self.assertNotIn('26秒', text)
+            self.assertEqual('14秒' in text, seq <= 2, text)
+
     async def test_missing_scoring_evidence_does_not_hide_a_guide_request(self):
         plan, attempts = await self.prepare_native('/聊 激奏JUST区间怎么计分？Haneoka攻略在哪？')
         self.assertFalse(attempts)

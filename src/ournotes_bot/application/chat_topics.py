@@ -75,12 +75,13 @@ def direct_guide(question, previous=''):
         # when the rest of the request consists entirely of navigation cues.
         text = _outside_guide_labels(text, destination)
         remaining = _GUIDE_LOCATION.sub('', text)
+        remaining = re.sub(r',\s*帮我查一下$', '', remaining)
         if re.sub(r'haneoka|羽丘站?|our\s*notes|网站|日服|国际服|台服|[机機]制解析|(?:全?新)?攻略|'
                   r'请问|麻烦|请|我想|帮我|求个?|看|找|读|一下|这篇|这章|这节|小节|文章|'
                   r'[我在里裡的那呢呀啊吗嘛个下, \t]', '', remaining, flags=re.I):
             return ''
     if re.search(r'[。!?;\n]|顺便|另外|同时|还想|以及|再问|还有|帮我算|讲解|解释|总结|'
-                 r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
+                 r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|多久|几(?:秒|分钟)|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
                  r'对不对|真的吗|靠谱吗|是不是|依据|说了什么|不要|不用|不想|别发|[，,]再|[，,]还|[，,]也', text):
         return ''
     if not _GUIDE_LOCATION.search(text):
@@ -89,12 +90,33 @@ def direct_guide(question, previous=''):
     return destination
 
 
+def guide_quantity_parts(question):
+    """Keep a separately requested guide out of the lookup subject."""
+    text = unicodedata.normalize('NFKC', question).strip().rstrip('。!?')
+    if (len(text) > 200 or _site_private(text) or _OTHER.search(text) or re.search(r'://|www\.|[a-z0-9]\.[a-z]', text, re.I)
+            or not re.search(r'攻略|机制解析|使用指南', text) or not _GUIDE_LOCATION.search(text)):
+        return '', ''
+    for cut in re.finditer(r'[,?;。\n]', text):
+        left, right = text[:cut.start()].strip(), text[cut.end():].strip()
+        for nav, value in ((left, right), (right, left)):
+            value = re.sub(r'^(?:顺便|另外|还有|再问)(?:问下|问一下|问)?', '', value)
+            if (not re.fullmatch(r'[\w ·%+.-]{2,64}', value)
+                    or not re.search(r'多少|多久|几(?:秒|分钟)', value)
+                    or not re.search(r'技能|持续|倍率|概率|加成|上限|时长', value)
+                    or re.search(r'攻略|入口|链接|翻译|改写|假设|只要|不用|不要|取消|库存|代抽', value)):
+                continue
+            if (direction := direct_guide(nav)) and '/zh-CN/guides/' in direction:
+                return direction, value
+    return '', ''
+
+
 def site_page_hint(question, previous='', *, delivered=''):
     """Use an overview for discovery, targeted pages for a specific request."""
     text = unicodedata.normalize('NFKC', question).strip()
     if len(text) > 500 or _OTHER.search(previous) or _site_private(text) or _site_private(previous):
         return ''
-    destination = _public_guide(text, previous)
+    destination = guide_quantity_parts(text)[0] if not previous else ''
+    destination = destination or _public_guide(text, previous)
     if not destination and _OTHER.search(text):
         return ''
     if destination:

@@ -43,7 +43,7 @@ from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
 from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, can_reuse_web_reply, catalog_profile_question, fixed_role_question, independent_topics,
-                          direct_guide, multi_song_setup, multiple_questions, premiere_question, previous_team_question,
+                          direct_guide, guide_quantity_parts, multi_song_setup, multiple_questions, premiere_question, previous_team_question,
                           private_context, public_source_question, required_card_setup, requires_public_source,
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
@@ -357,6 +357,30 @@ def _mechanic_passage_covers(text, body, mechanic, question):
     if field == '公式':
         return bool(re.search(r'[=×÷]|乘以|除以|相加|加权|取整', body))
     return bool(_MECHANIC_RULE.search(body) or _MECHANIC_CONDITION.search(body))
+
+
+def _guide_number_draft(text, guide, question, work, messages):
+    """Only pass through a visible verbatim sentence for the exact named field.
+    The normal evidence checks still have the last word on the value."""
+    url = guide.splitlines()[0].split()[-1]
+    text = text.replace(guide, '').replace(url, '').strip()
+    if re.fullmatch(r'[^。!?！？\n\d]{0,18}哪(?:个|张|种|一)[\w ]{1,16}[?？]', text):
+        return text
+    try:
+        server = requested_server(question)
+    except ModelError:
+        server = None
+    answer = text.rstrip('。')
+    value = answer.removeprefix(_REGION_NAME.get(server, '')).lstrip('：: ')
+    field = re.sub(r'日服|国际服', '', question)
+    field = re.split(r'几秒|几分钟|多久|多少', field, maxsplit=1)[0].strip(' 的是')
+    if (server and re.fullmatch(r'.+(?:持续|倍率|概率|加成|上限|时长)', field)
+            and re.fullmatch(re.escape(field) + r'(?:时间)?[为是]?\s*\d+(?:\.\d+)?\s*(?:秒|分钟|次|倍|[%％])', value)
+            and any(lease.scope.server == server and chunk.text.strip().rstrip('。') == answer
+                    for lease in work.knowledge_scope_leases for chunk in lease.chunks)
+            and any(m['role'] == 'tool' and answer in m['content'] for m in messages)):
+        return text
+    return '没查到能确认的资料。'
 
 
 def matching_mechanic_passage(leases, mechanic, question):
@@ -2630,12 +2654,18 @@ class ChatAgent:
                 data['reply_to'] = None
                 content=json.dumps(data,ensure_ascii=False)
             context.append({'role':message['role'],'content':content})
+        guide_link = ''
         if work.proactive is None and retain_turn:
             # A quoted public heading can itself look like a JUST question
             # or an event lookup. Require a verified standalone request below.
             if (plain_request and (pages or '《' in user_question or '「' in user_question)
                     and not (work.chat_task.goal or work.chat_additions or request.attachments or mechanic or transition)):
-                settings_reply = direct_guide(user_question)
+                if not (route or lookup or event_lookup or topics):
+                    guide_link, value_question = guide_quantity_parts(user_question)
+                    if guide_link:
+                        work.public_question = tool_question = value_question
+                if not guide_link:
+                    settings_reply = direct_guide(user_question)
             # Tied QQ timestamps may put older ACKs next to the newest one.
             # The last ACK must reply to the most recent fitted user turn.
             if len(context)>=3 and [m['role'] for m in context[-2:]]==['assistant','user']:
@@ -3264,6 +3294,12 @@ class ChatAgent:
                             return PreparedReply('',business_status='proactive_'+work.participation)
                     else:
                         text = result.text
+                    if guide_link:
+                        if (work.chat_task.goal or web_citations or site.source_notes or activity_result
+                                or re.match(r'已取消|不能|无法|抱歉|我不能|我无法', text)):
+                            guide_link = ''
+                        else:
+                            text = _guide_number_draft(text, guide_link, tool_question, work, messages)
                     if (not (operations or web_citations or site.source_notes or leases or activity_result or has_local_answer)
                             and _LOOKUP_CLAIM.search(text)):
                         if work.proactive is not None:
@@ -3293,6 +3329,15 @@ class ChatAgent:
                                                                       check_recent=check_recent)
                         elif text is None:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
+                    if guide_link and status == 'success' and not (reply_prefix or sources or attribution):
+                        if text == '光凭这几句，我还不能确认。':
+                            text = '这个数值我还不能确认。'
+                        elif text == '没查到能确认的资料。':
+                            text = '数值还没查到能核实的原文。'
+                        for direction in (guide_link, guide_link.splitlines()[0].split()[-1]):
+                            if len(chat_text(text + '\n' + direction)) <= work.text_limit:
+                                text += '\n' + direction
+                                break
                     runtime.check(work,reply_deadline,leases)
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)

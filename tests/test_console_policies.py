@@ -10754,6 +10754,20 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(complete, expected if link is not None else 0)
                     self.assertEqual('10%' in text, bool(expected))
 
+    def test_introductory_verb_keeps_effect_names_distinct(self):
+        for link in (None, 0):
+            for prefix in ('涉及', '包括', '包含', '获得', ''):
+                for modifier in ('得分', '基础得分', '得分强化'):
+                    with self.subTest(link=link, prefix=prefix, modifier=modifier):
+                        text, quoted, complete = self._known_reply(
+                            '请说明红色资料里的得分加成、速度加成。', ['得分加成', '速度加成'],
+                            ['红色资料，' + prefix + modifier + '加成10%以及速度加成20%。'], link=link)
+                        expected = 2 if modifier == '得分' else 1
+                        self.assertEqual(quoted, expected)
+                        self.assertEqual(complete, expected if link is not None else 0)
+                        self.assertEqual('10%' in text, expected == 2)
+                        self.assertIn('20%', text)
+
     def test_short_effect_labels_match_the_full_source_name(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply

@@ -1477,6 +1477,20 @@ def _exchange_excerpts(body, label, owner, statements, target):
                 yield excerpt, context, section
 
 
+_LISTED_MEASURE = re.compile(r'[\w-]{1,32}\s*' + _MEASURE + r'\s*[为是]?\s*' + _MEASURE_VALUE)
+
+
+def _listed_excerpts(fragment, label):
+    # Keep shared values, scopes and conditions intact. With two independently
+    # named amounts, a match on one must not quote a look-alike neighbour.
+    if (label.endswith(_MEASURES) and not _REGION.search(fragment) and not _BOTH.search(fragment)
+            and not _RESTRICTION.search(fragment) and not _shared_value(fragment)):
+        parts = [part.strip() for part in _NAMED_LIST.split(fragment)]
+        if len(parts) > 1 and all(_LISTED_MEASURE.fullmatch(part) for part in parts):
+            return parts
+    return (fragment,)
+
+
 def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question=''):
     """Return an intact, bounded source span, never a generated claim or metadata."""
     server = _field_server(label, entity, server)
@@ -1533,8 +1547,10 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 if server in ('jp', 'intl') and ('国际服' if server == 'jp' else '日服') in regions:
                     continue
                 if fragment in (raw, sentence) or knowledge_passage_supports(fragment, label, entity, server):
-                    yield fragment, sentence, section
-                    covered.update(range(left, right))
+                    for value in _listed_excerpts(fragment, label):
+                        if value == fragment or knowledge_passage_supports(value, label, entity, server):
+                            yield value, sentence, section
+                            covered.update(range(left, right))
         if not covered:
             projected = _regional_excerpt(sentence, label, entity, server)
             if projected and not _clock_value(label, projected, sentence, section):
@@ -1650,6 +1666,10 @@ def _matches_owner(question, label, claim, context, section):
         if (named and named[2].endswith(slot[2]) and not _REGION.search(named[1])
                 and not _BOTH.search(named[1])):
             source = _normalize_label(named[1])
+            # A list may start with an introductory verb. Only remove it
+            # at the clause boundary, then compare the entire modifier.
+            if source != target:
+                source = re.sub(r'^(?:涉及|包括|包含|获得)', '', source, count=1)
             # An explicitly shared predicate can supply one value for
             # several complete names. A substring is still insufficient.
             if (target in source and target != source

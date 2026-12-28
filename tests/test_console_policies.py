@@ -10463,6 +10463,117 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
 
+    def test_general_mechanic_values_include_probability_but_specific_bonus_does_not(self):
+        facts = ['JUST 基础判定窗为 17 毫秒', 'COMBO 连击增量为 23 点', 'LUCK 续抽概率为 31%']
+        labels = ['JUST 基础判定窗', 'COMBO 连击增量', 'LUCK 续抽概率']
+        with self.subTest(question='机制总览'):
+            actual = self._known_reply('讲讲几类激奏类型的具体底层数值和机制', labels,
+                                       ['。'.join(facts) + '。'], link=0)
+            self.assertEqual(actual, ('；'.join(facts) + '。', 3, 3))
+        for question in ('LUCK 的加成数值是多少？', '请告诉我不同类型 LUCK 加成的具体数值'):
+            with self.subTest(question=question):
+                actual = self._known_reply(question, ['LUCK 续抽概率'], [facts[2] + '。'], link=0)
+                self.assertEqual(actual[1:], (0, 0))
+                self.assertNotIn('31%', actual[0])
+        terms = ['LUCK 加成', 'LUCK 续抽概率']
+        for selected, amount, excluded in ((terms[0], '27%', '31%'), (terms[1], '31%', '27%')):
+            with self.subTest(selected=selected):
+                answer, confirmed, complete = self._known_reply(
+                    f'只说不同类型的 {selected}的具体数值。', terms, ['LUCK 加成为27%。LUCK 续抽概率为31%。'], link=0)
+                self.assertIn(amount, answer)
+                self.assertNotIn(excluded, answer)
+                self.assertEqual((confirmed, complete), (1, 1))
+
+
+    def test_unplanned_pair_keeps_an_exact_owner_and_only_supported_fields(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply
+        question = '日服的星舞触发条件和持续时间分别是多少？'
+        for source, yes, no in (
+                ('星舞的触发条件是获得八颗蓝星，持续时间为47秒。', ('八颗蓝星', '47秒'), ('没查到',)),
+                ('星舞触发条件是获得八颗蓝星。星舞持续时间为33秒。', ('八颗蓝星', '33秒'), ('没查到',)),
+                ('星舞触发条件是获得八颗蓝星，月舞持续时间为38秒。', ('八颗蓝星', '持续时间没查到'), ('38秒',)),
+                ('星舞触发条件提示标记为绿帆。星舞持续时间为41秒。', ('41秒', '触发条件没查到'), ('绿帆',)),
+                ('星舞触发条件是收集蓝星，月舞触发条件是收集红星，持续时间为29秒。',
+                 ('蓝星', '持续时间没查到'), ('红星', '29秒')),
+                ('星舞触发条件的界面图标是绿帆。星舞持续时间的显示颜色是绿色。',
+                 ('没查到',), ('绿帆', '绿色')),
+                ('国际服星舞触发条件是收集红星，持续时间为36秒。', ('没查到',), ('红星', '36秒')),
+                ('月舞触发条件是消耗十点，持续时间为35秒。', ('没查到',), ('十点', '35秒')),
+                ('星舞触发条件是消耗十点。星舞持续时间为35秒。星舞持续时间为49秒。',
+                 ('十点', '持续时间没查到'), ('35秒', '49秒'))):
+            with self.subTest(source=source):
+                chunk = SimpleNamespace(chunk_id='pair:1', text=source, chunk_sha256='1' * 64)
+                leases = [SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])]
+                task = ResearchTask()
+                task.refresh_knowledge(leases, question, server='jp')
+                text, _ = unplanned_quantity_reply(task, leases, question, 'jp')
+                self.assertTrue(all(word in text for word in yes), text)
+                self.assertFalse(any(word in text for word in no), text)
+                self.assertFalse(task.goal)
+                task.input_limited = True
+                self.assertFalse(unplanned_quantity_reply(task, leases, question, 'jp')[1]['reply_confirmed'])
+
+    async def test_unplanned_pair_rechecks_the_new_server_on_a_short_followup(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('day', '星舞', '星舞触发条件是收集八颗蓝星，持续时间为43秒。', ('jp',)),
+            ('sea', '星舞', '星舞触发条件是收集六颗红星，持续时间为29秒。', ('intl',))])
+
+        async def respond(profile, body, **kwargs):
+            outputs = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not outputs or len(outputs) == 1 and outputs[-1]['status'] == 'knowledge_context':
+                return self.result(calls=(self.call('knowledge_search', query='星舞触发条件和持续时间',
+                                                    server=server, version=None, date=None, followup=seq > 1),))
+            self.assertEqual(outputs[-1]['status'], 'ok')
+            self.assertIn(seconds, outputs[-1]['data'])
+            return self.result('收集蓝星触发，持续37秒。')
+
+        self.client.request.side_effect = respond
+        for seq, (question, server, condition, seconds) in enumerate((
+                ('日服的星舞触发条件和持续时间分别是多少？', 'jp', '八颗蓝星', '43秒'),
+                ('改成国际服呢？', 'intl', '六颗红星', '29秒'),
+                ('改成日服呢？', 'jp', '八颗蓝星', '43秒'),
+                ('那换成国际服呢？', 'intl', '六颗红星', '29秒')), 1):
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            answer = plan['parts'][0]['text']
+            self.assertEqual(len(attempts), 2 if seq == 1 else 3)
+            self.assertFalse(self.backend.works[plan['delivery_id']].chat_task.goal)
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            with self.subTest(server=server):
+                self.assertIn(seconds, answer)
+                self.assertIn(condition, answer)
+                self.assertNotIn('37秒', answer)
+                self.assertNotIn('29秒' if server == 'jp' else '43秒', answer)
+
+    async def test_short_server_switch_cannot_reuse_a_number_when_the_target_has_no_sources(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('day', '星舞', '星舞触发条件是收集八颗蓝星，持续时间为43秒。', ('jp',))])
+
+        async def respond(profile, body, **kwargs):
+            if seq == 2:
+                return self.result('收集八颗蓝星触发，持续43秒。')
+            outputs = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not outputs or len(outputs) == 1 and outputs[-1]['status'] == 'knowledge_context':
+                return self.result(calls=(self.call('knowledge_search', query='星舞触发条件和持续时间',
+                                                    server=server, version=None, date=None, followup=seq > 1),))
+            if seq == 3:
+                self.assertNotEqual(outputs[-1]['status'], 'ok')
+            return self.result('收集八颗蓝星触发，持续43秒。')
+
+        self.client.request.side_effect = respond
+        for seq, (question, server) in enumerate((
+                ('日服的星舞触发条件和持续时间分别是多少？', 'jp'),
+                ('那换成国际服呢？', 'intl'), ('改成国际服呢？', 'intl')), 1):
+            plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            if seq > 1:
+                with self.subTest(lookup=seq == 3):
+                    answer = plan['parts'][0]['text']
+                    self.assertIn('没查到', answer)
+                    self.assertNotIn('43秒', answer)
+
     def test_fresh_link_must_answer_the_current_property(self):
         labels = ['蓝券的领取条件', '绿券的领取条件', '红券的奖励']
         body = '蓝券的领取条件为持有银章。绿券的领取条件为持有铜章。红券的奖励为星钻5个。'

@@ -236,6 +236,10 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
     text = label.replace('国际服', '').replace('日服', '')
     # A field mentioned in the *value* of another field has no
     # independent predicate, e.g. "领取条件为在归还地点出示签条".
+    # A UI property of the rule (a label, icon, etc.) is not the rule.
+    if text.endswith(('触发条件', '持续时间')) and re.search(
+            re.escape(text[-4:]) + r'(?:的|(?:界面|显示)?(?:提示|标记|图标|名称|编号|颜色|标签|单位))', clause):
+        return False
     field = text.rsplit('的', 1)[-1].strip()
     if len(field) >= 2 and field in clause and not label.endswith(_MEASURES):
         prefix, _, after = clause.partition(field)
@@ -288,6 +292,10 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
                   and '日服' in sentence and '国际服' in sentence and span[-2:] in subject and span[:2] in clause)
         if header and _cjk_covered(span, sentence, heading=True):
             continue
+        # A bare duration can continue the adjacent rule, not another
+        # subject's rule earlier in the sentence.
+        if span.endswith(('触发条件', '持续时间')):
+            prefix = prefix.rstrip(', ').rsplit(',', 1)[-1]
         if not field_here or _UNRESOLVED.search(prefix) or not _cjk_covered(span, prefix + clause):
             return False
     return True
@@ -1638,6 +1646,12 @@ def _matches_owner(question, label, claim, context, section):
         for item in _asked_items(group):
             item = _REGION.sub('', item)
             named = _SUBJECT.match(item)
+            # A request for different types is not a named owner. The field
+            # itself must immediately follow the generic description.
+            if (named and re.fullmatch(r'(?:只说|只要|我只要)?(?:不同类型|不同种类|各类|各种)', named[1])
+                    and item[named.end():].strip().startswith(field)):
+                item = item[named.end():].strip()
+                named = None
             if named:
                 subject = named[1]
             if field not in item:
@@ -2283,6 +2297,13 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
         for part in parts:
             item = re.sub(r'(?:是|有|为)?(?:什么|哪些|多少|几点|几次|呢|吗)?$', '', part)
             wanted = _DIRECT_PROPERTY.search(item)
+            # An overview of several mechanics can include different kinds
+            # of numbers. Keep the link implicit. A specific property such
+            # as "加成数值" still excludes an unrelated probability.
+            if (wanted and wanted[0] == '数值' and not _REQUEST_FIELD.search(item[:wanted.start()])
+                    and re.search(r'几[类种]|各[类种项]|不同|类型|所有', item)
+                    and slot[0].endswith(('概率', '数量', '加成', '倍率', '上限', '下限', '阈值'))):
+                continue
             if wanted and wanted.start() >= 2 and wanted[0] not in name:
                 conflict = True
             elif owner and owner in part:
@@ -2410,13 +2431,45 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
     return text + '新问题没查到能确认的资料。'
 
 
+_PAIRED_RULE = re.compile(
+    r'(?P<subject>[\w -]{2,20}?)的?(?P<first>触发条件|持续时间)(?:和|与|及|、)'
+    r'(?P<second>触发条件|持续时间)(?:分别|各)?')
+
+
+def _paired_rule_reply(sources, question, server, pair):
+    """Quote both properties of one subject independently, without adding a plan."""
+    owner = pair['subject']
+    parts = []
+    missing = []
+    for field in (pair['first'], pair['second']):
+        hit = _resolve_claim(sources, owner + field, None, question, None, server=server)
+        if hit:
+            parts = _append_excerpt(parts, hit[0].rstrip('。'))
+        else:
+            missing.append(field)
+    if not parts:
+        return None
+    text = '；'.join(parts) + '。'
+    if missing:
+        text += missing[0] + '没查到能确认的资料。'
+    return text, dict(reply_confirmed=2 - len(missing), reply_source='local')
+
+
 def unplanned_quantity_reply(task, leases, question, server):
     """Use the current source, without treating a simple lookup as a task."""
     if not task.input_limited and leases:
         query = _ASK_PREFIX.sub('', _normalize_label(question))
         query = _document_field(query)
         label = re.sub(r'(?:是|有|为)?(?:多少|多高|多大|几倍|几点|几次|几抽|呢)?[？?。\s]*$', '', query)
-        label = _REGION.sub('', label, count=1) if _REGION.match(label) else label
+        if area := _REGION.match(label):
+            label = label[area.end():].strip().removeprefix('的')
+        pair = _PAIRED_RULE.fullmatch(label)
+        if (pair and pair['first'] != pair['second'] and not task.turn_evidence_rejected
+                and not (_REGION.search(pair['subject']) or _BOTH.search(pair['subject'])
+                         or _QUESTION_LIST.search(pair['subject']))):
+            result = _paired_rule_reply(_approved_sources(task, leases), question, server, pair)
+            if result:
+                return result
         if label and not _QUESTION_LIST.search(label):
             hit = _resolve_claim(_approved_sources(task, leases), label, None, question, None, server=server)
             if hit and (not task.turn_evidence_rejected or label in _normalize_label(hit[0])

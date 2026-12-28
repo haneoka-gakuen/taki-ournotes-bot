@@ -737,6 +737,10 @@ def _correction_task(tasks, request, delivery, valid_source, question, server, h
     return None
 
 
+_SHORT_SERVER = re.compile(
+    r'(?:那(?:么)?|再)?(?:改成|换成|换到|改查|换查|切到|切换到)?(?:日服|国际服)(?:呢|吧)?[？?。！!]*')
+
+
 def _applicable_knowledge(work, question, proofs):
     """Apply the current question and the scope actually accepted on a follow-up."""
     try:
@@ -1387,6 +1391,38 @@ class ChatAgent:
             return all(len(self.store.read(request.scope,list(work.memory_sources[i:i+48]))['messages'])==len(work.memory_sources[i:i+48])
                        for i in range(0,len(work.memory_sources),48))
         except (sqlite3.Error, ModelError, ServiceError, OSError, ValueError):return False
+
+    def _prior_quantity_question(self, work, previous_lookup, server):
+        """Reuse a recent acknowledged question, never a number from the old answer."""
+        saved = work.knowledge_context
+        if (not saved or server not in ('jp', 'intl') or work.proactive is not None or work.quote_turn_only
+                or not previous_lookup or previous_lookup[1] != saved[0]):
+            return ''
+        # After several switches the original question may be outside the
+        # model window. Keep only its ID and revalidate it like a correction.
+        topic_id = saved[4] if len(saved) > 4 and saved[4] else previous_lookup[0]
+        self.context.sweep()
+        group = self.context.scope(work.request)
+        if not any(row.message_id == topic_id for row in self.context.scopes.get(group, ())):
+            return ''
+        try:
+            rows = self.store.read(work.request.scope, [topic_id])['messages']
+        except (sqlite3.Error, OSError, ValueError):
+            return ''
+        if not rows:
+            return ''
+        row = rows[0]
+        if (row['role'] != 'user' or row['speaker_id'] != work.request.user_id
+                or row.get('reply_to') or row.get('image_attachments')):
+            return ''
+        question = row['text'].removeprefix('/聊').strip()
+        subject = re.sub(r'^(?:日服|国际服)的?\s*', '', question)
+        if not subject or re.search(r'日服|国际服|双服|两服', subject):
+            return ''
+        if topic_id not in work.memory_sources:
+            self.bind_memory(work, rows)
+        work.knowledge_topic_id = topic_id
+        return _REGION_NAME[server] + subject
 
     def bind_memory(self,work,rows):
         work.memory_sources=tuple(dict.fromkeys((*work.memory_sources,*(row['message_id'] for row in rows))))
@@ -3058,6 +3094,7 @@ class ChatAgent:
             image_detail=vision.detail if any(item.get('images') for item in messages) else 'none')
         # Host plans, identity hints and separate quote previews are turn-local.
         settings_reply = ''
+        previous_lookup = None
         context=[]
         for message in messages:
             if message['role']=='system':continue
@@ -3079,6 +3116,9 @@ class ChatAgent:
                 before=next((json.loads(m['content']) for m in reversed(context[:-2]) if m['role']=='user'),None)
                 if (before and before.get('message_id') and answer.get('message_id') and
                         answer.get('reply_to')==before['message_id'] and current.get('message_id')==request.message_id):
+                    if (before.get('speaker_id') == request.user_id and not before.get('reply_to')
+                            and not before.get('image_attachments')):
+                        previous_lookup = before['message_id'], answer['message_id']
                     # Do not widen the history window for unaddressed participation.
                     if context[-3]['role']=='user':
                         work.prior_exchange_ids=(before['message_id'],answer['message_id'])
@@ -3745,11 +3785,18 @@ class ChatAgent:
                                               for key, _ in seen.values()))
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
-                    check_quantity = (
+                    switch = _SHORT_SERVER.fullmatch(work.public_question.strip())
+                    quantity_question = work.public_question
+                    if switch and not work.chat_task.goal:
+                        quantity_question = (self._prior_quantity_question(work, previous_lookup, answer_server)
+                                             or work.public_question)
+                    # A bare switch can elicit the previous number even
+                    # when the model skips retrieval altogether.
+                    check_quantity = switch is not None or (
                         (marker or work.chat_task.turn_evidence_rejected
                          or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
-                        and (_MECHANIC_QUANTITY.search(work.public_question)
-                             or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question))
+                        and (_MECHANIC_QUANTITY.search(quantity_question)
+                             or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question))
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
                     elif (not work.chat_task.goal
@@ -3767,7 +3814,7 @@ class ChatAgent:
                         # support a quantity. A direct lookup can still quote
                         # a matching, visible source without creating a task.
                         text, reply = unplanned_quantity_reply(
-                            work.chat_task, visible_knowledge, work.public_question, answer_server)
+                            work.chat_task, visible_knowledge, quantity_question, answer_server)
                         if not reply['reply_confirmed']:
                             # Retain only the calendar the host supplied for this request.
                             for message in messages:

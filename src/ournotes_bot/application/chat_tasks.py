@@ -1664,6 +1664,7 @@ def _list_owner(claim, section, field, expected):
 def _matches_owner(question, label, claim, context, section):
     """Bind this field to its own subject, including a shared subject in a list."""
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
+    effect_label = _REGION.sub('', _BOTH.sub('', label))
     if pair := _BOTH.match(query):
         query = query[pair.end():].removeprefix('的')
         label = _REGION.sub('', label, count=1) if _REGION.match(label) else label
@@ -1689,19 +1690,21 @@ def _matches_owner(question, label, claim, context, section):
     document = _SUBJECT.match(query)
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
-    if slot := _EFFECT_LABEL.fullmatch(label):
+    if slot := _EFFECT_LABEL.fullmatch(effect_label):
         query = re.sub(r'^只(?:说|要|问|查)', '', query)
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
         target = _normalize_label(slot[1])
         owners = _effect_owners(claim, slot[2])
-        if target in owners:
-            # Normalize only for the ownership check. The quote, scope,
-            # conditions and evidence link stay attached to the original.
+        # The passage matcher allows inserted terms. A partial name
+        # cannot identify a variant, regardless of where the server occurs.
+        if target not in owners and any(_cjk_covered(target, name) for name in owners):
+            return False
+        if target in owners and label == effect_label:
+            # Keep explicitly scoped labels for the subsequent scope check.
+            # Normalize only the ownership comparison, never the quote.
             label = target + slot[2]
             claim = label
-        elif any(target in name for name in owners):
-            return False
     field = label.rsplit('的', 1)[-1].strip()
     owner = _SUBJECT.match(claim)
     if not owner:

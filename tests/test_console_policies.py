@@ -11042,6 +11042,25 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
         self.assertTrue(self.event(plan, 'ack')['recorded'])
 
+    def test_skill_variant_cannot_supply_a_duration_across_server_positions(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply
+
+        for server, area in (('jp', '日服'), ('intl', '国际服')):
+            for name in (area + '焰环技能', '焰环技能' + area):
+                question = name + '持续时间是多少？'
+                for source, expected in (('焰环', False), ('焰环强化技能', False),
+                                         ('强化焰环技能', False), ('焰环技能', True)):
+                    with self.subTest(question=question, source=source):
+                        chunk = SimpleNamespace(chunk_id='rule:1', chunk_sha256='4' * 64,
+                                                text=source + '的持续时间为28秒。')
+                        leases = [SimpleNamespace(scope=SimpleNamespace(server=server), chunks=[chunk])]
+                        task = ResearchTask()
+                        task.refresh_knowledge(leases, question, server=server)
+                        text, info = unplanned_quantity_reply(task, leases, question, server)
+                        self.assertEqual(info['reply_confirmed'], int(expected))
+                        self.assertEqual('28秒' in text, expected)
+
     async def test_server_switch_verifies_implicit_answer_and_minutes(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('jp', '焰环', '焰环的持续时间为26秒。', ('jp',)),

@@ -2398,7 +2398,9 @@ class PublicQueryContractTests(unittest.TestCase):
                     wrong = dict(stickers[0], image=f'{base}{sid:02}/degree_arena_99_13.png')
                     foreign = dict(stickers[sid-1], image=stickers[sid-1]['image'].replace(
                         '/'+server+'/', '/intl/' if server == 'jp' else '/jp/'))
-                    rows = [dict(row) for row in (item, *stickers, *stickers, wrong, foreign)]
+                    stale = dict(stickers[sid-1], image=stickers[sid-1]['image'] + '?release=old')
+                    bad = dict(stickers[0], image='https://[invalid/old.png')
+                    rows = [dict(row) for row in (item, *stickers, *stickers, wrong, foreign, stale, bad)]
                     entries[f'season-{sid}'] = dict(seasonId=sid, title='赛季', startAt=1, endAt=2000,
                                                     leagues=[], seasonRewards=rows, rankingRewards=[dict(item)])
                 snapshot = PublicQueries._arena_view(

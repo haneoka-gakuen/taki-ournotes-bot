@@ -8,7 +8,7 @@ from ..domain.info_catalog import TRIAL_EVENT
 from ..query.contracts.info import InfoView
 from .activity_sheet import curves, facts, last_bonus, mode, shared_targets, status, times, zone
 from .event_gacha_layout import CATEGORY, TYPES, dates, stamp
-from .gacha_sheet import guaranteed_lineup, percent, recruitment_zone
+from .gacha_sheet import percent, recruitment_zone, split_lineup
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet
 
@@ -166,19 +166,19 @@ def _pool_face(faces, kind, ident, src, locale, image="", rarity=None):
 
 def _lineup(pool, sheet, faces, src, locale):
     ticket = pool.category == "ticket"
-    complete = guaranteed_lineup(pool)
-    picks, rest = defaultdict(list), defaultdict(list)
-    for p in sorted(pool.prizes, key=lambda item: (item.card.resource_type, item.card.id)):
-        up = p.card in pool.pickup_cards
-        if not (complete or up or sheet.show_all):
-            continue
-        face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
-        if complete or up:
+    sections, others = split_lineup(pool, sheet)
+    groups, rest = defaultdict(list), defaultdict(list)
+    for title, prizes in sections:
+        for p in prizes:
+            face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
             prob = "" if ticket else percent(p.rate)
-            picks[face["kind"], p.rarity, prob].append(dict(face, up=up, prob=prob))
-        else:
-            rest[face["kind"], p.rarity].append(face)
-    return dict(picks=list(picks.values()), rest=list(rest.values()))
+            if sheet.pickup_groups:
+                face["pickupTitle"] = title
+            groups[title, face["kind"], p.rarity, prob].append(dict(face, up=p.card in pool.pickup_cards, prob=prob))
+    for p in others:
+        face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
+        rest[face["kind"], p.rarity].append(face)
+    return dict(picks=list(groups.values()), rest=list(rest.values()))
 
 
 def _offer(o, offset):

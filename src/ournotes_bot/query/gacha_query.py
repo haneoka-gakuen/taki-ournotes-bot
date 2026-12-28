@@ -275,17 +275,46 @@ def _composition(record):
         yield InfoRow(f'道具 #{item.id} {item.title}', (f'×{item.count} · {_percent(item.rate)}',), item.image_url)
 
 
-def _prize_rows(record, catalog, show_all):
+def _pickup_groups(record, catalog):
+    refs = set(record.pickup_cards)
+    if len(refs) < 2 or 'pickup_cards' not in record.available_relations:
+        return ()
+    # Only split a fully classified lineup. Card numbers overlap between the two catalogs.
+    fes, limited = set(), set()
+    for kind, cards in ((2, catalog.cards), (3, catalog.support_cards)):
+        for card in cards:
+            ref = CardRef(kind, card.id)
+            if ref not in refs:
+                continue
+            source = card.catalog.get('acquisition')
+            if source == 'dreamfes':
+                fes.add(ref)
+            elif source == 'limited':
+                limited.add(ref)
+    if not fes or not limited or fes | limited != refs:
+        return ()
+    return (('Fes限定', tuple(sorted(fes))), ('限定', tuple(sorted(limited))))
+
+
+def _prize_rows(record, catalog, show_all, pickup_groups):
     if not record.prizes:
+        if pickup_groups:
+            return [row for title, refs in pickup_groups for row in card_rows(refs, catalog, 'UP · ' + title)]
         return card_rows(record.pickup_cards, catalog, 'UP')
     prizes = {prize.card: prize for prize in record.prizes}
     refs = sorted(prizes if show_all else record.pickup_cards)
     cards = dict(zip(refs, card_rows(refs, catalog, ''), strict=True))
     rows = []
-    for ref in sorted(refs, key=lambda r: (r not in record.pickup_cards, -(prizes[r].rate or 0), r)):
+    groups = {ref: (i, title) for i, (title, members) in enumerate(pickup_groups) for ref in members}
+
+    def order(ref):
+        return ref not in record.pickup_cards, groups.get(ref, ()), -(prizes[ref].rate or 0), ref
+
+    for ref in sorted(refs, key=order):
         role = 'UP' if ref in record.pickup_cards else '可抽'
         rate = prizes[ref].rate
-        label = f'{role} · {_percent(rate)}'
+        name = f'UP · {groups[ref][1]}' if ref in groups else role
+        label = f'{name} · {_percent(rate)}'
         if role != 'UP' and record.rates and rate is not None:
             if not rows or rows[-1].tags != ('可抽',) or rows[-1].prize_rate != rate:
                 rows.append(InfoRow('可抽 · 每张 ' + _percent(rate), kind='links'))
@@ -337,7 +366,8 @@ def _detail(record, catalog, now, notes, visual_notes, selection):
             pool.append(f'按资料原值显示，单卡概率合计 {_percent(total)}。')
     rows.append(InfoRow(_pool_size(record), tuple(pool)))
     rows.extend(_composition(record))
-    rows.extend(_prize_rows(record, catalog, show_all))
+    pickup_groups = _pickup_groups(record, catalog)
+    rows.extend(_prize_rows(record, catalog, show_all, pickup_groups))
     if record.category != 'ticket' or record.ticket_from_event:
         rows.extend(_exchange_rows(record, catalog))
     description = text_value(record.description)
@@ -356,7 +386,7 @@ def _detail(record, catalog, now, notes, visual_notes, selection):
         p.currency_type == 1 and g.ticket_id == p.reward_id and p.ticket_pool_id in (None, g.id)
         for p in record.offers))
     sheet = GachaSheet((record,), '', catalog.cache_state == 'stale', faces, events, tickets, show_all, region.code,
-                       selection.date_label, selection.missing)
+                       selection.date_label, selection.missing, pickup_groups=pickup_groups)
     subtitle = f'{region.label} · 卡池详情' + (f' · {selection.date_label}' if selection.date_label else '')
     return answer((InfoView(record.title, subtitle, record.image_url, tuple(rows),
                             notes, 'detail', presentation='gacha', visual_footer=visual_notes, gacha_sheet=sheet),))

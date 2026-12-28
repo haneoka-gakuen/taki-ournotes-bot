@@ -911,6 +911,48 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('留影标题', result.text)
         self.assertLess(result.text.index('/查卡 7'), result.text.index('/查留影卡 7'))
 
+    def test_gacha_mixed_pickups_use_typed_card_sources_and_keep_rates(self):
+        from ournotes_bot.domain.info_catalog import GachaPoolSize, GachaPrize
+        from ournotes_bot.rendering.event_gacha_html import build_event_gacha
+
+        refs = (CardRef(2, 1), CardRef(2, 2), CardRef(3, 1), CardRef(3, 2))
+        cards = [card(r.id, support=r.resource_type == 3) for r in refs]
+        for c, source in zip(cards, ('limited', 'dreamfes', 'dreamfes', 'limited'), strict=True):
+            c.catalog['acquisition'] = source
+        prizes = tuple(GachaPrize(r, 3, .005 if r.resource_type == 2 else .01) for r in refs)
+        pool = gacha(8, '混合池', pickup_cards=refs, available_relations=frozenset({'pickup_cards', 'detail'}),
+                     prizes=prizes + (GachaPrize(CardRef(2, 3), 3, .97),), pool_size=GachaPoolSize(5, 3, False))
+        repo = Repository(catalog(gachas=(pool,), cards=(*cards[:2], card(3)), support_cards=cards[2:]))
+        result = execute_gacha('8', repo, now=NOW)
+        view = result.views[0]
+        detail = build_event_gacha(view, lambda _: None).model['detail']
+        self.assertEqual([(p['pickupTitle'], p['kind'], p['id'], p['prob']) for group in detail['picks'] for p in group],
+                         [('UP 卡 · Fes限定', 'MemberCard', 2, '0.5%'), ('UP 卡 · Fes限定', 'SupportCard', 1, '1%'),
+                          ('UP 卡 · 限定', 'MemberCard', 1, '0.5%'), ('UP 卡 · 限定', 'SupportCard', 2, '1%')])
+        self.assertEqual([[p['id'] for p in group] for group in detail['rest']], [[3]])
+        self.assertEqual([r.label for r in view.rows if r.tags == ('UP',)],
+                         ['UP · Fes限定 · 1%', 'UP · Fes限定 · 0.5%', 'UP · 限定 · 1%', 'UP · 限定 · 0.5%'])
+        self.assertEqual(repo.captures, 1)
+
+    def test_gacha_single_or_incomplete_pickup_sources_keep_one_showcase(self):
+        from ournotes_bot.domain.info_catalog import GachaPrize
+        from ournotes_bot.rendering.event_gacha_html import build_event_gacha
+
+        refs = tuple(CardRef(2, i) for i in range(1, 4))
+        for sources in (('limited',) * 3, ('dreamfes',) * 3, ('limited', 'dreamfes', None),
+                        ('limited', 'dreamfes', 'birthday'), ('limited', 'dreamfes')):
+            with self.subTest(sources=sources):
+                members = tuple(card(i) for i in range(1, len(sources) + 1))
+                for c, source in zip(members, sources, strict=True):
+                    c.catalog['acquisition'] = source
+                pool = gacha(9, 'Fes', pickup_cards=refs, available_relations=frozenset({'pickup_cards', 'detail'}),
+                             prizes=tuple(GachaPrize(r, 3, .01) for r in refs))
+                result = execute_gacha('9', Repository(catalog(gachas=(pool,), cards=members)), now=NOW)
+                picks = build_event_gacha(result.views[0], lambda _: None).model['detail']['picks']
+                self.assertEqual([[p['id'] for p in group] for group in picks], [[1, 2, 3]])
+                self.assertNotIn('pickupTitle', picks[0][0])
+                self.assertNotIn('Fes限定', result.public_text)
+
     def test_gacha_missing_up_mapping_differs_from_known_empty(self):
         missing = gacha(1, '缺字段')
         empty = gacha(2, '确认为空', available_relations=frozenset({'pickup_cards'}))

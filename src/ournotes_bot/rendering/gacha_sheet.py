@@ -219,13 +219,28 @@ def grade(c, rarity, x, cy, size=23):
         c.text(x, cy, label, 12, BLUE, align='m', space=size*1.4)
 
 
-def showcase(c, y, prizes, faces, *, with_rates, actual):
+def split_lineup(pool, sheet):
+    complete = guaranteed_lineup(pool)
+    picks, rest = [], []
+    for prize in sorted(pool.prizes, key=lambda p: p.card):
+        if complete or prize.card in pool.pickup_cards:
+            picks.append(prize)
+        elif sheet.show_all:
+            rest.append(prize)
+    if not sheet.pickup_groups:
+        return [('UP 卡', picks)] if picks else [], rest
+    sections = [('UP 卡 · ' + title, [p for p in picks if p.card in refs])
+                for title, refs in sheet.pickup_groups]
+    return sections, rest
+
+
+def showcase(c, y, title, prizes, faces, *, with_rates, actual):
     if not prizes:
         return y
     groups = defaultdict(list)
     for p in prizes:
         groups[p.card.resource_type, p.rarity, p.rate if with_rates else None].append(p)
-    y = c.title(y+3, 'UP 卡', size=17.3)
+    y = c.title(y+3, title, size=17.3)
     both = len(groups) == 2 and len({key[0] for key in groups}) == 2
     end = y
     for (kind, rarity, rate), items in sorted(groups.items(), key=lambda it: (it[0][0], -it[0][1], -(it[0][2] or 0))):
@@ -283,19 +298,16 @@ def grid(c, y, cards, n):
     return y
 
 
-def lineup(c, y, pool, faces, show_all):
-    four = guaranteed_lineup(pool)
-    ordered = sorted(pool.prizes, key=lambda p: p.card)
-    picks = [p for p in ordered if four or p.card in pool.pickup_cards]
-    y = showcase(c, y, picks, faces, with_rates=pool.category != 'ticket', actual=not four)
-    if not show_all:
-        return y
+def lineup(c, y, pool, faces, sheet):
+    sections, rest = split_lineup(pool, sheet)
+    for title, prizes in sections:
+        y = showcase(c, y, title, prizes, faces, with_rates=pool.category != 'ticket', actual=bool(pool.pickup_cards))
     others = defaultdict(list)
-    for p in ordered:
-        if p not in picks and p.card in faces:
+    for p in rest:
+        if p.card in faces:
             others[p.card.resource_type, p.rarity].append(faces[p.card])
     for (kind, rarity), cards in sorted(others.items()):
-        title = ('其他 ' if picks else '') + RARITY.get(rarity, str(rarity)) + ' ' + KINDS[kind]
+        title = ('其他 ' if sections else '') + RARITY.get(rarity, str(rarity)) + ' ' + KINDS[kind]
         y = c.title(y+3, title, f'{len(cards)} 张', height=45)
         y = grid(c, y, cards, 6 if kind == 2 else 4)
     return y
@@ -527,7 +539,7 @@ def layout(c, view):
     region, offset = recruitment_zone(sheet)
     y = header(c, pool, view.rows[0].schedule, region, sheet.date_label)
     y = ticket(c, pool, sheet.events, y, offset)
-    y = lineup(c, y, pool, faces, sheet.show_all)
+    y = lineup(c, y, pool, faces, sheet)
     y = composition(c, y, pool)
     y = items(c, y, pool)
     y = exchange(c, y, sheet, faces, offset)

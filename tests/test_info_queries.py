@@ -2426,6 +2426,38 @@ class PublicQueryContractTests(unittest.TestCase):
             unavailable = query('前十竞速')
             self.assertEqual((unavailable.status, unavailable.views), ('data_unavailable', ()))
 
+    def test_arena_preserves_only_the_selected_season_stickers_per_lp_range(self):
+        import json
+        from types import SimpleNamespace
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+
+        for server, region in (('jp', 'jp'), ('intl', 'tw'), ('intl', 'en'), ('intl', 'kr')):
+            with self.subTest(region=region):
+                identity = dict(server=server, releaseId='r-' + 'e'*20, sourceId='fixture')
+                base = f'/assets/{server}/Assets/AddressableResources/Image/Degree/Arena/Season/'
+                item = {'name': '奖励', 'resourceType': 1, 'resourceId': 1, 'count': 10, 'leagueId': 0,
+                        'rankId': 0, 'from': 1855, 'to': 2254}
+                stickers = [dict(item, resourceType=17, resourceId=100+sid, count=1,
+                                 image=f'{base}{sid:02}/degree_arena_{sid:02}_13.png') for sid in (1, 2, 3)]
+                entries = {}
+                for sid in (1, 2, 3):
+                    wrong = dict(stickers[0], image=f'{base}{sid:02}/degree_arena_99_13.png')
+                    foreign = dict(stickers[sid-1], image=stickers[sid-1]['image'].replace(
+                        '/'+server+'/', '/intl/' if server == 'jp' else '/jp/'))
+                    stale = dict(stickers[sid-1], image=stickers[sid-1]['image'] + '?release=old')
+                    bad = dict(stickers[0], image='https://[invalid/old.png')
+                    rows = [dict(row) for row in (item, *stickers, *stickers, wrong, foreign, stale, bad)]
+                    entries[f'season-{sid}'] = dict(seasonId=sid, title='赛季', startAt=1, endAt=2000,
+                                                    leagues=[], seasonRewards=rows, rankingRewards=[dict(item)])
+                snapshot = PublicQueries._arena_view(
+                    SimpleNamespace(fetched_at=1), dict(schema='haneoka-arena-v1', identity=identity, entries=entries),
+                    identity=identity, server=server, region=region)
+                for season in json.loads(snapshot.body)['entries'].values():
+                    rows = season['seasonRewards']
+                    self.assertEqual([p['resourceId'] for p in rows], [1, 100+season['seasonId']])
+                    self.assertIn(identity['releaseId'], rows[1]['image'])
+                    self.assertEqual(len(season['rankingRewards']), 1)
+
     def test_arena_stage_rules_and_records_project_the_requested_snapshot(self):
         import json
         from types import SimpleNamespace

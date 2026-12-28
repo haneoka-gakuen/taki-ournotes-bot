@@ -11,7 +11,7 @@ import sys
 
 from event_calendar import event_window
 from seats import compact_bonus_items, cultivation_breakdown, ruler_row
-from skills import gekisou_duration, original_effects, relation_name, sections, skill_effects, skill_name, title_text
+from skills import contextual_clauses, gekisou_duration, original_effects, relation_name, sections, skill_effects, skill_name, title_text
 
 GEAR = {1: "mic", 2: "ultratone", 3: "potbelly", 4: "bass", 5: "snare",
         11: "arale", 12: "nonoka", 13: "ritsu", 14: "miyako", 15: "yuno",
@@ -326,15 +326,21 @@ def make(c, *, growth_detail=False, free_sweep=False, compact_bonuses=False, ite
     articles = []
     facts = []
     for s in c["skills"]:
-        duration = gekisou_duration(s.get("sourceTexts")) if s["role"] == "激奏" else None
+        texts = s.get("sourceTexts") or []
+        duration = gekisou_duration(texts) if s["role"] == "激奏" else None
+        contextual = contextual_clauses(texts, s.get("kind") or {"队长": "leader", "演出": "live"}.get(s["role"]))
         if band in (2, 3):
-            texts = s["sourceTexts"]
             if len(texts) != 5 or not all(texts):
                 raise ValueError("Missing five-level skill text")
-            groups = sections(texts)
-            facts.append(dict(name=s["name"], groups=groups, texts=texts, duration=duration))
-            if mew and duration:
-                effects = skill_effects({"clauses": [{"condition": duration["start"] + "：" + duration["effect"],
+            # Keep original article groups for older independently deployed Ave JS.
+            # New JS uses the compact verified rows; old JS can reconstruct every tier.
+            groups = sections(texts, partial_tracks=band != 3)
+            facts.append(dict(name=s["name"], groups=groups, texts=texts, duration=duration,
+                              contextual=bool(contextual)))
+            if contextual:
+                effects = skill_effects({"clauses": contextual}, band_id=band)
+            elif duration:
+                effects = skill_effects({"clauses": [{"condition": duration["start"] + "\n" + duration["effect"],
                                                       "label": "持续时间", "values": duration["values"]}]}, band_id=band)
             else:
                 effects = original_effects(dict(groups=groups))
@@ -346,7 +352,15 @@ def make(c, *, growth_detail=False, free_sweep=False, compact_bonuses=False, ite
                     if part.get("condition") in (duration["mode"] + "持续时间", duration["start"]) else part
                     for part in s.get("clauses", [])
                 ]}
-            effects = skill_effects(s, s.get("annotation"), band_id=band, language="zh")
+            if contextual:
+                effects = skill_effects({"clauses": contextual}, band_id=band)
+            elif s.get("clauses"):
+                effects = skill_effects(s, s.get("annotation"), band_id=band, language="zh")
+            elif duration:
+                effects = skill_effects({"clauses": [{"condition": duration["start"] + "\n" + duration["effect"],
+                                                      "label": "持续时间", "values": duration["values"]}]}, band_id=band)
+            else:
+                effects = original_effects(dict(groups=sections(texts)))
         icon = img("skill-icon", s["icon"])
         role = escape(s["role"])
         name_html = f'<h3>{skill_name(s,c["band"])}</h3>'

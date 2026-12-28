@@ -56,6 +56,7 @@ jobs:
           python -B scripts/check_doc_links.py
           python -B -m unittest discover -s tests -p 'test_doc_links.py' -v
           python -B scripts/check_architecture.py
+          python -B deploy/html-renderer/sync_mygo_fonts.py --check
           python -B -m unittest discover -s tests -p 'test_architecture.py' -v
 
   test-and-package:

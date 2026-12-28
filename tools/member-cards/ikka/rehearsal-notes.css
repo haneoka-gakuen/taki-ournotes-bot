@@ -76,3 +76,9 @@
   &.large-skill-icons .skills article { padding-bottom: 2px; }
   &.large-skill-icons .skills article:last-child { padding-bottom: 7px; }
 }
+
+/* Long percentage tiers keep the authored font and positive gutters. */
+:is(main[data-band-id="5"], .wall-study[data-edition][data-floor] main[data-band-id="5"]) .ikka-setlist .sequence.wide-tiers {
+  grid-template-columns: repeat(5, minmax(max-content, 1fr));
+  column-gap: 5px;
+}

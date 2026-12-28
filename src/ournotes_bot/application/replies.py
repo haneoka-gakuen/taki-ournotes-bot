@@ -517,6 +517,12 @@ async def prepare_commands(commands: list[str], gate: "QueryGate", repository: S
     for index, result in enumerate(results):
         if isinstance(result, BaseException):
             logger.error("查询结果准备失败；错误类型=%s", type(result).__name__)
+            # A local preparation exception must not turn an explicit query
+            # into a silent successful delivery. Never send on cancellation,
+            # and do not start replying to ordinary chat mixed into a batch.
+            if isinstance(result, Exception) and recognizes_message(selected[index]):
+                replies.append(PreparedReply("查询暂时失败，请稍后重试。",
+                                             business_status="unavailable", command_index=index))
             continue
         if result:
             replies.append(replace(result, command_index=index))
@@ -782,17 +788,24 @@ def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, cata
         return None
     if isinstance(result, CommandResult) and result.status == "data_unavailable" and result.hint:
         return PreparedReply(reply, business_status=result.status, parse_origin=origin, processing_route=route)
-    candidate = capture_context(result, repository, catalog_before=before, complete=True)
-    if candidate is not None:
-        candidate = replace(candidate, origin=origin, locale=locale_for(content))
-    short = None
-    if is_ai_request(content) and isinstance(result, CommandResult) and result.activity is not None:
-        from ..natural_query.on_query import activity_time_field
-        field = activity_time_field(outcome.state.question, repository)
-        if field:
-            short = activity_time_reply(result.activity, field)
-    prepared = (PreparedReply(short, complete_text=True) if short is not None else
-                render_prepared(reply, result, repository, locale_for(content), candidate))
+    try:
+        candidate = capture_context(result, repository, catalog_before=before, complete=True)
+        if candidate is not None:
+            candidate = replace(candidate, origin=origin, locale=locale_for(content))
+        short = None
+        if is_ai_request(content) and isinstance(result, CommandResult) and result.activity is not None:
+            from ..natural_query.on_query import activity_time_field
+            field = activity_time_field(outcome.state.question, repository)
+            if field:
+                short = activity_time_reply(result.activity, field)
+        prepared = (PreparedReply(short, complete_text=True) if short is not None else
+                    render_prepared(reply, result, repository, locale_for(content), candidate))
+    except Exception as exc:
+        # Result text has already been captured and validated. If context
+        # construction or even the normal rendering fallback fails, retain
+        # it without re-querying or manufacturing a continuation.
+        logger.warning("查询详情准备失败，改用已获取文字；错误类型=%s", type(exc).__name__)
+        prepared = PreparedReply(reply, complete_text=True, keep_text_lines=True)
     prepared = bind_info_expiry(prepared, result)
     prepared = replace(prepared, business_status=prepared.business_status or getattr(result, 'status', None),
                        parse_origin=origin, processing_route=route)
@@ -904,12 +917,16 @@ def _art_bytes(url, size=None):
 def _capture(sheet, *, candidate=None, locale=None, catalog=None, chart_version=()):
     private = PRIVATE_IMAGE_OUTPUT.get()
     batch = _RENDER_BATCH.get()
+    content_deadline = CURRENT_CONTENT_DEADLINE.get()
+    # Leave time to prepare and deliver the already captured text if drawing
+    # times out. The same cutoff applies to private/authorized non-shared work.
+    deadline = content_deadline - 5 if content_deadline is not None else None
     if (batch is None or private or CURRENT_POLICY.get().haneoka_unpublished
             or candidate is None or chart_version is None
             or getattr(catalog, 'cache_state', None) not in ('fresh', 'cached')):
-        return html_sheet.render_html(sheet, private=private)
+        return html_sheet.render_html(sheet, private=private, deadline=deadline)
     identity = (CURRENT_REGION.get().code, locale, candidate.version, chart_version)
-    return html_sheet.render_html(sheet, batch=batch, identity=identity, deadline=CURRENT_CONTENT_DEADLINE.get())
+    return html_sheet.render_html(sheet, batch=batch, identity=identity, deadline=deadline)
 
 
 def _capture_ranking(sheet, *, arena=None):

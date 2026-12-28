@@ -35,6 +35,45 @@ async function main() {
       assert.deepEqual(await rows.nth(i).locator('.level').allTextContents(), clause.values);
     }
   });
+  await checkCard(80, '80-partial-tier-guide', card => {
+    const skill = card.skills[1];
+    skill.sourceTexts = ['普通得分提升11%', '普通得分提升12%', '普通得分提升13%',
+                         '特定条件得分提升14%', '特定条件得分提升15%'];
+    skill.clauses = [];
+    return skill;
+  }, async (article, skill) => {
+    const groups = article.locator('.source-group');
+    assert.equal(await groups.count(), 5);
+    for (const [i, text] of skill.sourceTexts.entries()) {
+      const group = groups.nth(i);
+      assert.equal(await group.locator('.source-level').innerText(), 'Lv.' + (i + 1));
+      assert.equal(await group.locator('.condition').innerText(), text);
+      assert.equal(await group.locator('.sequence').count(), 0);
+    }
+  });
+  for (const id of [65, 69]) {
+    await checkCard(id, id + '-five-long-tiers', card => {
+      const skill = card.skills[1];
+      skill.sourceTexts = ['100.0%', '110.0%', '120.0%', '130.0%', '160.0%']
+        .map((value, i) => '[简单]5.0秒内得分提升' + (65 + i * 10) + '.0%\n仅由「测试团」成员编队时，得分提升' + value);
+      skill.clauses = [];
+      delete skill.annotation;
+      return skill;
+    }, async article => {
+      const row = article.locator('.sequence.wide-tiers');
+      assert.equal(await row.count(), 1);
+      assert.deepEqual(await row.locator('.level').allTextContents(), ['100.0%', '110.0%', '120.0%', '130.0%', '160.0%']);
+      const gaps = await row.evaluate(el => {
+        const rects = Array.from(el.children, cell => {
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          return range.getBoundingClientRect();
+        });
+        return rects.slice(1).map((rect, i) => rect.left - rects[i].right);
+      });
+      assert.ok(gaps.every(gap => gap >= 4), 'Five tiers must have positive visible gutters.');
+    });
+  }
   await checkCard(80, '80-single-line', card => {
     const skill = card.skills[1];
     assert.ok(skill.sourceTexts.every(text => text.includes('\n')));
@@ -47,7 +86,7 @@ async function main() {
       const group = groups.nth(i);
       const condition = group.locator('.condition');
       assert.ok(await condition.isVisible());
-      assert.equal(await group.locator('.source-level').innerText(), 'Lv.' + (i + 1) + ' 原文');
+      assert.equal(await group.locator('.source-level').innerText(), 'Lv.' + (i + 1));
       assert.equal(await condition.innerText(), text);
     }
   });

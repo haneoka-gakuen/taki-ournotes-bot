@@ -85,10 +85,12 @@ def _season_header(page, c=None):
         name = _heading(page)
         if page['pages']:
             name += '  ' + page['pages']
-        c.text(48, 74, event['title'], 48, INK, True)
-        left = 84 + measure(event['title'], 48, True)
+        left = 48
+        if not page.get('eventPoints'):
+            c.text(48, 74, event['title'], 48, INK, True)
+            left = 84 + measure(event['title'], 48, True)
         c.text(left, 74, name, 68, INK, True)
-        c.text(left+34+measure(name, 68, True), 74, f"第 {event['id']} 赛季", 48, UP, True)
+        c.text(left+34+measure(name, 68, True), 74, f"活动 #{event['id']}" if page.get('eventPoints') else f"第 {event['id']} 赛季", 48, UP, True)
         state = ''
         if event.get('start') and event.get('end'):
             state = '尚未开始' if page['now'] < event['start'] else '已结束' if page['now'] > event['end'] else '进行中'
@@ -99,6 +101,8 @@ def _season_header(page, c=None):
                 continue
             value = datetime.fromtimestamp(event[key]/1000, zone).strftime('%Y/%m/%d %H:%M')
             x = 48 if key == 'start' else 1632-measure(value, 42, True)-176
+            if page.get('eventPoints'):
+                label = label.replace('赛季', '活动')
             c.text(x, 166, label, 40, MUTED)
             c.text(x+176, 166, value, 42, INK, True)
         for i, line in enumerate(filters):
@@ -132,7 +136,8 @@ def render(sheet):
 def _draw(c, sheet, dual):
     page = sheet.model
     zone = timezone(timedelta(hours=page['zone']))
-    suffix = ' AP' if page['arena'] else ''
+    unit = 'PT' if page.get('eventPoints') else 'AP'
+    suffix = ' ' + unit if page['arena'] else ''
     title = page['heading']
     scope = '  '.join(s for s in (page['region'], page['timezone'], page['filter'], page['pages']) if s)
 
@@ -174,7 +179,7 @@ def _draw(c, sheet, dual):
         wide = full and any(r['changes'] is None or r['changes'] or r['initial'] for r in row['records'])
         width = 895 if not full and x > 25 else 945 if wide else 1625
         step = width / 4
-        for i, label in enumerate(['观测时间', 'AP 变化' if suffix else '涨分', 'AP' if suffix else '成绩', '名次变化']):
+        for i, label in enumerate(['观测时间', unit+' 变化' if suffix else '涨分', unit if suffix else '成绩', '名次变化']):
             c.text(x + step*(i+.5), y + 27, label, 31, MUTED, align='center')
         if wide:
             c.text(1304, y + 27, '卡位变化', 31, MUTED, align='center')
@@ -393,7 +398,7 @@ def _draw(c, sheet, dual):
             if daily:
                 date, value = daily
                 value = int(value)
-                c.text(x, y+250, f'{date}  {value:+,} AP' if value else f'{date}  0 AP', 36 if player['cards'] else 42,
+                c.text(x, y+250, f'{date}  {value:+,} {unit}' if value else f'{date}  0 {unit}', 36 if player['cards'] else 42,
                        UP if value > 0 else DOWN if value < 0 else MUTED,
                        align=align, width=253 if player['cards'] else 416)
         y += 370
@@ -410,13 +415,13 @@ def _draw(c, sheet, dual):
                 y += 388
         if not n:
             if row['metrics'] or not row.get('insights'):
-                c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
+                c.text(40, y+38, unit+' 变化　暂无', 44, MUTED)
             return
         for j in range(0, len(records), n):
             x = 885 if j or beside else 40
             right = 795 if x == 40 and n < len(records) else 1640
             c.text(x+22, y+38, '观测时间', 44, MUTED)
-            c.text(right-22, y+38, 'AP 变化', 44, MUTED, align='right')
+            c.text(right-22, y+38, unit+' 变化', 44, MUTED, align='right')
             for k, rec in enumerate(records[j:j+n]):
                 top = y+76+k*89
                 if k % 2 == 0:
@@ -428,14 +433,16 @@ def _draw(c, sheet, dual):
     if page.get('personal'):
         from .night_board import measure
         c.rig(220)
-        c.text(48, 74, page['event']['title'], 48, INK, True)
-        x = 84 + measure(page['event']['title'], 48, True)
+        x = 48
+        if not page.get('eventPoints'):
+            c.text(48, 74, page['event']['title'], 48, INK, True)
+            x = 84 + measure(page['event']['title'], 48, True)
         c.text(x, 74, title, 68, INK, True)
-        c.text(x+34+measure(title, 68, True), 74, f"第 {page['event']['id']} 赛季", 48, UP, True)
+        c.text(x+34+measure(title, 68, True), 74, f"活动 #{page['event']['id']}" if page.get('eventPoints') else f"第 {page['event']['id']} 赛季", 48, UP, True)
         c.text(1632, 74, '  '.join(filter(None, (page['region'], page['timezone'], page['filter']))),
                42, MUTED, align='right')
         for key, value in page['labels']:
-            x = 48 if key == '赛季开始' else 1632-measure(value, 42, True)-176
+            x = 48 if key in ('赛季开始', '活动开始') else 1632-measure(value, 42, True)-176
             c.text(x, 166, key, 40, MUTED)
             c.text(x+176, 166, value, 42, INK, True)
         y = 226

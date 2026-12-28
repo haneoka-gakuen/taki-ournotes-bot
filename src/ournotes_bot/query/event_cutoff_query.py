@@ -25,13 +25,15 @@ from ..domain.query_cancellation import thread_cancel_event
 from ..domain.total_rankings import (ARCHIVE_UNVERIFIED_WINDOW, TotalHistorySelection, TotalRankingSnapshot,
                                      archive_join_issue, matches_public_archive)
 from .contracts.info import InfoAnswer, RankingLine, RankingPlot
+from .event_points import PointBoard, read_points
 from .ranking_periods import SONG_SCOPES, extract_period_ids, period_matches
 from ..domain.query_dates import DateFilter, extract_dates
 from ..domain.ranking_changes import BoardChanges, board_changes
 from ..domain.player_watch import project
 
-HELP = ('/查榜线 [区服] [id7、第7期或日期] [总榜、单曲或积分榜] [T10、1-20 或 1 3 10]。'
-        '不写排名看六档，单个排名显示前后各十位，最多自选六档。id7 只看该期已保存的观测。')
+PT_SCOPES = {'pt', 'pt榜', '活动pt', '活动pt榜', '积分榜', '積分榜', '活动积分榜', '活動積分榜'}
+HELP = ('/查榜线 [区服] [id7、第7期或日期] [PT、歌榜、总榜或单曲] [T10、1-20 或 1 3 10]。'
+        '不写排名看常用档位，单个排名显示前后各十位，最多自选六档。id7 只看该期已保存的观测。')
 FORBIDDEN = re.compile(r"预测|預測|推荐|推薦|配队|配隊|编成|攻略|代练|代肝|账号|帐号|賬號|最强|怎么打|如何打|抽卡建议")
 SONG_HELP = '榜线按活动查询。单曲榜会一起展示本期全部课题曲，请去掉歌名等多余条件。'
 MARKER = re.compile(r"榜线|榜線|档线|檔線|歌曲榜|(?:总榜|總榜|综合榜|綜合榜).*多少|(?:前\s*[+-]?\d+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?\s*线).*?(?:多少|分)|T\d+.*多少", re.I)
@@ -67,30 +69,33 @@ class CutoffRequest:
                  periods=(), dates=None, radius=10, relative=None):
         values = tuple(ranks) + ((rank,) if rank is not None else ())
         mode = mode or ("near" if rank is not None else "discrete" if values else "trend")
+        limit = 999_999_999 if board_scope == 'points' else 100
         if mode == "near":
             target_rank = target_rank if target_rank is not None else rank
-            if type(target_rank) is not int or not 1 <= target_rank <= 100:
-                error, values = error or "名次必须为 1～100 的整数。", ()
+            if type(target_rank) is not int or not 1 <= target_rank <= limit:
+                error, values = error or f"名次必须为 1～{limit} 的整数。", ()
             else:
-                first, last = nearby_window(target_rank, 100, radius)
+                first, last = nearby_window(target_rank, limit, radius)
                 values = tuple(range(first, last + 1))
         elif mode == "range":
-            if len(range_bounds) != 2 or any(type(r) is not int or not 1 <= r <= 100 for r in range_bounds):
-                error, values = error or "区间两端必须为 1～100 的整数。", ()
+            if len(range_bounds) != 2 or any(type(r) is not int or not 1 <= r <= limit for r in range_bounds):
+                error, values = error or f"区间两端必须为 1～{limit} 的整数。", ()
+            elif range_bounds[1] - range_bounds[0] >= 100:
+                error, values = error or '连续区间一次最多查 100 个位置。', ()
             elif range_bounds[0] > range_bounds[1]:
                 error, values = error or "排名区间不能倒序，请将较小排名写在前面。", ()
             else:
                 values = tuple(range(range_bounds[0], range_bounds[1] + 1))
         elif mode == "discrete":
-            if any(type(r) is not int or not 1 <= r <= 100 for r in values):
-                error, values = error or "名次必须为 1～100 的整数。", ()
+            if any(type(r) is not int or not 1 <= r <= limit for r in values):
+                error, values = error or f"名次必须为 1～{limit} 的整数。", ()
             elif len(set(values)) > 6:
                 error, values = error or "离散排名一次最多指定六个不同排名。", ()
         elif mode != "trend":
             error, values = error or "无法识别排名模式。", ()
         if lock_event and (not event_id or event_name):
             error = error or '锁定活动需要一个明确的活动 ID。'
-        if board_scope not in {'all', 'song', 'total', 'points'}:
+        if board_scope not in {'all', 'song', 'total', 'points', 'music'}:
             error = error or '无法识别榜单类型。'
         for name, value in (("server", server), ("radius", radius), ("relative", relative), ("ranks", tuple(sorted(set(values)))),
                             ("error", error), ("code", code), ("server_hint", server_hint), ("numeric_only", numeric_only),
@@ -108,7 +113,7 @@ class CutoffRequest:
     def command_label(self):
         parts = ['查榜线', 'hk' if self.server == 'tw' else self.server]
         if self.board_scope != 'all':
-            parts.append({'total':'总榜','song':'单曲','points':'积分榜'}[self.board_scope])
+            parts.append({'total':'总榜','song':'单曲','points':'积分榜','music':'歌榜'}[self.board_scope])
         if self.periods:
             parts.extend(f'id{a}' if a == b else f'id{a}-{b}' for a, b in self.periods)
         if self.dates:
@@ -183,12 +188,15 @@ def parse_cutoff(text: str) -> CutoffRequest:
         if relative and (periods or locked_ids or event_names):
             raise ValueError('请保留一种活动选择。')
         args, dates = extract_dates(args, datetime.now(REGIONS[server].tz).date())
-        selection, rest = select_positions(args, 100)
+        pt = any(word.casefold() in PT_SCOPES for word in args.split())
+        selection, rest = select_positions(args, 999_999_999 if pt else 100)
     except ValueError as exc:
         return CutoffRequest(error=str(exc))
     scopes = set()
     for token in rest.split():
-        if token.casefold() in {'积分榜', '積分榜', '活动积分榜', '活動積分榜', 'pt榜'}:
+        if token in {'歌榜', '歌曲分数榜'}:
+            scopes.add('music')
+        elif token.casefold() in PT_SCOPES:
             scopes.add('points')
         elif token in SONG_SCOPES:
             scopes.add(SONG_SCOPES[token])
@@ -277,6 +285,7 @@ class CutoffAnswer:
     movements: tuple[tuple[str, BoardChanges], ...] = ()
     missing: tuple[str, ...] = ()
     choices: InfoAnswer | None = None
+    point_board: PointBoard | None = None
 
     def unavailable_song(self, board):
         """Distinguish a failed board from an unoccupied rank or a closed challenge."""
@@ -318,12 +327,12 @@ class CutoffAnswer:
         board = self.total
         if board is None:
             return ''
-        lines = [f'{REGIONS[self.event.server].label} · {self.event.title} · 综合分数榜',
-                 f'活动 {self.event.event_id} · {event_status(self.event)} · 截止 {self.total_time_label(self.event.end_ms)}', self.rank_label,
-                 board.status + (f' · 源采集 {display_time(board.fetched_ms,self.event.server)}' if board.fetched_ms else '')]
+        lines = [f'{REGIONS[self.event.server].label}　{self.event.title}　综合分数榜',
+                 f'活动 {self.event.event_id}　{event_status(self.event)}　截止 {self.total_time_label(self.event.end_ms)}', self.rank_label,
+                 board.status + (f'　源采集 {display_time(board.fetched_ms,self.event.server)}' if board.fetched_ms else '')]
         for rank in self.ranks:
             value = board.score(rank)
-            player = (f' · ID：{board.player_id(rank) or "未获取"} · {board.player_name(rank) or "未获取"}'
+            player = (f'　ID：{board.player_id(rank) or "未获取"}　{board.player_name(rank) or "未获取"}'
                       if not isinstance(board, TotalHistorySelection) else '')
             lines.append(f'T{rank}：' + (str(value) if value is not None else '暂无数据') + player)
         if self.trend or self.request.numeric_only:
@@ -332,7 +341,7 @@ class CutoffAnswer:
         if self.total_history.points:
             lines.append('综合榜历史截至：' + display_time(self.total_history.points[-1].time_ms,self.event.server))
         source = 'Haneoka 历史' if board.source == 'haneoka_archive' else board.source
-        lines.append(f'来源 {source} · 综合榜独立观测；非预测、非确认终榜。')
+        lines.append(f'来源 {source}　综合榜独立观测；非预测、非确认终榜。')
         return '\n'.join(line for line in lines if line)
 
     @property
@@ -341,7 +350,7 @@ class CutoffAnswer:
             if self.total.source == 'haneoka_archive':
                 if not self.total.fetched_ms:
                     return (self.total.status,)
-                return (f'{self.total.status} · {self.total_time_label(self.total.fetched_ms)}，非确认终榜。',)
+                return (f'{self.total.status}　{self.total_time_label(self.total.fetched_ms)}，非确认终榜。',)
             return ()
         if self.event and self.request.board_scope == 'all':
             rules = event_ranking_format(self.event)
@@ -370,21 +379,21 @@ class CutoffAnswer:
         if self.request.board_scope == "points":
             return "活动积分榜"
         if not self.event.challenge_order_verified:
-            return f'挑战ID {board.song.challenge_id} · {board.song.title} · 曲ID={board.song.music_id}'
+            return f'挑战ID {board.song.challenge_id}　{board.song.title}　曲ID={board.song.music_id}'
         number = next((i for i, song in enumerate(self.event.songs, 1)
                        if (song.challenge_id, song.music_id) == (board.song.challenge_id, board.song.music_id)), None)
         title = board.song.title
         if not title or title == f'歌曲 {board.song.music_id}':
             title = f'名称未获取（曲目 {board.song.music_id}）'
-        return f'歌曲{number if number is not None else "?"} · {title} · 曲ID={board.song.music_id}'
+        return f'歌曲{number if number is not None else "?"}　{title}　曲ID={board.song.music_id}'
 
     @property
     def rank_label(self):
         request = self.request
         if request.mode == 'trend':
-            return '关键排名 ' + ' / '.join(f'T{r}' for r in NODES) + ' · 观测趋势'
+            return '关键排名 ' + ' / '.join(f'T{r}' for r in NODES) + '　观测趋势'
         if request.mode == 'near':
-            return f'T{request.target_rank} 附近 · T{request.ranks[0]}～T{request.ranks[-1]}'
+            return f'T{request.target_rank} 附近　T{request.ranks[0]}～T{request.ranks[-1]}'
         if request.mode == 'range':
             return f'排名区间 T{request.ranks[0]}～T{request.ranks[-1]}'
         return '指定排名 ' + ' / '.join(f'T{rank}' for rank in request.ranks)
@@ -507,9 +516,9 @@ class CutoffAnswer:
             lines = tuple(replace(line, points=tuple(p for p in line.points if begin is None or p[0] >= begin))
                           for line in curves)
             if board is self.total and any(line.points for line in lines) and not any(len(line.points) > 1 for line in lines):
-                title += ' · 每档至多 1 点'
+                title += '　每档至多 1 点'
             elif not any(len(line.points) > 1 for line in lines):
-                title += ' · 暂无历史'
+                title += '　暂无历史'
             plots.append(RankingPlot(title, self.event.server, lines, begin, finish))
         return changes, tuple(plots)
 
@@ -537,11 +546,11 @@ class CutoffAnswer:
                 one, day = changes.get(r, (None, None))
                 if isinstance(board, TotalHistorySelection):
                     if one is not None or day is not None:
-                        labels.append(f'T{r} · 近1小时 {signed(one)} · 近24小时 {signed(day)}')
+                        labels.append(f'T{r}　近1小时 {signed(one)}　近24小时 {signed(day)}')
                 else:
-                    labels.append(f'T{r} · 实际名次 {actual_rank(board, r)} · 近1小时 {signed(one)} · 近24小时 {signed(day)}')
+                    labels.append(f'T{r}　实际名次 {actual_rank(board, r)}　近1小时 {signed(one)}　近24小时 {signed(day)}')
             return labels
-        return [f'{self.gap_label} · ' + '｜'.join(
+        return [f'{self.gap_label}　' + '｜'.join(
             f'T{r} {signed(self.gap(board, r))}' for r in self.ranks)]
 
     def has_players(self, board):
@@ -551,6 +560,11 @@ class CutoffAnswer:
     def text(self) -> str:
         if self.message:
             return self.message
+        if self.point_board:
+            pt = self.point_board.text(self.event)
+            if not self.boards and not self.total:
+                return pt
+            return pt + '\n\n' + replace(self, point_board=None).text
         event = self.event
         if event is None:
             return "活动暂不可用。"
@@ -565,7 +579,7 @@ class CutoffAnswer:
             return '\n'.join(lines)
         if not self.boards and self.total is not None:
             return "\n".join((self.total_text, *self.missing, *event.notes))
-        lines = [f"{REGIONS[event.server].label} · {event.title} · {event_status(event)}", f"活动 {event.event_id} · {zone_label(event.server)}",
+        lines = [f"{REGIONS[event.server].label}　{event.title}　{event_status(event)}", f"活动 {event.event_id}　{zone_label(event.server)}",
                  f"开始：{display_time(event.start_ms, event.server)}", f"结束：{display_time(event.end_ms, event.server)}", self.rank_label]
         if self.display_ranks and self.display_ranks != self.request.ranks:
             lines.append(f'本页 T{self.ranks[0]}～T{self.ranks[-1]}')
@@ -578,7 +592,7 @@ class CutoffAnswer:
             if self.request.mode == 'trend':
                 lines.append(" / ".join(f"T{rank}：{self.score_label(board, rank)}" +
                              (f"（ID：{self.id_label(board, rank)}；用户名：{self.name_label(board, rank)}）" if self.has_players(board) else '') for rank in self.ranks))
-            lines.extend([f"{board.status} · 源采集 {display_time(board.fetched_ms, event.server)}", *board.notes])
+            lines.extend([f"{board.status}　源采集 {display_time(board.fetched_ms, event.server)}", *board.notes])
             if self.trend or self.request.numeric_only:
                 lines.extend(self.metrics_text(board))
             history = self.history_for(board)
@@ -589,11 +603,11 @@ class CutoffAnswer:
                 if len(history.points) == 1:
                     lines.append("仅 1 个历史点，不足以形成曲线。")
         if self.request.mode != 'trend':
-            lines.append('列：' + '｜'.join(self.song_label(board).partition(' · ')[0] for board in self.boards)
+            lines.append('列：' + '｜'.join(self.song_label(board).partition('　')[0] for board in self.boards)
                          + ('（分数/数字ID/用户名；缺失为未获取）' if any(self.has_players(b) for b in self.boards) else '（分数）'))
             lines.extend(f'T{rank}：' + '｜'.join(f'{self.score_label(board, rank)}/{self.id_label(board, rank)}/{self.table_name(board, rank)}' if self.has_players(board) else self.score_label(board, rank)
                                                 for board in self.boards) for rank in self.ranks)
-        lines.extend(["", *self.ranking_notes, *self.missing, *event.notes, f"{self.source_label} · 挑战歌曲 Top 100 · 按响应位置，非确认终榜。"])
+        lines.extend(["", *self.ranking_notes, *self.missing, *event.notes, f"{self.source_label}　挑战歌曲 Top 100　按响应位置，非确认终榜。"])
         return "\n".join(lines)
 
     @property
@@ -668,7 +682,7 @@ def _execute_points(request, source):
 
 def execute_cutoff(request: CutoffRequest, repository) -> CutoffAnswer:
     source = repository.event_cutoffs
-    if request.board_scope == 'points':
+    if request.board_scope == 'points' and not hasattr(getattr(repository, 'public_queries', None), 'event_point_page'):
         with source.foreground():
             return _execute_points(request, source)
     archive = getattr(getattr(source, 'total_rankings', None), 'archive', None)
@@ -766,7 +780,7 @@ def _choose_event(request, matches):
     from .info_query import answer as info_answer
 
     region = REGIONS[request.server]
-    title = f'{region.label}榜线 · 选择活动'
+    title = f'{region.label}榜线　选择活动'
     subtitle = request.dates.label if request.dates else region.zone_label
     rows = []
     for event in matches:
@@ -858,7 +872,7 @@ def _historical_event(request, repository, archive, deadline):
                    and any(needle == _normalize_event_name(n) for n in (r.title, *r.names.values()) if n)]
         record = matches[0] if len(matches) == 1 else None
     if record and getattr(record, 'ranking_modes', None) == ():
-        return CutoffAnswer(request, message=f'{REGIONS[request.server].label} · {record.title}\n本活动没有挑战歌曲榜或综合分数榜。查看活动内容请用 /查活动 {request.server} {record.id}', status='empty')
+        return CutoffAnswer(request, message=f'{REGIONS[request.server].label}　{record.title}\n本活动没有挑战歌曲榜或综合分数榜。查看活动内容请用 /查活动 {request.server} {record.id}', status='empty')
     if history is None and (totals is None or request.board_scope == 'song'):
         return CutoffAnswer(request, message='历史记录未配置。', status='data_unavailable')
     total_events = ()
@@ -917,7 +931,7 @@ def _historical_event(request, repository, archive, deadline):
             hint = '同一活动 ID 对应多份历史，请按保存的完整活动名查询；同名档案无法唯一确定。'
         else:
             hint = f'活动名称匹配 {len(events)} 个活动，请使用活动ID指定（最多列10个）：'
-        return CutoffAnswer(request, message=hint + '\n' + '\n'.join(f'id{e.event_id} · {e.title}' for e in events[:10]), status='ambiguous')
+        return CutoffAnswer(request, message=hint + '\n' + '\n'.join(f'id{e.event_id}　{e.title}' for e in events[:10]), status='ambiguous')
     event = events[0]
     song_event = songs_by_id.get(event.event_id)
     if request.board_scope != 'total' and song_event and ARCHIVE_IDENTITY_CONFLICT in song_event.notes:
@@ -1021,7 +1035,7 @@ def _with_movements(answer, source, deadline):
         changes.append((song.challenge_id if song else 'total', stats))
     if not any(board.score(i) is not None for board in visible for i in answer.ranks):
         return replace(answer, status='data_unavailable',
-                       message=f'{REGIONS[event.server].label} · {event.title}\n' +
+                       message=f'{REGIONS[event.server].label}　{event.title}\n' +
                        ('\n'.join(missing) or '所选名次暂无可用分数。'))
     failed = [(b, reason) for b in boards if (reason := answer.unavailable_song(b))]
     for board, reason in failed:
@@ -1045,7 +1059,7 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
     current_error = None
     saved_song_ids = ()
     allow_total = True
-    if request.lock_event:
+    if request.lock_event or (request.board_scope == 'points' and request.event_id):
         try:
             current = source.event(request.server, deadline)
         except SourceError as exc:
@@ -1055,7 +1069,13 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
                 event = current
                 historical = False
     try:
-        if historical:
+        if historical and request.board_scope == 'points':
+            if not request.event_id or request.periods or request.dates or request.event_name:
+                return CutoffAnswer(request, message='往期 PT 榜请指定一个活动 ID。', status='invalid_arguments')
+            if request.lock_event or archive is None or getattr(source, 'source', '') != 'haneoka':
+                return CutoffAnswer(request, message='暂无活动 PT 榜归档。', status='data_unavailable')
+            event = archive.event(request.server, request.event_id, deadline)
+        elif historical:
             match = _historical_event(request, repository, archive, deadline)
             if isinstance(match, CutoffAnswer):
                 if match.status != 'success' and current_error and current_error.code != 'not_found':
@@ -1071,10 +1091,52 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
                    'rate_limited': '来源限流，请稍后重试。'}.get(exc.code, '该服务器的活动信息暂不可用，请稍后重试。')
         return CutoffAnswer(request, message=REGIONS[request.server].label + "：" + message,
                             status=exc.code if exc.code in {'not_found', 'pending', 'rate_limited'} else 'data_unavailable')
+    explicit_pt = request.board_scope == 'points'
+    include_pt = explicit_pt or (request.board_scope == 'all' and event.point_ranking_enabled is True)
+    points = None
+    if include_pt:
+        if event.server != request.server or request.event_id and request.event_id != event.event_id:
+            return CutoffAnswer(request, message='活动身份不一致，请稍后重试。', status='data_unavailable')
+        mixed = not explicit_pt and (event.total_ranking_enabled is True or any(s.enabled for s in event.songs))
+        pt_deadline = (source.monotonic() + deadline) / 2 if mixed else deadline
+        pt_request = replace(request, board_scope='points') if request.mode == 'near' else request
+        pt = _read_pt(pt_request, repository, event, pt_deadline)
+        if not mixed:
+            return replace(pt, historical_result=historical)
+        points = pt.point_board
+    if request.board_scope == 'music':
+        request = replace(request, board_scope='all')
     answer = _cutoff_for_event(request, source, event, deadline, historical, saved_song_ids, allow_total, archive)
+    if include_pt:
+        if points and (answer.message or not (answer.total or answer.boards)):
+            return replace(pt, status='partial', historical_result=historical)
+        if not answer.message:
+            answer = replace(answer, point_board=points,
+                             status=answer.status if pt.status == 'success' else 'partial')
     captured = replace(answer, historical_result=historical,
                        score_display_limit=getattr(source, 'score_display_limit', 30_000_000))
-    return _with_movements(captured, source, deadline)
+    captured = _with_movements(captured, source, deadline)
+    if points and captured.message:
+        return replace(pt, status='partial', historical_result=historical)
+    return captured
+
+
+def _read_pt(request, repository, event, deadline):
+    if event.point_ranking_enabled is False:
+        return CutoffAnswer(request, event, message='本期未开放活动 PT 榜。', status='empty')
+    client = getattr(repository, 'public_queries', None)
+    if (event.point_ranking_enabled is not True or event.source != 'haneoka' or event.stale
+            or event.provider not in (None, 'official')
+            or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
+            or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
+        return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status='data_unavailable')
+    board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
+    values = sum(row.ap is not None for row in board.rows)
+    if not values and not any(t.points for t in board.trends):
+        code = next((s for s in board.errors if s in ('rate_limited', 'pending')), 'data_unavailable')
+        return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status=code)
+    partial = board.errors or values < len(board.rows)
+    return CutoffAnswer(request, event, point_board=board, status='partial' if partial else 'success')
 
 
 def _cutoff_for_event(request, source, event, deadline, historical, saved_song_ids, allow_total, archive):
@@ -1178,7 +1240,7 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
             return CutoffAnswer(request, event, status='data_unavailable')
     if no_songs and rules.total_enabled is False:
         activity = event.event_id if event.server == 'jp' else 'hk' if event.server == 'tw' else event.server
-        message = (f'{REGIONS[event.server].label} · {event.title}\n'
+        message = (f'{REGIONS[event.server].label}　{event.title}\n'
                    f'本活动没有挑战歌曲榜。{rules.total_status}\n'
                    f'查看活动内容请用 /查活动 {activity}')
         return CutoffAnswer(request, event, message=message, status='empty')
@@ -1186,7 +1248,7 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         if total is not None:
             return CutoffAnswer(request,event,total=total,total_history=total_history,
                                 status='success' if total.scores or total_history.points else 'data_unavailable')
-        return CutoffAnswer(request, event, message=f'{REGIONS[event.server].label} · {event.title}\n' + total_status,
+        return CutoffAnswer(request, event, message=f'{REGIONS[event.server].label}　{event.title}\n' + total_status,
                             status='empty' if rules.total_enabled is False else 'data_unavailable')
     if no_songs:
         if total is not None:
@@ -1236,7 +1298,7 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
     # values or history, avoid sending several empty trend/table images.
     if not historical and total is None and not any(b.has_values for b in boards) and not any(view.points for _, view in histories):
         details = tuple(dict.fromkeys(b.status for b in boards))
-        return replace(answer, message=f'{REGIONS[event.server].label} · {event.title}\n'
+        return replace(answer, message=f'{REGIONS[event.server].label}　{event.title}\n'
                        + '本期所选单曲榜暂无可用分数，请稍后重试。\n'
                        + '\n'.join((*answer.ranking_notes, *details)))
     return answer

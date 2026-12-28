@@ -74,6 +74,8 @@ function arenaHeader(){
  const where=[region,page.timezone,page.filter].filter(Boolean).map(esc).join('　')
  const labels=fields=>fields?.length?'<div class="labels">'+
     fields.map(([k,v])=>'<span>'+esc(k)+' <b>'+esc(v)+'</b></span>').join('')+'</div>':''
+ if(page.eventPoints)return '<header class="stage"><div><h1>'+esc(page.title)+'</h1><strong>活动 #'+esc(e.id)+'</strong>'+
+   '<span>'+where+'</span></div>'+labels(page.labels)+'</header>'
  return '<header class="stage"><div>'+mark+'<h1>'+esc(page.title)+'</h1><strong>第 '+e.id+' 赛季</strong>'+
     '<span>'+where+'</span></div>'+labels(page.seasonDates)+labels(page.labels)+'</header>'
 }
@@ -95,10 +97,11 @@ function apPlot(data){
      '<text x="168" y="'+(py+10)+'" text-anchor="end">'+fmt(value)+'</text>')
  }
  const elapsed=end-start
- const intervals=Math.min(5,Math.ceil(elapsed/60000))
+ const ticks=page.eventPoints&&elapsed>=day&&elapsed<6*day
+ const intervals=Math.min(ticks?4:5,Math.ceil(elapsed/60000))
  for(let i=0;i<=intervals;i++){
    const t=start+Math.round(i*elapsed/Math.max(1,intervals))
-   const label=time(t,elapsed>2*day?'date':'clock')
+   const label=time(t,ticks?'tick':elapsed>2*day?'date':'clock')
    axes.push('<text x="'+x(t)+'" y="464" text-anchor="middle">'+label+'</text>')
  }
  const parts=data.segments.map(([a,b])=>{
@@ -129,7 +132,7 @@ function boardTitle(b){
  const note=(label,t)=>t?'<span class="when">'+esc(label)+'<time>'+t+'</time></span>':''
  const first=Math.min(...b.rows.map(r=>r.gains.findIndex(v=>v!=null)).filter(k=>k>=0))
  const step=b.step===day?'每日':b.step===hour/2?'每 30 分钟':'每 2 小时'
- const gain=page.arena?' AP 变化':'涨分'
+ const gain=page.eventPoints?' PT 变化':page.arena?' AP 变化':'涨分'
  const range=Number.isFinite(first)&&b.step&&b.endAt?
    time(b.endAt-(12-first)*b.step,b.step===day?'date':'clock')+'–'+time(b.endAt,b.step===day?'date':'clock'):''
  const stamp=b.observed?(b.observedFrom?time(b.observedFrom,'tick')+'–'+time(b.observed,'clock'):time(b.observed,'tick')):''
@@ -178,7 +181,7 @@ function board(b){
  }).join('')
  const chart=b.insights?'<img class="league-chart" alt="" src="'+esc(b.insights)+'">':''
  const tint=page.grouped?' style="--band:'+esc(b.color)+'"':''
- return '<section class="'+(hasFolio?'folios ':'')+(hasDeck?'decks':'')+'"'+tint+'>'+boardTitle(b)+rows+chart+'</section>'
+ return '<section class="'+(page.eventPoints?'points ':'')+(hasFolio?'folios ':'')+(hasDeck?'decks':'')+'"'+tint+'>'+boardTitle(b)+rows+chart+'</section>'
 }
 async function renderRanking(main){
  const spread=page.grouped&&page.columns>1

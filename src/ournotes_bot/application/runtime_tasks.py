@@ -9,6 +9,7 @@ from ..config import read_flag
 from ..domain.query_cancellation import thread_cancel_event
 from ..sources.haneoka.authorized_assets import prefetch
 from ..sources.cutoff_sampler import HistorySampler
+from .point_sampling import configure_point_sampler
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,7 @@ class RuntimeTasks:
                  arena_sampler=None):
         self.repository = repository
         self.arena_sampler = arena_sampler
+        self.point_sampler = configure_point_sampler(repository, settings)
         self.knowledge = knowledge
         self.infographic = infographic
         self.refresh_catalog_on_start = refresh_catalog_on_start
@@ -204,7 +206,7 @@ class RuntimeTasks:
                 success=code in (None,'fresh','cached','synchronized','upstream_unchanged','ready','empty')
                 with self.observation_lock:
                     current=self.observations[name]
-                    if name == 'sample_arena':
+                    if name in ('sample_arena', 'sample_points'):
                         current['last_result'] = result
                     if name == 'refresh_practice' and code == 'superseded':
                         success = True
@@ -347,6 +349,8 @@ class RuntimeTasks:
             definitions['song_practice'] = (self.refresh_practice, 5, False)
         if self.arena_sampler is not None:
             definitions['arena_sampling'] = (self.arena_sampler.sample_arena, self.arena_sampler.interval, False)
+        if self.point_sampler is not None:
+            definitions['point_sampling'] = (self.point_sampler.sample_points, self.point_sampler.interval, False)
         if self.infographic is not None:
             definitions['activity_infographic'] = (self.refresh_activity_infographic, 60, False)
         if self.knowledge is not None:
@@ -357,9 +361,10 @@ class RuntimeTasks:
             if old is not None and not old.done():
                 unchanged.append(name);continue
             if old is not None and not old.cancelled():old.exception()
+            fixed = name in ('arena_sampling', 'point_sampling')
             self.named_tasks[name]=asyncio.create_task(self.loop(function,interval,aligned,
-                immediate=name=='arena_sampling' or name=='catalog' and self.refresh_catalog_on_start,
-                fixed_rate=name=='arena_sampling'));restored.append(name)
+                immediate=fixed or name=='catalog' and self.refresh_catalog_on_start,
+                fixed_rate=fixed));restored.append(name)
         if self.sampler:
             old=self.named_tasks.get('sampling')
             if old is None or old.done():

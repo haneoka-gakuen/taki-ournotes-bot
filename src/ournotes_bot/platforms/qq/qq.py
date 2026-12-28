@@ -389,6 +389,8 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
     sampler = HistorySampler(repository.event_cutoffs, servers=settings.cutoff_sampling_servers,
                              interval=settings.cutoff_sampling_interval) if settings.cutoff_sampling_enabled else None
     repository.cutoff_sampler = sampler
+    from ...application.point_sampling import configure_point_sampler
+    point_sampler = configure_point_sampler(repository, settings)
     from ...application.activity_infographic import ActivityInfographic
     from ...application.runtime_tasks import finish_thread
     infographic = ActivityInfographic(repository) if settings.data_source == 'haneoka' else None
@@ -496,6 +498,19 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
             contexts.sweep()
             ai_parser.sweep()
 
+    async def point_loop():
+        loop = asyncio.get_running_loop()
+        tick = loop.time()
+        while True:
+            try:
+                await finish_thread(point_sampler.sample_points)
+            except Exception as exc:
+                logger.error("PT 观测失败 type=%s", type(exc).__name__)
+            tick += point_sampler.interval
+            while tick <= loop.time():
+                tick += point_sampler.interval
+            await asyncio.sleep(max(0, tick-loop.time()))
+
     async def infographic_loop():
         while True:
             try:
@@ -517,6 +532,8 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
                 self._infographic_task = asyncio.create_task(infographic_loop())
             if sampler:
                 sampler.start()
+            if point_sampler and (not hasattr(self, '_point_task') or self._point_task.done()):
+                self._point_task = asyncio.create_task(point_loop())
             if notifier and (not hasattr(self, "_notice_task") or self._notice_task.done()):
                 self._notice_task = asyncio.create_task(notifier.run(self.api))
 

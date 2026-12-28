@@ -914,6 +914,9 @@ def _capture(sheet, *, candidate=None, locale=None, catalog=None, chart_version=
 
 def _capture_ranking(sheet, *, arena=None):
     """A separately deployed renderer may still have the previous leaderboard templates."""
+    if sheet.template == 'point-lines':
+        from ..rendering.ranking_layout import render_sheet
+        return render_sheet(sheet)
     try:
         # Only a renderer with these headers can consume the additional period fields.
         if sheet.template in {"cutoff", "arena-rank"}:
@@ -1357,7 +1360,8 @@ def render_prepared_inner(reply, result, repository, locale, candidate=None):
             from ..sources.moenotes_events import display_time, zone_label
             records=cards_for(saved,answer.event.server)
             catalogs=tuple({key:cls(**value) for key,value in rows.items()} for cls,rows in zip((Card,SupportCard),records))
-            assets=load_artwork(repository.event_cutoffs,answer.event,(answer.event.banner,*(b.song.jacket for b in answer.boards)))
+            only_points = answer.point_board is not None and not (answer.boards or answer.total)
+            assets = {} if only_points else load_artwork(repository.event_cutoffs,answer.event,(answer.event.banner,*(b.song.jacket for b in answer.boards)))
             try:
                 options = dict(assets=assets, catalogs=catalogs, catalog=catalog, load_profile=profile_thumbnail,
                                song_bands=bands_for(saved, answer.event.server),

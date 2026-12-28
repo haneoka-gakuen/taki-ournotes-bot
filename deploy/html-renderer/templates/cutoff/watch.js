@@ -5,7 +5,8 @@ async function renderWatch(main) {
   const img=(url,cls)=>url?'<img alt="" class="'+cls+'" src="'+esc(url)+'">':''
   const rank=n=>n==null?'—':'T'+n
   const number=n=>n>0&&n<=3?place(n,{rank:n},false):rank(n)
-  const suffix=page.arena?' AP':''
+  const unit=page.eventPoints?'PT':'AP'
+  const suffix=page.arena?' '+unit:''
   const short=t=>t==null?'—':time(t,'tick')
   const fullDate=t=>t==null?'—':time(t,'long').slice(0,-3)
   const label=(text,cls='')=>'<span class="'+cls+'">'+text+'</span>'
@@ -18,9 +19,11 @@ async function renderWatch(main) {
     const state=!event.start||!event.end?'':page.now<event.start?'尚未开始':page.now>event.end?'已结束':'进行中'
     if(!page.arena)return header(event,kind,state)
     const dates=[['开始',event.start],['结束',event.end]].filter(d=>d[1]).map(([key,value])=>
-      '<span>赛季'+key+' <b>'+fullDate(value)+'</b></span>').join('')
-    return '<header class="stage"><div><b>'+esc(event.title)+'</b><h1>'+kind+pageNumber+'</h1><strong>第 '+esc(event.id)+
-      ' 赛季</strong><span>'+[zone,state].filter(Boolean).join('　')+'</span></div><div class="labels">'+dates+'</div>'+
+      '<span>'+(page.eventPoints?'活动':'赛季')+key+' <b>'+fullDate(value)+'</b></span>').join('')
+    const heading=page.eventPoints?'':'<b>'+esc(event.title)+'</b>'
+    const period=page.eventPoints?'活动 #'+esc(event.id):'第 '+esc(event.id)+' 赛季'
+    return '<header class="stage"><div>'+heading+'<h1>'+kind+pageNumber+'</h1><strong>'+period+
+      '</strong><span>'+[zone,state].filter(Boolean).join('　')+'</span></div><div class="labels">'+dates+'</div>'+
       (filter?'<div class="labels">'+filter+'</div>':'')+'</header>'
   }
 
@@ -63,7 +66,7 @@ async function renderWatch(main) {
       label('末次 '+rank(current),'w-old'):number(current)+change
     const sub=[!row.state&&old?'原 '+rank(old):'',row.best?'最高 '+rank(row.best):''].filter(Boolean)
     const details=sub.length?'<div class="w-prior">'+sub.map(t=>label(t)).join('')+'</div>':''
-    const daily=row.daily?'<div class="w-daily">'+row.daily[0]+' '+delta(row.daily[1])+' AP</div>':gains(data)
+    const daily=row.daily?'<div class="w-daily">'+row.daily[0]+' '+delta(row.daily[1])+suffix+'</div>':gains(data)
     const stats='<div class="w-grade"><strong>'+fmt(row.score)+suffix+'</strong>'+daily+'</div>'
     return head+'<div class="w-player"><div class="w-place">'+position+'</div>'+
       identity(row.player,details)+stats+lineup(row.player.cards)+'</div>'
@@ -85,7 +88,7 @@ async function renderWatch(main) {
 
   function table(rows){
     const wide=full&&rows.some(r=>r.changes==null||r.changes.length||r.initial.length)
-    const fields=['观测时间',page.arena?'AP 变化':'涨分',page.arena?'AP':'成绩','名次变化']
+    const fields=['观测时间',page.arena?unit+' 变化':'涨分',page.arena?unit:'成绩','名次变化']
     if(wide)fields.push('卡位变化')
     const headers='<div class="w-line w-columns">'+fields.map(t=>label(t)).join('')+'</div>'
     return '<div class="w-table'+(wide?' w-changes':'')+'">'+headers+rows.map(r=>{
@@ -182,7 +185,7 @@ async function renderWatch(main) {
   }
 
   function recentTable(rows){
-    return '<div class="w-table"><div class="w-line w-columns">'+label('观测时间')+label('AP 变化')+'</div>'+
+    return '<div class="w-table"><div class="w-line w-columns">'+label('观测时间')+label(unit+' 变化')+'</div>'+
       rows.map(r=>'<div class="w-line"><time>'+short(r.stamp)+'</time>'+delta(r.delta)+'</div>').join('')+'</div>'
   }
 
@@ -195,7 +198,7 @@ async function renderWatch(main) {
       if(row.recent!=null){
         const n=row.recent, split=n<row.records.length
         const chart=trend?graph(row,split||!n):''
-        const first=n?recentTable(row.records.slice(0,n)):'<div class="w-empty">AP 变化　暂无</div>'
+        const first=n?recentTable(row.records.slice(0,n)):'<div class="w-empty">'+unit+' 变化　暂无</div>'
         if(split||!n)content+='<div class="w-detail w-wide">'+chart+'</div>'
         if(n||row.metrics.length||!row.insights)content+='<div class="w-detail w-recent'+(!split&&(!trend||!n)?' w-wide':'')+'">'+
           (split?first+recentTable(row.records.slice(n)):(n?chart:'')+first)+'</div>'

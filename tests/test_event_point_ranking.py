@@ -166,4 +166,121 @@ class EventPointRankingTests(unittest.TestCase):
             self.assertEqual(answer.message,'暂无活动积分榜')
             source.point_board.assert_not_called()
 
+class CombinedPointsTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        from contextlib import nullcontext
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot
+
+        self.now = NOW
+        self.calls = []
+        self.missing = set()
+        self.swap = False
+        event = event_row()
+        event.update(totalRankingEnabled=False, challenges=[
+            dict(id='123', musicId='456', enabled=True, status='collecting')])
+        self.current = decode_event(event, 'jp', 'official')
+        song = BoardSnapshot(self.current.songs[0], tuple(range(100, 0, -1)),
+                             observed_ms=NOW, fetched_ms=NOW, server_ms=NOW, source='haneoka',
+                             game_region='jp', provider='official', freshness='fresh', status='正常')
+        self.source = SimpleNamespace(source='haneoka', foreground=nullcontext, history=None,
+                                      monotonic=time.monotonic, deadline=lambda: time.monotonic()+12,
+                                      event=lambda *a: self.current, boards=Mock(return_value=(song,)))
+        self.repo = SimpleNamespace(event_cutoffs=self.source,
+                                    public_queries=PublicQueries(fetch=self.fetch, clock=self.clock))
+
+    def clock(self):
+        return (self.now + 1000)/1000
+
+    def fetch(self, url, limit, timeout):
+        from urllib.parse import parse_qs, urlsplit
+
+        uri = urlsplit(url)
+        args = parse_qs(uri.query)
+        self.calls.append(uri.path)
+        page = dict(frame('jp'), observedAtMs=self.now, fetchedAtMs=self.now, serverTimeMs=self.now,
+                    maxRank=10000)
+
+        def row(p):
+            idx = 3-p if self.swap and p <= 2 else p
+            return dict(point=20000-p+(self.now-NOW)//1000, rank=p, name=f'玩家{idx}',
+                        profileId=str(8000000000+idx))
+
+        if uri.path.endswith('/points/ranking'):
+            first = int(args['start'][0])
+            if first in self.missing:
+                return 503, b'{}', {}
+            page.update(start=first, end=first+99, rows=[row(i) for i in range(first, first+100)])
+        elif uri.path.endswith('/points/search'):
+            page.update(profileId=args['profileId'][0], searchedTo=100, row=row(1))
+        else:
+            self.assertTrue(uri.path.endswith('/points/timeline'))
+            page = dict(samples=[], nextBefore=None)
+        return 200, json.dumps(page).encode(), {}
+
+    def test_pt_first_song_unchanged_and_explicit_scopes(self):
+        from ournotes_bot.application.replies import prepare_reply
+        from ournotes_bot.rendering.cutoff_html import cutoff_sheets
+
+        for args in ('', ' T10', ' 1-20'):
+            answer = resolve_command('/查榜线'+args, self.repo).cutoff
+            sheets = tuple(cutoff_sheets(answer, assets={}, load=lambda *_: None, server_label='日服'))
+            self.assertEqual(len(sheets), 2)
+            self.assertFalse(sheets[1].model.get('eventPoints'))
+            self.assertNotIn('·', answer.text)
+            if not args:
+                self.assertEqual([r.position for r in answer.point_board.lines],
+                                 [1, 2, 3, 10, 100, 1000, 5000, 10000])
+                self.assertEqual(sheets[0].template, 'point-lines')
+            else:
+                self.assertTrue(sheets[0].model['eventPoints'])
+        with unittest.mock.patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False):
+            reply = prepare_reply('/查榜线', self.repo, None)
+            self.assertEqual(len(reply.pages), 2)
+            self.assertTrue(all(p.image for p in reply.pages))
+        self.source.boards.reset_mock()
+        for arg in ('pT', 'PT榜', '积分榜', 'T5000'):
+            self.assertIsNotNone(resolve_command('/查榜线 '+arg, self.repo).cutoff.point_board)
+        self.source.boards.assert_not_called()
+        self.calls.clear()
+        self.assertIsNone(resolve_command('/查榜线 歌榜', self.repo).cutoff.point_board)
+        self.assertFalse(self.calls)
+
+    def test_missing_pt_window_preserves_song_and_does_not_issue_predictions(self):
+        self.missing.add(4901)
+        answer = resolve_command('/查榜线', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        self.assertTrue(answer.boards)
+        self.assertIsNone(answer.point_board.lines[-2].score)
+        self.assertIsNone(answer.point_board.lines[-2].forecast)
+        self.assertEqual(answer.point_board.lines[-1].score, 10000)
+        self.assertNotIn('503', answer.text)
+
+    def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
+        from ournotes_bot.application.point_sampling import PointSampler
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = self.repo.point_experiment = PointExperiment(Path(temp)/'pt.db', clock=self.clock)
+            sampler = PointSampler(self.repo, store)
+            for i in range(4):
+                self.now = NOW+i*100000
+                self.swap = i == 3
+                self.assertEqual(sampler.sample_points()['written'], 8 if i in (0, 3) else 0)
+            self.assertEqual(len(self.calls), 16)
+            self.assertNotIn(b'8000000001', store.path.read_bytes())
+            self.assertNotIn('玩家1'.encode(), store.path.read_bytes())
+            for action in ('PT 查岗 T1 记录', 'PT 查岗 8000000002 记录'):
+                result = resolve_command('/查榜线 '+action, self.repo).watch
+                self.assertEqual(result.sections[0].profile, '8000000002')
+                self.assertEqual(result.sections[0].records[0].delta, 301)
+            for action in ('查睡眠 T1', '稼动 T2', 'PT 分速表', 'PT 时速表', 'T1vsT2', '竞速', 'PT 人数',
+                           'PT 单档 T10 历史', 'PT id10 查岗 T10'):
+                result = resolve_command('/查榜线 '+action, self.repo).watch
+                self.assertEqual(result.status, 'success', (action, result.text))
+                self.assertIn('PT', result.text)
+                self.assertNotRegex(result.text, '赛季|AP|·|•')
+
+
 if __name__=='__main__':unittest.main()

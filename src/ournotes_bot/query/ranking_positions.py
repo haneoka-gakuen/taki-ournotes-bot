@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import re
 
 KEY_POSITIONS = (1, 2, 3, 10, 50, 100)
+PT_POSITIONS = (1, 2, 3, 10, 100, 1000, 5000, 10000)
 ARENA_POSITIONS = (*KEY_POSITIONS, 200, 500, 1000)
 _NUMBER = r'[tT]?[+-]?\d+(?:\.\d+)?'
 RANK_PART = re.compile(rf'(?<!\S)({_NUMBER})(?:\s*[-—–~～至到]\s*({_NUMBER}))?(?!\S)')

@@ -563,11 +563,15 @@ def _current(server, repository, now):
                     kind='schedule',schedule=InfoSchedule(f'活动 ID {event.event_id}',label,
                         display_time(event.start_ms,server),display_time(event.end_ms,server),zone_label(server), stale=event.stale))]
     event_command = ''
+    pt_ready = (getattr(event, 'point_ranking_enabled', None) is True and not event.stale
+                and event.point_ranking_status in {'collecting', 'finalizing', 'archived'})
+    if pt_ready:
+        event_command = f"/查榜线 {'hk' if server == 'tw' else server} 锁定活动{event.event_id} PT"
     for song in event.songs:
-        body = (f'歌曲 ID {song.music_id} · 挑战 ID {song.challenge_id}',)
+        body = (f'歌曲 ID {song.music_id}　挑战 ID {song.challenge_id}',)
         if song.enabled and song.collect_status in {'collecting', 'finalizing', 'archived'}:
             event_command = f"/查榜线 {'hk' if server == 'tw' else server} 锁定活动{event.event_id}"
-        else:
+        elif not pt_ready:
             body += ('单曲榜未开放或尚未采集。',)
         rows.append(InfoRow(song.title, body, song.jacket, '', '挑战歌曲', kind='song',
                             song_id=int(song.music_id) if song.music_id.isdecimal() else None))

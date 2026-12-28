@@ -76,6 +76,11 @@ class GachaNewResourcesTests(TestCase):
             canvas = Mock()
             points(canvas, 0, source.offers, {}, False)
             self.assertTrue(any('#802' in str(call) for call in canvas.text.call_args_list))
+        for pool in records:
+            row = dict(id=str(pool.id), rewards=[], drawOptions=[], pointConversionDisabled=True)
+            details['pools'] = {str(pool.id): compact_pool(row)}
+            self.assertFalse(project()[0].offers)
+        details.pop('pools')
         for marker in (True, 'true', 1):
             index['802']['__contentPreview'] = marker
             self.assertFalse(project()[0].offers)

@@ -75,6 +75,7 @@ def compact_pool(row):
         'ticketName': ticket.get('name', []), 'ticketImage': ticket.get('image'),
         'appeal': row.get('appeal') or [],
         'rates': rates, 'totalWeight': total_weight,
+        'pointConversionDisabled': row.get('pointConversionDisabled', False),
         'showPrizeRatio': complete and row.get('showPrizeRatio') is True,
         'warning': row.get('warning') or [], 'rule': row.get('guaranteeRule'),
         'items': [[r['resourceType'], r['resourceId'], r['name'], r.get('image'), r['count'], r.get('rate')]
@@ -90,7 +91,6 @@ def compact_pool(row):
         detail['pickUpSelectCount'] = row.get('pickUpSelectCount', 0)
         detail['singleDrawRates'] = (complete and type(row.get('showPrizeRatio')) is bool
                                      and _ordinary_single(detail['rule'], detail['draws'], detail['pickUpSelectCount']))
-        detail['pointConversionDisabled'] = row.get('pointConversionDisabled', False)
     return detail
 
 

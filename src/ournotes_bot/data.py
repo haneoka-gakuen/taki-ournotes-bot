@@ -558,6 +558,12 @@ class SongRepository:
             self._detail_support_cards.clear()
 
     def _set_publication(self, publication, records, metadata, info, state):
+        if (publication is not None and self._query_owner is None
+                and publication is self._catalog_repository.saved_publication
+                and publication is not self._source_publication):
+            old = self._source_publication
+            self.public_queries.catalog_published(old.snapshot['identities'] if old else {},
+                                                  publication.snapshot['identities'])
         self._captured_catalog = None
         self.songs, self.cards, self.support_cards = records
         self._records_publication = records

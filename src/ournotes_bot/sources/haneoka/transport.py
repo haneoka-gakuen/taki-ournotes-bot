@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, contextmanager
+import math
 import os
 import re
-from threading import local
+from threading import Lock, local
+import time
 from urllib.parse import urlsplit
 
 from ...domain.query_cancellation import register_profile_read
@@ -18,6 +20,16 @@ from ..errors import ChartDataError
 
 ORIGIN = "https://haneoka.org"
 _connections = local()
+RELEASE_PATHS = {s: f"/api/v1/servers/{s}/release?projection=identity" for s in ("jp", "intl")}
+_release_until = {ORIGIN + path: 0.0 for path in RELEASE_PATHS.values()}
+_release_lock = Lock()
+
+
+def release_retry_after(url=None):
+    """Only the two anonymous identity URLs share backoff across readers."""
+    with _release_lock:
+        until = max(_release_until.values()) if url is None else _release_until[url]
+        return max(0, math.ceil(until - time.monotonic()))
 
 
 def _prefer_com(parts):
@@ -106,9 +118,17 @@ def public_get(url, limit, timeout, *, retry_http_500=False, music=False):
 def public_response(url, limit, timeout, *, header_retry=True, error_body=False, retry_http_500=False,
                     if_none_match=None, first_header_share=0.5, music=False):
     """Bounded anonymous response, including pending and rate-limit status."""
-    return _response(url, limit, timeout, header_retry=header_retry, error_body=error_body,
-                     retry_http_500=retry_http_500, if_none_match=if_none_match,
-                     first_header_share=first_header_share, music=music)
+    identity = url in _release_until
+    if identity and (retry := release_retry_after(url)):
+        return 429, b'', {'retry-after': str(retry)}
+    result = _response(url, limit, timeout, header_retry=header_retry, error_body=error_body,
+                       retry_http_500=retry_http_500, if_none_match=if_none_match,
+                       first_header_share=first_header_share, music=music)
+    if identity and result[0] == 429:
+        _, retry = response_failure(*result)
+        with _release_lock:
+            _release_until[url] = max(_release_until[url], time.monotonic() + (60 if retry is None else retry))
+    return result
 
 
 def authorized_get(url, limit, timeout, token, *, header_retry=False, retry_http_500=False):

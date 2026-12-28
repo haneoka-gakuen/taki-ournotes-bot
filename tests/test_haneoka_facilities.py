@@ -233,7 +233,8 @@ class HaneokaFacilityTests(unittest.TestCase):
                 patch.dict(os.environ, {"OURNOTES_PUBLIC_HTTP_PROXY": ""}):
             for status in (301, 401, 403, 404, 429, 500, 503):
                 session.status = status
-                with self.subTest(status=status), patch.object(session, "get", return_value=session) as get:
+                with self.subTest(status=status), patch.dict(transport._release_until), \
+                        patch.object(session, "get", return_value=session) as get:
                     with self.assertRaisesRegex(ChartDataError, f"HTTP {status}"):
                         transport.public_get(url, 4, 2)
                     get.assert_called_once()

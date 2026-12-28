@@ -1296,6 +1296,66 @@ class CatalogWorkerTests(unittest.IsolatedAsyncioTestCase):
                 transport.public_get(jp, 8192, 2)
             self.assertEqual(fetch.call_count, 4)
 
+    async def test_internal_rate_limit_defers_existing_and_cold_refresh(self):
+        from ournotes_bot.sources.haneoka import transport
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        for cold in (False, True):
+            owner, repo = self.release_fixture()
+            def refresh(*, scheduled):
+                if repo.refresh.call_count == 1:
+                    try:
+                        transport.public_get(transport.ORIGIN + transport.RELEASE_PATHS['jp'], 8192, 2)
+                    except transport.TemporaryFetchError:
+                        if cold:
+                            raise DataError('no cached catalog')
+                        repo.capture_catalog().cache_state = 'stale'
+                else:
+                    repo.capture_catalog().cache_state = 'fresh'
+                    self.published.set()
+
+            repo.refresh.side_effect = refresh
+            with self.subTest(cold=cold), patch.dict(transport._release_until), \
+                    patch.object(transport, '_response', return_value=(429, b'', {'retry-after': '1'})), \
+                    patch.object(_CatalogWatch, 'retry_interval', 60):
+                owner.tasks.append(asyncio.create_task(owner.loop(owner.refresh_catalog, 10**10, True, immediate=True)))
+                self.assertTrue(await asyncio.to_thread(self.published.wait, 4))
+                await owner.close()
+                self.assertEqual(repo.refresh.call_count, 2)
+                self.assertFalse(self.seen)
+
+    async def test_unsaved_seen_before_network_failure_still_recovers(self):
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        owner, repo = self.release_fixture()
+        snapshot = repo.capture_catalog()
+        snapshot.cache_state = 'unsaved'
+
+        def refresh(*, scheduled):
+            if repo.refresh.call_count == 1:
+                snapshot.cache_state = 'stale'
+            else:
+                snapshot.cache_state = 'fresh'
+                self.published.set()
+
+        repo.refresh.side_effect = refresh
+        with patch.object(_CatalogWatch, 'interval', .05), patch.object(_CatalogWatch, 'retry_interval', .05):
+            owner.tasks.append(asyncio.create_task(owner.loop(owner.refresh_catalog, 10**10, True)))
+            self.assertTrue(await asyncio.to_thread(self.published.wait, 3))
+            await owner.close()
+        self.assertEqual(repo.refresh.call_count, 2)
+
+    async def test_unchanged_publication_dampens_repeated_arena_hints(self):
+        from ournotes_bot.application.runtime_tasks import _CatalogWatch
+        import time
+        owner, repo = self.release_fixture()
+        self.remote['intl']['releaseId'] = 'r-' + 'b' * 20
+        repo.refresh.side_effect = None
+        watch = _CatalogWatch(repo)
+        watch.hint(self.remote['intl'])
+        await watch.wait(30, owner)
+        watch.refreshed(owner.refresh_catalog())
+        self.assertGreater(watch.retry_at, time.monotonic() + 5)
+        self.assertFalse(watch.deferred)
+
     async def test_rate_refresh_requires_guest_publication_and_checks_for_replacement(self):
         publication = SimpleNamespace(snapshot=dict(
             identities={s: {'server': s} for s in ('jp', 'intl')},

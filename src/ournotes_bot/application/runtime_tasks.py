@@ -25,6 +25,7 @@ class _CatalogWatch:
         self.wake = asyncio.Event()
         self.retry_at = 0
         self.deferred = False
+        self.expected = ()
 
     def differs(self, identities):
         saved = self.repository.capture_catalog().source_snapshot or {}
@@ -45,16 +46,34 @@ class _CatalogWatch:
         if self.repository.capture_catalog().cache_state == 'unsaved':
             return True
         identities = self.repository.public_queries.catalog_releases()
-        return self.differs(identities.values())
+        if self.differs(identities.values()):
+            self.expected = tuple(identities.values())
+            return True
+        return False
+
+    def refresh(self, function):
+        if self.repository.capture_catalog().cache_state == 'unsaved':
+            self.deferred = True
+        try:
+            result = function()
+        except Exception:
+            self.refreshed({'code': 'error'})
+            raise
+        self.refreshed(result)
+        return result
 
     def refreshed(self, result):
         code = result['code']
+        expected, self.expected = self.expected, ()
         if code in ('fresh', 'cached'):
             self.deferred = False
+            if expected and self.differs(expected):
+                self.retry_at = time.monotonic() + self.interval
             return
-        if code in ('unsaved', 'rate_limited'):
+        delay = self.repository.public_queries.release_delay()
+        if delay or code in ('unsaved', 'rate_limited'):
             self.deferred = True
-        self.retry_at = time.monotonic() + result.get('retry_after', self.retry_interval)
+        self.retry_at = time.monotonic() + (delay or result.get('retry_after', self.retry_interval))
 
     async def wait(self, delay, owner):
         due = time.monotonic() + delay
@@ -229,16 +248,13 @@ class RuntimeTasks:
                     await asyncio.sleep(delay)
                 try:
                     if function == self.refresh_catalog and self._catalog_pool is not None:
-                        result = await finish_thread(self.execute, function, executor=self._catalog_pool)
-                        if watch:
-                            watch.refreshed(result)
+                        refresh = (lambda: watch.refresh(function)) if watch else function
+                        await finish_thread(self.execute, refresh, name, executor=self._catalog_pool)
                     elif function == self.refresh_practice:
                         await finish_thread(self.execute, function, executor=self._practice_pool)
                     else:
                         await finish_thread(lambda:self.execute(function))
                 except Exception as exc:
-                    if watch:
-                        watch.retry_at = time.monotonic() + watch.retry_interval
                     logger.error('Background refresh failed type=%s',type(exc).__name__)
                 if not aligned and not fixed_rate:
                     with self.observation_lock:

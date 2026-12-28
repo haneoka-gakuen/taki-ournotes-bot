@@ -4068,6 +4068,66 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(site_page_hint('羽丘女子学园的生日会几点？'))
         self.assertNotIn('配队工具', site_page_hint('网站的招募记录在哪里？'))
 
+    def test_public_guide_index_keeps_articles_forum_and_tool_separate(self):
+        from ournotes_bot.application.chat_topics import site_page_hint
+        from ournotes_bot.application.guide_directory import ARTICLES
+
+        directory = 'https://haneoka.org/zh-CN/guides/'
+        self.assertIn('机制解析', site_page_hint('Haneoka 有哪些功能？'))
+        for key, (_, name, chapters) in ARTICLES.items():
+            question = f'Haneoka 机制解析里《{name}》在哪？'
+            self.assertIn(directory + key + '/\n', site_page_hint(question), question)
+            for anchor, heading, _ in chapters:
+                question = f'Haneoka 机制解析《{name}》里的「{heading}」在哪？'
+                self.assertIn(f'{directory}{key}/#{anchor}\n', site_page_hint(question), question)
+        for question, path in (
+                ('羽丘全新攻略在哪？', '?topic=all'),
+                ('我想看 Haneoka 新手攻略', '?topic=start'),
+                ('日服网站的活动 PT 攻略入口呢？', 'event-points/'),
+                ('国际服 Haneoka 机制解析里 LUCK RUSH 看哪篇？', 'luck-rush/'),
+                ('Haneoka 的 JUST 扩窗攻略在哪？', 'just-window/'),
+                ('Haneoka 的配队工具使用指南里，CSV 导入在哪？', 'team-builder-manual/#csv'),
+                ('羽丘站讲活动停车的攻略在哪章？', 'team-builder-manual/#parking')):
+            hint = site_page_hint(question)
+            self.assertIn(directory + path + '\n', hint, question)
+            self.assertNotIn('/community/', hint)
+            self.assertNotIn('/zh-CN/team-builder/', hint)
+            self.assertNotIn('/jp/', hint)
+            self.assertNotIn('/intl/', hint)
+        forum = site_page_hint('Haneoka 社区攻略帖子在哪里看？')
+        self.assertIn('/zh-CN/community/forums/guides/', forum)
+        self.assertNotIn(directory, forum)
+        for question in ('Haneoka 的机制解析里扩窗是多少毫秒？', 'Haneoka 的攻略写得挺好。',
+                         '群里昨天发的羽丘攻略在哪？', '学校网站的攻略在哪？', '原神新手攻略在哪？',
+                         '演唱会参战攻略在哪？', '帮我登录账号找羽丘攻略', '羽丘女子学园的攻略在哪？'):
+            self.assertNotIn(directory, site_page_hint(question), question)
+
+    async def test_public_guide_navigation_and_same_speaker_chapter_followup(self):
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('可以从目录进去。')
+        for seq, (user, question, path) in enumerate((
+                ('u1', 'Haneoka 机制解析入口在哪？', '?topic=all'),
+                ('u1', '那扩窗几破呢？', 'just-window/#by-level'),
+                ('u1', '羽丘攻略在哪？', '?topic=all'),
+                ('u2', '那扩窗几破呢？', '')), 1):
+            self.current_user = user
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(len(attempts), 1, question)
+            prompt = ''.join(m['content'] for m in bodies[-1]['messages'] if m['role'] == 'system')
+            self.assertEqual('/zh-CN/guides/' + path in prompt, bool(path), question)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+
+    async def test_missing_scoring_evidence_does_not_hide_a_guide_request(self):
+        plan, attempts = await self.prepare_native('/聊 激奏JUST区间怎么计分？Haneoka攻略在哪？')
+        self.assertFalse(attempts)
+        text = plan['parts'][0]['text']
+        self.assertIn('没核到', text)
+        self.assertIn('https://haneoka.org/zh-CN/guides/?topic=all', text)
+        self.assertNotIn('只据此指路', text)
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+
     def test_score_tables_link_to_the_requested_region_and_do_not_promise_a_floor(self):
         from ournotes_bot.application.chat_topics import site_page_hint
 

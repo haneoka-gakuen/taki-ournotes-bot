@@ -8,7 +8,7 @@ import unicodedata
 
 from ..query.story_retrieval import avoid_spoilers, cast_subject_groups, cross_reference, unrelated_cast
 from .persona import PUBLIC_IP_NAME, explicit_evidence_route, public_story_subject, team_builder_help_question
-from .site_guide import menu_hint, overview
+from .site_guide import guide_directions, menu_hint, overview
 
 
 _SITE = re.compile(r'haneoka|羽丘(?:站|网|那个|的|上|怎么|老给我配|配队|[拿用].{0,6}卡)|网站|網[站頁]|网页|配[队隊](?:工具|器|页)|组队器|team[ -]?builder', re.I)
@@ -42,12 +42,30 @@ def _site_private(text):
     return private_context(audience)
 
 
+def _public_guide(text, previous=''):
+    destination = guide_directions(text, previous)
+    if _OTHER.search(text):
+        # Only exact, quoted public labels can mention account transfer.
+        # An account request anywhere else in the turn remains out of scope.
+        remaining = text
+        for label in re.findall(r'《[^》]+》|「[^」]+」', destination):
+            remaining = remaining.replace(label, '')
+        if _OTHER.search(remaining):
+            return ''
+    return destination
+
+
 def site_page_hint(question, previous='', *, delivered=''):
     """Use an overview for discovery, targeted pages for a specific request."""
     text = unicodedata.normalize('NFKC', question).strip()
-    if (len(text) > 500 or _OTHER.search(text) or _OTHER.search(previous)
-            or _site_private(text) or _site_private(previous)):
+    if len(text) > 500 or _OTHER.search(previous) or _site_private(text) or _site_private(previous):
         return ''
+    destination = _public_guide(text, previous)
+    if not destination and _OTHER.search(text):
+        return ''
+    if destination:
+        return ('\nHaneoka 公开导航（两服共用简中目录）：' + destination +
+                '\n只据此指路，保留完整链接及小节锚点。标题不证明游戏规则或数值，另问机制需核对对应服的审核资料。')
     guide = menu_hint(text, previous, team=bool(_TEAM.search(text)), delivered=delivered)
     if guide and not previous and (overview(text) or _TEAM.search(text)) and (steps := site_directions(text)):
         return guide + '\n涉及操作时按这部分指引：' + steps
@@ -493,6 +511,8 @@ def independent_topics(question):
     if not 2 <= len(parts) <= 6 or not all(_QUESTION.search(s) for s in parts):
         return ()
     def directions(part):
+        if not _site_private(part) and (guide := _public_guide(part)):
+            return guide
         steps = site_directions(part)
         if not (_OTHER.search(part) or _site_private(part)) and (summary := overview(part)):
             return summary + ('\n' + steps if steps else '')

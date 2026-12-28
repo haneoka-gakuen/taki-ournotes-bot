@@ -2,6 +2,7 @@
 """Section summaries, specific destinations and adjacent choices share one menu."""
 from __future__ import annotations
 
+from functools import cache
 from itertools import zip_longest
 import re
 
@@ -47,6 +48,8 @@ _MENU = {
         '角色羁绊等级': 'friendship-ranks/',
         '乐队评分': 'band-rating/',
         '最高分评级': 'high-score-rating/',
+        '游戏帮助': 'help/',
+        '机制解析': '/guides/',
     },
     '故事': {
         '台词检索': 'stories/search/',
@@ -62,7 +65,6 @@ _MENU = {
         'Live2D': 'live2d/',
         'Spine': 'spine/',
         '资源': 'assets/',
-        '帮助': 'help/',
         '配队工具': '/team-builder/',
         '乐曲进度': '/song-progress/',
         '招募记录': '/gacha-history/',
@@ -113,7 +115,7 @@ _MENU = {
 _HIGHLIGHTS = {
     '活动': ('日历', '活动追踪', '招募'),
     '图鉴': ('角色', '成员', '留影', '乐曲'),
-    '数据': ('谱面预览', '乐曲分析'),
+    '数据': ('谱面预览', '乐曲分析', '机制解析'),
     '故事': ('台词检索', '乐队故事', '羁绊故事'),
     '工具': ('配队工具', '乐曲进度', '招募记录', '表情制作', '谱面编辑器', '故事制作器'),
     '游戏': ('猜歌', '猜角色', '听歌识曲', '乐曲封面华容道'),
@@ -192,7 +194,7 @@ _CHOICES = tuple((re.compile(pattern, re.I), names) for pattern, names in _CHOIC
 _LOCATION = {name: (section, path) for section, rows in _MENU.items() for name, path in rows.items()}
 _NAVIGATION = re.compile(r'入口|[页頁]面|菜[单單]|[栏欄]目|地址|直达|[链連]接|[网網]址|在哪|去[哪那]|'
                          r'哪[里裡儿兒](?:[能可]以?)?[看找查进進]|从哪|上哪|怎么[进進]')
-_AMBIGUOUS = {'我的', '最新', '推荐', '配队', '剧情', '谱面', '攻略', '闲聊', '角色', '成员', '活动', '帮助', '游戏', '标签'}
+_AMBIGUOUS = {'我的', '最新', '推荐', '配队', '剧情', '谱面', '攻略', '机制解析', '闲聊', '角色', '成员', '活动', '帮助', '游戏', '标签'}
 _NOTE = {
     '游戏公告': '（随区服切换。入口不能证明停服或维护时间）', '站务公告': '（站方给大家的公开消息。两服简中共用，也可从「主页 → 站务公告」进入）',
     '通知': '（本人登录后可点「筛选 → 未读」。不代表每条回复都会提醒）', '我的评论': '（本人登录后看自己发过的评论）',
@@ -206,6 +208,119 @@ _NOTE = {
     '乐曲分析': '（按玩法和难度看表格。「平均分」用来横向比较乐曲，和「每分钟分数」分列，不能保证个人单局得分）',
     '乐曲封面华容道': '（滑块拼图）',
 }
+
+
+# /zh-CN/guides/ is shared by the JP and Intl menus. Forum posts live elsewhere.
+_GUIDES = 'https://haneoka.org/zh-CN/guides/'
+_GUIDE_TOPICS = {
+    'builder': '配队工具', 'start': '新手入门', 'live': '演奏与判定', 'score': '得分与评级',
+    'team': '编队与养成', 'gacha': '招募与交换', 'gekiso': '激奏与联赛', 'event': '活动与奖励',
+    'daily': '资源与日常', 'reference': '曲目与角色',
+}
+_DIRECTORY = re.compile(r'[机機]制解析|配[队隊]工具(?:使用)?(?:指南|手[册冊])|team builder is all you need', re.I)
+_GUIDE_ASK = re.compile(r'看哪|去哪|怎么找|入口|[链連][接結]|网址|地址|目[录錄]|在哪|哪[里裡儿兒篇章一]|哪[个個]分[类類]|哪[个個]小[节節]|'
+                        r'上哪|[从從]哪|怎[么麼][进進搜找看用]|想[找看读讀]|有[哪没什啥]|求|指路|发我|给我|[搜查]索')
+_FORUM = re.compile(r'社[区區]|[论論][坛壇]|[发發]帖|帖子|板[块塊]')
+# Common abbreviated requests. Section titles and section aliases come from
+# the public search index. No answer can be derived from a search match.
+_GUIDE_TERMS = {
+    'team-builder-is-all-you-need': '配队论文 配队工具论文 配队算法',
+    'team-builder-manual': '配队 配队工具 配队指南 配队手册 多曲 卡库',
+    'team-builder': '激奏配队 人数下限', 'just-window': '扩窗 扩判 覆盖率 just窗口 just扩窗 just判定范围',
+    'arena-planner': '对战试算', 'judgement': '判定 音符', 'timing': '调速 校准 判定偏移',
+    'all-ss': '全曲ss 挖石 挖矿', 'score-ranks': 'ss线', 'score-timing': '凹分',
+    'note-score': '算分 计分', 'snapshot-picks': '留影搭配', 'snapshot-limits': '留影突破',
+    'gacha-rates': '抽卡 天井 招募概率', 'gacha-cues': '十连 招募演出',
+    'just-notes': 'just', 'luck-rush': 'luck rush luckrush', 'arena-rules': '激奏舞台 联赛',
+    'event-points': '活动pt 活动积分 挑战pt 几火 活动加成', 'event-shop': '活动商店 搬商店',
+    'trial-live': '试炼', 'skip-live': '跳过 扫荡', 'free-stars': '攒钻',
+    'sr-tickets': 'sr自选券 sr券', 'shop-value': '星钻充值 月卡',
+    'story-guide': '剧情解锁 故事解锁', 'expert-charts': '难度榜',
+}
+_TOPIC_TERMS = {'新手': 'start', '入门': 'start', '养成': 'team', '激奏': 'gekiso',
+                '活动': 'event', '招募': 'gacha', '日常': 'daily', '得分': 'score'}
+
+
+def _fold(text):
+    return re.sub(r'[\W_]+', '', text.casefold())
+
+
+@cache
+def _guide_index():
+    from .guide_directory import ARTICLES
+
+    entries = []
+    for key, (topic, name, chapters) in ARTICLES.items():
+        title = _fold(name)
+        parts = re.findall(r'[a-z]+|[\u3400-\u9fff]{2,}', title.replace('与', ' '))
+        headings = [(anchor, heading, _fold(heading), aliases) for anchor, heading, aliases in chapters]
+        entries.append((key, topic, name, title, parts, headings))
+    return entries
+
+
+def _guide_match(text):
+    query = _fold(re.sub(r'[机機]制解析', '', text))
+    best = (False, False, 0, 0, 0)
+    result = ''
+    for key, topic, name, title, parts, chapters in _guide_index():
+        exact = title in query
+        # A phrase in the article name alone is not a chapter request.
+        rest = query.replace(title, '') if exact else query
+        terms = _GUIDE_TERMS.get(key, '').split()
+        keyword = max((len(term) for term in terms if term in query), default=0)
+        partial = max((len(term) for term in parts if len(term) >= 2 and term in query), default=0)
+        chapter = label = ''
+        strongest = (False, 0)
+        for anchor, heading, folded, aliases in chapters:
+            matched = max((len(term) for term in aliases if len(term) >= 2 and term in rest), default=0)
+            heading_match = len(folded) >= 2 and folded in rest
+            strength = (heading_match, len(folded) if heading_match else matched)
+            if strength > strongest:
+                strongest, chapter, label = strength, anchor, heading
+        full_heading, length = strongest
+        score = (exact, full_heading, max(keyword, length), length, partial)
+        if score > best:
+            best = score
+            suffix = '#' + chapter if chapter else ''
+            article = f'《{name}》' + (f' → 「{label}」' if chapter else '')
+            result = f'{_GUIDE_TOPICS[topic]} → {article} {_GUIDES}{key}/{suffix}'
+    return result
+
+
+def guide_directions(text, previous=''):
+    """Only return displayable directions, including in mixed-source replies."""
+    if (len(text) > 500 or _NOT_SITE.search(text) or _NOT_SITE.search(previous)
+            or re.search(r'参战|演唱会|巡演|公演|音乐节|现场物贩', text)):
+        return ''
+
+    def named(phrase):
+        return (_DIRECTORY.search(phrase) or '攻略' in phrase and
+                (_SITE.search(phrase) or re.search(r'羽丘|our\s*notes|(?<![a-z])on(?![a-z])', phrase, re.I)))
+
+    if previous:
+        if (not named(previous) or _FORUM.search(previous) or not _GUIDE_ASK.search(previous)
+                or len(text) > 100 or _SITE.search(text) or not re.search(r'呢|哪|链接|入口', text)):
+            return ''
+    elif not named(text) or not _GUIDE_ASK.search(text):
+        return ''
+    if _FORUM.search(text) and ('攻略' in text or previous):
+        return _page('攻略', '')
+    if re.search(r'(?:不要|不想|不用|别|不看).{0,6}(?:攻略|机制解析)', text):
+        return ''
+    # Names like “分别” and “区别” contain 别 without excluding a topic.
+    query = re.sub(r'(?:不要|不想|不用|不看|(?<!\w)别)[^，,。!?;]{1,20}', '', text)
+    if previous and re.fullmatch(r'(?:那|换成)?(?:日服|国际服|台服|同一篇|链接|入口)(?:呢|在哪)?[?。!]*', text):
+        query = previous
+    topic = next((key for key, label in _GUIDE_TOPICS.items() if label in query and key != 'builder'), '')
+    if not topic and (article := _guide_match(query)):
+        return '数据 → 机制解析 → ' + article
+    topic = topic or next((key for word, key in _TOPIC_TERMS.items() if word in query), '')
+    if topic:
+        return f'数据 → 机制解析 → {_GUIDE_TOPICS[topic]} {_GUIDES}?topic={topic}'
+    if previous:
+        return ''
+    return ('数据 → 机制解析 ' + _GUIDES + '?topic=all\n可搜文章和小节。专题有' +
+            '、'.join(_GUIDE_TOPICS.values()) + '。')
 
 
 def overview(text):
@@ -264,7 +379,9 @@ def _region(text, previous):
 
 def _page(name, region):
     section, path = _LOCATION[name]
-    if name == '站务公告':
+    if name == '攻略':
+        section += ' → 板块 → 求助与攻略'
+    elif name == '站务公告':
         section += ' → 板块 → 公告'
     elif name in ('通知', '我的评论'):
         section += ' → 我的'

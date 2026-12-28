@@ -36,10 +36,21 @@ from .schedule_notices import notice_period
 
 logger = logging.getLogger(__name__)
 
-ENGINE_PATH = '/_astro/team-engine.C7al9AkY.wasm'
-ENGINE_SHA256 = '8b4e442f534b61f930f79c36ebf0b68ae03fedb71db9d332fb491f9cb03fba38'
-PREVIOUS_ENGINE_SHA256 = '423e0c7b6bf45731c16b162218ad8725bb4ad3d335311296dc23b2c43531cefa'
+ENGINE_PATH = '/_astro/team-engine.D5KEJH_M.wasm'
+ENGINE_SHA256 = 'ab04ab93e1bcb0ccfa2a8871c5b18b4fbbb0f287628bb82e2ed21c3f667de32e'
+PREVIOUS_ENGINE_SHA256 = '8b4e442f534b61f930f79c36ebf0b68ae03fedb71db9d332fb491f9cb03fba38'
 ENGINE_LIMIT = 16_000_000
+# Add an exact SHA only after the corresponding published native build has
+# independently passed contextual ordinary live/support proof acceptance.
+CONTEXTUAL_ORDINARY_ENGINE_SHA256 = frozenset({
+    'ab04ab93e1bcb0ccfa2a8871c5b18b4fbbb0f287628bb82e2ed21c3f667de32e',
+})
+
+
+def scoring_pin_revision():
+    """Both selectable exact pins and their reviewed capability policy."""
+    return [ENGINE_PATH, ENGINE_SHA256, PREVIOUS_ENGINE_SHA256,
+            sorted(CONTEXTUAL_ORDINARY_ENGINE_SHA256)]
 
 
 def check_cancelled():
@@ -130,6 +141,24 @@ def _member_exchange(shop):
     return MemberExchange(shop['id'], currency['resourceId'], tuple(members), 1)
 
 
+def _scoring_cards(rows, prefix, start):
+    result = []
+    for key, card in rows.items():
+        if not isinstance(card, dict) or type(card.get('id')) is not int or str(card['id']) != key:
+            raise ChartDataError('mismatched activity card ID')
+        # Public pre-release projections have a top-level timestamp and no
+        # catalogMetadata. Only use that timestamp to exclude future cards.
+        preview = card.get('__contentPreview') is True
+        dates = card if preview else card.get('catalogMetadata')
+        released = source_date(dates.get('releasedAt')) if isinstance(dates, dict) else None
+        if type(released) is not int or released < 0 or (preview and released <= start):
+            raise ChartDataError('card release time pending')
+        if released <= start:
+            ident = int(exact_id(card['id']))
+            result.append({'key': prefix + str(ident), 'cardId': ident})
+    return result
+
+
 def _engine_file(directory, fetch):
     path = directory / (ENGINE_SHA256 + '.wasm')
     if path.is_file() and path.stat().st_size <= ENGINE_LIMIT and sha256(path.read_bytes()).hexdigest() == ENGINE_SHA256:
@@ -152,7 +181,70 @@ def _engine_file(directory, fetch):
     return path
 
 
+
+def _check_pinned_engine_conditions(input_data, engine_sha256=None):
+    try:
+        _check_condition_references(input_data,
+                                    contextual=engine_sha256 in CONTEXTUAL_ORDINARY_ENGINE_SHA256)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ChartDataError('activity scoring condition references pending') from exc
+
+
+def _check_condition_references(input_data, *, contextual):
+    # A legacy engine may accept these records without accounting for the
+    # selected roster or song when proving an ordinary live/support score.
+    master = input_data.get('master')
+    if master is None and not input_data.get('members') and not input_data.get('snaps'):
+        return
+    if not isinstance(master, dict) or not master.get('skillReference'):
+        raise ChartDataError('activity scoring condition references pending')
+    reference = master['skillReference']
+    conditions = {row['id']: row for row in reference['conditions']}
+    if len(conditions) != len(reference['conditions']):
+        raise ChartDataError('ambiguous activity scoring condition IDs')
+    sets = {}
+    for row in reference['conditionSets']:
+        # One group can contain multiple alternative master rows. Inspect
+        # every alternative, not merely the last row assigned to the group.
+        sets.setdefault(row['group'], set()).update(row['conditionIds'])
+    groups = ('conditionGroup', 'skillConditionGroup', 'triggerConditionGroup',
+              'skillTriggerConditionGroup', 'releaseConditionGroup', 'skillReleaseConditionGroup',
+              'executeLimitResetConditionGroup', 'effectExecuteLimitResetConditionGroup')
+
+    def check(family, ident):
+        if not ident:
+            return
+        try:
+            effects = master['skills'][family][str(ident)]['effects']
+            for effect in effects:
+                for field in groups:
+                    group = effect.get(field, 0)
+                    if not group:
+                        continue
+                    for condition_id in sets[group]:
+                        condition = conditions[condition_id]
+                        kind = condition['conditionType']
+                        if not contextual and (kind == 4013 or
+                                (kind in (3000, 3001) and
+                                 (family != 'leader' or condition.get('isPositive') is not True))):
+                            raise ChartDataError('activity scoring engine condition support pending')
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ChartDataError('activity scoring condition references pending') from exc
+
+    for row in input_data.get('members', ()):
+        member = master['members'][str(row['cardId'])]
+        check('leader', member.get('leaderSkillId'))
+        check('live', member.get('liveSkillId'))
+    for row in input_data.get('snaps', ()):
+        snap = master['snapshots'][str(row['cardId'])]
+        for ident in snap.get('supportSkillIds', ()):
+            check('support', ident)
+
+
 def run_engine(input_data, directory, fetch=public_get):
+    if not CONTEXTUAL_ORDINARY_ENGINE_SHA256.intersection((ENGINE_SHA256, PREVIOUS_ENGINE_SHA256)):
+        # If only legacy pins are configured, fail before downloading.
+        _check_pinned_engine_conditions(input_data, ENGINE_SHA256)
     node = os.environ.get('OURNOTES_INFOGRAPHIC_NODE')
     release = Path(os.environ.get('OURNOTES_RELEASE_SOURCE', '')).parent.name
     if not node and os.name != 'nt' and re.fullmatch('[a-f0-9]{40}', release):
@@ -163,6 +255,9 @@ def run_engine(input_data, directory, fetch=public_get):
     if not node:
         raise ChartDataError('Node is required for activity scoring')
     binary = _engine_file(directory, fetch)
+    # _engine_file verifies bytes against the digest named in this path. A
+    # supported current pin must not grant capability to its fallback.
+    _check_pinned_engine_conditions(input_data, binary.stem)
     script = Path(__file__).with_name('activity_infographic_engine.cjs')
     deadline = time.monotonic() + 180
     environment = {'SystemRoot': os.environ['SystemRoot']} if os.name == 'nt' and 'SystemRoot' in os.environ else {}
@@ -498,22 +593,9 @@ class InfographicSource:
                   'bandItems': {str(row['bandItemId']): instrument_level for row in instruments}, 'vipRank': 16,
                   'musicMemory': {}, 'characterMemory': {}}
 
-        def cards(key, prefix):
-            result = []
-            for card_id, card in master[key].items():
-                if not isinstance(card, dict) or type(card.get('id')) is not int or str(card['id']) != card_id:
-                    raise ChartDataError('mismatched activity card ID')
-                metadata = card.get('catalogMetadata')
-                released = source_date(metadata.get('releasedAt')) if isinstance(metadata, dict) else None
-                if type(released) is not int:
-                    raise ChartDataError('card release time pending')
-                if released <= period.start:
-                    ident = int(exact_id(card['id']))
-                    result.append({'key': prefix + str(ident), 'cardId': ident})
-            return result
-
         payload = {'master': master, 'charts': charts, 'eventId': int(period.event_id), 'player': player,
-                   'members': cards('members', 'm'), 'snaps': cards('snapshots', 's')}
+                   'members': _scoring_cards(master['members'], 'm', period.start),
+                   'snaps': _scoring_cards(master['snapshots'], 's', period.start)}
         if len(payload['members']) < 5 or len(payload['snaps']) < 5:
             raise ChartDataError('activity cards pending')
         check_cancelled()

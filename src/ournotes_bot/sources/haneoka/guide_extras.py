@@ -1,11 +1,15 @@
 """Public, release-pinned details used only by the background activity guide."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import logging
 import re
 
 from ...domain.activity_infographic import exact_id, source_date, source_name
+from ...domain.activity_guide import (
+    RankingRewards, challenge_base_rewards, event_special_rewards, event_special_rewards_pending, ranking_rewards,
+)
+from ...domain.guide_missions import Campaign, TicketMissions, event_tickets, new_year_campaign, starter_missions
 from ...domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..errors import ChartDataError
 from .catalog_assets import asset_url
@@ -36,6 +40,11 @@ class GuideExtras:
     ticket: Ticket | None = None
     mission_totals: tuple[int, int] | None = None
     pending: bool = False
+    ranking: RankingRewards | None = None
+    challenge: tuple[int, tuple[tuple[int, int], ...]] | None = None
+    mission_tickets: TicketMissions | None = None
+    campaign: Campaign | None = None
+    starter: tuple[tuple[int, int, int], ...] = ()
 
 
 def _reviewed_trial(event, server, master):
@@ -110,6 +119,16 @@ def guide_extras(data, resource, check_cancelled):
     server = identity['server']
     pending = False
     try:
+        if 'rewards' in event:
+            event_special_rewards(event)
+        # Both resource catalogs must supply the special table; do not
+        # interpret a missing table as zero rewards. Regional selection is
+        # evaluated by the individual renderer/worker, not this shared capture.
+        pending = event_special_rewards_pending(event)
+    except _DATA_ERRORS as exc:
+        pending = True
+        logger.warning('Activity special reward projection pending type=%s', type(exc).__name__)
+    try:
         reviewed = _reviewed_trial(event, server, data.master)
     except _DATA_ERRORS:
         reviewed = False
@@ -122,6 +141,25 @@ def guide_extras(data, resource, check_cancelled):
         pending = True
         premium, ranks, stickers = '', {}, ()
         logger.warning('Activity stickers pending type=%s', type(exc).__name__)
+    ranking = None
+    if data.master and event.get('eventType') == CHALLENGE_EVENT:
+        try:
+            ranking = ranking_rewards(event, data.master)
+            if ranking:
+                for slot, path in ranking.ranks.items():
+                    if path:
+                        if not path.startswith(f'/assets/{server}/'):
+                            raise ValueError('foreign ranking sticker')
+                        asset_url(path, identity['releaseId'])
+                        if slot in ranks and ranks[slot] != path:
+                            raise ValueError('conflicting ranking sticker')
+                # A partial sticker index may omit a valid reward. Prefer
+                # its verified reward path, then the matching catalog entry.
+                ranks = {slot: path or ranks.get(slot, '') for slot, path in ranking.ranks.items()}
+                pending = pending or not all(ranks.values())
+        except _DATA_ERRORS as exc:
+            ranking, pending = None, True
+            logger.warning('Challenge ranking rewards pending type=%s', type(exc).__name__)
     banners, ticket = {}, None
     for link in (event.get('recruitments') or [])[:12]:
         try:
@@ -150,4 +188,45 @@ def guide_extras(data, resource, check_cancelled):
             check_cancelled()
             pending = True
             logger.warning('Activity recruitment detail pending type=%s', type(exc).__name__)
-    return GuideExtras(banners, premium, ranks, stickers, ticket, (300000, 300000) if reviewed else None, pending)
+    extra = GuideExtras(banners, premium, ranks, stickers, ticket, (300000, 300000) if reviewed else None,
+                        pending, ranking)
+    new_year = event.get('id') == '10' and event.get('eventType') == CHALLENGE_EVENT
+    if ranking or new_year:
+        try:
+            extra = replace(extra, challenge=challenge_base_rewards(event))
+        except _DATA_ERRORS as exc:
+            logger.warning('Challenge base rewards pending type=%s', type(exc).__name__)
+            extra = replace(extra, pending=True)
+    if not new_year:
+        return extra
+    if not ranking or not ranking.prisms:
+        extra = replace(extra, pending=True)
+    # These three campaigns have different counters and deadlines. Only
+    # request their public same-release data for the corresponding event.
+    try:
+        pool = resource('gacha/49', identity)
+        tickets = event_tickets(event, pool)
+        if tickets.image:
+            data.image(tickets.image)
+        extra = replace(extra, mission_tickets=tickets)
+    except _DATA_ERRORS as exc:
+        check_cancelled()
+        logger.warning('Event mission tickets pending type=%s', type(exc).__name__)
+        extra = replace(extra, pending=True)
+    try:
+        entries = resource('missions', identity, 4_000_000)['entries']
+    except _DATA_ERRORS as exc:
+        check_cancelled()
+        logger.warning('Limited missions pending type=%s', type(exc).__name__)
+        return replace(extra, pending=True)
+    try:
+        extra = replace(extra, campaign=new_year_campaign(entries, event, data.master))
+    except _DATA_ERRORS as exc:
+        logger.warning('New Year missions pending type=%s', type(exc).__name__)
+        extra = replace(extra, pending=True)
+    try:
+        extra = replace(extra, starter=starter_missions(entries, event))
+    except _DATA_ERRORS as exc:
+        logger.warning('Start dash missions pending type=%s', type(exc).__name__)
+        extra = replace(extra, pending=True)
+    return extra

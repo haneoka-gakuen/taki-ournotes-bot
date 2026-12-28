@@ -70,6 +70,7 @@ class ActivityInfographicStore:
         self.region = REGIONS[server]
         self.manifest = self.directory / ('current.v1.json' if server == 'jp' else f'current.{server}.v1.json')
         self.layout = self.directory / f'layout.{server}.v2'
+        self.generated_revision = self.directory / f'layout.{server}.v3.json'
 
     def period(self):
         try:
@@ -132,29 +133,55 @@ class ActivityInfographicStore:
         except FileNotFoundError:
             return False
 
-    def current_layout(self, period):
+    def current_layout(self, period, *, revision=None):
         """Keep curated PNGs. Older generated JPEGs remain readable during replacement."""
         self._check_region(period)
         if self._image_name(period).endswith('.png'):
             return True
+        if revision is not None:
+            if not revision[0] or revision[0] == 'unknown':
+                return False
+            try:
+                with self.generated_revision.open('rb') as source:
+                    raw = source.read(4097)
+                if len(raw) > 4096:
+                    return False
+                record = json.loads(raw)
+                capture = record.get('capture') if isinstance(record, dict) else None
+                return (isinstance(capture, dict) and record.get('image') == period.image_name
+                        and record.get('revision') == revision and capture.get('server') == self.region.catalog
+                        and all(isinstance(capture.get(key), str) and capture[key]
+                                for key in ('releaseId', 'sourceId')))
+            except (OSError, ValueError):
+                return False
         try:
             with self.layout.open('rb') as source:
                 return source.read(128) == period.image_name.encode()
         except FileNotFoundError:
             return False
 
-    def publish(self, period, image, *, preview=False):
+    def publish(self, period, image, *, preview=False, revision=None, capture_identity=None):
         self._check_region(period)
         jpg = period.filename(preview=preview)
         png = jpg.removesuffix('.jpg') + '.png'
         name = png if image.startswith(b'\x89PNG') else jpg
         if not 4 <= len(image) <= self.image_limit or not _valid_image(name, image[:8], image[-8:]):
             raise ValueError('invalid activity image')
+        # Clear the old generated identity before replacing a complete image so
+        # an interrupted publication cannot certify the new bytes as the old revision.
+        if not preview:
+            self.generated_revision.unlink(missing_ok=True)
         write_atomic(self.directory / name, image)
         if name != png:
             (self.directory / png).unlink(missing_ok=True)
             if not preview:
                 write_atomic(self.layout, period.image_name.encode())
+                if revision is not None:
+                    capture = capture_identity if isinstance(capture_identity, dict) else {}
+                    record = {'image': period.image_name, 'revision': revision,
+                              'capture': {key: capture[key] for key in ('server', 'releaseId', 'sourceId')
+                                          if key in capture}}
+                    write_atomic(self.generated_revision, json.dumps(record, ensure_ascii=False).encode())
 
     def lookup(self, *, now=None):
         text, image, status, _ = self.lookup_with_name(now=now)

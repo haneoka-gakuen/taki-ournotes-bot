@@ -1,13 +1,15 @@
 # L3: Regional, single-image activity guide, including verified scoreless previews.
 import logging
 
-from ..domain.activity_guide import MEMBER, SUPPORT, bonus_levels, formations, guide_tracks
+from ..domain.activity_guide import (
+    MEMBER, SUPPORT, bonus_levels, formations, full_bonus_targets, guide_tracks,
+)
 from ..domain.activity_infographic import source_date, source_name
 from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..domain.regions import REGIONS
 from ..domain.trial_route import trial_steps
 from .guide_canvas import InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
-from .guide_rewards import rewards, shop, stickers
+from .guide_rewards import missions, rewards, shop, special_rewards, stickers
 from .haneoka_theme import font, lines
 from .image_output import encode_image, reclaim_after_render
 from .song_art import LINE, NIGHT, SOFT, TEXT, attribute, band_mark, fit, mark, wash
@@ -33,10 +35,29 @@ def _track_rows(c, tracks):
             attribute(c, song['musicType'], 533, cy, 46)
             c.text(604, cy, '→', 32, SOFT, False, 'center')
         attribute(c, track.attribute, 628, cy, 46)
-        for index, value in enumerate(track.levels):
+        for index, value in enumerate(track.display_levels or track.levels):
             c.level(695+index*89, cy, index, value)
         c.y += h
         c.rule()
+
+
+def _challenge_yields(c):
+    if not c.data.extras.challenge:
+        return
+    cost, rewards = c.data.extras.challenge
+    c.section('挑战演出基础收益', until=704)
+    c.text(RIGHT, c.y-42, f'每 {cost:,} CP', 35, MINT, True, 'right')
+    c.reserve(210)
+    for i, title in enumerate(('评级', 'PT', '徽章')):
+        y = c.y+i*68
+        if i == 1:
+            c.box((LEFT, y, RIGHT, y+66), PANEL, 0)
+        c.text(LEFT+16, y+34, title, 33, SOFT, True)
+        for j, (label, values) in enumerate(zip(('D', 'C', 'B', 'A', 'S', 'SS'), rewards, strict=True)):
+            value = label if not i else f'{values[i-1]:,}'
+            c.text(224+j*148, y+34, value, 34, MINT if j == 5 else TEXT, True, 'center')
+    c.y += 210
+    c.rule()
 
 
 def _route(c):
@@ -119,8 +140,18 @@ def _bonus_rows(c):
     grouped = {}
     cards_by_id = {(name, card['resourceId']): card for effect in effects for name, card in effect['targets'].items()
                    if name in ('memberCard', 'supportCard')}
+    bands = (c.data.master or {}).get('bands')
+    band_ids = tuple(int(key) for key in bands if str(key).isdigit()) if isinstance(bands, dict) else ()
+    if isinstance(bands, dict) and len(bands) != len(band_ids):
+        band_ids = ()
+    full_targets = full_bonus_targets(effects, band_ids, c.data.event['id'])
     for first, last in bonus_levels(effects):
-        target = ('cards', 0) if first.target in ('memberCard', 'supportCard') else (first.target, first.id)
+        if first.target in ('memberCard', 'supportCard'):
+            target = ('cards', 0)
+        elif (first.card_type, first.target) in full_targets:
+            target = (first.target+'-all', full_targets[first.card_type, first.target])
+        else:
+            target = (first.target, first.id)
         group = grouped.setdefault((target, _bonus_values(first), _bonus_values(last)), {MEMBER: [], SUPPORT: []})
         group[first.card_type].append(first)
     c.section('活动加成')
@@ -152,7 +183,10 @@ def _bonus_rows(c):
                     c.draw_card(details, x, y, width, height, f'#{entry.id}')
         else:
             center = 380 if all(roles.values()) else 190 if roles[MEMBER] else 530
-            if target[0] == 'band':
+            if target[0] in ('band-all', 'attribute-all'):
+                label = '全部乐队 ALL' if target[0] == 'band-all' else '全部属性 ALL'
+                fit(c, center, cy, label, 280, 36, TEXT, True, 'center')
+            elif target[0] == 'band':
                 entry = (roles[MEMBER] or roles[SUPPORT])[0]
                 band_mark(c, entry.name, center-92, cy, 184, 76, entry.id)
             else:
@@ -269,12 +303,15 @@ def render_infographic(period, data, *, load):
     try:
         canvas.overview(period)
         awards, loops = rewards(canvas)
+        special_rewards(canvas)
         tracks = guide_tracks(data.master, data.event) if data.master else ()
         stickers(canvas, tracks)
         _track_rows(canvas, tracks)
+        _challenge_yields(canvas)
         _route(canvas)
         _bonus_rows(canvas)
         _teams(canvas, tracks)
+        missions(canvas)
         shop(canvas, awards, loops)
         _pools(canvas)
         canvas.reserve(38)

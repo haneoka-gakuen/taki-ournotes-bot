@@ -1,10 +1,17 @@
 """Shared card milestones, activity rewards, stickers and limited exchange."""
-from ..domain.activity_guide import ITEM, MEMBER, STAMP, SUPPORT, guide_achievements, limited_shop
+import logging
+
+from ..domain.activity_guide import (
+    IMMERSIVE_HOME, ITEM, MEMBER, STAMP, SUPPORT, event_special_rewards,
+    event_special_rewards_pending, guide_achievements, limited_shop,
+)
 from ..domain.activity_infographic import ITEM_LABELS, exchange_summary, source_name
 from ..domain.attributes import ATTRIBUTE_NAMES
 from .guide_canvas import GOLD, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
-from .haneoka_theme import font
+from .haneoka_theme import font, prepared_render_assets
 from .song_art import NIGHT, SOFT, TEXT, fit, wash
+
+logger = logging.getLogger(__name__)
 
 _BANDS = ('MyGO!!!!!', 'Ave Mujica', '梦限大MewType', 'millsage', '一家Dumb Rock!')
 _ITEMS = {**ITEM_LABELS, 1: '星钻', 33: '希望棱晶', 57: 'SR 成员兑换券', 2000002: '常规招募券',
@@ -122,7 +129,7 @@ def rewards(c):
         kind, key = item['resourceType'], item['resourceId']
         if kind in (MEMBER, SUPPORT):
             cards.append((item, levels, False))
-        elif kind == STAMP or (kind == ITEM and (key in (1, 57) or 22 <= key <= 33)):
+        elif kind in (STAMP, IMMERSIVE_HOME) or (kind == ITEM and (key in (1, 57) or 22 <= key <= 33)):
             rows.append((item, total, levels))
     if c.data.exchange:
         shop = limited_shop(c.data.exchange, event)
@@ -132,7 +139,7 @@ def rewards(c):
             cards.append((card, target.thresholds, True))
     ticket = c.data.extras.ticket
     if cards or rows or ticket:
-        c.section('活动奖励')
+        c.section('个人累计 PT' if getattr(c.data.extras, 'ranking', None) else '活动奖励')
         _milestones(c, cards)
         _thresholds(c, rows)
         if ticket:
@@ -140,12 +147,127 @@ def rewards(c):
     return awards, loops
 
 
+
+def _global_target(points):
+    whole, fraction = divmod(points, 100000000)
+    if not fraction:
+        return f'{whole:,} 亿' if whole else '0'
+    if whole and fraction % 10000000 == 0:
+        return f'{whole:,}.{fraction//10000000} 亿'
+    return _amount(points)
+
+
+def _global_summary(c, rows):
+    minimum = c.data.event.get('globalRewardMinimumPoints')
+    if type(minimum) is int and minimum > 0:
+        c.section('全服累计 PT', until=536)
+        fit(c, RIGHT, c.y-42, f'个人达到 {minimum:,} PT 后可领', 465, 34, MINT, True, 'right')
+    else:
+        c.section('全服累计 PT')
+    totals = {}
+    for _, item in rows:
+        if item.resource_type != ITEM or item.id not in (1, 2000002):
+            return
+        totals[item.id] = totals.get(item.id, 0)+item.count
+    if len(totals) == 2 and not event_special_rewards_pending(c.data.event, region=c.region.code):
+        c.reserve(78)
+        c.text(LEFT+16, c.y+36, '全服达标合计', 33, TEXT, True)
+        c.text(548, c.y+36, f'星钻 ×{totals[1]:,}', 36, MINT, True, 'right')
+        c.text(RIGHT-16, c.y+36, f'常规招募券 ×{totals[2000002]:,}', 36, MINT, True, 'right')
+        c.y += 78
+
+
+def _ranking_summary(c, ranking):
+    boards = ranking.songs+2
+    c.section('排名奖励', until=500)
+    fit(c, RIGHT, c.y-42, f'{boards} 个榜单　{ranking.stickers} 款贴纸', 520, 38, MINT, True, 'right')
+    c.reserve(140)
+    c.text(LEFT+16, c.y+31, f'{ranking.songs} 个单曲榜各取最高分', 33, TEXT, True)
+    c.text(RIGHT-16, c.y+31, f'综合榜取 {ranking.songs} 曲最高分之和', 33, TEXT, True, 'right')
+    if ranking.cutoff:
+        c.text(LEFT+16, c.y+97, f'各榜前 {ranking.cutoff:,} 名按最终名次领 1 张', 33, SOFT)
+        c.text(RIGHT-16, c.y+97, f'最多 {boards} 张', 35, MINT, True, 'right')
+        c.y += 66
+    c.y += 74
+
+
+def _prism_rewards(c, tiers):
+    if not tiers:
+        return
+    c.section('单曲榜棱晶', until=530)
+    c.text(RIGHT, c.y-42, '每首歌分别结算', 33, SOFT, align='right')
+    half = (len(tiers)+1)//2
+    c.reserve(76+half*68)
+    for start, x in ((0, LEFT), (half, LEFT+512)):
+        if start >= len(tiers):
+            break
+        c.text(x+14, c.y+31, '名次', 32, SOFT)
+        c.text(x+309, c.y+31, '希望', 32, SOFT, align='right')
+        c.text(x+473, c.y+31, '对应乐队', 32, SOFT, align='right')
+        for i, (first, last, hope, band) in enumerate(tiers[start:start+half]):
+            y = c.y+70+i*68
+            if not i%2:
+                c.box((x, y, x+487, y+66), PANEL, 0)
+            label = f'{first:,}' if first == last else f'{first:,}–{last:,}'
+            fit(c, x+14, y+34, label, 228, 32, TEXT, True)
+            c.text(x+309, y+34, str(hope), 34, MINT, True, 'right')
+            c.text(x+473, y+34, str(band), 34, TEXT, True, 'right')
+    c.y += 76+half*68
+    c.rule()
+
+
+def special_rewards(c):
+    try:
+        global_rows, rank_rows = event_special_rewards(c.data.event, region=c.region.code)
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning('Activity special rewards pending type=%s', type(exc).__name__)
+        return
+    if global_rows:
+        _global_summary(c, global_rows)
+        for i in range(0, len(global_rows), 2):
+            c.reserve(98)
+            for j, (points, item) in enumerate(global_rows[i:i+2]):
+                x = LEFT+512*j
+                if i % 4 == 0:
+                    c.box((x, c.y, x+487, c.y+96), PANEL, 0)
+                fit(c, x+20, c.y+49, _global_target(points), 190, 38, TEXT, True)
+                c.art(item.image, x+223, c.y+16, 66, 66)
+                label = _ITEMS.get(item.id, item.name)
+                fit(c, x+302, c.y+28, label, 171, 32, SOFT)
+                fit(c, x+302, c.y+70, f'×{item.count:,}', 171, 37, MINT, True)
+            c.y += 98
+        c.rule()
+    ranking = getattr(getattr(c.data, 'extras', None), 'ranking', None)
+    if ranking:
+        _ranking_summary(c, ranking)
+    if rank_rows:
+        c.section('个人累计 PT 榜贴纸' if ranking else '活动 PT 排名贴纸')
+        for i in range(0, len(rank_rows), 4):
+            rows = rank_rows[i:i+4]
+            width = WIDTH/len(rows)
+            urls = [c.data.image(item['image']) if item.get('image') else '' for _, _, item in rows]
+            with prepared_render_assets([(url, (160, 160)) for url in urls if url], c.load) as assets:
+                arts = [assets[url, (160, 160)] if url else None for url in urls]
+                height = 220 if any(art is not None for art in arts) else 90
+                c.reserve(height)
+                for j, ((first, last, _), art) in enumerate(zip(rows, arts)):
+                    cx = round(LEFT+width*(j+.5))
+                    if art is not None:
+                        c.paste(art, cx-80, c.y+5, 160, 160, contain=True)
+                    else:
+                        c.text(cx, c.y+(85 if height == 220 else 25), '暂无', 32, SOFT, align='center')
+                    label = f'{first:,}' if first == last else f'{first:,}–{last:,}'
+                    fit(c, cx, c.y+height-29, label, width-15, 32, TEXT, True, 'center')
+                c.y += height
+        c.rule()
+
+
 def stickers(c, tracks):
     extra = c.data.extras
     if not (extra.ranks or extra.stickers or extra.pass_image):
         return
     c.y += 16
-    c.section('奖励贴纸', until=684 if extra.pass_image else RIGHT)
+    c.section('综合榜和单曲榜贴纸' if extra.ranking else '奖励贴纸', until=684 if extra.pass_image else RIGHT)
     if extra.pass_image:
         c.reserve(8)
         c.text(927, c.y-43, '高级任务通行证', 31, TEXT, align='right')
@@ -185,6 +307,73 @@ def stickers(c, tracks):
                 c.art(extra.ranks.get((ident, rank)), cx-51, c.y+9, 102, 102, fallback='—')
             c.y += 120
             c.rule()
+    if extra.ranking:
+        _prism_rewards(c, extra.ranking.prisms)
+
+
+def _mission_tickets(c, ticket):
+    c.section('活动任务', until=448)
+    total = sum(n for _, n in ticket.goals)
+    c.art(ticket.image, 527, c.y-83, 92, 82)
+    c.text(RIGHT, c.y-43, f'道具招募券共 {total} 张', 37, MINT, True, 'right')
+    c.reserve(338)
+    c.text(LEFT+16, c.y+32, f'卡池 #{ticket.pool_id}　各项每次 1 张', 34, TEXT, True)
+    c.text(RIGHT-16, c.y+32, '用券至 '+c.stamp(ticket.expires), 33, TEXT, True, 'right')
+    c.y += 74
+    for i, (label, count) in enumerate(ticket.goals):
+        x, y = LEFT+(i%2)*512, c.y+(i//2)*70
+        if not (i//2)%2:
+            c.box((x, y, x+487, y+68), PANEL, 0)
+        c.text(x+14, y+34, label, 31, SOFT)
+        c.text(x+471, y+34, f'最多 {count} 张', 34, TEXT, True, 'right')
+    c.y += 224
+    c.rule()
+
+
+def _campaign(c, campaign):
+    c.section('新年特别任务', until=488)
+    c.text(RIGHT, c.y-42, '截止 '+c.stamp(campaign.closes), 33, SOFT, align='right')
+    c.reserve(672)
+    c.text(LEFT+16, c.y+32, f'分 {len(campaign.days)} 天解锁，每天 9 项', 34, TEXT, True)
+    label = f'SR {campaign.character}  #{campaign.member}　每档 1 张'
+    fit(c, RIGHT-16, c.y+32, label, 600, 34, MINT, True, 'right')
+    c.y += 78
+    for x, label in ((LEFT+16, '解锁时间'), (366, '指定乐队'), (732, '累计登录'), (895, '累计完成')):
+        c.text(x, c.y+30, label, 31, SOFT)
+    c.y += 64
+    for i, day in enumerate(campaign.days):
+        if not i%2:
+            c.box((LEFT, c.y, RIGHT, c.y+67), PANEL, 0)
+        # The campaign crosses the calendar year. Use the same month/day
+        # format on both sides of midnight, in the requested game region.
+        stamp = c.date(day.unlock)[5:16].replace('-', '/')
+        c.text(LEFT+16, c.y+34, stamp, 34, TEXT, True)
+        c.text(366, c.y+34, _BANDS[day.band-1], 32, TEXT, True)
+        c.text(793, c.y+34, f'{i+1} 天', 33, TEXT, True, 'center')
+        c.text(958, c.y+34, f'{day.completed} 项', 34, MINT, True, 'center')
+        c.y += 69
+    c.text(LEFT+16, c.y+44, f'通关指定乐队歌曲 1 至 {campaign.clears} 次，每次达成 1 项', 33, TEXT)
+    c.text(LEFT+16, c.y+101, f'多人演出只编入该团成员，得分评级达到 {campaign.grade} 或以上', 33, TEXT)
+    c.y += 151
+    c.rule()
+
+
+def missions(c):
+    extra = c.data.extras
+    if extra.mission_tickets:
+        _mission_tickets(c, extra.mission_tickets)
+    if extra.campaign:
+        _campaign(c, extra.campaign)
+    if extra.starter:
+        c.section('起跑冲刺任务')
+        c.reserve(155)
+        for i, (goal, item, count) in enumerate(extra.starter):
+            cx = (163, 426, 798)[i]
+            c.text(cx, c.y+31, f'演出 {goal} 次', 32, SOFT, align='center')
+            name = '常规招募券' if item == 2000002 else '开服纪念 SSR 成员必得券'
+            c.text(cx, c.y+93, f'{name} ×{count}', 33, TEXT, True, 'center')
+        c.y += 144
+        c.rule()
 
 
 def _exchange_order(row):

@@ -469,7 +469,8 @@ class _Reader:
                         if exc.status == 'rate_limited':
                             daily_deadline = None
                         days = ()
-                    sections[-1] = with_arena_days(sections[-1], series, period, r.region, days)
+                    sections[-1] = with_arena_days(sections[-1], series, period, r.region, days,
+                                                   stale_page=frame if frame and frame.unreliable else None)
             if anonymous:
                 sections[-1] = replace(sections[-1], profile='—')
             if r.mode == 'records' and r.filters.label:

@@ -117,6 +117,13 @@ class RankingInsightsTests(TestCase):
         self.assertIn('累计净增 +30 AP', answer.text)
         self.assertFalse(row.records or row.measurement.metrics)
         self.assertEqual(len(row.points), 3)
+        source.board.return_value = replace(source.board.return_value, freshness='stale')
+        stale, = resolve_command('/查激奏榜线 查岗 MyGO T3001', repo).watch.sections
+        self.assertEqual(stale.gains, row.gains)
+        self.assertFalse(stale.measurement.metrics or stale.records)
+        source.arena_player_timeline.return_value = ((PERIOD.start, 5688, 120), (NOW, 3001, 151))
+        mismatch, = resolve_command('/查激奏榜线 查岗 MyGO T3001', repo).watch.sections
+        self.assertFalse(mismatch.daily_history)
 
     def test_archive_never_counts_as_fine_interval(self):
         repo = arena_repository((frame(-5, 191, 1), frame(0, 200, 1)))

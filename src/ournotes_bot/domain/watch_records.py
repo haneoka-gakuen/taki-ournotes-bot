@@ -210,9 +210,9 @@ def _deck_change(before, after):
     return tuple(changes)
 
 
-def with_arena_days(row, frames, period, region, archive):
+def with_arena_days(row, frames, period, region, archive, *, stale_page=None):
     """Add daily observations only to the display. Never feed them to interval statistics."""
-    if not archive or not row.profile or (frames and frames[-1].unreliable):
+    if not archive or not row.profile:
         return row
     end = min(period.end, row.observed) if row.entry and not row.state else period.end
     offset = int(REGIONS[region].tz.utcoffset(None).total_seconds() * 1000)
@@ -221,8 +221,16 @@ def with_arena_days(row, frames, period, region, archive):
         return (at + offset) // _DAY
 
     remote = {at: (rank, ap) for at, rank, ap in archive if period.start <= at <= end and ap > 0}
+    if frames and frames[-1].unreliable:
+        # A stale page can identify a daily endpoint only if the archive itself
+        # contains that exact result. A locally disputed copy never qualifies.
+        if (frames[-1] is not stale_page or not row.entry or row.visible != end
+                or remote.get(end) != (row.entry.rank, row.entry.score)):
+            return row
     local = {}
     for frame in frames:
+        if frame is stale_page and frame.stamp == end:
+            continue
         item = frame.rows.get(row.profile)
         if frame.unreliable or (item and (item.source_zero or item.score <= 0 or not item.rank)):
             remote.pop(frame.stamp, None)
@@ -244,7 +252,7 @@ def with_arena_days(row, frames, period, region, archive):
         rank, ap = remote[end]
         entry = Entry(None, rank, ap, row.entry.name if row.entry else '')
         row = Standing(row.board, row.profile, end, entry, visible=end, best=rank)
-    elif row.visible not in local:
+    elif row.visible not in local and row.visible not in remote:
         return row
     daily = {}
     ordered = sorted((remote | local).items())

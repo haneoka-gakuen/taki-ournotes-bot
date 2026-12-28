@@ -1640,7 +1640,7 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(song=ident):
                 row = dict(musicId=ident, musicTitle=["Track"], musicCategories=[category],
                            publishedAt=[normal], eventPublishedAt=published,
-                           challengeEvents=[dict(id="300", startAt=link)],
+                           challengeEvents=[dict(id=300 if ident == 100002 else "300", startAt=link)],
                            difficulty=[dict(difficultyName="expert"), dict(difficultyName="easy", publishedAt=[normal+1])])
                 doc = {"songs": {str(ident): row}, "events": events}
                 tracks = _event_songs(doc, event, start/1000, "")

@@ -4105,7 +4105,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for question in ('Haneoka 攻略在哪，顺便问下计分公式？', 'Haneoka 机制解析在哪，扩窗多少毫秒？',
                          '羽丘攻略在哪？能不能帮我算分？', '羽丘的攻略靠谱吗？'):
             self.assertFalse(direct_guide(question), question)
-        self.assertFalse(direct_guide('那日服是多少呢？', '国际服机制解析的扩窗攻略在哪？'))
+        for follow in ('那日服是多少呢？', '那国际服的数值呢', '这个技能持续几秒呢',
+                       '那 JUST 技能持续几秒呢', '那日服技能倍率呢？', '那国际服的判定呢？'):
+            prior = '国际服机制解析的扩窗攻略在哪？'
+            self.assertFalse(direct_guide(follow, prior), follow)
+            self.assertNotIn(directory, site_page_hint(follow, prior), follow)
 
     async def test_public_guide_navigation_and_same_speaker_chapter_followup(self):
         self.client.request.return_value = self.result('可以从目录进去。')
@@ -4115,7 +4119,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 ('u1', '羽丘攻略在哪？', '?topic=all'),
                 ('u2', '那扩窗几破呢？', ''),
                 ('u1', '国际服 Haneoka 配队工具使用指南里的 CSV 导入在哪？', 'team-builder-manual/#csv'),
-                ('u1', '那日服呢？', 'team-builder-manual/#csv')), 1):
+                ('u1', '那日服呢？', 'team-builder-manual/#csv'),
+                ('u1', '羽丘新攻略在哪', '?topic=all'),
+                ('u1', '那国际服的数值呢', ''),
+                ('u1', '求个 Haneoka 攻略链接', '?topic=all'),
+                ('u1', '这个技能持续几秒呢', '')), 1):
             self.current_user = user
             plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
             text = plan['parts'][0]['text']

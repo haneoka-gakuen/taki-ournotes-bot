@@ -253,7 +253,10 @@ def _guide_index():
     for key, (topic, name, chapters) in ARTICLES.items():
         title = _fold(name)
         parts = re.findall(r'[a-z]+|[\u3400-\u9fff]{2,}', title.replace('与', ' '))
-        headings = [(anchor, heading, _fold(heading), aliases) for anchor, heading, aliases in chapters]
+        # A server alone is a scope, not a request for the account-transfer
+        # chapters that carry 日服 and 国际服 as search aliases.
+        headings = [(anchor, heading, _fold(heading), tuple(a for a in aliases if a not in ('日服', '国际服')))
+                    for anchor, heading, aliases in chapters]
         entries.append((key, topic, name, title, parts, headings))
     return entries
 
@@ -303,6 +306,10 @@ def guide_directions(text, previous=''):
             return ''
     elif not named(text) or not _GUIDE_ASK.search(text):
         return ''
+    if previous and not _GUIDE_ASK.search(text) and re.search(
+            r'数值|数据|倍率|概率|公式|效果|多少|多久|持续|几[秒分次点火抽张]|怎么[算打]|'
+            r'(?:日服|[国國][际際]服|[台臺]服).+(?=呢)', text):
+        return ''
     if _FORUM.search(text) and ('攻略' in text or previous):
         return _page('攻略', '')
     if re.search(r'(?:不要|不想|不用|别|不看).{0,6}(?:攻略|机制解析)', text):
@@ -317,7 +324,7 @@ def guide_directions(text, previous=''):
     topic = topic or next((key for word, key in _TOPIC_TERMS.items() if word in query), '')
     if topic:
         return f'数据 → 机制解析 → {_GUIDE_TOPICS[topic]} {_GUIDES}?topic={topic}'
-    if previous:
+    if previous and query != previous:
         return ''
     return ('数据 → 机制解析 ' + _GUIDES + '?topic=all\n可搜文章和小节。专题有' +
             '、'.join(_GUIDE_TOPICS.values()) + '。')

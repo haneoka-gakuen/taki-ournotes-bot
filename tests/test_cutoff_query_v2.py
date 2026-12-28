@@ -739,9 +739,35 @@ class RankingProfileTests(unittest.TestCase):
             self.assertFalse(self.render([changed]))
         self.assertFalse(self.render([row], 'tw'))
         self.assertEqual(self.load.call_count, 5)
-        with patch.object(self.api, 'monotonic', return_value=self.api.monotonic() + 31):
+        now = self.api.monotonic()
+        with patch.object(self.api, 'monotonic', return_value=now + 299):
+            self.assertTrue(self.render([row]))
+        self.assertEqual(self.load.call_count, 5)
+        with patch.object(self.api, 'monotonic', return_value=now + 301):
             self.assertFalse(self.render([row]))
         self.assertEqual(self.load.call_count, 6)
+
+    def test_selected_rank_downloads_first_with_stable_ties(self):
+        from ournotes_bot.rendering.cutoff_html import _profile_order
+        rows = [(98, 'a'), (99, 'b'), (100, 'c'), (101, 'd'), (102, 'e')]
+        self.assertEqual(list(_profile_order(iter(rows), 100)), list('cbdae'))
+        self.assertEqual(list(_profile_order(iter(rows), None)), list('abcde'))
+
+    def test_late_cdn_reads_use_cache_and_only_start_for_a_longer_waiter(self):
+        cached = ('123', 10, ('one',))
+        expected = self.render([cached], 'tw')
+        self.load.assert_called_once_with('tw', 'one', 9)
+        with self.api.profile_scope():
+            late = self.api.profile_budget()
+            late.deadline = self.api.monotonic() + 1
+            self.assertEqual(self.render([cached, ('456', 10, ('two',))], 'tw'), expected)
+            self.assertEqual(late.left, 24)
+            transfer = self.api._Transfer(b'queued', late)
+            self.assertIsNone(self.api._read(self.load, 'tw', 'two', False, transfer))
+            self.assertEqual(self.load.call_count, 1)
+            transfer.waiters.add(self.api.ProfileBudget())
+            self.assertTrue(self.api._read(self.load, 'tw', 'two', False, transfer))
+            self.assertEqual(self.load.call_count, 2)
 
     def test_first_pages_share_one_cap_with_fallback_pages_and_sheets(self):
         self.load.return_value = b'not an image'

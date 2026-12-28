@@ -20,7 +20,9 @@ function recruitHeader(g){
  const state=g.state&&g.state!=='时间未确认'?'<span class="gh-status'+(g.state==='开放中'?' now-open':'')+'">'+g.state+'</span>':''
  const meta='<div class="gh-meta"><b>#'+g.id+'</b><span>'+g.type+'</span>'+tag+'<span class="gh-zone">'+view.server+(g.start||g.end?' '+view.zone:'')+'</span>'+state+'</div>'
  const title='<h1>'+(compact?ticketTitle(g):catalogueName(g))+'</h1>'
- const name=['pass','ad'].includes(g.category)&&g.draws.length===1&&g.draws[0].limitCount&&cycle(g.draws[0].resetType)?'<div class="gh-caption">'+title+frequency(g.draws[0])+'</div>':title
+ const recurring=['pass','ad'].includes(g.category)&&g.draws.length===1&&g.draws[0].limitCount&&cycle(g.draws[0].resetType)
+ const count=g.freeTen?'<span class="access-count">限 1 次</span>':recurring?frequency(g.draws[0]):''
+ const name=count?'<div class="gh-caption">'+title+count+'</div>':title
  const stamp=(term,s)=>s?'<div class="gh-time"><span>'+term+'</span><time>'+s.slice(0,10)+' <b>'+s.slice(11)+'</b></time></div>':''
  const d=stamp('开始',g.start)+stamp('结束',g.end)
  const times=d&&!compact&&!g.ticket.obtain?'<div class="gh-dates">'+d+'</div>':''
@@ -119,13 +121,16 @@ function groupedPoints(goods,compact){
  const rows=Array.from(sets.values(),group=>{
   group.sort((a,b)=>a.id-b.id)
   const r=group[0],batch=r.count>1?' ×'+r.count:''
+  if(r.kind==='GachaPoint'){
+   return priceRow('<div class="trade-item">换为 #'+r.id+' 池 '+r.count+' 点</div>',r,'点')
+  }
   if(compact){
    const type=r.kind==='MemberCard'?'point':'seal'
    const h='<div class="price-head '+type+'"><h3>'+(r.grade||'')+' '+kinds[r.kind]+batch+'</h3><span>'+r.cost+' 点</span><span>'+cap(r,group.length>1)+'</span></div>'
    return h+smallGrid(group,r.kind)
   }
   const art=kinds[r.kind]?'<div class="trade-pair">'+group.map(p=>cardArt(p)).join('')+batch+'</div>':
-    '<div class="trade-item">'+img(r.src,'sticker')+'<span><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.kind==='Background'?('背景 '+(r.name||'')).trim():r.name)+batch+'</span></div>'
+    '<div class="trade-item">'+img(r.src,'sticker')+'<span class="point-good"><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.kind==='Background'?('背景 '+(r.name||'')).trim():r.name)+batch+'</span></div>'
   return priceRow(art,r,'点',group.length>1)
  })
  return (compact?'':priceHead('招募点数','point'))+rows.join('')
@@ -244,6 +249,7 @@ function poolIndex(entries){
  return '<div class="gl-title"><h1>'+name+'</h1><span>'+entries.length+' 池</span><span class="gl-srv">'+view.server+' '+view.zone+'</span></div>'+entries.map(poolLine).join('')
 }
 const pool=view.detail
+if(pool?.compactPointCards)pool.compactShop=true
 sheet.className=view.list?'directory':'pool '+pool.category+(pool.rest.length?' roster':'')+
   (pool.campaign?' campaign-pool':'')+(pool.compactShop?' point-pool':'')
 sheet.innerHTML=view.list?poolIndex(view.entries):detail(pool)

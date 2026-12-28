@@ -728,19 +728,21 @@ def _exchange_details(documents, ident, get):
     data = documents.get("gacha-details", {})
     starts = {r["startAt"][0] for r in documents["events"].values()
               if r.get("eventItem") and r.get("startAt") and r["startAt"][0]}
-    if not starts and (not data or "sp" in data):
+    # Point shops are independent of event badge shops and cached SP offers.
+    points = data.get("points") or {}
+    point_shops = [key for key, shop in points.items() if any(
+        p.get("reward", {}).get("resourceType") in (17, 18) for p in shop.get("products", ()))]
+    if not starts and not point_shops and (not data or "sp" in data):
         return
     shops = get(server, "exchange", ident)["entries"]
     if len(shops) > 1000:
         raise ValueError("exchange collection size limit")
     if data and "sp" not in data:
         _sp_offers(shops, ident, get, data)
-    points = data.get("points") or {}
     ids = [key for key, row in shops.items()
            if row.get("category", [])[:1] == ["イベント交換所"] and row.get("startAt")
            and row["startAt"][0] in starts]
-    ids.extend(key for key, shop in points.items() if key in shops and any(
-        p.get("reward", {}).get("resourceType") in (17, 18) for p in shop.get("products", ())))
+    ids.extend(key for key in point_shops if key in shops and key not in ids)
     badges = []
     for offset in range(0, len(ids), GACHA_BATCH_SIZE):
         requested = ids[offset:offset + GACHA_BATCH_SIZE]

@@ -30,6 +30,7 @@ function renderLabels(root,locale){
     "星钻招募":["スターガチャ","Star gacha"],"票券招募":["チケットガチャ","Ticket gacha"],"通行证招募":["パスガチャ","Pass gacha"],
     "广告招募":["広告ガチャ","Ad gacha"],"限定":["限定","Limited"],"UP 卡":["ピックアップ","Featured"],"全池构成":["ラインナップ","Lineup"],
     "Fes限定":["フェス限定","Fes Limited"],
+    "免费十连":["無料10連","Free 10-pull"],"限 1 次":["1回限定","Once only"],
     "每张":["各","Each"],"十连第 10 抽":["10連の10回目","10th slot"],"及以上":["以上","or above"],
     "兑换":["交換","Exchange"],"单价":["単価","Cost"],"限换":["上限","Limit"],"招募点数":["ガチャポイント","Gacha points"],
     "招募点数兑换":["ガチャポイント交換","Point exchange"],"SP 贴纸":["SPシール","SP seals"],"SP 贴纸交换所":["SPシール交換所","SP shop"],
@@ -42,6 +43,7 @@ function renderLabels(root,locale){
     const node=walk.currentNode, text=node.textContent.trim()
     if(!text||node.parentElement.closest('.eventname,.song strong,.pool-name strong,.recruit h1,article h2,figcaption,.event-layout h3,.summary h1'))continue
     let value=Object.hasOwn(labels,text)?labels[text][index]:text
+    if(node.parentElement.matches('.point-good'))value=value.replace(/^背景(?= |$)/,index?'Background':'背景')
     if(node.parentElement.matches('.query-missing')){
       value=value.replace(/^未找到卡池 ID/,index?'Gacha IDs not found':'見つからないガチャ ID')
       if(index)value=value.replaceAll('、',', ')
@@ -59,7 +61,8 @@ function renderLabels(root,locale){
       .replace(/^其他 /,index?'Other ':'その他 ').replace(/ 成员卡$/,index?' members':' メンバー')
       .replace(/ 留影卡$/,index?' snaps':' スナップ').replace(/^第 (\d+) 期演出试炼$/,index?'LIVE trials #$1':'ライブ試練 #$1')
       .replace(/^(\d+) 券 (\d+) 抽$/,(_,n,k)=>index?n+(n==='1'?' ticket':' tickets')+' → '+k:n+'枚 '+k+'回')
-      .replace(/^(\d+) 枚$/,index?'$1 seals':'$1枚')
+      .replace(/^(\d+) 枚$/,index?'$1 seals':'$1枚').replace(/^(\d+) 点$/,'$1 pt')
+      .replace(/^换为 #(\d+) 池 (\d+) 点$/,index?'$2 pt for gacha #$1':'ガチャ #$1 の $2 pt に交換')
       .replace(/^限换 (\d+) 次$/,index?'$1×':'$1回').replace(/^各 (\d+) 次$/,index?'$1× each':'各$1回')
     if(value!==text)node.textContent=node.textContent.replace(text,()=>value)
   }

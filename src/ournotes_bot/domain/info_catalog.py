@@ -157,6 +157,15 @@ class GachaInfo:
     point_conversion_disabled: bool = False
 
     @property
+    def free_ten(self):
+        # One offer per pool, with no recurring reset, introductory price or pass.
+        if self.category != 'stars' or len(self.draws) != 1:
+            return False
+        draw, = self.draws
+        return (draw.count == 10 and draw.price == draw.points == 0 and draw.first_price == -1
+                and draw.limit == draw.reset_type == 1 and not draw.pass_ids)
+
+    @property
     def stickers(self):
         return tuple(item for item in self.items if item.resource_type == 17)
 

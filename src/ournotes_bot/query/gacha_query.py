@@ -204,7 +204,8 @@ def _draw_rows(record):
         cost = f'{currency} ×{draw.price}' if currency else '消耗未确认'
         if not draw.price and record.category in ('pass', 'ad'):
             cost = '观看广告' if record.category == 'ad' else '通行证特典'
-        terms = [f'{draw.count} 抽 {cost}{_limit(draw, "")}']
+        draw_name = '免费十连' if record.free_ten else f'{draw.count} 抽 {cost}'
+        terms = [draw_name + _limit(draw, '')]
         if draw.first_price > 0:
             terms.append(f'首次 {draw.first_price}')
         if draw.points and not record.point_conversion_disabled:
@@ -238,6 +239,10 @@ def _exchange_rows(record, catalog):
         label = '招募点数交换所' if points else 'SP 贴纸交换所'
         yield InfoRow(f'{label} #{shop}', (f'兑换时间　{moment(start)} 至 {moment(end)}（{CURRENT_REGION.get().zone_label}）',))
         for p in products:
+            if p.reward_type == 7:
+                yield InfoRow(f'本池 {p.cost} 点换卡池 #{p.reward_id} 的 {p.quantity} 点' + _limit(p, '换'),
+                              command=f'/查卡池 {p.reward_id}', kind='fact')
+                continue
             title = {2: '成员卡', 3: '留影卡', 17: '活动限定贴纸', 18: '背景', 1: '招募券'}[p.reward_type]
             image = p.image_url
             name = p.title
@@ -262,7 +267,7 @@ def _exchange_rows(record, catalog):
                           reference=(p.reward_type, p.reward_id))
     if 'partial_sp_links' in record.available_relations:
         yield InfoRow('兑换资料', ('同期有券池详情缺失，SP 券只列已核对的关联。',))
-    if record.stickers:
+    if record.stickers or record.free_ten:
         return
     if 'sp' not in record.available_relations and record.category in ('stars', 'ticket'):
         yield InfoRow('兑换资料', ('未取得同版 SP 贴纸兑换信息。',))
@@ -353,7 +358,7 @@ def _prize_rows(record, catalog, show_all, pickup_groups):
 def _detail(record, catalog, now, notes, visual_notes, selection):
     region = CURRENT_REGION.get()
     special_pool = any(p.resource_type in (17, 18) for p in record.items)
-    special_offer = any(p.reward_type in (17, 18) for p in record.offers)
+    special_offer = any(p.reward_type in (7, 17, 18) for p in record.offers)
     opening = (record.notice or record).start_at
     opened = opening is not None and opening <= now
     if special_pool and not opened:
@@ -365,7 +370,7 @@ def _detail(record, catalog, now, notes, visual_notes, selection):
         # A partial pool response may have only the exchange products.
         # Their own opening must still be confirmed before showing them.
         record = replace(record, offers=tuple(p for p in record.offers
-                              if p.reward_type not in (17, 18) or
+                              if p.reward_type not in (7, 17, 18) or
                               (opened and (p.notice or p).start_at is not None
                                and (p.notice or p).start_at <= now)))
     rows = [InfoRow(f'卡池 ID {record.id}', (*period(record), f'资料状态：{state(record, now)}'),
@@ -434,7 +439,7 @@ def _detail(record, catalog, now, notes, visual_notes, selection):
 
 
 def _list_row(record, now):
-    category = CATEGORY_NAMES.get(record.category, record.category or '分类未确认')
+    category = '免费十连' if record.free_ten else CATEGORY_NAMES.get(record.category, record.category or '分类未确认')
     flags = () if record.limited is None else ('限定' if record.limited else '非限定',)
     picks = tuple(f'{name} ID ' + '、'.join(map(str, ids)) for name, kind in CARD_TYPES.items()
                   if (ids := sorted({ref.id for ref in record.pickup_cards if ref.resource_type == kind})))
@@ -442,7 +447,7 @@ def _list_row(record, now):
     return InfoRow(record.title, (f'卡池 ID {record.id}', *period(record), f'资料状态：{state(record, now)}'),
                    record.image_url, f'/查卡池 {record.id}', image_kind='wide', kind='banner',
                    schedule=schedule(record, now, '卡池'),
-                   children=(InfoRow('分类', (' · '.join((category, *flags)),), kind='fact'), *up))
+                   children=(InfoRow('分类', (' '.join((category, *flags)),), kind='fact'), *up))
 
 
 def execute_gacha(query, repository, *, now=None):
@@ -504,20 +509,20 @@ def execute_gacha(query, repository, *, now=None):
         visual_notes += (coverage,)
     if not records:
         label = '当前时间窗内没有符合条件的卡池。' if mode == 'current' else '没有找到符合条件的卡池。'
-        return answer((InfoView(f'{region.label} · 卡池', label, footer=(*notes, HELP)),), 'no_results')
+        return answer((InfoView(f'{region.label} 卡池', label, footer=(*notes, HELP)),), 'no_results')
     if len(records) == 1 and term and (modes != {'list'} or categories or groups or kinds or title
                                        or selection.date_label or selection.id_label):
         return _detail(records[0], catalog, now, notes, visual_notes, selection)
 
     rows = (_list_row(record, now) for record in records)
-    subtitle = f'共 {len(records)} 个 · {region.zone_label}'
+    subtitle = f'共 {len(records)} 个  {region.zone_label}'
     if categories:
-        subtitle += ' · ' + '、'.join(label for key, label in CATEGORY_NAMES.items() if key in categories)
+        subtitle += '  ' + '、'.join(label for key, label in CATEGORY_NAMES.items() if key in categories)
     if selection.id_label:
-        subtitle += f' · ID {selection.id_label}'
+        subtitle += f'  ID {selection.id_label}'
     if selection.date_label:
-        subtitle += f' · {selection.date_label}'
-    view = list_view(f'{region.label} · {TITLES[mode]}', rows, subtitle=subtitle, notes=notes,
+        subtitle += f'  {selection.date_label}'
+    view = list_view(f'{region.label} {TITLES[mode]}', rows, subtitle=subtitle, notes=notes,
                      presentation='gacha', visual_footer=visual_notes)
     heading = {'list': '卡池', 'recent': '最近卡池'}.get(mode, TITLES[mode])
     if mode == 'recent' and state(records[0], now) == '已结束':

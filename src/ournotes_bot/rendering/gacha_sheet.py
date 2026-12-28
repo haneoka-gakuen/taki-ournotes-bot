@@ -35,7 +35,7 @@ def identity(c, pool, schedule, cy, detail, region):
     ident = f'#{pool.id}'
     c.text(x, cy, ident, size + 1.4, BLUE, space=53)
     x += min(53, width(ident, size + 1.4)) + 10
-    category = CATEGORY.get(pool.category, '')
+    category = '免费十连' if pool.free_ten else CATEGORY.get(pool.category, '')
     c.text(x, cy, category, size, PALE, space=65)
     if pool.limited:
         c.text(x + min(65, width(category, size)) + 8, cy, '限定', size, '#e6c9ff')
@@ -120,7 +120,7 @@ def header(c, pool, schedule, region, date_label=''):
     c.gradient(0, 37, 390, 168, '#323450', '#211f39', True)
     c.picture(pool.image_url, 13, 46, 364, 156, '暂无图像')
     title = short_title(pool) + (f'  {date_label}' if date_label else '')
-    frequency = ''
+    frequency = '限 1 次' if pool.free_ten else ''
     if pool.category in ('pass', 'ad') and len(pool.draws) == 1:
         d = pool.draws[0]
         cycle = {2: '每日', 3: '每周', 4: '每月'}.get(d.reset_type)
@@ -466,21 +466,35 @@ def coupons(c, y, offers, tickets, offset):
 def points(c, y, offers, faces, compact):
     groups = defaultdict(list)
     for item in offers:
-        card = faces.get(CardRef(item.reward_type, item.reward_id))
+        card = faces.get(CardRef(item.reward_type, item.reward_id)) if item.reward_type in KINDS else None
         key = (item.reward_type, item.cost, item.limit, item.reset_type, item.quantity,
-               card.rarity if card else None, item.reward_id if item.reward_type in (17, 18) else None)
+               card.rarity if card else None, item.reward_id if item.reward_type in (7, 17, 18) else None)
         groups[key].append(item)
     if not compact:
         y = price_bar(c, y, '招募点数')
     for key, values in groups.items():
         kind, cost, _, _, quantity, rarity, _ = key
         batch = f' ×{quantity}' if quantity != 1 else ''
-        if kind in (17, 18):
+        if kind == 7:
             offer = values[0]
-            c.picture(offer.image_url, 23, y+3, 47, 40)
-            c.text(74, y+23, f'#{offer.reward_id} '+('装饰贴纸' if kind == 17 else ('背景 '+offer.title).strip())+batch, 12.5, PALE, space=145)
-            price(c, y+23, offer)
-            y += 46
+            label = f'换为 #{offer.reward_id} 池 {quantity} 点'
+            lines = wrap(label, 190, 13.2)
+            height = max(46, len(lines) * 19 + 10)
+            for i, line in enumerate(lines):
+                c.text(31, y+height/2+(i-(len(lines)-1)/2)*19, line, 13.2, space=190)
+            price(c, y+height/2, offer)
+            y += height
+        elif kind in (17, 18):
+            offer = values[0]
+            name = '装饰贴纸' if kind == 17 else ('背景 '+offer.title).strip()
+            lines = wrap(f'#{offer.reward_id} {name}{batch}', 145, 12.5)
+            height = max(46, len(lines)*18+10)
+            cy = y + height/2
+            c.picture(offer.image_url, 23, cy-20, 47, 40)
+            for i, line in enumerate(lines):
+                c.text(74, cy+(i-(len(lines)-1)/2)*18, line, 12.5, PALE, space=145)
+            price(c, cy, offer)
+            y += height
         else:
             cards = [faces[CardRef(kind, p.reward_id)] for p in sorted(values, key=lambda o: o.reward_id)]
             if compact:
@@ -503,19 +517,31 @@ def points(c, y, offers, faces, compact):
     return y
 
 
+def shop_offers(pool):
+    # Ticket acquisition is already in the header. IDs in other namespaces can coincide.
+    return tuple(o for o in pool.offers if not (
+        pool.category == 'ticket' and not pool.ticket_from_event
+        and o.currency_type == 1 and o.reward_id == pool.ticket_id))
+
+
+def compact_shop(pool, offers):
+    # Transfers have their own price row and do not change the existing card grid.
+    goods = [o for o in offers if o.reward_type != 7]
+    return ((bool(goods) or not offers)
+            and all(o.currency_type == 7 and o.reward_type in KINDS for o in goods)
+            and (not pool.pickup_cards or len(goods) > 4))
+
+
 def exchange(c, y, sheet, faces, offset):
     pool = sheet.records[0]
     shops = defaultdict(list)
-    for offer in pool.offers:
-        if pool.category == 'ticket' and not pool.ticket_from_event and offer.reward_id == pool.ticket_id:
-            continue
+    visible = shop_offers(pool)
+    for offer in visible:
         shops[offer.currency_type, offer.shop_id, dates(offer, offset)].append(offer)
     if not shops:
         return y
     ends = {period[1] for _, _, period in shops}
-    compact = (all(k == 7 and all(v.reward_type in KINDS for v in values)
-                   for (k, _, _), values in shops.items())
-               and (not pool.pickup_cards or len(pool.offers) > 4))
+    compact = compact_shop(pool, visible)
     hint = '截止 ' + next(iter(ends)) if len(ends) == 1 and '' not in ends else ''
     y = c.title(y+9, '招募点数兑换' if compact else '兑换', hint, height=44)
     for (kind, _, period), offers in shops.items():

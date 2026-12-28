@@ -221,35 +221,73 @@ def _pool(record, detail, documents, image):
                    pickup_cards=tuple(sorted(pickups)), available_relations=relations)
 
 
+def _offer(key, shop, product, parse_time, image):
+    currency, reward = shop['currency'], product['reward']
+    kind = integer(reward['resourceType'], 1)
+    points = currency['resourceType'] == 7
+    name = language(reward.get('name', []), 'ja')
+    if product.get('paymentSteps') or product.get('paymentStepResourceCounts'):
+        return
+    if points and currency.get('kind', 'GachaPoint') != 'GachaPoint':
+        return
+    if points and kind == 7:
+        if reward.get('kind') != 'GachaPoint' or reward['resourceId'] == currency['resourceId']:
+            return
+        name = ''
+    elif points and kind == 17 and reward.get('kind') == 'Degree' and name.startswith('[ステッカー]'):
+        name = name.removeprefix('[ステッカー]').strip()
+    elif points and kind == 18 and reward.get('kind') == 'Background':
+        name = name.removeprefix('[背景]').strip()
+    elif kind not in ((2, 3) if points else (1,)):
+        return
+    starts = [parse_time(row.get('startAt')) for row in (shop, product)]
+    ends = [parse_time(row.get('endAt')) for row in (shop, product)]
+    start, end = max(filter(None, starts), default=None), min(filter(None, ends), default=None)
+    if start is not None and end is not None and start >= end:
+        logger.warning('交换所 %s 商品与开放时间不相交', key)
+        return
+    return GachaOffer(integer(int(key), 1), currency['resourceType'], integer(currency['resourceId'], 1),
+                      kind, integer(reward['resourceId'], 1), integer(reward['count'], 1),
+                      integer(product['cost'], 1), integer(product['limit']), integer(product['resetType']),
+                      start, end, name, image(reward.get('image')) if kind != 7 else '')
+
+
 def _offers(shops, currency_type, parse_time, image):
     for key, shop in shops.items():
-        currency = shop['currency']
-        if str(shop['id']) != key or integer(currency['resourceType']) != currency_type:
+        if str(shop['id']) != key or integer(shop['currency']['resourceType']) != currency_type:
             raise ValueError('exchange identity mismatch')
         for product in shop['products']:
-            reward = product['reward']
-            kind = integer(reward['resourceType'], 1)
-            name = language(reward.get('name', []), 'ja')
-            sticker = kind == 17 and reward.get('kind') == 'Degree' and name.startswith('[ステッカー]')
-            background = kind == 18 and reward.get('kind') == 'Background'
-            if kind not in ((2, 3) if currency_type == 7 else (1,)) and not (
-                    currency_type == 7 and (sticker or background)):
+            try:
+                item = _offer(key, shop, product, parse_time, image)
+            except INVALID:
+                # A malformed optional transfer must not remove the verified card exchanges.
+                reward = product.get('reward') if isinstance(product, dict) else None
+                if not isinstance(reward, dict) or reward.get('resourceType') != 7:
+                    raise
+                logger.warning('交换所 %s 转点商品无效', key)
                 continue
-            if product.get('paymentSteps') or product.get('paymentStepResourceCounts'):
-                continue
-            starts = [parse_time(row.get('startAt')) for row in (shop, product)]
-            ends = [parse_time(row.get('endAt')) for row in (shop, product)]
-            start, end = max(filter(None, starts), default=None), min(filter(None, ends), default=None)
-            if start is not None and end is not None and start >= end:
-                logger.warning('交换所 %s 商品与开放时间不相交', key)
-                continue
-            yield GachaOffer(integer(int(key), 1), currency_type, integer(currency['resourceId'], 1),
-                             kind, integer(reward['resourceId'], 1), integer(reward['count'], 1),
-                             integer(product['cost'], 1), integer(product['limit']), integer(product['resetType']),
-                             start, end, name, image(reward.get('image')))
+            if item is not None:
+                yield item
 
 
-def _intl_tickets(records, shops, offers, parse_time):
+def _point_products(record, offers, documents, transfer_ids):
+    for offer in offers:
+        if offer.currency_id != record.id:
+            continue
+        kind = offer.reward_type
+        # A dedicated shop can sell stickers and backgrounds even when point
+        # conversion is disabled. Do not infer grants or a reverse transfer.
+        if kind in (17, 18):
+            yield offer
+        elif not record.point_conversion_disabled:
+            if kind == 7:
+                if record.id in transfer_ids and offer.reward_id in transfer_ids:
+                    yield offer
+            elif str(offer.reward_id) in documents.get('cards' if kind == 2 else 'support-cards', {}):
+                yield offer
+
+
+def _sp_links(records, shops, offers, parse_time):
     # Link a product to its unique same-catalogue ticket. No JP shop numbers or
     # notice windows apply. A pool with an event ticket need not award SP seals.
     tickets = [r for r in records if r.category == 'ticket' and r.ticket_id]
@@ -263,7 +301,10 @@ def _intl_tickets(records, shops, offers, parse_time):
         linked = replace(offer, ticket_pool_id=ticket.id)
         result.setdefault(ticket.id, []).append(linked)
         shop = shops[str(offer.shop_id)]
-        name = language(shop['currency'].get('name', []), 'ja')
+        names = shop['currency'].get('name')
+        if not isinstance(names, list) or not names or not isinstance(names[0], str):
+            continue
+        name = names[0].strip()
         start = parse_time(shop.get('startAt'))
         if not start or start != ticket.start_at:
             continue
@@ -292,6 +333,15 @@ def with_gacha_details(records, documents, identity, parse_time, image):
         except INVALID:
             logger.warning('卡池 %d 详情无效，沿用列表资料', record.id)
         updated.append(jp_terms(record) if jp else record)
+    # Both ends of a point transfer must be present in this exact visible catalog.
+    entries = documents.get('gacha', {})
+    transfer_ids = set()
+    for record in updated:
+        row = entries.get(str(record.id)) if isinstance(entries, dict) else None
+        if (record.category == 'stars' and not record.point_conversion_disabled
+                and isinstance(row, dict) and str(row.get('id')) == str(record.id)
+                and row.get('__contentPreview', False) is False):
+            transfer_ids.add(record.id)
     tickets = {r.ticket_id: r.id for r in updated if jp and jp_sp_ticket(r)}
     for section, kind in (('points', 7), ('sp', 1)):
         if section not in data:
@@ -303,20 +353,16 @@ def with_gacha_details(records, documents, identity, parse_time, image):
                 offers = tuple(replace(p, notice=jp_exchange_period(p),
                                        ticket_pool_id=tickets.get(p.reward_id) if jp_sp_product(p) else None)
                                for p in offers)
-            elif kind == 1:
-                links = _intl_tickets(updated, data[section], offers, parse_time)
+            if kind == 1:
+                links = _sp_links(updated, data[section], offers, parse_time)
         except INVALID:
             logger.warning('卡池兑换资料无效，跳过 %s', section)
             continue
         for index, record in enumerate(updated):
             relations = record.available_relations | {section}
-            if kind == 7 and record.point_conversion_disabled:
-                related = ()
-            elif kind == 7:
-                related = tuple(p for p in offers if p.currency_id == record.id
-                                and (p.reward_type in (17, 18) or str(p.reward_id) in
-                                     documents.get('cards' if p.reward_type == 2 else 'support-cards', {})))
-            elif not jp:
+            if kind == 7:
+                related = tuple(_point_products(record, offers, documents, transfer_ids))
+            elif not jp or (record.category == 'stars' and not jp_sp_pool(record)):
                 related = tuple(links.get(record.id, ()))
             elif jp_sp_pool(record):
                 related = tuple(p for p in offers if jp_sp_product(p) and p.reward_id in tickets)

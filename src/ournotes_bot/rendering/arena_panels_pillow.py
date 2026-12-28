@@ -45,13 +45,15 @@ def _shade(c, row, i, target, y, height):
 
 
 def _five(c, model, region, y):
+    ids = model.get('bandIds') or (1, 2, 3, 4, 5)
+    step = 1480 / len(ids)
     for i, row in enumerate(model['rows']):
         if i % 20 == 0:
             c.rect(20, y, WIDTH - 20, y + _COLUMNS, _HEADER)
             c.text(100, y + 78, '档位', 45, MUTED, align='center')
             for j, color in enumerate(model['colors']):
-                cx = 328 + j * 296
-                logo(c, region, j + 1, cx, y + 74, 248, 136, _BANDS[j])
+                cx = 180 + (j + .5) * step
+                logo(c, region, ids[j], cx, y + 74, 248, 136, _BANDS[ids[j]-1])
                 c.line(cx - 144, y + _COLUMNS - 3, cx + 144, color, 6)
             y += _COLUMNS
         height = row['height']
@@ -59,7 +61,7 @@ def _five(c, model, region, y):
         p = row['position']
         c.place(100, y + height / 2, p, p, INK, size=44)
         for j, cell in enumerate(row['cells']):
-            cx = 328 + j * 296
+            cx = 180 + (j + .5) * step
             c.text(cx, y + 52, cell['text'], 56, cell['color'], True, 'center', 280)
             if delta := cell.get('change'):
                 c.text(cx, y + 104, delta['text'], 42, delta['color'], True, 'center', 280)

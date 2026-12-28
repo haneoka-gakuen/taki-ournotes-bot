@@ -197,7 +197,7 @@ def activity(points, hours, region):
     """Only measured, adjacent changes contribute. Missing time never counts as rest."""
     columns = ('观测区间', '跨度', '变化次数', 'AP 净变化', '均速 AP/h')
     end = points[-1][0] if points else 0
-    start = points[0][0] if hours is None and points else end - (hours or 0) * HOUR
+    start = points[0][0] if hours is None and points else end - round((hours or 0) * HOUR)
     rows, dots, sessions, coverage = [], [], [], []
     first = last = None
     count = total = pairs = 0
@@ -267,7 +267,7 @@ def speed_table(frames, period, hours, region, *, selected):
     finish = frames[-1]
     if not selected:
         return None
-    start = finish.stamp - hours * HOUR
+    start = frames[0].stamp if hours is None else finish.stamp - round(hours * HOUR)
     first = bisect_left(frames, start, key=lambda frame: frame.stamp)
     blocks = _speed_summary(frames[first:], selected, region)
     limited = len(frames) - first > MAX_INTERVALS + 1
@@ -320,7 +320,8 @@ def duel(frames, players, minutes, region):
     if not frames:
         return ()
     end = frames[-1].stamp
-    frames = [f for f in frames if end - minutes*MINUTE <= f.stamp <= end]
+    if minutes is not None:
+        frames = [f for f in frames if end - minutes*MINUTE <= f.stamp <= end]
     curves = [[], [], []]
     changes, summary = [], []
     leader = previous = None
@@ -354,13 +355,14 @@ def duel(frames, players, minutes, region):
         rate = _average(diff * HOUR, end-start) if diff is not None and end-start >= MINUTE else '—'
         summary.append((names[-1], item.name or '—', number(item.score), signed(diff), rate))
     fmt = '%H:%M:%S' if end-start < 4*MINUTE else '%m/%d %H:%M' if end-start >= DAY else '%H:%M'
-    ticks = tuple(clock(start+(end-start)*i//4, region, fmt) for i in range(5))
+    steps = 2 if end-start >= DAY else 4
+    ticks = tuple(clock(start+(end-start)*i//steps, region, fmt) for i in range(steps+1))
     result = [Block(_interval(start, end, region, date=True),
                     ('选手', '昵称', '当前 AP', '净增 AP', '时速 AP/h'), tuple(summary)),
               Block('双人 AP 走势', tuple(names), curves=tuple(map(tuple, curves[:2])), ticks=ticks,
                     bounds=(start, end)),
               Block(f'分差 A − B · 末次 {signed(curves[2][-1][1])} AP · 反超 {len(changes)} 次',
-                    (), curves=(tuple(curves[2]),), ticks=ticks, bounds=(start, end), markers=tuple(changes))]
+                    (), curves=(tuple(curves[2]),), ticks=ticks, bounds=(start, end), markers=tuple(changes), include_zero=True)]
     if changes:
         result.append(Block('反超记录', ('观测时间', '领先选手', '领先 AP'), tuple(
             (clock(t, region, '%m/%d %H:%M:%S'), 'A' if gap > 0 else 'B', number(abs(gap)))

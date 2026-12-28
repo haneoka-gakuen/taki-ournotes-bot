@@ -1285,7 +1285,7 @@ class PublicQueryContractTests(unittest.TestCase):
 
             # Local evidence remains complete, including position 2 on the same page as T10.
             for at in (now-16*24*hour+hour, now-5*hour+60000, now-4*hour, now-3*hour, now-hour, now):
-                query(2, 300)
+                query(12, 300)  # T12 is outside the declared 19 Haneoka milestones.
                 self.assertFalse(any(url.endswith('/timeline') for url in calls))
             result = query(2, 10, 300)
             self.assertEqual(sum(url.endswith('/timeline') for url in calls), 1)
@@ -1783,6 +1783,83 @@ class PublicQueryContractTests(unittest.TestCase):
         source = PublicQueries(fetch=fetch, clock=lambda: clock[0]/1000)
         source.arena = lambda region: PublicSnapshot(json.dumps(dict(entries=entries)).encode(), 0, 'arena')
         return SimpleNamespace(public_queries=source), calls
+
+    def test_five_leagues_share_one_header_and_reuse_single_league_player_rows(self):
+        from ournotes_bot.query.public_queries import execute_arena
+        from ournotes_bot.rendering.info_layout import render_info
+
+        repo, calls = self._arena_source([1797512074848, 0], fail=(3,))
+        answer = execute_arena('', repo, command='查激奏榜线', now=1797512075)
+        self.assertEqual(answer.status, 'partial')
+        before = len(calls)
+        sheets = []
+        pages = render_info(answer, capture=lambda sheet: sheets.append(sheet) or b'image')
+        self.assertEqual((len(pages), len(sheets), len(calls)), (1, 1, before))
+        sheet = sheets[0]
+        model = sheet.model
+        self.assertEqual((sheet.width, model['columns']), (8496, 5))
+        self.assertTrue(model['hasInsights'])
+        self.assertIsNone(model['logo'])
+        self.assertEqual(sum(label == '观测' for label, _ in model['labels']), 1)
+        self.assertEqual([b['band'] for b in model['boards']], [1, 2, 3, 4, 5])
+        for board in model['boards']:
+            self.assertNotIn('labels', board)
+            self.assertEqual([r['position'] for r in board['rows']], [1, 2, 3, 10, 50, 100, 200, 500, 1000])
+            self.assertIsNone(board['rows'][2]['profileId'])
+        self.assertTrue(all(r['score'] is None and not r['name'] for r in model['boards'][2]['rows']))
+        self.assertEqual(model['boards'][0]['rows'][0]['profileId'], '10000000001')
+        solo = execute_arena('MyGO', repo, command='查激奏榜线', now=1797512075)
+        render_info(solo, capture=lambda s: sheets.append(s) or b'image')
+        self.assertEqual(sheets[-1].model['boards'][0]['rows'], model['boards'][0]['rows'])
+        self.assertNotIn('grouped', sheets[-1].model)
+        self.assertEqual(sheets[-1].width, 1680)
+
+    def test_arena_ordered_band_subset_never_requests_unselected_leagues(self):
+        from ournotes_bot.query.public_queries import execute_arena
+        from ournotes_bot.rendering.cutoff_html import arena_roster_sheet
+
+        repo, calls = self._arena_source([1797512074848, 0])
+        answer = execute_arena('鸡狗,鸡 S2', repo, command='查激奏榜线', now=1797512075)
+        self.assertEqual(answer.status, 'success')
+        views = answer.views[0].arena.rosters
+        sheet = arena_roster_sheet(views, None, None)
+        self.assertEqual([b['band'] for b in sheet.model['boards']], [2, 1])
+        self.assertEqual(sum('/ranking?' in url for url in calls), 8)
+        self.assertEqual(sum(url.endswith('/timeline') for url in calls), 2)
+
+    def test_arena_declared_extended_cutoffs_and_tier_totals_are_separate(self):
+        import json
+        import time
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+
+        calls = []
+        limits = [{'threshold': 100, 'count': 9}, {'threshold': 200, 'count': 3}]
+        def fetch(url, *args):
+            calls.append(url)
+            data = dict(region='jp', seasonId=2, bandId=1)
+            if url.endswith('detail=tiers'):
+                data.update(population=dict(observedAtMs=12300, total=11, atLeast=limits))
+            else:
+                data.update(cutoffRanks=[2, 1, 10, 50, 100, 3], cutoffs=[
+                    dict(atMs=1000, scores=['120', '100', '80', '60']),
+                    dict(atMs=2000, scores=['116', '125', '99', '82', '63', '110'])])
+            return 200, json.dumps(data).encode(), {}
+
+        source = PublicQueries(fetch=fetch, clock=lambda: 23)
+        deadline = time.monotonic() + 5
+        self.assertEqual(source.arena_timeline('jp', 2, 1)[1], {1000: 120, 2000: 125})
+        extended = source.arena_cutoffs('jp', 2, 1, deadline=deadline)
+        self.assertEqual(extended[2], {2000: 116})
+        self.assertEqual(extended[3], {2000: 110})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(source.arena_population('jp', 2, 1, deadline=deadline),
+                         (12300, 11, ((200, 3), (100, 6), (0, 2))))
+        self.assertEqual(len(calls), 2)
+        limits[-1]['count'] = 10
+        source.cache.clear()
+        with self.assertRaises(PublicQueryError):
+            source.arena_population('jp', 2, 1, deadline=deadline)
 
     def test_arena_five_bands_reuse_pages_and_keep_partial_rows(self):
         from ournotes_bot.query.public_queries import execute_arena

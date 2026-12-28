@@ -148,3 +148,42 @@ main.arena .entry {--line:222px}
 }
 .rank-ring > img {grid-area:1/1; width:100px; height:100px}
 .rank-ring > span {grid-area:1/1; display:flex; justify-content:safe center; width:74px}
+
+/* Keep the original arena-rank .av-logo tint, dimensions and bottom edge. */
+.arena .league {
+  display:flex; justify-content:center; align-items:center; height:157px;
+  color:var(--soft); font-size:48px; border-bottom:6px solid var(--band);
+  background:linear-gradient(0deg,color-mix(in srgb,var(--band) 14%,transparent),transparent),#2b2d4e;
+}
+.arena .league img {height:136px; width:242px; object-fit:contain; filter:drop-shadow(0 3px 4px #0b153754)}
+.arena .league[data-band="3"] img {width:257px}
+.arena .league[data-band="4"] img {width:252px}
+.arena .league-chart {display:block; width:100%}
+
+main.standings.leagues {
+  display:grid; grid-template-columns:repeat(var(--count),1680px); gap:0 24px; background:#15162b;
+}
+.leagues section+section {margin-top:0}
+.leagues .stage {
+  grid-column:1/-1; display:flex; align-items:center; justify-content:space-between;
+  padding:calc(12px + var(--count)*8px) calc(18px + var(--count)*16px); flex-wrap:wrap;
+}
+.leagues .stage>div {gap:calc(14px + var(--count)*10px)}
+.leagues .stage h1 {font-size:calc(32px + var(--count)*20px)}
+.leagues .stage strong {font-size:calc(30px + var(--count)*12px)}
+.leagues .stage>div:first-child>span,.leagues .stage .labels,.leagues .stage .labels b {
+  font-size:calc(16px + var(--count)*12px);
+}
+.leagues .stage .labels b {margin-left:calc(6px + var(--count)*4px)}
+.leagues .league {height:220px}
+.leagues .league img {height:182px; width:352px}
+
+.arena .record:has(.comparisons) {
+  grid-template-rows:auto auto auto auto;
+  grid-template-areas:"face name" "face pid" "stats stats" "diff diff";
+}
+.arena .record .comparisons {
+  display:flex; flex-wrap:wrap; gap:4px 20px; grid-area:diff; color:var(--soft);
+  font-size:29px; line-height:1.2; font-variant-numeric:tabular-nums;
+}
+.arena .record .comparisons span {white-space:nowrap}

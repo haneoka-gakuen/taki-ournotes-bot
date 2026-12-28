@@ -52,12 +52,16 @@ def _base_height(row, full):
 
 
 def _term_height(period, dual):
+    if not dual and not period['banner']:
+        return max(146, 40 + len(period['rows'])*78)
     if period['outside']:
         return 195 if dual else 122
     return (175 if dual else 48) + max(0 if dual else 287, len(period['rows']) * 78)
 
 
 def _groups(group, dual):
+    if group.get('insights'):
+        yield (), group['insightHeight']
     periods = group['periods']
     step = 2 if dual else 1
     for i in range(0, len(periods), step):
@@ -413,6 +417,10 @@ def _draw(c, sheet, dual):
             c.text(1635, y+161, scope, 34, MUTED, align='right', width=370 if group['origins'] else 780)
             y += 240
             for index, (values, h) in enumerate(_groups(group, dual)):
+                if not values:
+                    art(group['insights'], 0, y, 1680, h)
+                    y += h
+                    continue
                 if index % 2:
                     c.rect(0, y, 1680, y+h, ROW)
                 for col, term in enumerate(values):
@@ -421,7 +429,7 @@ def _draw(c, sheet, dual):
                     art(term['banner'], x, y+15, 265 if two else 200 if term['outside'] else 405,
                         114 if two else 85 if term['outside'] else 174)
                     tx = x + (286 if two else 221 if term['outside'] else 0)
-                    ty = y + (40 if two or term['outside'] else 225)
+                    ty = y + (40 if two or term['outside'] or not term['banner'] else 225)
                     fmt = '%Y/%m/%d' if any(t and int(at(t, '%Y')) != page['year'] for t in
                                            (term['start'], term['end'])) else '%m/%d'
                     c.text(tx, ty, f"#{term['id']}  {at(term['start'], fmt)}–{at(term['end'], fmt)}", 31, CYAN, width=464)

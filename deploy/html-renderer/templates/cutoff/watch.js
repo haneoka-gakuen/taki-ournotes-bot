@@ -229,6 +229,7 @@ async function renderWatch(main) {
   function group(h){
     const origins=h.origins?.length?'<div class="w-origin">'+h.origins.map(o=>label(esc(o))).join('')+'</div>':''
     return '<section><div class="w-profile-head">'+identity(h.player)+origins+who+'</div>'+
+      (h.insights?'<img style="display:block;width:100%" alt="" src="'+esc(h.insights)+'">':'')+
       '<div class="w-seasons">'+h.periods.map(term).join('')+'</div></section>'
   }
 

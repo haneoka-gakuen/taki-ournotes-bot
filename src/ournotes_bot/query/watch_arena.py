@@ -93,7 +93,7 @@ def arena_latest(repository, region, season, band, *, deadline, position=None, p
 
 
 def arena_race_frames(repository, region, season, band, duration, deadline, *, positions=range(1, 11),
-                      snapshot=None, confirmed=None):
+                      snapshot=None, confirmed=None, bounds=None):
     """Use the existing race's limited token bridge, never expose its aliases or mix scopes."""
     store = getattr(repository, 'arena_history', None)
     if not store or not store.enabled:
@@ -102,24 +102,33 @@ def arena_race_frames(repository, region, season, band, duration, deadline, *, p
     sid = season['seasonId']
     request = ArenaRequest(region=region, band=band, mode='榜单', first=1, last=100)
     page = snapshot
-    if page is None:
+    if page is None and bounds is None:
         try:
             page = source.board(request, sid, deadline=deadline)
         except PublicQueryError as exc:
             page = exc
     now = int(source.clock() * 1000)
+    start, stop = bounds if bounds is not None else (None, None)
     live, series, errors = _collect(source, region, band, [season], range(1, 101), (), 'race',
-                                    None, None, duration, store, None, now, {(band, 1): page})
+                                    start, stop, duration, store, None, now, {(band, 1): page})
     finish = next((slot.row.observed_ms for slot in live.values()
                    if slot.row.state in ('value', 'source_zero', 'null', 'missing')), None)
     timeline = series[sid]
-    if not live and now > season['endAt'] and not any(p == 0 for p, _ in errors):
+    if bounds is not None:
+        timeline = {t: row for t, row in timeline.items() if start <= t <= stop}
+        finish = next((t for t in reversed(timeline) if any(
+            p in positions and slot.score is not None for p, slot in timeline[t].items())), None)
+        if finish is not None:
+            timeline = {t: row for t, row in timeline.items() if t <= finish}
+    elif not live and now > season['endAt'] and not any(p == 0 for p, _ in errors):
         finish = _latest_finish(timeline, season['startAt'], season['endAt'])
         if finish is not None:
             timeline = {t: row for t, row in timeline.items() if finish-duration <= t <= finish}
             errors = ()
     if errors or not timeline or next(reversed(timeline)) != finish:
         return (), {}
+    if bounds is None:
+        timeline = {t: row for t, row in timeline.items() if finish-duration <= t <= finish}
     if confirmed is not None:
         if confirmed.stamp != finish or any(
                 item.position not in live or live[item.position].profile != key or

@@ -155,14 +155,31 @@ def _timings(c, x, y, width, fields, size=31):
         x += (a + b + 12) * scale + gap
 
 
+def _wide_head(c, page, height):
+    n = page['columns']
+    c.rig(c.width//2 - 500)
+    title, size = 32 + 20*n, 16 + 12*n
+    edge, y = 18 + 16*n, height / 2
+    c.text(edge, y, page['title'], title, INK, True)
+    left = edge + measure(page['title'], title, True) + 14 + 10*n
+    season = f"第 {page['event']['id']} 赛季"
+    c.text(left, y, season, 30 + 12*n, _UP, True)
+    left += measure(season, 30 + 12*n, True) + 14 + 10*n
+    c.text(left, y, _scope(page), size, MUTED)
+    left += measure(_scope(page), size) + 20*n
+    fields = [*page.get('seasonDates', ()), *page['labels']]
+    _timings(c, left, y, c.width-left-edge, fields, size)
+
+
 def _arena_head(c, page, board, art):
     c.rig(220)
     event = page['event']
-    if not art.paste(c, page.get('logo'), 38, 28, 228, 96):
+    offset = 42 if page.get('grouped') else 298
+    if not page.get('grouped') and not art.paste(c, page.get('logo'), 38, 28, 228, 96):
         logo(c, page['server'], page['band'], 152, 76, 228, 96, board['title'])
     title = page['title']
-    c.text(298, 76, title, 69, INK, True, width=584)
-    left = 330 + min(584, measure(title, 69, True))
+    c.text(offset, 76, title, 69, INK, True, width=584)
+    left = offset + 32 + min(584, measure(title, 69, True))
     c.text(left, 80, f"第 {event['id']} 赛季", 46, _UP, True, width=242)
     c.text(c.width - 42, 80, _scope(page), 41, MUTED, align='right', width=c.width - left - 314)
     _timings(c, 42, 166, c.width - 84, page['labels'], 40)
@@ -315,7 +332,9 @@ def _arena_profile(c, row, x, cy, width, dense):
     avatar = row.get('favorite') or {}
     face = (80 if dense else 92) if avatar.get('art') or avatar.get('id') else 0
     ident, level = row.get('profileId'), row.get('playerLevel')
-    center = cy - (20 if level is not None else 0)
+    details = row.get('comparisons') or ()
+    changes = wrap('  '.join(details), width, 29) if details else ()
+    center = cy - (20 if level is not None else 0) - 17*len(changes)
     left = x + face + (14 if face else 0)
     available = width - (left - x)
     size = 33 if dense else 37
@@ -333,6 +352,9 @@ def _arena_profile(c, row, x, cy, width, dense):
         c.text(left, center + (height - 34) / 2, f'ID {ident}', 27, MUTED, width=available)
     if level is not None:
         c.text(x, center + max(height, face) / 2 + 24, f'等级 {level}', 30, MUTED, width=width)
+    for index, line in enumerate(changes):
+        dy = (34 if level is not None else 0) + 34*index
+        c.text(x, center + max(height, face)/2 + 24 + dy, line, 29, MUTED, width=width)
     return face, center - face / 2
 
 
@@ -374,6 +396,8 @@ def _score(c, page, row, right, y, width, height, limits):
     if score is not None:
         prefix = '异常 ' if row.get('abnormal') else ''
         c.text(right, top, prefix + number(int(score)), size, INK, True, 'right', width)
+    elif page.get('grouped'):
+        c.text(right, top, '—', size, MUTED, True, 'right', width)
     if gap is not None:
         value = int(gap)
         if value:
@@ -397,14 +421,14 @@ def _row(c, page, board, art, card_face, x, y, width, height, index, limits, dec
     c.rect(x, y, x + width - 1, y + height - 1, color, '#62babf' if selected else None)
     cy = y + height / 2
     arena = page['arena']
-    change = not arena and (row.get('entry') or rank is not None and row.get('previous') is not None)
+    change = row.get('entry') or rank is not None and row.get('previous') is not None
     c.place(x + (76 if arena else 61), cy - (26 if change else 0), position, rank, INK, width=106,
             size=37 if dense else 40)
-    if not arena:
+    if change:
         shift = 40 if dense else 45
         if rank is not None and 1 <= rank <= 100:
             shift = 60 if rank != position else 48
-        _movement(c, row, x + 61, cy + shift)
+        _movement(c, row, x + (76 if arena else 61), cy + shift)
 
     # Reserve the same columns across a board. Missing portraits or slots never
     # shift a player's score or another member's deck into a different position.
@@ -448,7 +472,18 @@ def _row(c, page, board, art, card_face, x, y, width, height, index, limits, dec
 
 
 def _board(c, page, board, art, card_face, x, y, width, row_height):
-    if not page['arena']:
+    if page.get('grouped'):
+        color = board['color']
+        mix = zip(ImageColor.getrgb('#2b2d4e'), ImageColor.getrgb(color))
+        tint = '#%02x%02x%02x' % tuple(round(a*.86 + b*.14) for a, b in mix)
+        h = 220 if page['columns'] > 1 else 157
+        c.gradient(x, y, x + width, y + h - 6, '#2b2d4e', tint)
+        c.line(x, y + h - 3, x + width, color, 6)
+        w, mark = (352, 182) if h == 220 else ({3: 257, 4: 252}.get(board['band'], 242), 136)
+        if not art.paste(c, board.get('logo'), x+(width-w)/2, y+(h-mark-6)/2, w, mark):
+            c.text(x+width/2, y+h/2, board['title'], 48, MUTED, True, 'center', width-84)
+        y += h
+    elif not page['arena']:
         _board_head(c, page, board, art, x, y, width)
         y += 141
     deck_enabled = any(row.get('cards') for row in board['rows'])
@@ -460,13 +495,17 @@ def _board(c, page, board, art, card_face, x, y, width, row_height):
     for i in range(len(board['rows'])):
         _row(c, page, board, art, card_face, x, y, width, row_height, i, limits, deck_enabled, photo)
         y += row_height
+    if board.get('insights'):
+        art.paste(c, board['insights'], x, y, width, board['insightHeight'])
 
 
 @reclaim_after_render
 def paint(sheet, card_face):
     page = sheet.model
     columns = page['columns']
-    width = (sheet.width - 32 * (columns - 1)) // columns
+    spread = page.get('grouped') and columns > 1
+    gutter = 24 if spread else 32
+    width = (sheet.width - gutter * (columns - 1)) // columns
     if page['arena']:
         header = 218 if page['labels'] else 146
     else:
@@ -474,6 +513,8 @@ def paint(sheet, card_face):
             406 if page['event'].get('banner') in sheet.assets else 244)
     row_height = 174 if page['dense'] else 220
     groups = []
+    if spread:
+        header = 82 + 36 * columns
     y = header
     boards = page['boards']
     if not any(row.get('cards') or row.get('thumbnail') or any(v is not None for v in row.get('gains') or ())
@@ -482,6 +523,8 @@ def paint(sheet, card_face):
                     (row['rank'] != row['position'] or row.get('entry') or row.get('previous') is not None)
                     for board in boards for row in board['rows'])
         row_height = 174 if page['arena'] or extra else 128
+    if page['arena'] and any(r.get('comparisons') for b in boards for r in b['rows']):
+        row_height = max(row_height, 244)
     # A tied badge, tie caption and movement arrow share the same vertical rail.
     if not page['arena'] and any(
             row.get('rank') and row['rank'] <= 100 and row['rank'] != row['position'] and
@@ -494,6 +537,8 @@ def paint(sheet, card_face):
             y += 38 if columns > 1 else 24
         groups.append((y, group))
         count = max(len(board['rows']) for board in group)
+        if page.get('grouped'):
+            y += (220 if spread else 157) + max(b.get('insightHeight', 0) for b in group)
         y += (0 if page['arena'] else 141) + row_height * count
     note_size, line_height = (46, 62) if page['arena'] else (31, 45)
     notes = [line for note in page.get('notes', ()) for line in wrap(note, sheet.width - 94, note_size)]
@@ -505,13 +550,15 @@ def paint(sheet, card_face):
         art = _Artwork(sheet.assets, tiles)
         c = Sheet(height, width=sheet.width)
         try:
-            if page['arena']:
+            if spread:
+                _wide_head(c, page, header)
+            elif page['arena']:
                 _arena_head(c, page, boards[0], art)
             else:
                 _mast(c, page, art, header)
             for top, group in groups:
                 for j, board in enumerate(group):
-                    _board(c, page, board, art, card_face, j * (width + 32), top, width, row_height)
+                    _board(c, page, board, art, card_face, j * (width + gutter), top, width, row_height)
             for plot in plots:
                 _arena_plot(c, page, plot, y)
                 y += 605

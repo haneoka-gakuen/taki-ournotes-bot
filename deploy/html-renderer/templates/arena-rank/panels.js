@@ -37,8 +37,9 @@ async function drawArenaPanel(d, main) {
   }
 
   function overview() {
-    const columns = '<div class="av-band-row av-bands"><div>档位</div>' +
-      d.colors.map((tone, i) => '<div class="av-logo" style="--tone:' + tone + '">' + logo(i + 1) +
+    const grid = 'grid-template-columns:160px repeat(' + d.colors.length + ', minmax(0,1fr));'
+    const columns = '<div class="av-band-row av-bands" style="' + grid + '"><div>档位</div>' +
+      d.colors.map((tone, i) => '<div class="av-logo" style="--tone:' + tone + '">' + logo(d.bandIds ? d.bandIds[i] : i + 1) +
         '</div>').join('') + '</div>'
     return d.rows.map((row, i) => {
       const values = row.cells.map((cell, j) =>
@@ -47,7 +48,7 @@ async function drawArenaPanel(d, main) {
         (cell.change ? text(cell.change, 'av-net') : '') + '</div>' : '') +
         (row.meter ? '<div class="av-bars">' + meter(cell) + '</div>' : '') + '</div>').join('')
       return (i % 20 === 0 ? columns : '') +
-        '<div class="av-band-row av-data' + shade(row, i) + '" style="height:' + row.height +
+        '<div class="av-band-row av-data' + shade(row, i) + '" style="' + grid + 'height:' + row.height +
         'px">' + position(row.position, row.position, row.suffix) + values + '</div>'
     }).join('')
   }

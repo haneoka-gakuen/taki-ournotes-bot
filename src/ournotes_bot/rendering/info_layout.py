@@ -412,6 +412,14 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
                 answer.status == 'data_unavailable' and any(row.plot for row in view.rows)):
             return ()
     if len(answer.views) == 1 and answer.views[0].arena is not None:
+        rosters = answer.views[0].arena.rosters
+        if rosters:
+            from ..query.contracts.info import info_text
+            from .cutoff_html import arena_roster_sheet
+            from .ranking_layout import render_sheet
+            render = capture or render_sheet
+            sheet = arena_roster_sheet(rosters, art if capture else load, load_profile)
+            return (InfoPage(info_text(rosters), render(sheet)),)
         if capture:
             view = answer.views[0]
             if view.arena.standings is None:

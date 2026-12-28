@@ -10,6 +10,7 @@ from .ranking_insights import Block
 
 # Haneoka's cutoffs[].scores follows displayed ranks, not row offsets.
 ARENA_HISTORY_RANKS = (1, 10, 50, 100)
+ARENA_CUTOFF_RANKS = (*range(1, 11), *range(20, 101, 10))
 
 
 def observation_age_seconds(server_ms: int, observed_ms: int, fetched_at: float, now: float) -> float:
@@ -49,6 +50,9 @@ class ArenaRow:
     entry: str | None = None
     # Only for overview completeness. A stale score remains ineligible for history.
     trusted_stale_age_seconds: float | None = None
+    previous_rank: int | None = None
+    player_delta: int | None = None
+    ahead: int | None = None
 
 
 @dataclass(frozen=True)

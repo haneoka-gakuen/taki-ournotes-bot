@@ -414,8 +414,51 @@ class PublicQueries:
 
         return self.read(path, ttl=120, project=project, deadline=_reply_limit(deadline))
 
-    def arena_timeline(self, region, season, band, *, deadline=None, limited=None):
-        """Read the four historical rank series, never the single standings snapshot."""
+    def arena_population(self, region, season, band, *, deadline):
+        """Convert Haneoka's cumulative threshold counts into disjoint bins for this league."""
+        region = region_value(region)
+        if any(type(v) is not int or v < 1 for v in (season, band)):
+            raise PublicQueryError('invalid_arguments', '激奏赛季或乐队无效。')
+        path = f'/api/v1/game/records/{region}/arena/seasons/{season}/leagues/{band}/timeline?detail=tiers'
+
+        def project(snapshot, value):
+            for key, expected in (('region', region), ('seasonId', season), ('bandId', band)):
+                if key in value and str(value[key]) != str(expected):
+                    raise PublicQueryError('invalid_source', '激奏人数身份不一致。')
+            data = value.get('population')
+            if data is None:
+                return None
+            if not isinstance(data, dict):
+                raise PublicQueryError('invalid_source', '激奏人数格式异常。')
+            at = integer(data.get('observedAtMs'), minimum=1)
+            timestamp(at)
+            total = integer(data.get('total'))
+            thresholds = {0: total}
+            seen = set()
+            for row in objects(data.get('atLeast')):
+                minimum = integer(row.get('threshold'))
+                count = integer(row.get('count'))
+                if minimum in seen or count > total or minimum == 0 and count != total:
+                    raise PublicQueryError('invalid_source', '段位人数与总人数不一致。')
+                thresholds[minimum] = count
+                seen.add(minimum)
+            bins = []
+            higher = 0
+            for minimum, count in sorted(thresholds.items(), reverse=True):
+                if count < higher:
+                    raise PublicQueryError('invalid_source', '段位累计人数异常。')
+                bins.append((minimum, count - higher))
+                higher = count
+            return at, total, tuple(bins) if seen else ()
+
+        return self.read(path, ttl=1800, project=project, deadline=deadline)
+
+    def arena_cutoffs(self, region, season, band, *, deadline=None):
+        """Project all declared milestones from the same cached response as the legacy four."""
+        return self.arena_timeline(region, season, band, deadline=deadline, extended=True)
+
+    def arena_timeline(self, region, season, band, *, deadline=None, limited=None, extended=False):
+        """Decode declared AP cutoffs. A standings snapshot is never historical series data."""
         region = region_value(region)
         if any(type(v) is not int or v < 1 for v in (season, band)):
             raise PublicQueryError('invalid_arguments', '激奏赛季或乐队无效。')
@@ -435,6 +478,8 @@ class PublicQueries:
                         or not series.keys() <= set(declared)):
                     raise PublicQueryError('invalid_source', '激奏历史榜线档位声明无效。')
                 ranks = tuple(declared)
+                if extended:
+                    series.update((rank, {}) for rank in ranks if rank <= 100)
             previous = 0
             for i, item in enumerate(objects(value.get('cutoffs'))):
                 if i % 128 == 0:
@@ -442,7 +487,7 @@ class PublicQueries:
                 at = integer(item.get('atMs'), minimum=1)
                 timestamp(at)
                 scores = item.get('scores')
-                if at <= previous or not isinstance(scores, list) or len(scores) not in (len(series), len(ranks)):
+                if at <= previous or not isinstance(scores, list) or len(scores) not in (len(ARENA_HISTORY_RANKS), len(ranks)):
                     raise PublicQueryError('invalid_source', '激奏历史榜线顺序或档位异常。')
                 previous = at
                 # Older compact rows keep their fixed four-column order even in a mixed response.
@@ -462,12 +507,13 @@ class PublicQueries:
         return self.read(path, ttl=180, project=project, deadline=deadline, limited=limited,
                          background=limited is not None)
 
-    def arena_timelines(self, region, season, bands, *, rate_limited=False):
-        """Fetch only the five-band overview's history, after the current pages."""
-        deadline = _reply_limit(time.monotonic() + _OVERVIEW_HISTORY_BUDGET)
+    def arena_timelines(self, region, season, bands, *, rate_limited=False, deadline=None):
+        """One timeline per league, sharing the foreground deadline and rate limit."""
+        limit = _reply_limit(time.monotonic() + _OVERVIEW_HISTORY_BUDGET)
+        deadline = min(limit, deadline) if deadline is not None else limit
 
         def read_band(band, limited, end):
-            return self.arena_timeline(region, season, band, deadline=end, limited=limited)
+            return self.arena_timeline(region, season, band, deadline=end, limited=limited, extended=True)
 
         items = (((season, band), band) for band in bands)
         return self._arena_batch(items, read_band, 'arena-history', deadline,

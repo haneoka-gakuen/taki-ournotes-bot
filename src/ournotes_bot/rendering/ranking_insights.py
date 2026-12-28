@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import ceil
 
-from .night_board import BASE, CYAN, DOWN, INK, LINE, MUTED, PALETTE, RAIL, ROW, UP, Sheet, measure, wrap
+from .night_board import BASE, CYAN, DOWN, INK, LINE, MUTED, PALETTE, RAIL, ROW, UP, Sheet, measure, tones, wrap
 from .ranking_html_assets import attach
 
 WIDTH = 1680
@@ -18,6 +18,14 @@ _STEP = 62
 
 def _columns(block):
     columns = list(zip(block.columns, *block.rows))
+    # Keep the same rank columns aligned across leagues, regardless of digit count.
+    if block.columns[0] == '观测区间' and len(columns) > 1:
+        lead = 470 if any('/' in value for value in columns[0]) else 340
+        return (lead,) + ((_BODY-lead)/(len(columns)-1),)*(len(columns)-1)
+    if block.columns == ('位置', '昵称', '当前 AP', '净增 AP', '时速 AP/h'):
+        return 190, 512, 296, 281, 321
+    if block.columns[0] in ('赛季', '活动') and all(c.startswith('T') for c in block.columns[1:]):
+        return (200,) + (1400/(len(columns)-1),)*(len(columns)-1)
     widths = [max(154, ceil(max(measure(v, _SIZE, True) for v in col))+48) for col in columns]
     # Give long titles and nicknames the remaining space, then wrap at full size.
     remaining = _BODY
@@ -42,15 +50,16 @@ def _chart(c, block, y):
     if not values:
         return
     low, high = min(values), max(values)
-    if not block.columns:
+    if block.include_zero:
         low, high = min(low, 0), max(high, 0)
     if high == low:
-        low -= 1
+        low = max(1, low-1) if block.rank_axis else low-1
         high += 1
     begin, end = block.bounds
+    colors = tuple(tones(block.positions).values()) if block.positions else PALETTE
     for i, name in enumerate(block.columns):
         x = 58 + i * (1560 / len(block.columns))
-        c.rect(x, y+20, x+16, y+60, PALETTE[i])
+        c.rect(x, y+20, x+16, y+60, colors[i])
         c.text(x+32, y+40, name, 42, INK, True)
     top = y + (122 if block.columns else 48)
     left = max(220, 64+max(measure(f'{v:,}', 40) for v in (low, high)))
@@ -58,17 +67,17 @@ def _chart(c, block, y):
 
     def coord(t, value):
         x = left+(right-left)*(t-begin)/max(1, end-begin)
-        return x, top+342*(high-value)/(high-low)
+        return x, top+342*((value-low) if block.rank_axis else (high-value))/(high-low)
 
     for v in sorted({low, high, 0 if low < 0 < high else (low+high)//2}):
         _, at = coord(begin, v)
         c.line(left, at, right, MUTED if v == 0 else LINE, 3)
-        c.text(left-22, at, f'{v:,}', 40, MUTED, align='right')
+        c.text(left-22, at, ('T' if block.rank_axis else '') + f'{v:,}', 40, MUTED, align='right')
     for i, label in enumerate(block.ticks):
         x = left+(right-left)*i/(len(block.ticks)-1)
         c.text(x, top+403, label, 40, MUTED, align='center')
     for i, path in enumerate(block.curves):
-        color = PALETTE[i] if block.columns else CYAN
+        color = colors[i] if block.columns else CYAN
         previous = None
         for j, (t, value, broken) in enumerate(path):
             x, at = coord(t, value)
@@ -133,3 +142,55 @@ def artwork(blocks, files):
         return dict(insights=attach(files, canvas.image), insightHeight=height)
     finally:
         canvas.image.close()
+
+
+def overview_artwork(result, files, window):
+    """Small multiples keep close AP cutoffs distinct without inventing observations."""
+    trends = [t for t in result.trends if t.kind == 'day']
+    start, end = window
+    paths = {t.position: [p for p in t.points if start <= p.observed_ms <= end] for t in trends}
+    if not paths or start >= end:
+        return {}
+
+    colors = tones(paths)
+    cells = []
+    widest = 1
+    for rank, line in paths.items():
+        if len(line) < 2:
+            cells.append((rank, (), None, None, '—'))
+            continue
+        low, high = min(p.ap for p in line), max(p.ap for p in line)
+        label = f'{low:,}–{high:,}' if high != low else f'{low:,}'
+        widest = max(widest, measure(label, 40) + measure(f'T{rank}', 43, True) + 85)
+        cells.append((rank, line, low, high, label))
+    columns = min(2 if len(cells) in (2, 4) else 3, max(1, int(_BODY // widest)), len(cells))
+    width, step = _BODY / columns, 258
+    height = 36 + step * ceil(len(cells) / columns)
+    c = Sheet(height, width=WIDTH)
+    try:
+        c.line(40, 1, WIDTH-40, LINE, 3)
+        for i, (rank, line, low, high, label) in enumerate(cells):
+            y = 16 + i // columns * step
+            left = 40 + i % columns * width
+            right = left + width
+            left += 30
+            right -= 30
+            color = colors[rank]
+            c.text(left, y+47, f'T{rank}', 43, color, True)
+            c.text(right, y+47, label, 40, INK, align='right')
+            if not line:
+                continue
+            for dy in (100, 162, 224):
+                c.line(left, y+dy, right, LINE, 2)
+            previous = None
+            for j, point in enumerate(line):
+                x = left + (right-left)*(point.observed_ms-start)/(end-start)
+                at = y + (162 if high == low else 100 + (high-point.ap)*124/(high-low))
+                if previous and not point.break_before:
+                    c.draw.line(c.xy(*previous, x, at), color, c.px(6))
+                if j == 0 or point.break_before or j == len(line)-1 or line[j+1].break_before:
+                    c.draw.ellipse(c.xy(x-8, at-8, x+8, at+8), color)
+                previous = x, at
+        return dict(insights=attach(files, c.image), insightHeight=height)
+    finally:
+        c.image.close()

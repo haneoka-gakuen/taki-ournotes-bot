@@ -11,7 +11,7 @@ from typing import Iterable
 
 from ..domain.ranking_insights import Block, compare_periods, daily_scores, signed
 from ..domain.arena_history import (
-    ARENA_HISTORY_RANKS, ArenaPage, ArenaResult, ArenaRow, ArenaSlot, Point, SeasonComparison, Trend,
+    ARENA_CUTOFF_RANKS, ARENA_HISTORY_RANKS, ArenaPage, ArenaResult, ArenaRow, ArenaSlot, Point, SeasonComparison, Trend,
 )
 from ..domain.player_watch import player_detail
 from ..domain.public_queries import ArenaRequest, PublicQueryError, PublicSnapshot
@@ -51,7 +51,7 @@ def _selection(view, positions, target):
         ordered = OVERVIEW
     elif view == "race" and not ordered:
         ordered = tuple(range(1, 11))
-    elif view in ("near", "board") and 1 <= len(ordered) <= 100:
+    elif view in ("near", "board") and 1 <= len(ordered) <= (101 if view == "near" else 100):
         if ordered[-1] - ordered[0] + 1 != len(ordered):
             raise PublicQueryError("invalid_arguments", "附近与榜单需要连续位置。")
     elif not (view == "lines" and 1 <= len(ordered) <= 6 or view == "seasons" and len(ordered) == 1):
@@ -302,7 +302,13 @@ def _rank_scores(position, timeline: _Timeline, archive, now, keep, by_rank):
 def _archives(source, result, seasons, positions, live, now, prefetched):
     """Read at most one timeline per requested league, outside the store transaction."""
     reader = getattr(source, "arena_timeline", None)
-    needed = set(positions).intersection(ARENA_HISTORY_RANKS)
+    needed = set(positions).intersection(ARENA_CUTOFF_RANKS)
+    if needed.difference(ARENA_HISTORY_RANKS):
+        extended = getattr(source, 'arena_cutoffs', None)
+        if extended:
+            reader = extended
+        elif prefetched is None:
+            needed.intersection_update(ARENA_HISTORY_RANKS)
     archives, used, failures = {}, set(), []
     if (prefetched is None and not reader) or not needed or result.view in ("near", "board"):
         return archives, result
@@ -379,6 +385,44 @@ def _trend_end(row, samples):
     if row.observed_ms is not None or row.state != "unknown_time":
         return row.observed_ms
     return next((t for t in reversed(samples) if samples[t] is not None), None)
+
+
+def _near_rows(rows, live, season, region, band, store, near):
+    """Read an hour of already-scoped identities once. An AP cutoff is never a player."""
+    if near:
+        rows = tuple(replace(row, ahead=_gap(live[row.position-1], live.get(row.position)))
+                     if row.position-1 in live else row for row in rows)
+    read = getattr(store, 'player_frames', None)
+    if not read or not getattr(store, 'enabled', False):
+        return rows
+    players = {p: s.profile for p, s in live.items()
+               if p <= 100 and s.profile and s.score is not None and s.row.observed_ms}
+    if not players:
+        return rows
+    stamps = [live[p].row.observed_ms for p in players]
+    period = dict(season, startAt=max(season['startAt'], min(stamps)-_HOUR-60_000),
+                  endAt=min(season['endAt'], max(stamps)))
+    try:
+        frames = read(region, band, period, set(players.values()))
+    except PublicQueryError:
+        return rows
+    valid = {f.stamp: f for f in frames if not f.unreliable and not f.truncated}
+    result = list(rows)
+    for i, row in enumerate(rows):
+        key = players.get(row.position)
+        now = valid.get(row.observed_ms)
+        if not key or not now or key not in now.rows:
+            continue
+        current = now.rows[key]
+        if (current.position, current.rank, current.comparison_score()) != (row.position, row.rank, row.ap):
+            continue
+        expected = row.observed_ms - _HOUR
+        prior = min((f for t, f in valid.items() if t//60_000 == expected//60_000),
+                    key=lambda f: abs(f.stamp-expected), default=None)
+        old = prior.rows.get(key) if prior else None
+        if old and old.comparison_score() is not None:
+            result[i] = replace(row, previous_rank=old.rank, player_delta=row.ap-old.score)
+    return tuple(result)
 
 
 def _fixed(positions, live, season, scores, view, target, max_gap, region):
@@ -601,6 +645,8 @@ def read_arena(source, *, region, band, season, view="overview", positions=(), t
             end_ms = _in_minute(timelines[sid], end_ms)
         return _race(result, season, timelines[sid], live, start_ms, end_ms, duration_ms, target, max_gap_ms)
     rows, trends = _fixed(selected, live, season, scores[sid], view, target, max_gap_ms, region)
+    if view in ("near", "board"):
+        rows = _near_rows(rows, live, season, region, band, store, view == "near")
     if view == "seasons":
         comparisons, trends = _cross_season(scoped, scores, rows[0], max_gap_ms)
         periods = [(item.season_id, item.start_ms, item.last_ms, scores[item.season_id][selected[0]])

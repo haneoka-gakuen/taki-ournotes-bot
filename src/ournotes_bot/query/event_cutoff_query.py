@@ -17,6 +17,7 @@ from ..data import regional_catalog
 from ..sources.moenotes_events import (BoardSnapshot, EventSnapshot, EventSong, SERVERS, SourceError,
                                       display_time, zone_label, event_ranking_format)
 from ..domain.regions import CURRENT_REGION, REGIONS, REGION_ALIASES as RANK_SERVERS, ranking_tokens
+from .ranking_options import PeriodScope, period_scope
 from .ranking_positions import KEY_POSITIONS as NODES, nearby_window, select_positions, difference, signed
 from ..sources.cutoff_history import ARCHIVE_IDENTITY_CONFLICT, ARCHIVE_WINDOW_UNKNOWN, HistoryView
 from ..domain.query_cancellation import thread_cancel_event
@@ -56,11 +57,13 @@ class CutoffRequest:
     lock_event: bool = False
     periods: tuple[tuple[int, int], ...] = ()
     dates: DateFilter | None = None
+    radius: int = 10
+    relative: PeriodScope | None = None
 
     def __init__(self, server="jp", rank=None, error="", code="invalid_arguments",
                  server_hint="", *, ranks=(), numeric_only=False, mode=None, target_rank=None,
                  range_bounds=(), event_id="", event_name="", board_scope="all", lock_event=False,
-                 periods=(), dates=None):
+                 periods=(), dates=None, radius=10, relative=None):
         values = tuple(ranks) + ((rank,) if rank is not None else ())
         mode = mode or ("near" if rank is not None else "discrete" if values else "trend")
         if mode == "near":
@@ -68,7 +71,7 @@ class CutoffRequest:
             if type(target_rank) is not int or not 1 <= target_rank <= 100:
                 error, values = error or "名次必须为 1～100 的整数。", ()
             else:
-                first, last = nearby_window(target_rank, 100)
+                first, last = nearby_window(target_rank, 100, radius)
                 values = tuple(range(first, last + 1))
         elif mode == "range":
             if len(range_bounds) != 2 or any(type(r) is not int or not 1 <= r <= 100 for r in range_bounds):
@@ -88,7 +91,7 @@ class CutoffRequest:
             error = error or '锁定活动需要一个明确的活动 ID。'
         if board_scope not in {'all', 'song', 'total'}:
             error = error or '无法识别榜单类型。'
-        for name, value in (("server", server), ("ranks", tuple(sorted(set(values)))),
+        for name, value in (("server", server), ("radius", radius), ("relative", relative), ("ranks", tuple(sorted(set(values)))),
                             ("error", error), ("code", code), ("server_hint", server_hint), ("numeric_only", numeric_only),
                             ("mode", mode), ("target_rank", target_rank), ("range_bounds", tuple(range_bounds)),
                             ("event_id", event_id), ("event_name", event_name),
@@ -115,6 +118,8 @@ class CutoffRequest:
             parts.append('活动=' + json.dumps(self.event_name, ensure_ascii=False))
         if self.mode == 'near':
             parts.append(str(self.target_rank))
+            if self.radius != 10:
+                parts.append(f'附近{self.radius}')
         elif self.mode == 'range':
             parts.append(f'{self.range_bounds[0]}-{self.range_bounds[1]}')
         elif self.mode == 'discrete':
@@ -162,7 +167,7 @@ def parse_cutoff(text: str) -> CutoffRequest:
                 return CutoffRequest(error='未知服务器。仅支持日服（jp）、港澳台服（hk）、韩服（kr）、英服（en）。')
             servers.append(RANK_SERVERS[alias])
         elif token in {'查岗', '查崗'}:
-            return CutoffRequest(error='查岗须紧跟主命令，例如 /查榜线 查岗 日服 T10。')
+            return CutoffRequest(error='查岗可紧跟主命令，例如 /查榜线 查岗 日服 T10。')
         elif token != '仅数值':
             words.append(token)
     if len(set(servers)) > 1:
@@ -171,7 +176,11 @@ def parse_cutoff(text: str) -> CutoffRequest:
         return CutoffRequest(error='同时指定了不同活动，请保留一个活动名称。')
     server = servers[0] if servers else CURRENT_REGION.get().code
     try:
-        args, periods = extract_period_ids(' '.join(words))
+        args, selection_range = period_scope(' '.join(words), False)
+        relative = selection_range if selection_range != PeriodScope() else None
+        args, periods = extract_period_ids(args)
+        if relative and (periods or locked_ids or event_names):
+            raise ValueError('请保留一种活动选择。')
         args, dates = extract_dates(args, datetime.now(REGIONS[server].tz).date())
         selection, rest = select_positions(args, 100)
     except ValueError as exc:
@@ -190,9 +199,9 @@ def parse_cutoff(text: str) -> CutoffRequest:
         identity, periods = str(periods[0][0]), ()
     values = selection.positions
     return CutoffRequest(server, event_id=identity, event_name=next(iter(event_names), ''),
-                         periods=periods, dates=dates, lock_event=bool(locked_ids),
+                         periods=periods, dates=dates, relative=relative, lock_event=bool(locked_ids),
                          board_scope=next(iter(scopes), 'all'), mode=selection.mode,
-                         ranks=values if selection.mode == 'discrete' else (), target_rank=selection.target,
+                         ranks=values if selection.mode == 'discrete' else (), target_rank=selection.target, radius=selection.radius,
                          range_bounds=(values[0], values[-1]) if selection.mode == 'range' else ())
 
 
@@ -338,7 +347,7 @@ class CutoffAnswer:
     def historical(self):
         if self.historical_result is not None:
             return self.historical_result
-        return bool(self.request.event_id or self.request.event_name or self.request.periods or self.request.dates)
+        return bool(self.request.event_id or self.request.event_name or self.request.periods or self.request.dates or self.request.relative)
 
     @property
     def value_label(self):
@@ -607,7 +616,7 @@ def execute_cutoff(request: CutoffRequest, repository) -> CutoffAnswer:
     archive = getattr(getattr(source, 'total_rankings', None), 'archive', None)
     if request.board_scope == 'song' and getattr(source, 'player_observations', None) is None:
         archive = None
-    lookup = archive is not None and (request.event_id or request.event_name or request.periods or request.dates)
+    lookup = archive is not None and (request.event_id or request.event_name or request.periods or request.dates or request.relative)
     with source.foreground(), (archive.query_scope() if lookup else nullcontext()):
         return _execute_cutoff(request, repository, archive)
 
@@ -672,6 +681,9 @@ def _matching_events(request, repository, events, records, deadline):
             event = replace(event, title=record.title, banner=event.banner or record.image_url)
         matches.append((start or 0, event))
     matches.sort(key=lambda pair: (pair[0], int(pair[1].event_id)), reverse=True)
+    if request.relative:
+        now = int(datetime.now(region.tz).timestamp()*1000)
+        matches = request.relative.select([(start, e) for start, e in matches if start and start <= now])
     return tuple(e for _, e in matches)
 
 
@@ -684,7 +696,7 @@ def _choose_event(request, matches):
     subtitle = request.dates.label if request.dates else region.zone_label
     rows = []
     for event in matches:
-        cmd = replace(request, event_id=event.event_id, event_name='', periods=(), dates=None)
+        cmd = replace(request, event_id=event.event_id, event_name='', periods=(), dates=None, relative=None)
         start = event.start_ms or event.api_start_ms
         dates = (display_time(start, request.server),) if start else ()
         rows.append(InfoRow(f'第 {event.event_id} 期  {event.title}', dates, event.banner,
@@ -791,7 +803,7 @@ def _historical_event(request, repository, archive, deadline):
     songs_by_id = {event.event_id: event for event in song_events}
     total_ids = {event.event_id for event in total_events}
     events = (*total_events, *(event for event in song_events if event.event_id not in total_ids))
-    if request.periods or request.dates:
+    if request.periods or request.dates or request.relative:
         events = _matching_events(request, repository, events, records, deadline)
     if request.event_name:
         def names(event):
@@ -801,7 +813,7 @@ def _historical_event(request, repository, archive, deadline):
         events = tuple(e for e in events if any(needle == _normalize_event_name(n) for n in names(e) if n))
     if request.event_id:
         events = tuple(e for e in events if e.event_id == request.event_id)
-    if not events and archive is not None and not (request.periods or request.dates) and (not needle or record):
+    if not events and archive is not None and not (request.periods or request.dates or request.relative) and (not needle or record):
         ident = str(record.id) if record else request.event_id
         if ident and ident not in songs_by_id and ident not in total_ids:
             try:
@@ -819,13 +831,13 @@ def _historical_event(request, repository, archive, deadline):
                     return CutoffAnswer(request, message=message, status='empty')
                 events = (remote,)
     if not events:
-        if request.periods or request.dates:
+        if request.periods or request.dates or request.relative:
             return CutoffAnswer(request, message='未找到符合条件的活动榜单记录。', status='not_found')
         if archive is not None:
             return CutoffAnswer(request, message='未找到该服指定活动的本地记录或可核对的 Haneoka 综合榜历史。', status='empty')
         return CutoffAnswer(request, message='未找到该服务器指定活动的本地历史；只查询已保存的数据，不补造未采集记录。', status='empty')
     if len(events) > 1:
-        if (request.periods or request.dates) and len({e.event_id for e in events}) == len(events):
+        if (request.periods or request.dates or request.relative) and len({e.event_id for e in events}) == len(events):
             return _choose_event(request, events)
         if len({e.event_id for e in events}) == 1:
             hint = '同一活动 ID 对应多份历史，请按保存的完整活动名查询；同名档案无法唯一确定。'
@@ -954,7 +966,7 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
         return CutoffAnswer(request, message="未知服务器。" + HELP, status="invalid_arguments")
     source = repository.event_cutoffs
     deadline = source.deadline()
-    historical = bool(request.event_id or request.event_name or request.periods or request.dates)
+    historical = bool(request.event_id or request.event_name or request.periods or request.dates or request.relative)
     event = None
     current_error = None
     saved_song_ids = ()

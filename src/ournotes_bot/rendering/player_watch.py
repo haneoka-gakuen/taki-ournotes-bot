@@ -12,7 +12,7 @@ from ..domain.query_images import MAX_IMAGE_EDGE
 from ..domain.regions import REGIONS
 from .cutoff_html import _card, _exact, _requests, _slots
 from .html_sheet import HtmlSheet
-from .ranking_insights import artwork
+from .ranking_insights import artwork, layout
 from .ranking_html_assets import attach, region_hours, resolve
 
 
@@ -41,23 +41,57 @@ def _period_height(pair):
     return 155 if all(r.state == '未进前百' for r in rows) else 120 + 100 * len(rows)
 
 
+def _block_groups(blocks, limit):
+    """Measure full-size wrapped cells. Split only between rows and repeat headings."""
+    current, height = [], 0
+    for block, _, rows, need in layout(blocks):
+        if need > limit and rows:
+            pieces = []
+            start, size = 0, 126 + rows[0][1]
+            for i, (_, h) in enumerate(rows[1:]):
+                if i > start and size+h > limit:
+                    pieces.append((replace(block, rows=block.rows[start:i]), size))
+                    start, size = i, 126+rows[0][1]
+                size += h
+            pieces.append((replace(block, rows=block.rows[start:]), size))
+        else:
+            pieces = [(block, need)]
+        for item, size in pieces:
+            if current and height+size > limit:
+                yield tuple(current), height
+                current, height = [], 0
+            current.append(item)
+            height += size
+    if current:
+        yield tuple(current), height
+
+
 def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
     """Keep a player together whenever possible. Continue a single oversized player with a repeated header."""
     if answer.histories:
         def height(h):
-            return 265 + sum(map(_period_height, h.periods))
+            return 265 + sum(map(_period_height, h.periods)) + sum(s[-1] for s in layout(h.blocks))
         for players in _chunks(answer.histories, height, limit):
             if len(players) == 1 and height(players[0]) > limit:
+                for blocks, _ in _block_groups(players[0].blocks, limit - 265):
+                    yield replace(answer, histories=(replace(players[0], periods=(), blocks=blocks),))
                 for part in _chunks(players[0].periods, _period_height, limit - 265):
-                    yield replace(answer, histories=(replace(players[0], periods=part),))
+                    yield replace(answer, histories=(replace(players[0], periods=part, blocks=()),))
             else:
                 yield replace(answer, histories=players)
     elif answer.arena and answer.mode == 'main' and any(s.daily_history for s in answer.sections):
         for rows in _chunks(answer.sections, lambda _: 3800, limit):
             yield replace(answer, sections=rows)
     elif answer.mode == 'periods':
+        parts = []
         for row in answer.sections:
-            yield replace(answer, sections=(row,))
+            for blocks, h in _block_groups(row.measurement.blocks, limit-160):
+                parts.append((replace(row, measurement=replace(row.measurement, blocks=blocks)), h+160))
+        for group in _chunks(parts, lambda item: item[1], limit):
+            yield replace(answer, sections=tuple(row for row, _ in group))
+    elif answer.mode == 'duel':
+        for i in range(0, len(answer.sections), 2):
+            yield replace(answer, sections=answer.sections[i:i+2])
     elif answer.mode == 'speed':
         row, = answer.sections
         data = row.measurement
@@ -284,9 +318,9 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'filter': answer.filter_label, 'pages': f'{page}/{pages}' if pages > 1 else '',
              'event': event(answer.period) if answer.period else None,
              'sections': [section(row) for row in answer.sections],
-             'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins,
+             'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins, **artwork(h.blocks, files),
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
-    if any(row.get('insights') for row in model['sections']):
+    if any(row.get('insights') for row in (*model['sections'], *model['histories'])):
         model['hasInsights'] = True
     # Older cutoff templates accept watch payloads but silently omit all AP measurements.
     if personal:

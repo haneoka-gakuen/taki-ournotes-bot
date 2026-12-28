@@ -21,6 +21,9 @@ class Block:
     ticks: tuple[str, ...] = ()
     bounds: tuple[int, int] | None = None
     markers: tuple[tuple[int, int], ...] = ()
+    positions: tuple[int, ...] = ()
+    rank_axis: bool = False
+    include_zero: bool = False
 
     def lines(self):
         yield self.title
@@ -63,7 +66,7 @@ def _net(series, start, stop):
     return right - left if left is not None and right is not None and a < b else None
 
 
-def daily_scores(series, start, finish, region):
+def daily_scores(series, start, finish, region, *, unit='AP'):
     if finish is None or series.get(finish) is None:
         return ()
     midnight = _midnight(finish, region)
@@ -74,7 +77,7 @@ def daily_scores(series, start, finish, region):
             (clock(prior, region) if prior is not None else '昨日同期', number(value), signed(yesterday)),
             ('同期差', signed(series[finish]-value if value is not None else None),
              signed(today-yesterday if today is not None and yesterday is not None else None))]
-    result = [Block('昨日同期', ('观测时间', 'AP', '当日净增'), tuple(rows))]
+    result = [Block('昨日同期', ('观测时间', unit, '当日净增'), tuple(rows))]
     days = []
     for i in range(6, -1, -1):
         at = midnight-i*DAY
@@ -84,11 +87,11 @@ def daily_scores(series, start, finish, region):
         change = _net(series, max(start, at), end)
         t, ap = _at(series, end)
         days.append((clock(at, region, '%m/%d'), number(ap if t and t >= at else None), signed(change)))
-    result.append(Block('近七日每日净增', ('日期', '截至当时 AP', '净增 AP'), tuple(days)))
+    result.append(Block('近七日每日净增', ('日期', '截至当时 ' + unit, '净增 ' + unit), tuple(days)))
     return tuple(result)
 
 
-def compare_periods(periods, *, arena):
+def compare_periods(periods, *, arena, plot=False):
     """Align elapsed time from opening. Never compare a shorter period past its end."""
     if not periods:
         return ()
@@ -98,7 +101,7 @@ def compare_periods(periods, *, arena):
     if length <= 0:
         return ()
     blocks = []
-    if not arena:
+    if not arena or plot:
         paths = []
         for _, start, end, scores in periods:
             points = []

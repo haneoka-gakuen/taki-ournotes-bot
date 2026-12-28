@@ -85,6 +85,7 @@ class PlayerHistory:
     entry: Entry | None
     periods: tuple[tuple[Period, tuple[Standing, ...]], ...]
     origins: tuple[str, ...] = ()
+    blocks: tuple[Block, ...] = ()
 
 
 def rank_text(rank):
@@ -118,10 +119,11 @@ class WatchAnswer:
     message: str = ''
     arena_release: str = ''
     arena_source_id: str | None = None
+    title: str = ''
 
     @property
     def heading(self):
-        return {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
+        return self.title or {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
                 'activity': '稼动统计', 'speed': '分速表', 'rest': '查睡觉', 'duel': '双人竞速',
                 'periods': '历届对比'}[self.mode]
 
@@ -178,6 +180,8 @@ class WatchAnswer:
         for player in self.histories:
             lines.append(f'{player.entry.name or ""} ID {player.profile}' if player.entry else f'ID {player.profile}')
             lines.extend(player.origins)
+            for block in player.blocks:
+                lines.extend(block.lines())
             for period, rows in player.periods:
                 lines.append(f'#{period.identity} {period.title}')
                 if all(row.state == '未进前百' for row in rows):

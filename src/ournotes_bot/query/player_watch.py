@@ -13,16 +13,17 @@ import time
 
 from ..domain.public_queries import ArenaRequest, PublicQueryError
 from ..domain.query_cancellation import thread_cancel_event
-from ..domain.ranking_changes import HOUR
-from ..domain.ranking_insights import Block, clock, compare_periods, number
+from ..domain.ranking_history import personal_history
 from ..domain.player_watch import Frame
 from ..domain.regions import REGIONS
-from ..domain.watch_activity import MINUTE, Measurement, duel, speed_table
+from ..domain.watch_activity import MINUTE, Measurement, duel
 from ..domain.watch_records import Board, Period, PlayerHistory, Standing, WatchAnswer, placement, summarize, with_arena_days
+from .arena_metrics import bounds, reference_key, speed_report
 from .entity_lexicon import BANDS
 from .event_cutoff_query import SourceError, event_ranking_format
 from .public_queries import _arena_season
 from .ranking_periods import enrich_event, period_matches
+from .ranking_reports import historical_report, trend_report
 from .watch_arena import arena_frames, arena_latest, arena_pages, arena_race_frames
 from .watch_request import parse_watch
 
@@ -36,8 +37,8 @@ def _period(data, arena):
 
 def _boards(data, request):
     if request.arena:
-        return [(Board(BANDS[l['bandId']], band=l['bandId']), l['bandId'])
-                for l in data['leagues'] if l['bandId'] in BANDS and request.band in (None, l['bandId'])]
+        available = {league['bandId'] for league in data['leagues']}
+        return [(Board(BANDS[band], band=band), band) for band in request.bands or BANDS if band in available]
     result = []
     if request.scope != 'song' and event_ranking_format(data).total_enabled is not False:
         if data.songs or data.total_ranking_enabled:
@@ -108,13 +109,19 @@ class _Reader:
         r = self.request
         if self.archive is None:
             if r.arena:
-                self.archive = tuple(self.catalog['entries'].values())
+                now = int(self.repository.public_queries.clock()*1000)
+                self.archive = tuple(d for d in self.catalog['entries'].values() if d['startAt'] <= now)
             else:
-                self.archive = self.observations.events(r.region, self.deadline)
+                now = int(getattr(self.source, 'clock', time.time)()*1000)
+                self.archive = tuple(d for d in self.observations.events(r.region, self.deadline)
+                                     if d.server == r.region and (not d.start_ms or d.start_ms <= now))
         return self.archive
 
     def anchor(self):
         r = self.request
+        if r.anchor_selection.offset:
+            items = sorted(self.available(), key=lambda d: _period(d, r.arena).start or 0, reverse=True)
+            return next(iter(r.anchor_selection.select(items)), None)
         if r.anchor is None and r.filters.dates:
             def local(value):
                 return datetime.fromtimestamp(value / 1000, REGIONS[r.region].tz).date()
@@ -241,6 +248,7 @@ class _Reader:
                 self.check_history_failure()
             raise PublicQueryError('not_found', '筛选范围内没有可查的榜单。')
         periods.sort(key=lambda p: (p[0].start or 0, p[0].identity), reverse=True)
+        periods = r.selection.select(periods)
         rows = {key: [] for key in subjects}
         profiles = dict(subjects)
         prepared = []
@@ -266,56 +274,41 @@ class _Reader:
                 if current:
                     rows[key].append((period, tuple(current)))
         histories = tuple(PlayerHistory(key, profiles[key], tuple(rows[key]),
-                                        tuple((origins or {}).get(key, ()))) for key in subjects)
+                                        tuple((origins or {}).get(key, ())),
+                                        personal_history(rows[key], r.arena)) for key in subjects)
         if not any(row.observed for player in histories for _, items in player.periods for row in items):
             if not r.arena:
                 self.check_history_failure()
             raise PublicQueryError('data_unavailable', '暂无可核对的历届战绩。')
         return replace(answer, histories=histories)
 
-    def compare_events(self, answer):
+    def compare(self, answer):
         r = self.request
-        events = [d for d in self.available() if _matches(_period(d, False), r.ranges, r.anchor_dates, r.region)
-                  and d.start_ms and d.end_ms and _boards(d, r)]
-        events.sort(key=lambda d: d.start_ms, reverse=True)
-        if not r.ranges and not r.anchor_dates:
-            events = events[:3]
-        periods, labels = [], []
-        anchor = None
-        for data in events:
-            if not self.active():
-                break
-            if data.server != r.region:
-                raise PublicQueryError('invalid_source', '活动区服不一致。')
-            samples = self.observations.read(data, None, deadline=self.deadline)
-            scores = {}
-            for frame in samples:
-                if not data.start_ms <= frame.stamp <= data.end_ms or frame.legacy_archive:
-                    continue
-                entry = next((v for v in frame.rows.values() if v.position == r.position), None)
-                scores[frame.stamp] = entry.comparison_score() if entry and not frame.unreliable else None
-            last = next((t for t in reversed(scores) if scores[t] is not None), None)
-            if last is None:
+        items = []
+        for data in self.available():
+            period = _period(data, r.arena)
+            if not period.start or not period.end or not _matches(period, (), r.anchor_dates, r.region):
                 continue
-            if anchor is None:
-                anchor = _period(self.decorated(data), False)
-            periods.append((data.event_id, data.start_ms, last, scores))
-            labels.append((f'第{data.event_id}期', data.title, clock(last, r.region), number(scores[last])))
-        if not periods:
-            raise PublicQueryError('no_history', '没有找到指定总榜档位的历史观测。')
-        sections = []
-        for i in range(1, max(2, len(periods)), 4):
-            group = [periods[0], *periods[i:i+4]]
-            rows = (labels[0], *labels[i:i+4])
-            header = Block('各期末次观测', ('期数', '活动', '观测时间', '总分'), rows)
-            blocks = (header, *compare_periods(group, arena=False))
-            sections.append(Standing(Board(f'总榜  T{r.position}'), None, periods[0][2], None,
-                                     measurement=Measurement(blocks=blocks)))
-        return replace(answer, period=anchor, sections=tuple(sections))
+            boards = _boards(data, r)
+            if boards:
+                items.append((period, data, boards))
+        return historical_report(self, answer, items)
 
     def contest(self, answer, data, period, board, band):
         r = self.request
         requests = (r, replace(r, position=r.opponent[0], profile=r.opponent[1]))
+        if r.window.dated:
+            window = bounds(r, period, int(self.repository.public_queries.clock()*1000))
+            series, selected = arena_race_frames(self.repository, r.region, data, band, period.end-period.start,
+                                                 self.deadline, positions=range(1, 101), bounds=window)
+            if not series:
+                raise PublicQueryError('no_history', '该时段暂无可对比的观测。')
+            players = tuple(reference_key(self, req, data, band, series, selected) for req in requests)
+            if players[0] and players[0] == players[1]:
+                raise PublicQueryError('invalid_arguments', '请指定两位不同的玩家。')
+            identities = tuple(req.profile or '—' for req in requests)
+            return self.duel_answer(answer, period, board, series, players, identities)
+        duration = period.end-period.start if r.window.whole else r.duration*MINUTE
         frames = []
         cached = {}
         if all((req.position or 1) <= 100 for req in requests):
@@ -354,7 +347,7 @@ class _Reader:
             # The private player timeline may only have the foreground page.
             # Reuse the trusted end response to include the existing public race samples.
             positions = tuple(latest.rows[k].position for k in players)
-            public, selected = arena_race_frames(self.repository, r.region, data, band, r.duration*MINUTE,
+            public, selected = arena_race_frames(self.repository, r.region, data, band, duration,
                                                  self.deadline, positions=positions, snapshot=cached[band, 1],
                                                  confirmed=latest)
             if len(public) >= 2 and all(p in selected for p in positions):
@@ -363,18 +356,23 @@ class _Reader:
         elif not series and not any(frames) and all(req.position for req in requests) and (
                 self.repository.public_queries.clock()*1000 > period.end):
             positions = tuple(req.position for req in requests)
-            series, selected = arena_race_frames(self.repository, r.region, data, band, r.duration*MINUTE,
+            series, selected = arena_race_frames(self.repository, r.region, data, band, duration,
                                                   self.deadline, positions=positions, snapshot=cached.get((band, 1)))
             players = tuple(selected.get(p) for p in positions)
             identities = ('—', '—')
-        blocks = duel(series, players, r.duration, r.region) if all(players) else ()
+        return self.duel_answer(answer, period, board, series, players, identities)
+
+    def duel_answer(self, answer, period, board, series, players, identities):
+        r = self.request
+        minutes = None if r.window.whole or r.window.dated else r.duration
+        blocks = duel(series, players, minutes, r.region) if all(players) else ()
         if not blocks:
             raise PublicQueryError('no_history', '没有找到两位玩家在该时段的共同观测。')
         sections = []
         for i, key in enumerate(players):
             row = placement(replace(board, title=board.title + '  ' + 'AB'[i]), series[-1], key)
             sections.append(replace(row, profile=identities[i], measurement=Measurement(blocks=blocks if i else ())))
-        return replace(answer, period=period, sections=tuple(sections), filter_label=f'近 {r.duration} 分钟')
+        return replace(answer, period=period, sections=tuple(sections), filter_label=r.window.label(60))
 
     def execute(self):
         r = self.request
@@ -388,10 +386,12 @@ class _Reader:
             answer = replace(answer, arena_release=snapshot.release, arena_source_id=snapshot.source_id)
         elif self.observations is None:
             raise PublicQueryError('data_unavailable', '玩家历史暂不可用。')
+        if r.mode in ('speed', 'hourly', 'population', 'race', 'periods') and not self.active():
+            raise PublicQueryError('data_unavailable', '本次查询已取消。')
         if r.mode == 'history' and r.profile:
             return self.history(answer, {r.profile: None})
-        if r.mode == 'periods':
-            return self.compare_events(answer)
+        if r.mode in ('periods', 'population'):
+            return self.compare(answer)
         if r.mode == 'records' and r.filters.label:
             answer = replace(answer, filter_label=r.filters.label)
         data = self.anchor()
@@ -404,26 +404,32 @@ class _Reader:
             if r.arena:
                 raise PublicQueryError('empty', '该赛季没有对应的乐队联赛。')
             raise PublicQueryError('empty', '本期没有开放所选榜单。' if data.songs else '本期没有歌榜。')
+        if r.mode == 'trend':
+            return trend_report(self, answer, data, period, boards)
         if r.mode == 'duel':
-            return self.contest(answer, data, period, *boards[0])
-        if r.mode in ('speed', 'activity', 'rest'):
-            window = f'AP 持平超过 {r.rest_minutes} 分钟' if r.mode == 'rest' else (
-                '整季' if r.hours is None else f'近 {r.hours} 小时')
-            label = '　'.join(filter(None, (answer.filter_label, window)))
-            answer = replace(answer, filter_label=label)
-        if r.mode == 'speed':
-            if len(boards) != 1:
-                raise PublicQueryError('ambiguous', '分速表请指定一个乐队。')
-            board, band = boards[0]
-            frames, selected = arena_race_frames(self.repository, r.region, data, band, r.hours * HOUR, self.deadline)
-            table = speed_table(frames, period, r.hours, r.region, selected=selected)
-            if not table or not table.rows:
-                raise PublicQueryError('no_history', '暂无可比较的前十观测。')
-            label = answer.filter_label + '　末次前十　区间 AP 变化'
-            if table.limited:
-                label += f'　最近 {len(table.rows)} 段'
-            row = Standing(board, None, table.bounds[1], None, measurement=table)
-            return replace(answer, filter_label=label, period=period, sections=(row,))
+            sections = []
+            for board, band in boards:
+                if not self.active():
+                    break
+                try:
+                    part = self.contest(answer, data, period, board, band)
+                except PublicQueryError as exc:
+                    if len(boards) == 1 or exc.status != 'no_history':
+                        raise
+                    continue
+                sections.extend(part.sections)
+            if not sections:
+                raise PublicQueryError('no_history', '没有找到两位玩家在该时段的共同观测。')
+            return replace(answer, period=period, sections=tuple(sections), filter_label=r.window.label(60))
+        if r.mode in ('speed', 'hourly', 'race'):
+            return speed_report(self, answer, data, period, boards)
+        if r.mode in ('activity', 'rest'):
+            label = r.window.label(1440 if r.mode == 'activity' else None)
+            if r.mode == 'rest':
+                label = f'AP 持平超过 {r.rest_minutes} 分钟' + ('' if label == '整季' else '　' + label)
+            if r.recent:
+                label += f'　最近 {r.recent} 次'
+            answer = replace(answer, filter_label='　'.join(filter(None, (answer.filter_label, label))))
         self.preload(data, boards, anchor=True)
         latest = [(board, target, self.latest(data, target, anchor=True, profile=r.profile))
                   for board, target in boards]
@@ -457,9 +463,24 @@ class _Reader:
             if target and not r.arena:
                 window = replace(period, start=target.effective_start_ms or period.start,
                                  end=target.effective_end_ms or period.end)
+            if r.mode in ('activity', 'rest') and (r.window.dated or r.mode == 'rest' and r.window.minutes):
+                at = series[-1].stamp if series else int(self.repository.public_queries.clock()*1000)
+                start, end = bounds(r, period, at, default=None if r.mode == 'rest' else 1440)
+                series = tuple(f for f in series if start <= f.stamp <= end)
+                if r.position and r.position <= 100:
+                    public, selected = arena_race_frames(self.repository, r.region, data, target,
+                                                          period.end-period.start, self.deadline,
+                                                          positions=(r.position,), bounds=(start, end))
+                    if public and r.position in selected:
+                        series, key, anonymous = public, selected[r.position], True
+                    else:
+                        key = _identity(series[-1] if series else None, r)
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
-                                      hours=r.hours, rest_minutes=r.rest_minutes,
+                                      hours=None if r.window.dated else r.hours, rest_minutes=r.rest_minutes,
                                       score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
+            if r.recent and r.mode in ('activity', 'rest'):
+                measured = sections[-1].measurement
+                sections[-1] = replace(sections[-1], measurement=replace(measured, rows=measured.rows[:r.recent]))
             if daily_deadline and key and not anonymous and self.active() and time.monotonic() < daily_deadline:
                 archive = getattr(self.repository.public_queries, 'arena_player_timeline', None)
                 if archive:

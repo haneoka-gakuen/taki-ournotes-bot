@@ -141,6 +141,16 @@ class ReplyPreparationTests(unittest.TestCase):
             self.assertEqual(draw.call_count, 1)
             self.assertIn(f"/{board} 查岗 ", draw.call_args.args[2])
 
+    def test_arena_guide_pairs_the_rank_example_with_the_nearby_panel(self):
+        from ournotes_bot.rendering.help_diagram import Statechart
+
+        with patch.object(Statechart, "command", autospec=True, side_effect=Statechart.command) as draw:
+            replies.render_guide.cache_clear()
+            reply = replies.prepare_reply("/帮助 查激奏榜线", None, None)
+        self.assertEqual(draw.call_args.args[2], "/查激奏榜线 MyGO T10")
+        self.assertIn("单档 T100 历史", reply.text)
+        self.assertIn("时速表", reply.text)
+
     def test_guide_examples_fit_one_line_and_use_live_command_heads(self):
         from ournotes_bot.domain.command_help import GUIDES, Guide
         from ournotes_bot.rendering.help_chart import _DRAW

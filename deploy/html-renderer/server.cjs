@@ -63,7 +63,11 @@ async function readRequest(socket) {
     check(contentType, 'asset-type')
     pictures.set(key, { body, contentType })
   }
-  return { template, model, width, scale, pictures }
+  if (template === 'cutoff-insights' || template === 'arena-rank-insights') {
+    return { template: template.slice(0, -9), model, width, scale, pictures }
+  }
+  // Earlier renderers reject this template, allowing the caller to draw the same sheet locally.
+  return { template: ['cutoff-ap', 'cutoff-ap-detail'].includes(template) ? 'cutoff' : template, model, width, scale, pictures }
 }
 async function writeFrame(socket, buffer) {
   check(!socket.destroyed, 'disconnected')

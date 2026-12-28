@@ -41,6 +41,7 @@ class ArenaView:
     all_bands: tuple[ArenaResult, ...] = ()
     date_label: str = ""
     card_catalogs: tuple = field(default=(), repr=False, compare=False)
+    rosters: tuple['InfoView', ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)

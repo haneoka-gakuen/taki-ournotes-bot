@@ -23,6 +23,13 @@ class Guide:
         if options:
             lines.append(self.rule)
             lines.extend(f"{label}  {values}" for label, values in options)
+        if self.topic in ("查榜线", "查激奏榜线"):
+            lines.append("查岗 T10 第2天 最近10次 涨幅>=30    查岗 T10 >=30 -c 10 -d 2")
+        if self.topic == "查激奏榜线":
+            lines.extend(("查岗 MyGO T10 最近10次 掉分", "查睡觉 MyGO T10 25分",
+                          "稼动 MyGO T10 3小时    稼动 MyGO T10 整季",
+                          "MyGO 双人竞速 T1 T2    MyGO 对比 T1 T2 60分    MyGO T1vsT2",
+                          "MyGO 前十竞速 30分 对比 T3", "单档 100 历史 最近3季", "多档 T1 T3 T10"))
         return "\n".join(lines)
 
     @property
@@ -31,8 +38,9 @@ class Guide:
         if self.topic in ("查曲", "查谱面", "查卡", "查留影卡", "查角色", "查活动", "查卡池", "2"):
             return t("条件可乱序，英文不分大小写", "Any order, case-insensitive",
                      "条件は順不同、英字の大小は不問")
-        if self.show_watch:
-            return t("查岗紧跟指令名", "Put 查岗 after the command", "コマンドの直後に 查岗")
+        if self.topic in ("查激奏榜线", "查榜线"):
+            return t("名次可写 T10，查岗也可用玩家 ID", "Use T10 for a rank or a player ID with 查岗",
+                     "順位は T10、查岗 はプレイヤーIDにも対応")
         return t("可选参数", "Options", "オプション")
 
     @property
@@ -50,12 +58,21 @@ class Guide:
         mirror = (t("镜像", "Mirror", "ミラー"), "镜像    mirror    -m")
         seconds = (t("技能秒数", "Skill (s)", "スキル秒数"), "6.5    5/6.5/8/5/5")
         period = (t("开放时间", "Open", "開催期間"), "当前    历史    全部    11月")
-        rank = (t("名次", "Ranks", "順位"), "T50    1-20    T1 T10 T50")
+        rank = (t("名次", "Ranks", "順位"), "T50 附近5    1-20    前20")
         watch = (t("查玩家", "Player", "プレイヤー"), "查岗 T10    查岗 T10 记录")
+        filters = ((t("筛记录", "Filter", "絞り込み"), "T10 第2天 最近10次 掉分" if self.topic == "查激奏榜线"
+                    else "T10 12月24日 最近10次"),
+                   (t("涨幅", "Change", "増分"), "T10 涨幅>=30    T10 20-50"),
+                   (t("简写", "Short", "短縮"), "T10 <0 -c 10 -d 2" if self.topic == "查激奏榜线"
+                    else "T10 >=30 -c 10 -d 2"))
+        season = (t("赛季", "Season", "シーズン"), "赛季=2    上季    S1-3")
+        event = (t("活动", "Event", "イベント"), "上期    id7    id3-7    11月")
         if self.show_watch:
-            return (server, (t("选手", "Player", "プレイヤー"), t("T10    玩家 ID", "T10    Player ID", "T10    プレイヤーID")),
+            return (server, season if self.topic == "查激奏榜线" else event,
+                    (t("选手", "Player", "プレイヤー"), t("T10    玩家 ID", "T10    Player ID", "T10    プレイヤーID")),
                     (t("变动", "Changes", "変動"), "T10 记录"),
-                    (t("战绩", "Results", "戦績"), "T10 历史 11月"))
+                    (t("战绩", "Results", "戦績"), "T10 历史 最近3季" if self.topic == "查激奏榜线"
+                     else "T10 历史 最近3期"), *filters)
         return {
             "查曲": (song, colors, (t("曲种", "Genre", "曲種"), "原创   翻唱   J-POP   动画"),
                      difficulty, (t("整数等级", "Level", "整数Lv"), "EX24    25-27    25以下"),
@@ -78,11 +95,19 @@ class Guide:
             "查卡池": (server, period, (t("卡池", "Pool", "ガチャ"), "#30   星钻   票券   广告"),
                       (t("任选", "Either", "いずれか"), "灯 爱音"), (t("同池", "Both", "同時"), "灯+爱音"),
                       (t("UP 卡", "Pickup", "対象カード"), "成员卡86    留影卡89")),
-            "查榜线": (server, (t("活动", "Event", "イベント"), "id7    id3-7    11月"),
-                      (t("榜别", "Board", "対象"), "总榜    单曲"), rank, watch),
-            "查激奏榜线": (server, (t("赛季", "Season", "シーズン"), "赛季=2    11月"),
-                         rank, (t("走势", "Trend", "推移"), "单档 100    单档 100 历史"),
-                         (t("竞速", "Race", "競争"), "前十竞速 30分 对比 T3"), watch),
+            "查榜线": (server, event,
+                      (t("榜别", "Board", "対象"), "总榜    单曲"), rank,
+                      (t("走势", "Trend", "推移"), "总榜 单档 50    总榜 T1 T10 T50"), watch,
+                      (t("历届", "History", "過去"), "总榜 单档 T10 历史 id3-7"),
+                      (t("筛记录", "Filter", "絞り込み"), "查岗 T10 最近10次 涨幅>=30")),
+            "查激奏榜线": (server, season, (t("乐队", "Band", "バンド"), "MyGO    Ave Mujica    狗鸡"), rank,
+                         (t("走势", "Trend", "推移"), "单档 T100 历史    多档"),
+                         (t("人数", "Players", "人数"), "人数    段位分布 MyGO S2"),
+                         (t("竞速", "Race", "競争"), "前十竞速 对比 T3    T1vsT2"),
+                         (t("选手", "Player", "プレイヤー"), "查岗 T10    稼动    查睡眠"),
+                         (t("速表", "Speed", "速度"), "时速表    分速表 MyGO 60分"),
+                         (t("时间", "Window", "期間"), "第2天    12月24日    18:00-21:00"),
+                         (t("简写", "Short", "短縮"), "分速表 MyGO -l 60 -t 20:00 -a")),
             "查激奏舞台": (server, (t("乐队", "Band", "バンド"), "MyGO    Ave Mujica")),
             "查竞技场": (server, (t("模式", "Mode", "モード"), "总览    榜单")),
             "一图流": (server,), "主服务器": (server,),
@@ -155,9 +180,9 @@ def _build(locale: str) -> tuple[str, dict[str, Guide | str]]:
         t("总览看轮换，榜单看排名。", "Use 总览 for rotations or 榜单 for ranks.", "総覧は 总览、順位は 榜单。"),
         "/查竞技场 MyGO 总览", "/查竞技场 MyGO 榜单")
     add("查激奏榜线", "/查激奏榜线",
-        t("T10 看第 10 位附近，加查岗看玩家。", "T10 shows ranks near 10. Add 查岗 to see the player.",
-          "T10 は10位付近。查岗 で個人成績を表示。"),
-        "/查激奏榜线 MyGO T10", "/查激奏榜线 查岗 MyGO T10")
+        t("默认看五团九档。速表默认看六档，指定乐队看前十玩家。", "Nine ranks per band. Speed tables show six cutoffs or the selected band's top ten.",
+          "全5バンドの9順位を表示。速度表は6順位、バンド指定で上位10人。"),
+        "/查激奏榜线", "/查激奏榜线 MyGO T10", "/查激奏榜线 查岗 MyGO T10")
 
     add("主服务器", "/主服务器",
         t("单独发送，设置当前群或私聊的默认服。", "Send alone to set this chat’s default.", "このトークの既定を変更。単独で送信。"),

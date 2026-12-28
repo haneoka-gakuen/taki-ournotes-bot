@@ -450,7 +450,8 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertIsNone(exact.request.target_rank)
 
     def test_old_song_selectors_fail_before_reading_any_source(self):
-        for text in ('歌曲2', '歌曲二', '歌2', '第2首', '第二首', '歌曲ID=101',
+        for text in ('单曲 曲ID=100119', '单曲 歌曲ID=7', '单曲 曲id=7 id3',
+                     '歌曲2', '歌曲二', '歌2', '第2首', '第二首', '歌曲ID=101',
                      '歌名="GO en 50-50 37"', '夢我夢中', '歌名="123"'):
             answer = self.ask('hk ' + text)
             self.assertEqual(answer.status, 'invalid_arguments', text)

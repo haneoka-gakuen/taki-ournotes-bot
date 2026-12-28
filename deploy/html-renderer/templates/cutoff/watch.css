@@ -53,6 +53,15 @@ main.broad.watch section:first-of-type {margin-top:0}
 .watch .w-bars i {flex:1; position:relative; min-height:4px; background:currentColor}
 .watch .w-bars i.flat {background:#75809d}
 .watch .w-bars i.unknown {background:none}
+.watch .w-metrics {display:grid; grid-auto-flow:column; grid-auto-columns:1fr; margin:0 25px 16px; padding:12px 0; background:#252644; text-align:center; color:var(--soft); font-size:38px}
+.watch .w-metrics b {display:block; font-size:44px; font-weight:620; overflow-wrap:anywhere; margin-top:5px}
+.watch .w-dots {display:block; width:100%; fill:var(--soft); font-size:36px}
+.watch .w-intervals {margin:0 25px 18px; font-variant-numeric:tabular-nums; text-align:center; font-size:39px; font-weight:600}
+.watch .w-intervals>div {display:grid; grid-template-columns:630px; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); align-items:center; min-height:76px; overflow-wrap:anywhere}
+.watch.w-speed .w-intervals>div {grid-template-columns:380px}
+.watch .w-intervals>div:nth-child(even) {background:#252644}
+.watch .w-intervals>div:first-child {color:var(--soft); font-size:38px; font-weight:460}
+.watch .w-intervals span:first-child {text-align:left; padding-left:23px; font-size:38px; font-weight:460}
 .watch .w-detail {display:grid; grid-template-columns:724px minmax(0,1fr); gap:32px; padding-inline:25px}
 .watch .w-detail.w-wide {grid-template-columns:minmax(0,1fr)}
 .watch .w-trend {display:flex; flex-direction:column; justify-content:space-between}
@@ -68,6 +77,49 @@ main.broad.watch section:first-of-type {margin-top:0}
 .watch .w-trend circle:last-of-type {fill:#ffda88}
 .watch .w-table {display:flex; flex-direction:column}
 .watch .w-line {display:grid; grid-template-columns:1.16fr 1fr 1.27fr 1.13fr; gap:10px; min-height:68px; padding:9px 16px; align-items:center; font-size:34px; flex:auto}
+/* The same stage header, identity and type scale as the Arena leaderboard. */
+main.watch.w-personal {background:var(--base)}
+.watch.w-personal .stage h1 {font:650 68px/1.2 var(--number)}
+.watch.w-personal .stage>div>b {font-size:48px}
+.watch.w-personal .stage .labels {flex-wrap:wrap}
+.watch.w-personal .w-head {padding:18px 47px; min-height:96px; flex-wrap:wrap; gap:10px 30px}
+.watch.w-personal .w-head>span {font-size:39px; color:var(--muted)}
+/* Keep the band and observation period together when the day comparison needs a second row. */
+.watch.w-personal .w-head:has(>span:nth-of-type(3)) {display:grid; grid-template-columns:1fr auto}
+.watch.w-personal .w-head>span:nth-of-type(3) {grid-area:1/2; text-align:right}
+.watch.w-personal .w-head:has(>span:nth-of-type(3))>span:nth-of-type(2) {text-align:right}
+.watch.w-personal .w-player {padding-block:28px}
+.watch.w-personal .w-grade {gap:10px}
+.watch.w-personal .w-grade strong {white-space:normal; overflow-wrap:anywhere}
+.watch.w-personal .w-trend .w-start {text-anchor:start}
+.watch.w-personal .w-trend .w-end {text-anchor:end}
+.watch.w-personal .w-player:has(.roster,.w-profile) :is(.w-traits,.w-prior,.w-pid) {color:var(--muted); font-size:31px}
+.watch.w-personal .w-daily {font-size:36px; color:var(--muted); text-align:center; font-weight:550}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) {grid-template-columns:150px 1fr auto; padding-inline:38px 47px}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) .w-id {display:grid; grid-template-columns:1fr auto; align-items:center; gap:12px 34px; margin-right:70px}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) .w-account {grid-row:1/3}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) .w-grade {min-width:345px; max-width:520px}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) .w-grade strong {font-size:58px; text-align:right}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) .w-daily {text-align:right; font-size:42px}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) :is(.w-traits,.w-prior,.w-pid) {font-size:38px; color:var(--muted)}
+.watch.w-personal .w-player:not(:has(.roster,.w-profile)) :is(.w-place,.w-name) {font-size:51px}
+.watch.w-personal .w-metrics {background:none; padding:22px 0 16px; margin:0 32px 14px; font-size:42px; color:var(--muted); border-top:2px solid var(--rule)}
+.watch.w-personal .w-metrics b {font-size:52px; color:var(--paper)}
+.watch.w-personal .w-metrics b.plus {color:var(--green)}
+.watch.w-personal .w-metrics b.minus {color:var(--pink)}
+.watch.w-personal .w-metrics b.w-was {color:var(--muted)}
+.watch.w-personal .w-trend>span {font-size:42px; color:var(--muted)}
+.watch.w-personal .w-trend text {font-size:38px; fill:var(--muted)}
+.watch.w-personal .w-trend .w-axis {font-size:34px}
+.watch.w-personal .w-detail.w-recent:not(.w-wide) {grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:90px}
+.watch.w-personal .w-recent {margin-top:14px; padding-inline:40px}
+.watch.w-personal .w-recent .w-line {grid-template-columns:1.3fr 1fr; font-size:52px; min-height:89px; padding:10px 22px; font-weight:520}
+.watch.w-personal .w-recent .w-line.w-columns,.watch.w-personal .w-empty {font-size:44px; min-height:76px; color:var(--muted)}
+.watch.w-personal .w-recent .w-line:nth-child(even) {background:var(--body)}
+.watch.w-personal .w-intervals>div {grid-template-columns:420px minmax(0,1fr) 390px; min-height:96px; font-size:53px}
+.watch.w-personal .w-intervals span:first-child {font-size:48px}
+.watch.w-personal .w-intervals>div:first-child,.watch.w-personal .w-intervals>div:first-child span {font-size:44px; color:var(--muted)}
+.watch.w-personal .w-dots {margin-top:22px; font-size:41px; fill:var(--muted)}
 .watch .w-line:nth-child(even) {background:#252644}
 .watch .w-line>* {text-align:right; white-space:nowrap; min-width:0}
 .watch .w-line>time,.watch .w-line>:first-child {text-align:left}

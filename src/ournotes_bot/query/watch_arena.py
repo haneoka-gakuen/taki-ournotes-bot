@@ -9,10 +9,10 @@ import json
 import logging
 import time
 
-from ..domain.player_watch import Frame
+from ..domain.player_watch import Entry, Frame
 from ..domain.query_cancellation import thread_cancel_event
 from ..domain.public_queries import ArenaRequest, PublicQueryError
-from .arena_history import _capture, _page
+from .arena_history import _capture, _collect, _page, _players, _latest_finish
 
 _LOG = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def _current(repository, region, season, band, first, pages, deadline):
             store.exchange(region, band, [season], (), [observation.page], race=False, start_ms=None, end_ms=None)
         except PublicQueryError as exc:
             _LOG.info('Arena profile capture unavailable: %s', exc.status)
-    return Frame(stamp, rows, first == 1 and len(rows) == 100)
+    return Frame(stamp, rows, first == 1 and len(rows) == 100, unreliable=issue == 'stale')
 
 
 def arena_latest(repository, region, season, band, *, deadline, position=None, profile=None, pages=None):
@@ -90,6 +90,61 @@ def arena_latest(repository, region, season, band, *, deadline, position=None, p
         except PublicQueryError as exc:
             _LOG.info('Arena profile lookup unavailable: %s', exc.status)
     return current
+
+
+def arena_race_frames(repository, region, season, band, duration, deadline, *, positions=range(1, 11),
+                      snapshot=None, confirmed=None, bounds=None):
+    """Use the existing race's limited token bridge, never expose its aliases or mix scopes."""
+    store = getattr(repository, 'arena_history', None)
+    if not store or not store.enabled:
+        return (), {}
+    source = repository.public_queries
+    sid = season['seasonId']
+    request = ArenaRequest(region=region, band=band, mode='榜单', first=1, last=100)
+    page = snapshot
+    if page is None and bounds is None:
+        try:
+            page = source.board(request, sid, deadline=deadline)
+        except PublicQueryError as exc:
+            page = exc
+    now = int(source.clock() * 1000)
+    start, stop = bounds if bounds is not None else (None, None)
+    live, series, errors = _collect(source, region, band, [season], range(1, 101), (), 'race',
+                                    start, stop, duration, store, None, now, {(band, 1): page})
+    finish = next((slot.row.observed_ms for slot in live.values()
+                   if slot.row.state in ('value', 'source_zero', 'null', 'missing')), None)
+    timeline = series[sid]
+    if bounds is not None:
+        timeline = {t: row for t, row in timeline.items() if start <= t <= stop}
+        finish = next((t for t in reversed(timeline) if any(
+            p in positions and slot.score is not None for p, slot in timeline[t].items())), None)
+        if finish is not None:
+            timeline = {t: row for t, row in timeline.items() if t <= finish}
+    elif not live and now > season['endAt'] and not any(p == 0 for p, _ in errors):
+        finish = _latest_finish(timeline, season['startAt'], season['endAt'])
+        if finish is not None:
+            timeline = {t: row for t, row in timeline.items() if finish-duration <= t <= finish}
+            errors = ()
+    if errors or not timeline or next(reversed(timeline)) != finish:
+        return (), {}
+    if bounds is None:
+        timeline = {t: row for t, row in timeline.items() if finish-duration <= t <= finish}
+    if confirmed is not None:
+        if confirmed.stamp != finish or any(
+                item.position not in live or live[item.position].profile != key or
+                live[item.position].score != item.score for key, item in confirmed.rows.items()):
+            return (), {}
+    # End positions require an unambiguous identity, independently of AP availability.
+    selected = {slot.row.position: key for key, slot in _players(timeline[finish]).items()
+                if slot and slot.row.position in positions}
+    frames = []
+    for stamp, slots in timeline.items():
+        rows = {key: Entry(slot.row.position, slot.row.rank, slot.score,
+                           slot.row.name or (live[slot.row.position].row.name
+                                             if stamp == finish and slot.row.position in live else None))
+                for key, slot in _players(slots).items() if slot and slot.score is not None}
+        frames.append(Frame(stamp, rows, False))
+    return tuple(frames), selected
 
 
 def arena_frames(repository, region, season, band, players):

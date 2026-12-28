@@ -629,7 +629,6 @@ class InfoCommandPipelineTests(unittest.TestCase):
             ('/问 本期卡池啥时候结束', 'gacha_query', 'execute_gacha'),
             ('/查 MyGO竞技场人数', 'public_queries', 'execute_arena'),
             ('/查 MyGO 激奏舞台 排期', 'public_queries', 'execute_arena'),
-            ('/问 韩服MyGO激奏榜线人数', 'public_queries', 'execute_arena'),
             ('/查 MyGO激奏榜线 T100多少', 'public_queries', 'execute_arena'),
             ('/问 MyGO激奏榜线多少分', 'public_queries', 'execute_arena'),
             ('/ask /查激奏榜线 MyGO T100', 'public_queries', 'execute_arena'),
@@ -645,6 +644,20 @@ class InfoCommandPipelineTests(unittest.TestCase):
                 self.assertEqual(reply.text, self.answer.text)
                 execute.assert_called_once()
                 self.assertIs(render.call_args.args[0], self.answer)
+
+        from ournotes_bot.domain.watch_records import WatchAnswer
+        population = WatchAnswer('kr', True, 'periods', title='参赛人数')
+        with patch('ournotes_bot.query.player_watch.execute_watch', return_value=population) as execute, \
+             patch('ournotes_bot.application.watch_reply.render_watch',
+                   return_value=((population.text, b'image'),)) as render, \
+             patch.object(parser, '_request', side_effect=AssertionError('model called')), \
+             patch.object(parser._quota, 'reserve', side_effect=AssertionError('quota used')):
+            reply = _prepare_reply('/问 韩服MyGO激奏榜线人数', self.repo, parser)
+            self.assertEqual((reply.image, reply.text), (b'image', population.text))
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.kwargs['action'], '人数')
+            self.assertIn('韩服', execute.call_args.args[0])
+            self.assertIs(render.call_args.args[0], population)
 
     def test_local_ranking_commands_keep_region_and_joined_arguments(self):
         from contextlib import nullcontext

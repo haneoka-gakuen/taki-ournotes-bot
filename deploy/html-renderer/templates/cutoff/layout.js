@@ -70,7 +70,7 @@ function header(event,heading='',state=event.state){
  return '<header class="list ranking-intro">'+eventIntro(data,offset,extra)+'</header>'
 }
 function arenaHeader(){
- const mark=page.logo?'<img src="'+esc(page.logo)+'" alt="'+esc(e.title)+'">':'<b>'+esc(e.title)+'</b>'
+ const mark=page.grouped?'':page.logo?'<img src="'+esc(page.logo)+'" alt="'+esc(e.title)+'">':'<b>'+esc(e.title)+'</b>'
  const where=[region,page.timezone,page.filter].filter(Boolean).map(esc).join('　')
  const labels=fields=>fields?.length?'<div class="labels">'+
     fields.map(([k,v])=>'<span>'+esc(k)+' <b>'+esc(v)+'</b></span>').join('')+'</div>':''
@@ -115,6 +115,10 @@ function apPlot(data){
    '<circle cx="'+x(t)+'" cy="'+y(last)+'" r="13" stroke="#1b1a33" stroke-width="4" fill="'+data.color+'"/></svg></div>'
 }
 function boardTitle(b){
+ if(page.grouped){
+   const logo=b.logo?'<img alt="'+esc(b.title)+'" src="'+esc(b.logo)+'">':esc(b.title)
+   return '<div class="league" data-band="'+b.band+'">'+logo+'</div>'
+ }
  if(page.arena)return ''
  const song=b.song, positions=page.positions
  const extent=page.mode==='near'?'T'+page.selection+' 附近':page.mode==='list'?'T'+positions[0]+'–T'+positions.at(-1):''
@@ -160,23 +164,33 @@ function board(b){
    const val=(r.abnormal?'<small>异常</small> ':'')+fmt(r.score)
    const pid=r.profileId?'<span class="pid">ID '+esc(r.profileId)+'</span>':''
    const traits=(r.playerLevel?'<span>等级 '+r.playerLevel+'</span>':'')+(!page.arena&&r.totalPower?'<span>综合力 '+fmt(r.totalPower)+'</span>':'')
+   const changes=(r.comparisons||[]).map(t=>'<span>'+esc(t)+'</span>').join('')
    const old=r.previous?'<span>原 <b>T'+r.previous+'</b></span>':''
    const best=r.best?'<span>最高 <b class="'+(r.best===r.rank?'plus':'')+'">T'+r.best+'</b></span>':''
    const photo=portrait(r.favorite)||(r.favorite?.id?'<span class="face missing">#'+r.favorite.id+'</span>':'')
    const folio=r.thumbnail?'<img class="folio" alt="" src="'+esc(r.thumbnail)+'">':''
    return '<div class="entry'+(chosen?' target':'')+'" data-p="'+r.position+'">'+rankCell(r)+
      '<div class="record">'+photo+'<span class="name" dir="auto">'+esc(r.name||'')+'</span>'+pid+
-     '<div class="traits">'+traits+'</div><div class="local">'+old+best+'</div></div>'+folio+
+     '<div class="traits">'+traits+'</div><div class="local">'+old+best+'</div>'+
+     (changes?'<div class="comparisons">'+changes+'</div>':'')+'</div>'+folio+
      '<div class="values"><span class="score">'+val+'</span><div class="gap">'+gap+'</div>'+
      bars(r.gains,scale,negative)+'</div>'+lineup(r.cards)+'</div>'
  }).join('')
- return '<section class="'+(hasFolio?'folios ':'')+(hasDeck?'decks':'')+'">'+boardTitle(b)+rows+'</section>'
+ const chart=b.insights?'<img class="league-chart" alt="" src="'+esc(b.insights)+'">':''
+ const tint=page.grouped?' style="--band:'+esc(b.color)+'"':''
+ return '<section class="'+(hasFolio?'folios ':'')+(hasDeck?'decks':'')+'"'+tint+'>'+boardTitle(b)+rows+chart+'</section>'
 }
 async function renderRanking(main){
- main.className='broad standings cols-'+page.columns+(page.dense?' dense':'')+(page.arena?' arena':'')
+ const spread=page.grouped&&page.columns>1
+ main.className='broad standings '+(spread?'leagues':'cols-'+page.columns)+(page.dense?' dense':'')+(page.arena?' arena':'')
+ if(spread){
+   main.style.setProperty('--sheet',(page.columns*1704-24)+'px')
+   main.style.setProperty('--count',page.columns)
+ }
  if(page.arena)main.style.setProperty('--band',page.color)
  main.innerHTML=(page.arena?arenaHeader():header(e))+page.boards.map(board).join('')+
     (page.plots||[]).map(apPlot).join('')+page.notes.map(t=>'<p class="notice">'+esc(t)+'</p>').join('')
+ if(page.insights)main.insertAdjacentHTML('beforeend','<img style="display:block;width:100%" alt="" src="'+esc(page.insights)+'">')
  await document.fonts.ready
  const nodes=[...main.querySelectorAll('.name,.pid,.traits,.local,.score,.gap,h2,.rail .slot,.rank-ring > span,.move')]
  // One read pass followed by one write pass, even for a complete 400-player sheet.

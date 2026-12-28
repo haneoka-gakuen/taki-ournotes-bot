@@ -380,7 +380,7 @@ def split_joined_info_head(head: str) -> tuple[str, str] | None:
 
 _JOINED_RANKING = re.compile(
     r'^(查激奏榜线|查榜线|查榜線|榜线|榜線)(?=\S)'
-    r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|单档|赛季|'
+    r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|(?:单档|多档|走势|档线走势|赛季|[sS]\d+|上上?期|上上?季|历史)(?=$|[tT\d=])|'
     r'(?:上|本|这|下|今|去|昨|明|前|后)(?:个)?[年天月日周季]|[qQ][1-4]|'
     + '|'.join(sorted(REGION_ALIASES, key=len, reverse=True)) + r')', re.I)
 
@@ -391,18 +391,20 @@ def _split_info_input(text: str) -> str:
         return text
     first = parts[0]
     normalized = unicodedata.normalize('NFKC', first)
-    if match := _JOINED_RANKING.match(normalized):
+    if re.fullmatch(r'查激奏榜线(?:(?:稼[动動]|查睡[觉覺眠])(?:[tT]?\d+)?|[分时時]速表|人数|段位分布|参赛人数|前十竞速|竞速|双人竞速)', normalized):
+        text = '查激奏榜线 ' + text[len('查激奏榜线'):]
+    elif match := _JOINED_RANKING.match(normalized):
         text = text[:match.end()] + ' ' + text[match.end():]
     elif first.startswith('查激奏榜线') and first != '查激奏榜线':
         # Only split a confirmed band. Keep questions such as 频率是多少 out of the command path.
         prefix = normalized.removeprefix('查激奏榜线')
-        band = re.split(r'[tT]\d|赛季|单档|榜单|前十竞速', prefix, maxsplit=1)[0]
+        band = re.split(r'[tT]\d|赛季|单档|多档|榜单|前十竞速|竞速|分速表|时速表', prefix, maxsplit=1)[0]
         if date_hint := DATE_HINT.search(band):
             band = band[:date_hint.start()]
         if band and band_id(band) is not None:
             text = '查激奏榜线 ' + text[len('查激奏榜线'):]
     if text.partition(' ')[0] in RANKING_HEADS:
-        return re.sub(r'^(\S+\s+查[岗崗])(?=[tT]?\d)', r'\1 ', text)
+        return re.sub(r'^(\S+\s+查[岗崗]|查激奏榜线\s+(?:稼[动動]|查睡[觉覺眠]))(?=[tT]?\d)', r'\1 ', text)
     if joined := split_joined_info_head(first):
         return ' '.join((*joined, *parts[1:]))
     if len(parts) > 1 and first.casefold() in _INFO_HEADS and first != '查角色':
@@ -556,7 +558,9 @@ class CommandResult:
 
 
 def is_watch_command(head: str, subcommand: str) -> bool:
-    return (head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff") and subcommand in {"查岗", "查崗"}
+    if head == "查激奏榜线":
+        return subcommand in {"查岗", "查崗", "稼动", "稼動", "分速表", "时速表", "查睡觉", "查睡覺", "查睡眠"}
+    return ALIASES.get(head) == "event_cutoff" and subcommand in {"查岗", "查崗"}
 
 
 HELP_HEADS = frozenset({"帮助", "help", "菜单", "指令", "ヘルプ"})
@@ -586,7 +590,7 @@ def command_help(text: str) -> Guide | str | None:
     words = topic.split()
     if len(words) == 2 and is_watch_command(*words):
         parent = _HELP_ALIASES.get(words[0], words[0])
-        return replace(GUIDES[locale][parent], show_watch=True)
+        return replace(GUIDES[locale][parent], show_watch=words[1] in {"查岗", "查崗"})
     if len(words) != 1:
         return HELP_TEXTS[locale]
     if preference_argument(topic) is not None:
@@ -605,9 +609,18 @@ def resolve_command(content: str, repository: SongRepository, *,
     if head in RANKING_HEADS:
         arguments = parts[1] if len(parts) > 1 else ""
         subcommand = arguments.split(None, 1)
-        if subcommand and is_watch_command(head, subcommand[0]):
+        if head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff":
+            from .query.ranking_options import secondary
+            comparison = secondary(arguments, head == "查激奏榜线")
+            if (comparison and comparison[0] == '档线走势' and head != "查激奏榜线"
+                    and getattr(getattr(repository, 'event_cutoffs', None), 'player_observations', None) is None):
+                comparison = None
+        else:
+            comparison = None
+        if comparison or subcommand and is_watch_command(head, subcommand[0]):
+            subcommand = comparison or subcommand
             from .query.player_watch import execute_watch
-            answer = execute_watch(subcommand[1] if len(subcommand) > 1 else "", repository,
+            answer = execute_watch(subcommand[1] if len(subcommand) > 1 else "", repository, action=subcommand[0],
                                    arena=head == "查激奏榜线",
                                    default=CURRENT_REGION.get().code)
             return CommandResult(("player_watch", "", None), watch=answer)

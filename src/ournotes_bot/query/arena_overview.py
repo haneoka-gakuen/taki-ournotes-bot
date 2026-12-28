@@ -28,10 +28,14 @@ def seasons_for(request, catalog):
 
 def _command(request, season):
     parts = ['/查激奏榜线', request.region, f'id{season}']
-    if request.band is not None:
+    if request.bands:
+        parts.extend(BANDS[b] for b in request.bands)
+    elif request.band is not None:
         parts.append(BANDS[request.band])
     if request.view == 'near':
         parts.append(f'T{request.target}')
+        if request.radius != 10:
+            parts.append(f'附近{request.radius}')
     elif request.view == 'board':
         parts.append(f'{request.first}-{request.last}')
     elif request.view in ('lines', 'seasons'):
@@ -159,39 +163,44 @@ def _only_minor_staleness(results):
     return 1 <= count <= 2
 
 
-def five_bands(request, repository, season, *, now_ms):
+def five_bands(request, repository, season, *, now_ms, capture=None):
     """Parallelize independent public page reads, then persist and evaluate one band at a time."""
     source = repository.public_queries
     sid = season['seasonId']
     bands = {league['bandId'] for league in season['leagues']}
+    ordered = request.bands or tuple(BANDS)
     positions = request.positions or tuple(range(request.first, request.last+1))
     batch = getattr(source, 'board_pages', None)
     prefetched = None
     if batch is not None:
         starts = sorted({_page(p) for p in positions})
         pages = [ArenaRequest(region=request.region, mode='榜单', band=band, first=first, last=first+99)
-                 for first in starts for band in BANDS if band in bands]
+                 for first in starts for band in ordered if band in bands]
         prefetched = batch(pages, sid)
     timelines = None
     history_batch = getattr(source, 'arena_timelines', None)
     if request.view == 'overview' and history_batch is not None and season['startAt'] <= now_ms:
         limited = any(isinstance(page, PublicQueryError) and page.status == 'rate_limited'
                       for page in (prefetched or {}).values())
-        timelines = history_batch(request.region, sid, [b for b in BANDS if b in bands],
+        timelines = history_batch(request.region, sid, [b for b in ordered if b in bands],
                                   rate_limited=limited)
     aligned = False
     if request.view == 'overview' and prefetched is not None:
         clock = getattr(source, 'clock', None)
         prefetched, aligned = _overview_pages(prefetched, clock() if clock else now_ms / 1000)
     results = []
-    for band in BANDS:
+    for band in ordered:
         if band not in bands:
             results.append(ArenaResult(request.view, request.region, band, sid, 'not_found'))
             continue
+        def collect(page, positions, band=band):
+            capture(band, page, positions)
+
         result = read_arena(source, region=request.region, band=band, season=season, view=request.view,
                             positions=() if request.view == 'overview' else positions, target=request.target,
                             store=getattr(repository, 'arena_history', None), max_gap_ms=3_600_000,
-                            prefetched=prefetched, prefetched_timelines=timelines, now_ms=now_ms)
+                            prefetched=prefetched, prefetched_timelines=timelines, now_ms=now_ms,
+                            capture=collect if capture else None)
         results.append(result)
     results = tuple(results)
     if not any(map(has_ap, results)):

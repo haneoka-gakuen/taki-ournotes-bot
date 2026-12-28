@@ -91,9 +91,10 @@ def _five(sheet):
     cells = {(b.band, r.position): r for b in boards for r in b.rows}
     trends = {(b.band, t.position): t for b in boards for t in b.trends if t.kind == 'day'}
     positions = dict.fromkeys(r.position for b in boards for r in b.rows)
+    ids = tuple(b.band for b in boards)
     for position in positions:
         values = []
-        for band in range(1, 6):
+        for band in ids:
             row = cells.get((band, position))
             value, old = _ap(row, trends.get((band, position)), sheet.end, sheet.region)
             values.append(value)
@@ -123,7 +124,7 @@ def _five(sheet):
         times.append(('观测' if prior else '观测 AP', _span(observed, sheet.region)))
     target = next((b.target for b in boards if b.target is not None), None)
     return dict(panel='five', title='激奏榜线', times=times, rows=rows, target=target,
-                colors=BAND_COLORS)
+                bandIds=ids, colors=tuple(BAND_COLORS[i-1] for i in ids))
 
 
 def _race_samples(result):
@@ -327,13 +328,23 @@ def _single_plots(result, region):
     return out
 
 
-def solo_summary(sheet):
+def overview_window(views):
+    times = [t.points for v in views if v.arena.standings.view == 'overview'
+             for t in v.arena.standings.trends if t.kind == 'day' and t.has_history]
+    if not times:
+        return None
+    end = max(path[-1].observed_ms for path in times)
+    return max(end - DAY, min(path[0].observed_ms for path in times)), end
+
+
+def solo_summary(sheet, *, clocks=None):
     """Changes in a fixed AP cutoff are distinct from the history of its current owner."""
     result, region = sheet.standings, sheet.region
     singles = result.view == 'lines' and len(result.rows) == 1
     compare = result.view == 'overview' or singles
     trends = {t.position: t for t in result.trends if t.kind == 'day'}
-    observed, comparisons, rows = [], [], {}
+    observed, comparisons = clocks or ([], [])
+    rows = {}
     for row in result.rows:
         if row.observed_ms and row.ap is not None and row.state != 'conflict':
             observed.append(row.observed_ms)

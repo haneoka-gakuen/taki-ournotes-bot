@@ -1,16 +1,19 @@
 # L3
 # Input: One player's verified, ascending whole-board observations.
-# Output: Same-row achievements, score/deck changes, and a bounded rank trend.
+# Output: Same-row achievements, score/deck changes, observed intervals and a bounded rank trend.
 # Pos: Domain / Personal standings and history.
 # Effects: None.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from .player_watch import Entry, Frame
 from .ranking_changes import prior_movement
+from .ranking_insights import Block, clock, number, signed
 from .regions import REGIONS
+from .watch_activity import RECENT_LIMIT, REST_MINUTES, Measurement, activity, confirmed_pairs, rates, rest, samples
 
 _DAY = 86_400_000
 
@@ -71,6 +74,9 @@ class Standing:
     records: tuple[Change, ...] = ()
     marker: str = ''
     deck_changed: bool = False
+    measurement: Measurement = Measurement()
+    rank_breaks: tuple[int, ...] = ()
+    daily_history: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -79,6 +85,7 @@ class PlayerHistory:
     entry: Entry | None
     periods: tuple[tuple[Period, tuple[Standing, ...]], ...]
     origins: tuple[str, ...] = ()
+    blocks: tuple[Block, ...] = ()
 
 
 def rank_text(rank):
@@ -112,17 +119,32 @@ class WatchAnswer:
     message: str = ''
     arena_release: str = ''
     arena_source_id: str | None = None
+    title: str = ''
+
+    @property
+    def heading(self):
+        return self.title or {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩',
+                'activity': '稼动统计', 'speed': '分速表', 'rest': '查睡觉', 'duel': '双人竞速',
+                'periods': '历届对比'}[self.mode]
 
     @property
     def text(self):
         if self.message:
             return self.message
         region = REGIONS[self.region]
-        heading = {'main': '个人战绩', 'records': '变更记录', 'history': '历届战绩'}[self.mode]
-        lines = [f'{region.label} {region.zone_label}  {heading} {self.filter_label}'.rstrip()]
+        lines = [f'{region.label} {region.zone_label}  {self.heading} {self.filter_label}'.rstrip()]
         if self.period:
             lines.append(f'#{self.period.identity} {self.period.title}')
         for row in self.sections:
+            data = row.measurement
+            if self.mode in ('speed', 'periods'):
+                at = datetime.fromtimestamp(row.observed / 1000, region.tz).strftime('%m/%d %H:%M:%S')
+                lines.append(f'{row.board.title}  观测于 {at}')
+                if data.columns:
+                    lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+                for block in data.blocks:
+                    lines.extend(block.lines())
+                continue
             if not row.entry:
                 lines.append(f'{row.board.title}  {row.state}')
                 continue
@@ -133,6 +155,14 @@ class WatchAnswer:
                 lines.append(f'最高 T{row.best}')
             if deck := _deck_text(row.entry.detail):
                 lines.append(deck)
+            if data.metrics:
+                lines.append('  '.join(f'{label} {value}' for label, value in data.metrics))
+            if data.rows:
+                lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
+            for block in data.blocks:
+                lines.extend(block.lines())
+            if self.arena and self.mode == 'main' and (data.metrics or not row.daily_history):
+                lines.append('观测时间  AP 变化  AP  名次' if row.records else 'AP 变化  暂无')
             for change in row.records:
                 time = datetime.fromtimestamp(change.stamp / 1000, region.tz).strftime('%m/%d %H:%M')
                 delta = ('首次观测' if change.initial else '—' if change.delta is None else f'{change.delta:+,}' if change.delta else '0')
@@ -150,6 +180,8 @@ class WatchAnswer:
         for player in self.histories:
             lines.append(f'{player.entry.name or ""} ID {player.profile}' if player.entry else f'ID {player.profile}')
             lines.extend(player.origins)
+            for block in player.blocks:
+                lines.extend(block.lines())
             for period, rows in player.periods:
                 lines.append(f'#{period.identity} {period.title}')
                 if all(row.state == '未进前百' for row in rows):
@@ -182,6 +214,91 @@ def _deck_change(before, after):
     return tuple(changes)
 
 
+def with_arena_days(row, frames, period, region, archive, *, stale_page=None):
+    """Add daily observations only to the display. Never feed them to interval statistics."""
+    if not archive or not row.profile:
+        return row
+    end = min(period.end, row.observed) if row.entry and not row.state else period.end
+    offset = int(REGIONS[region].tz.utcoffset(None).total_seconds() * 1000)
+
+    def day(at):
+        return (at + offset) // _DAY
+
+    remote = {at: (rank, ap) for at, rank, ap in archive if period.start <= at <= end and ap > 0}
+    if frames and frames[-1].unreliable:
+        # A stale page can identify a daily endpoint only if the archive itself
+        # contains that exact result. A locally disputed copy never qualifies.
+        if frames[-1] is not stale_page:
+            return row
+        if row.profile in stale_page.rows and (
+                not row.entry or row.visible != end or remote.get(end) != (row.entry.rank, row.entry.score)):
+            return row
+    local = {}
+    for frame in frames:
+        if frame is stale_page:
+            continue
+        item = frame.rows.get(row.profile)
+        if frame.unreliable or (item and (item.source_zero or item.score <= 0 or not item.rank)):
+            remote.pop(frame.stamp, None)
+        elif item:
+            pair = item.rank, item.score
+            if frame.stamp in remote and remote[frame.stamp] != pair:
+                return row
+            local[frame.stamp] = pair
+        elif frame.complete and frame.stamp in remote and remote[frame.stamp][0] <= 100:
+            remote.pop(frame.stamp, None)
+    if not remote or (row.entry and not row.state and not any(day(t) < day(end) for t in remote)):
+        return row
+    # An exact ID can have archived results even when the live search misses.
+    # Keep the archive timestamp and never invent a response position or a deck.
+    if not row.entry or row.state:
+        end = max(remote)
+        if row.visible and end <= row.visible:
+            return row
+        rank, ap = remote[end]
+        entry = Entry(None, rank, ap, row.entry.name if row.entry else '')
+        row = Standing(row.board, row.profile, end, entry, visible=end, best=rank)
+    elif row.visible not in local and row.visible not in remote:
+        return row
+    daily = {}
+    ordered = sorted((remote | local).items())
+    for at, (rank, ap) in ordered:
+        daily[day(at)] = at, rank, ap
+    today = day(end)
+    if len(daily) < 2 or today not in daily:
+        return row
+    start, (_, initial) = ordered[0]
+    total = daily[today][2] - initial
+    gains, lines = [], []
+    first_day = min(daily)
+    for d in range(max(first_day, today - 30), today + 1):
+        item = daily.get(d)
+        before = daily.get(d - 1)
+        delta = item[2] - before[2] if item and before else None
+        if d > first_day:
+            gains.append((item[0] if item else d * _DAY - offset, delta))
+        if item and d > today - 7:
+            at, rank, ap = item
+            lines.append((clock(at, region), rank_text(rank), number(ap), signed(delta)))
+    title = f'每日末次观测 · {clock(start, region, "%m/%d")} 起累计净增 {signed(total)} AP'
+    block = Block(title, ('观测时间', '名次', 'AP', '当日净增'), tuple(reversed(lines)))
+    data = row.measurement
+    if not any(confirmed_pairs(samples(frames, row.profile, period))) and all(
+            value == '暂无' for _, value in data.metrics[1:]):
+        data = Measurement()
+    data = replace(data, blocks=(*data.blocks, block))
+    ranks = {at: rank for at, rank, _ in daily.values()}
+    ranks.update((at, rank) for at, rank in row.points if rank is not None and at in local)
+    points = _trend(sorted(ranks.items()), offset, end)
+    breaks = tuple(b for (a, _), (b, _) in zip(points, points[1:])
+                   if day(b) - day(a) > 1 or day(b) == day(a) and b in row.rank_breaks)
+    prior = daily.get(today - 1)
+    return replace(row, daily_history=True, points=points, gains=tuple(gains), measurement=data, rank_breaks=breaks,
+                   best=min(rank for _, (rank, _) in ordered),
+                   prior=prior[1] if prior else None, prior_stamp=prior[0] if prior else row.prior_stamp,
+                   marker='' if prior else row.marker)
+
+
 def _trend(points, offset, end):
     """Sample actual points only. Preserve entries/exits and reconnect unobserved gaps."""
     if len(points) < 2:
@@ -202,8 +319,22 @@ def _trend(points, offset, end):
     return tuple(points[i] for i in sorted(selected))
 
 
+def _rank_breaks(frames, trend, joined):
+    # A missing poll inside a downsampled bin must still interrupt its line.
+    selected = {stamp for stamp, _ in trend}
+    gaps = []
+    pending = False
+    for frame in frames:
+        pending = pending or frame.stamp not in joined
+        if frame.stamp in selected:
+            if pending and frame.stamp != trend[0][0]:
+                gaps.append(frame.stamp)
+            pending = False
+    return tuple(gaps)
+
+
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
-              mode: str, region: str, arena: bool, score_limit=30_000_000) -> Standing:
+              mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
     last = frames[-1] if frames else None
     if not last or not profile:
@@ -232,12 +363,17 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         # missing. Only a complete board establishes an exit for the record log.
         if day == today - 1:
             prior = frame
-        comparable = item.comparison_score(limit) if item else None
+        if frame.unreliable:
+            # A disputed or stale frame can be displayed, but cannot establish
+            # a score or lineup change on either side of the observation.
+            previous_score = None
+            gap = True
+        comparable = item.comparison_score(limit) if item and not frame.unreliable else None
         if not arena and comparable is not None and previous_score is not None and comparable < previous_score:
             comparable = None
         daily[day] = frame.stamp, comparable
         if not item:
-            if frame.complete:
+            if frame.complete and not frame.unreliable:
                 crossed = True
                 points.append((frame.stamp, None))
             continue
@@ -250,7 +386,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         if previous is None:
             if mode == 'records':
                 changes.append(Change(frame.stamp, item, None))
-        else:
+        elif not arena or mode == 'records':
             delta = (comparable - previous_score
                      if comparable is not None and previous_score is not None else None)
             swapped = _deck_change(previous, item) if mode == 'records' and not gap else ()
@@ -258,7 +394,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
                 changes.append(Change(frame.stamp, item, delta, previous.rank, crossed, swapped))
         if comparable is not None:
             previous_score = comparable
-        previous, visible, crossed, gap = item, frame.stamp, False, False
+        previous, visible, crossed, gap = item, frame.stamp, False, frame.unreliable
     if previous is None:
         return placement(board, last, profile)
     prior_at = prior.stamp if prior else None
@@ -272,8 +408,29 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
         gains.append((min(at, end), gain))
     state = '榜外' if crossed else '暂无数据' if profile not in last.rows else ''
 
-    if mode == 'main':
+    measurement = Measurement()
+    trend = _trend(points, offset, end)
+    rank_breaks = ()
+    if arena and mode in ('main', 'activity', 'rest'):
+        observations = samples(frames, profile, period)
+        if mode == 'main':
+            measurement = rates(observations, last.stamp)
+            joined = set()
+            recent = deque(maxlen=RECENT_LIMIT)
+            for left, right, delta in confirmed_pairs(observations):
+                joined.add(right[0])
+                if delta:
+                    recent.append((left[0], right[0], delta))
+            rank_breaks = _rank_breaks(frames, trend, joined)
+            stamps = {t for a, b, _ in recent for t in (a, b)}
+            entries = {f.stamp: f.rows[profile] for f in frames if f.stamp in stamps}
+            changes = [Change(b, entries[b], delta, entries[a].rank) for a, b, delta in recent]
+        elif mode == 'rest':
+            measurement = rest(observations, rest_minutes, region)
+        else:
+            measurement = activity(observations, hours, region)
+    elif mode == 'main':
         changes = changes[-5:]
     return Standing(board, profile, last.stamp, previous, state, visible, best, prior_rank,
-                    prior_at, tuple(gains), _trend(points, offset, end), tuple(reversed(changes)), marker,
-                    any(c.changes for c in changes))
+                    prior_at, tuple(gains), trend, tuple(reversed(changes)), marker,
+                    any(c.changes for c in changes), measurement, rank_breaks)

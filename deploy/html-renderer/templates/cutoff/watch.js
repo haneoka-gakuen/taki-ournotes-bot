@@ -55,7 +55,7 @@ async function renderWatch(main) {
     const prior=row.priorStamp&&!row.state?label('名次对比 <b>'+short(row.priorStamp)+'</b>'):''
     const head='<div class="w-head">'+title+(row.player?prior+dates+(row.observedLabel?label(esc(row.observedLabel)):label(when+' <b>'+short(at)+'</b>')):
       label(esc(row.state)))+'</div>'
-    if(page.kind==='speed')return '<div class="w-head">'+title+label('观测于 <b>'+time(row.observed)+'</b>')+'</div>'
+    if(page.kind==='speed'||page.kind==='periods')return '<div class="w-head">'+title+label('观测于 <b>'+time(row.observed)+'</b>')+'</div>'
     if(!row.player)return head
     const old=row.prior,current=row.rank,move=old&&current?old-current:null
     const change=move===0?label('→','w-was'):move?label((move>0?'↑':'↓')+Math.abs(move),move>0?'plus':'minus'):label(esc(row.marker||''),'plus')
@@ -177,6 +177,7 @@ async function renderWatch(main) {
       html+='<div class="w-intervals">'+table.map((cells,i)=>
         '<div>'+cells.map((v,j)=>label(esc(v),i&&j?tone(v):'')).join('')+'</div>').join('')+'</div>'
     }
+    if(row.insights)html+='<img style="display:block;width:100%" alt="" src="'+esc(row.insights)+'">'
     return page.personal?html+chart:html
   }
 
@@ -196,7 +197,7 @@ async function renderWatch(main) {
         const chart=trend?graph(row,split||!n):''
         const first=n?recentTable(row.records.slice(0,n)):'<div class="w-empty">AP 变化　暂无</div>'
         if(split||!n)content+='<div class="w-detail w-wide">'+chart+'</div>'
-        content+='<div class="w-detail w-recent'+(!split&&(!trend||!n)?' w-wide':'')+'">'+
+        if(n||row.metrics.length||!row.insights)content+='<div class="w-detail w-recent'+(!split&&(!trend||!n)?' w-wide':'')+'">'+
           (split?first+recentTable(row.records.slice(n)):(n?chart:'')+first)+'</div>'
         return '<section>'+content+'</section>'
       }
@@ -228,6 +229,7 @@ async function renderWatch(main) {
   function group(h){
     const origins=h.origins?.length?'<div class="w-origin">'+h.origins.map(o=>label(esc(o))).join('')+'</div>':''
     return '<section><div class="w-profile-head">'+identity(h.player)+origins+who+'</div>'+
+      (h.insights?'<img style="display:block;width:100%" alt="" src="'+esc(h.insights)+'">':'')+
       '<div class="w-seasons">'+h.periods.map(term).join('')+'</div></section>'
   }
 

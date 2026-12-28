@@ -16,11 +16,11 @@ from .night_board import CYAN, DIM, DOWN, INK, MUTED, RAIL, ROW, UP, Sheet, numb
 def _personal_height(row):
     if not row['player']:
         return 100
-    h = 370 + (66 if row['gains'] else 0) + (160 if row['metrics'] else 0)
+    h = 370 + row.get('insightHeight', 0) + (66 if row['gains'] else 0) + (160 if row['metrics'] else 0)
     n = row['recent']
     if n is None:
         return h + sum(96*len(t)+18 for t in row['tables']) + (312 if row['plot'] else 0)
-    table = 76 + 89*n
+    table = 0 if not n and not row['metrics'] and row.get('insights') else 76 + 89*n
     if _single_observation(row):
         return h + table
     return h + (max(388, table) if n and n == len(row['records']) else 388 + table)
@@ -38,6 +38,10 @@ def _single_observation(row):
 
 
 def _section_height(row, full):
+    return _base_height(row, full) + row.get('insightHeight', 0)
+
+
+def _base_height(row, full):
     extra = (65 + sum(map(_change_height, row['records'])) if full
              else 0 if _single_observation(row) and not row['records'] else 388)
     if row.get('tables') or row.get('plot'):
@@ -48,12 +52,16 @@ def _section_height(row, full):
 
 
 def _term_height(period, dual):
+    if not dual and not period['banner'] and not period.get('boosters'):
+        return max(146, 40 + len(period['rows'])*78)
     if period['outside']:
         return 195 if dual else 122
     return (175 if dual else 48) + max(0 if dual else 287, len(period['rows']) * 78)
 
 
 def _groups(group, dual):
+    if group.get('insights'):
+        yield (), group['insightHeight']
     periods = group['periods']
     step = 2 if dual else 1
     for i in range(0, len(periods), step):
@@ -197,6 +205,9 @@ def _draw(c, sheet, dual):
                 c.text(x, y + (44 if personal else 32), label, 42 if personal else 38, MUTED, align='center')
                 c.text(x, y + (104 if personal else 85), value, 52 if personal else 44, tone(value), True, 'center', step-14)
             y += 160 if personal else 136
+        if personal and row.get('insights'):
+            art(row['insights'], 0, y, 1680, row['insightHeight'])
+            y += row['insightHeight']
         if personal:
             for table in row['tables']:
                 for i, cells in enumerate(table):
@@ -238,6 +249,8 @@ def _draw(c, sheet, dual):
                            tone(value) if i else MUTED, bool(i), 'center', step-8)
                 y += 76
             y += 18
+        if row.get('insights'):
+            art(row['insights'], 0, y, 1680, row['insightHeight'])
 
     def trend(row, y):
         points = row['points']
@@ -349,7 +362,7 @@ def _draw(c, sheet, dual):
         measurements(row, y)
         if row['recent'] is None:
             return
-        y += 160 if row['metrics'] else 0
+        y += (160 if row['metrics'] else 0) + row.get('insightHeight', 0)
         n = row['recent']
         records = row['records']
         beside = n and n == len(records) and not _single_observation(row)
@@ -358,7 +371,8 @@ def _draw(c, sheet, dual):
             if not beside:
                 y += 388
         if not n:
-            c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
+            if row['metrics'] or not row.get('insights'):
+                c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
             return
         for j in range(0, len(records), n):
             x = 885 if j or beside else 40
@@ -403,6 +417,10 @@ def _draw(c, sheet, dual):
             c.text(1635, y+161, scope, 34, MUTED, align='right', width=370 if group['origins'] else 780)
             y += 240
             for index, (values, h) in enumerate(_groups(group, dual)):
+                if not values:
+                    art(group['insights'], 0, y, 1680, h)
+                    y += h
+                    continue
                 if index % 2:
                     c.rect(0, y, 1680, y+h, ROW)
                 for col, term in enumerate(values):
@@ -411,7 +429,7 @@ def _draw(c, sheet, dual):
                     art(term['banner'], x, y+15, 265 if two else 200 if term['outside'] else 405,
                         114 if two else 85 if term['outside'] else 174)
                     tx = x + (286 if two else 221 if term['outside'] else 0)
-                    ty = y + (40 if two or term['outside'] else 225)
+                    ty = y + (40 if two or term['outside'] or not term['banner'] else 225)
                     fmt = '%Y/%m/%d' if any(t and int(at(t, '%Y')) != page['year'] for t in
                                            (term['start'], term['end'])) else '%m/%d'
                     c.text(tx, ty, f"#{term['id']}  {at(term['start'], fmt)}–{at(term['end'], fmt)}", 31, CYAN, width=464)
@@ -443,7 +461,7 @@ def _draw(c, sheet, dual):
         c.rect(0, y, 1680, y+114, RAIL)
         art(row['cover'], 27, y+10, 94, 94)
         c.text(145 if row['cover'] else 35, y+57, row['title'], 44, INK, True, width=920)
-        if page['kind'] == 'speed':
+        if page['kind'] in ('speed', 'periods'):
             c.text(1640, y+57, '观测于 ' + at(row['observed'], '%m/%d %H:%M:%S'), 34, MUTED, align='right')
             measurements(row, y+124)
         else:
@@ -469,7 +487,7 @@ def _draw(c, sheet, dual):
             grade(row, y+133)
             deck(row['player']['cards'], 1120, y+144)
             top = y + 341
-            if row['metrics']:
+            if row['metrics'] or row.get('insights'):
                 measurements(row, top)
                 top += 136
             chart = page['kind'] == 'main' and not _single_observation(row)

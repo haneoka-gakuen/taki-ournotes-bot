@@ -2,6 +2,7 @@
 from .arena_panels import WIDTH, arena_panel
 from .haneoka_theme import RARITY
 from .html_sheet import HtmlSheet
+from .ranking_insights import artwork
 from .ranking_html_assets import resolve
 
 
@@ -27,6 +28,7 @@ def build_arena_rank(view, load, load_profile) -> HtmlSheet:
                 if player:
                     row.update(avatar=paths.get(player.avatar), rarity=RARITY.get(player.rarity),
                                attr=paths.get(player.attribute))
+        panel.update(artwork(sheet.standings.blocks, files))
         return HtmlSheet('arena-rank', panel, files, WIDTH, 1)
     from .cutoff_html import build_arena_roster
     return build_arena_roster(view, load, load_profile)

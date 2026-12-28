@@ -29,7 +29,7 @@ def samples():
         'activity-list': InfoView('活动列表', '日服 · 按 ID 或名称查详情', rows=activity, footer=note),
         'activity-detail': InfoView('活动详情', '合成活动 1 · 日服', 'synthetic:banner:1',
             (InfoRow('活动时间', ('开始：2026-10-01 15:00（UTC+09:00）', '结束：2026-10-10 20:59（UTC+09:00）'), label='已结束'),
-             InfoRow('挑战歌曲', ('合成歌曲 A · 歌曲 ID 101',), image_url='synthetic:song:1', command='/查榜线 歌曲ID=101'),
+             InfoRow('挑战歌曲', ('合成歌曲 A · 歌曲 ID 101',), image_url='synthetic:song:1', command='/查榜线 单曲'),
              InfoRow('已核对的活动资料', ('无奖励或加成资料时保持未确认，不从图片推断。',))), note, 'detail'),
         'gacha-list': InfoView('卡池列表', '日服 · 按 ID 或名称查详情', rows=gacha, footer=note),
         'gacha-detail': InfoView('卡池详情', '合成卡池 1 · 日服', 'synthetic:banner:2',

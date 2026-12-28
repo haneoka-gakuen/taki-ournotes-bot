@@ -111,7 +111,7 @@ def effective_region(personal: str | None, group: str | None, private: bool) -> 
 
 
 # An activity selector can contain a quoted title such as 活动 = "夏日 jp 祭".
-_ARGUMENT = re.compile(r'(?:活动ID|活动名称|活动名稱|活动|活動ID|活動名稱|活動|歌名|歌曲ID)\s*=\s*'
+_ARGUMENT = re.compile(r'(?:活动ID|活动名称|活动名稱|活动|活動ID|活動名稱|活動|歌名)\s*=\s*'
                        r'(?:"(?:\\.|[^"\\])*"|[^\s]+)|\S+', re.I)
 
 

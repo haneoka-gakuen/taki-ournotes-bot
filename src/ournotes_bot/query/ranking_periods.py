@@ -22,7 +22,7 @@ SONG_SCOPES = {
 def extract_period_ids(text: str, *, arena=False, adjacent=False):
     """Return residual arguments and inclusive ranges without expanding large untrusted IDs."""
     text = unicodedata.normalize('NFKC', text)
-    prefix = r'(?:赛季(?:ID)?|賽季(?:ID)?|id)' if arena else r'(?:活动ID|活動ID|id)'
+    prefix = r'(?:赛季(?:ID)?|賽季(?:ID)?|id|s)' if arena else r'(?:活动ID|活動ID|id)'
     prefix += r'\s*(?:[=:]\s*)?'
     suffix = '季' if arena else '期'
     anchor = re.compile(rf'(?<![a-z曲员員池卡歌])(?:{prefix}(?=\d)|第\s*(?=\d+\s*{suffix}))', re.I)

@@ -11,7 +11,8 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from itertools import groupby, pairwise
 
-from .ranking_changes import HOUR
+from .ranking_changes import DAY, HOUR
+from .ranking_insights import Block, clock, number, signed
 from .regions import REGIONS
 
 MINUTE = 60_000
@@ -35,6 +36,7 @@ class Measurement:
     bounds: tuple[int, int] | None = None
     limited: bool = False
     paths: tuple[tuple[tuple[int, int], ...], ...] = ()
+    blocks: tuple[Block, ...] = ()
 
 
 def _signed(n):
@@ -65,7 +67,7 @@ def _interval(a, b, region, *, date):
     return (start if date else start[6:]) + '–' + end[6:]
 
 
-def _elapsed(ms):
+def elapsed_time(ms):
     if ms == 0:
         return '0:00:00'
     minutes, seconds = divmod(ms // 1000, 60)
@@ -119,7 +121,26 @@ def rates(points, observed):
             if index >= first and target - points[index][0] <= 5 * MINUTE:
                 value = rate(index)
         cells.append((f'近 {hours} 小时', value))
-    return Measurement(tuple(cells))
+    changes, intervals = [], []
+    last = None
+    seen = False
+    for left, right in pairwise(points):
+        value = _delta(left, right, CONFIRM_GAP)
+        if value is None:
+            last = None
+            continue
+        seen = True
+        if value:
+            if last is not None:
+                intervals.append(right[0] - last)
+            last = right[0]
+            changes.append(value)
+    info = Block('本季观测变化', ('涨分次数', '掉分次数', '平均间隔', '平均变化 AP'), ((
+        str(sum(v > 0 for v in changes)) if seen else '—',
+        str(sum(v < 0 for v in changes)) if seen else '—',
+        elapsed_time(sum(intervals)//len(intervals)) if intervals else '—',
+        _average(sum(changes), len(changes)) if changes else '—'),))
+    return Measurement(tuple(cells), blocks=(info,))
 
 
 def _delta(left, right, limit=MAX_PAIR):
@@ -163,11 +184,11 @@ def rest(points, minutes, region):
             finish = _clock(last, region, '%m/%d')
             if finish != date:
                 date += '–' + finish
-            rows.append((date, _interval(first, last, region, date=False), _elapsed(last - first)))
+            rows.append((date, _interval(first, last, region, date=False), elapsed_time(last - first)))
 
     metrics = (('未变时段', str(len(rows)) if paths else '暂无'),
-               ('累计时长', _elapsed(total) if paths else '暂无'),
-               ('完整日均', _elapsed(covered // days) if days else '暂无'))
+               ('累计时长', elapsed_time(total) if paths else '暂无'),
+               ('完整日均', elapsed_time(covered // days) if days else '暂无'))
     return Measurement(metrics, ('日期', 'AP 未变时段', '时长'), tuple(reversed(rows)),
                        paths=tuple(map(tuple, paths)))
 
@@ -176,15 +197,16 @@ def activity(points, hours, region):
     """Only measured, adjacent changes contribute. Missing time never counts as rest."""
     columns = ('观测区间', '跨度', '变化次数', 'AP 净变化', '均速 AP/h')
     end = points[-1][0] if points else 0
-    start = end - hours * HOUR
-    rows, dots = [], []
+    start = points[0][0] if hours is None and points else end - round((hours or 0) * HOUR)
+    rows, dots, sessions, coverage = [], [], [], []
     first = last = None
     count = total = pairs = 0
 
     def close():
         if first is not None:
+            sessions.append((first, last))
             duration = last - first
-            rows.append((_interval(first, last, region, date=True), _elapsed(duration), str(count),
+            rows.append((_interval(first, last, region, date=True), elapsed_time(duration), str(count),
                          _signed(total), _average(total * HOUR, duration)))
 
     for a, b in pairwise(points):
@@ -198,6 +220,10 @@ def activity(points, hours, region):
         if change is None:
             continue
         pairs += 1
+        if coverage and coverage[-1][1] == a[0]:
+            coverage[-1] = coverage[-1][0], b[0]
+        else:
+            coverage.append((a[0], b[0]))
         if not change:
             continue
         if first is None:
@@ -217,7 +243,21 @@ def activity(points, hours, region):
         metrics.extend([('平均变化', _average(sum(values), n)), ('中位数', median),
                         ('最大涨幅', _signed(values[-1]) if values[-1] > 0 else '暂无')])
 
-    return Measurement(tuple(metrics), columns, tuple(reversed(rows)), tuple(dots), (start, end))
+    offset = int(REGIONS[region].tz.utcoffset(None).total_seconds() * 1000)
+    whole = [(((a + offset + DAY - 1)//DAY)*DAY-offset, (b+offset)//DAY*DAY-offset)
+             for a, b in coverage if b-a >= DAY]
+    days = sum(max(0, b-a)//DAY for a, b in whole)
+    duration = sum(b-a for a, b in sessions)
+    covered = sum(max(0, min(end, b)-max(start, a)) for start, end in whole for a, b in sessions)
+    timings = Block('稼动时长', ('累计时长', '完整日数', '完整日均', '最大掉分 AP'), ((
+        elapsed_time(duration) if pairs else '—', str(days), elapsed_time(covered//days) if days else '—',
+        signed(values[0] if values and values[0] < 0 else None)),))
+    distribution = Block('涨跌分布 · 次', ('变化 AP', '1–9', '10–29', '30–49', '≥50', '合计'), tuple(
+        (label, *(str(sum(lo <= v*sign < hi for v in values)) if pairs else '—'
+                  for lo, hi in ((1, 10), (10, 30), (30, 50), (50, float('inf')), (1, float('inf')))))
+        for label, sign in (('涨分', 1), ('掉分', -1))))
+    return Measurement(tuple(metrics), columns, tuple(reversed(rows)), tuple(dots), (start, end),
+                       blocks=(timings, distribution))
 
 
 def speed_table(frames, period, hours, region, *, selected):
@@ -227,8 +267,9 @@ def speed_table(frames, period, hours, region, *, selected):
     finish = frames[-1]
     if not selected:
         return None
-    start = finish.stamp - hours * HOUR
+    start = frames[0].stamp if hours is None else finish.stamp - round(hours * HOUR)
     first = bisect_left(frames, start, key=lambda frame: frame.stamp)
+    blocks = _speed_summary(frames[first:], selected, region)
     limited = len(frames) - first > MAX_INTERVALS + 1
     frames = frames[max(first, len(frames) - MAX_INTERVALS - 1):]
     columns = ('观测区间', *(f'T{pos}' for pos in range(1, 11)))
@@ -242,4 +283,88 @@ def speed_table(frames, period, hours, region, *, selected):
         changes = [_delta(column[i], column[i+1]) for column in series]
         rows.append((_interval(a[0], b[0], region, date=False),
                      *('暂无' if v is None else _signed(v) for v in changes)))
-    return Measurement(columns=columns, rows=tuple(reversed(rows)), bounds=(start, finish.stamp), limited=limited)
+    return Measurement(columns=columns, rows=tuple(reversed(rows)), bounds=(start, finish.stamp),
+                       limited=limited, blocks=blocks)
+
+
+def _speed_summary(frames, selected, region):
+    first, last = frames[0], frames[-1]
+    summary = []
+    for pos, key in sorted(selected.items()):
+        a, b = first.rows.get(key), last.rows.get(key)
+        initial = a.comparison_score() if a and not first.unreliable else None
+        score = b.comparison_score() if b else None
+        diff = score-initial if initial and score and first.stamp < last.stamp else None
+        summary.append((f'T{pos}', b.name if b and b.name else '—', number(score), signed(diff)))
+    blocks = [Block('末次前十 · ' + _interval(first.stamp, last.stamp, region, date=True),
+                    ('位置', '昵称', '当前 AP', '净增 AP'), tuple(summary))]
+    transitions = []
+    for a, b in pairwise(frames):
+        if a.unreliable or a.truncated or b.unreliable or not 0 < b.stamp-a.stamp <= MAX_PAIR:
+            continue
+        # Require both observed positions. A missing or ambiguous identity is not an exit.
+        for key, row in b.rows.items():
+            old = a.rows.get(key)
+            if not old or not old.position or not row.position or (row.position <= 10) == (old.position <= 10):
+                continue
+            name = row.name or old.name or '—'
+            transitions.append((clock(b.stamp, region), '进入' if row.position <= 10 else '退出',
+                                name, f'T{old.position} → T{row.position}'))
+    if transitions:
+        blocks.append(Block('进出前十', ('时间', '变动', '昵称', '位置'), tuple(reversed(transitions))))
+    return tuple(blocks)
+
+
+def duel(frames, players, minutes, region):
+    """Both curves, the gap and lead changes always refer to the same two identities."""
+    if not frames:
+        return ()
+    end = frames[-1].stamp
+    if minutes is not None:
+        frames = [f for f in frames if end - minutes*MINUTE <= f.stamp <= end]
+    curves = [[], [], []]
+    changes, summary = [], []
+    leader = previous = None
+    for frame in frames:
+        scores = []
+        for key in players:
+            item = frame.rows.get(key)
+            scores.append(item.comparison_score() if item and item.score > 0 and not frame.unreliable else None)
+        gap = scores[0]-scores[1] if None not in scores else None
+        broken = not previous or previous.truncated or not 0 < frame.stamp-previous.stamp <= MAX_PAIR
+        for path, value in zip(curves, (*scores, gap)):
+            if value is not None:
+                path.append((frame.stamp, value, broken or not path or path[-1][0] != previous.stamp))
+        if gap is None or broken:
+            leader = None
+        if gap:
+            if leader is not None and leader != (gap > 0):
+                changes.append((frame.stamp, gap))
+            leader = gap > 0
+        previous = frame
+    start = frames[0].stamp
+    if start == end or len(curves[2]) < 2 or curves[2][-1][0] != end:
+        return ()
+    names = []
+    for i, key in enumerate(players):
+        path = curves[i]
+        item = frames[-1].rows[key]
+        name = 'AB'[i]
+        names.append(f'{name}  T{item.position}' if item.position else name)
+        diff = item.score-path[0][1] if path and path[0][0] == start else None
+        rate = _average(diff * HOUR, end-start) if diff is not None and end-start >= MINUTE else '—'
+        summary.append((names[-1], item.name or '—', number(item.score), signed(diff), rate))
+    fmt = '%H:%M:%S' if end-start < 4*MINUTE else '%m/%d %H:%M' if end-start >= DAY else '%H:%M'
+    steps = 2 if end-start >= DAY else 4
+    ticks = tuple(clock(start+(end-start)*i//steps, region, fmt) for i in range(steps+1))
+    result = [Block(_interval(start, end, region, date=True),
+                    ('选手', '昵称', '当前 AP', '净增 AP', '时速 AP/h'), tuple(summary)),
+              Block('双人 AP 走势', tuple(names), curves=tuple(map(tuple, curves[:2])), ticks=ticks,
+                    bounds=(start, end)),
+              Block(f'分差 A − B · 末次 {signed(curves[2][-1][1])} AP · 反超 {len(changes)} 次',
+                    (), curves=(tuple(curves[2]),), ticks=ticks, bounds=(start, end), markers=tuple(changes), include_zero=True)]
+    if changes:
+        result.append(Block('反超记录', ('观测时间', '领先选手', '领先 AP'), tuple(
+            (clock(t, region, '%m/%d %H:%M:%S'), 'A' if gap > 0 else 'B', number(abs(gap)))
+            for t, gap in reversed(changes))))
+    return tuple(result)

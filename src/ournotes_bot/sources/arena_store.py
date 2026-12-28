@@ -273,8 +273,8 @@ def _decode(sid, first, record, positions, race, aliases=None):
                     raise ValueError("invalid stored Arena identity")
                 if aliases is not None:
                     player = aliases.get(player)
-        # Long races can span thousands of first pages. Only the ten end players can
-        # contribute to the result. Preserve even an empty frame so it breaks the line.
+        # Limit identity matching to the requested finishers. The speed table also
+        # requests positions 11–100 to verify exits. Keep empty frames as breaks.
         if aliases is not None and player is None and not conflict:
             continue
         slots.append(ArenaSlot(ArenaRow(p, rank, name, ap, observed, state), player))
@@ -319,6 +319,34 @@ class ArenaHistory:
         self._scope = (*scope, access)
         self._min_bytes = max(0, min_free_mb) * 1024 * 1024
         self._clock = clock
+
+    def race_reference(self, region, band, season, profile, finish, selected):
+        """Confirm a requested ID in the scoped end page before matching a race token."""
+        if not self.enabled or not self.path.is_file() or self.path.is_symlink() or finish.unreliable:
+            return None
+        if not season['startAt'] <= finish.stamp <= season['endAt']:
+            return None
+        sid = season['seasonId']
+        now = int(self._clock() * 1000)
+        with _transaction(self.path, now, readonly=True) as (db, secret):
+            board, key = _board(secret, self._scope, region, band, sid)
+            record = db.execute("""SELECT observed,snapshot,scores,players,conflict FROM observations
+                WHERE board=? AND first_pos=1 AND observed=? AND received>? AND received<=?""",
+                (board, finish.stamp, now - _IDENTITY_MS, now)).fetchone()
+            if not record or record[4] or not record[3]:
+                return None
+            direct = _token(key, profile)
+            page = _decode(sid, 1, record, (), True)
+            entry = _player_frame(page, {direct: profile}, None).rows.get(profile)
+            if not entry:
+                return None
+            token = selected.get(entry.position)
+            other = finish.rows.get(token)
+            if not other or other.score != entry.score or other.rank != entry.rank:
+                return None
+            # Equal rank and AP alone cannot bind an unrelated sample to this profile.
+            _, shared = _board(secret, _samples(*self._scope[:2]), region, band, sid)
+            return token if token in (direct, _token(shared, profile)) else None
 
     def player_frames(self, region, band, season, players):
         """Resolve only requested public IDs against the scoped first-page tokens still in retention."""
@@ -368,7 +396,7 @@ class ArenaHistory:
                         if race:
                             # Translate only identities actually present in this trusted end page.
                             aliases = {_token(public_key, s.profile): _token(key, s.profile)
-                                       for s in page.slots if s.row.position <= 10 and s.profile}
+                                       for s in page.slots if s.row.position in positions and s.profile}
                 lower = start_ms if start_ms is not None else season["startAt"]
                 upper = end_ms if end_ms is not None else season["endAt"]
                 scopes.append((sid, board, shared, lower, upper, aliases, live))

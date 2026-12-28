@@ -40,6 +40,11 @@ class ArenaRequest:
     period: tuple[int, ...] = ()
     season_ranges: tuple[tuple[int, int], ...] = ()
     dates: 'DateFilter | None' = None
+    bands: tuple[int, ...] = ()
+    radius: int = 10
+    season_offset: int = 0
+    recent: int | None = None
+    all_seasons: bool = False
 
 
 @dataclass(frozen=True)

@@ -193,6 +193,7 @@ def _direct(g):
         else:
             c.band(a)
             c.word(b, MID, 'T10', 81)
+            example = g.examples[1]
     elif g.topic == '查':
         a, b, d = c.inputs(3)
         c.word(a, MID, '迷星叫', 63)

@@ -95,7 +95,11 @@ def _metadata(sheet):
     media = [(key, len(blob)) for key, blob in sheet.assets.items()]
     if len(media) > 4096 or sum(length for _, length in media) > _MAX_MEDIA:
         raise HtmlRenderError("Artwork exceeds per-request budget")
-    head = json.dumps(dict(protocol=_PROTOCOL, template=sheet.template, model=sheet.model,
+    # Older ranking templates would accept the page and silently drop its comparison panels.
+    template = sheet.template
+    if sheet.model.get("insights") or sheet.model.get("hasInsights"):
+        template = "arena-rank-insights" if template.removesuffix("-period") == "arena-rank" else "cutoff-insights"
+    head = json.dumps(dict(protocol=_PROTOCOL, template=template, model=sheet.model,
                            width=sheet.width, scale=sheet.scale, media=media),
                       ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(head) > _MAX_JSON:

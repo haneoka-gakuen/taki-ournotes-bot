@@ -120,14 +120,21 @@ def _clock(stats, observed):
 def _sheet(model, files):
     count = len(model["boards"])
     dense = len(model["positions"]) > 40
-    columns = (3 if count == 3 else min(2, count)) if dense else 1
+    columns = (3 if count == 3 else min(2, count)) if dense and not model.get("grouped") else 1
+    if model.get("grouped") and model["mode"] == "overview":
+        columns = count
     model.update(columns=columns, dense=dense)
     width = (1584 if dense else 1680) if columns == 1 else 3200 if columns == 2 else 4816
+    if model.get("grouped") and columns > 1:
+        width = columns * 1680 + (columns - 1) * 24
     # Cap the first browser raster near the area that survives the final
     # chat byte budget. Match the renderer's 1/64 DPR grid to avoid resampling.
     rows = len(model["positions"])
     groups = (count + columns - 1) // columns
     height = 512 + groups * (180 + rows * (174 if dense else 220))
+    height += model.get("insightHeight", 0)
+    height += sum(max(b.get("insightHeight", 0) for b in model["boards"][i:i + columns])
+                  for i in range(0, count, columns))
     scale = min(1, round(64 * (36_000_000 / (width * height)) ** .5) / 64)
     return HtmlSheet("cutoff", model, files, width, scale)
 
@@ -219,8 +226,35 @@ def build_cutoff(answer, **options) -> HtmlSheet | None:
     return next(cutoff_sheets(answer, **options), None)
 
 
-def build_arena_roster(view, load, load_profile):
+def _league_assets(views, files, load, load_profile, compact):
+    from itertools import zip_longest
+
+    requests, queues = {}, []
+    for view in views:
+        sheet = view.arena
+        result = sheet.standings
+        players = dict(sheet.players)
+        catalogs = sheet.card_catalogs or ({}, {})
+        details = ({**(a.favorite or {}), "cards": a.cards} for a in players.values())
+        requests.update(_requests(details, catalogs))
+        for player in players.values():
+            if player.avatar:
+                requests.setdefault(player.avatar, (260, 260))
+            if player.attribute and not catalogs[0]:
+                requests[player.attribute] = (68, 68)
+        rows = ((r.position, (players[r.position].profile_id, ("arena", result.season_id, r.observed_ms)
+                              if r.observed_ms else None, players[r.position].thumbnails))
+                for r in result.rows if r.position in players)
+        queues.append(list(_profile_order(rows, result.target)))
+    # Share one deadline and interleave priorities so a cold cache serves every league.
+    references = (ref for group in zip_longest(*queues) for ref in group if ref)
+    return roster_profiles(files, views[0].arena.region, references, load_profile, compact,
+                           lambda: _roster_art(files, requests, load, compact), budget=profile_budget())
+
+
+def _league(view, files, art, profiles, clocks, window):
     from .arena_panels import solo_summary
+    from .ranking_insights import artwork, overview_artwork
     from .night_assets import icon
 
     sheet = view.arena
@@ -230,26 +264,12 @@ def build_arena_roster(view, load, load_profile):
     catalogs = sheet.card_catalogs or ({}, {})
     players = dict(sheet.players)
     details = {p: {**(a.favorite or {}), "cards": a.cards} for p, a in players.items()}
-    files = {}
-    requests = _requests(details.values(), catalogs)
-    for player in players.values():
-        if player.avatar:
-            requests.setdefault(player.avatar, (260, 260))
-        if player.attribute and not catalogs[0]:
-            requests[player.attribute] = (68, 68)
     logo = icon("arena/media/" + ("" if sheet.region == "jp" else "intl-") +
                 f"logo-{result.band}.png", (408, 210))
     logo_path = attach(files, logo)
     if logo is not None:
         logo.close()
-    compact = len(result.rows) >= 96
-    rows = ((r.position, (players[r.position].profile_id, ("arena", result.season_id, r.observed_ms)
-                          if r.observed_ms else None, players[r.position].thumbnails))
-            for r in result.rows if r.position in players)
-    references = _profile_order(rows, result.target)
-    art, profiles = roster_profiles(files, sheet.region, references, load_profile, compact,
-                                    lambda: _roster_art(files, requests, load, compact))
-    heading, changes = solo_summary(sheet)
+    heading, changes = solo_summary(sheet, clocks=clocks)
     rows = []
     for row in result.rows:
         p = row.position
@@ -265,7 +285,11 @@ def build_arena_roster(view, load, load_profile):
                          profileId=player.profile_id if player else None,
                          name=row.name or "", score=_exact(row.ap), gap=_exact(gap), abnormal=False,
                          thumbnail=profiles.get((player.profile_id, player.thumbnails)) if player else None,
-                         previous=None, best=None, entry="", gains=[_exact(v) for v in gains], **extra))
+                         previous=row.previous_rank, best=None, entry="", gains=[_exact(v) for v in gains], **extra))
+        if row.ahead is not None or row.player_delta is not None:
+            rows[-1]['comparisons'] = [v for v in (
+                f'距前一位 {row.ahead:,}' if row.ahead is not None else '',
+                f'近1小时 {row.player_delta:+,} AP' if row.player_delta is not None else '') if v]
     stamps = sorted({r.observed_ms for r in result.rows if r.observed_ms})
     observed = stamps[-1] if stamps else None
     summary = _clock(None, observed)
@@ -280,5 +304,35 @@ def build_arena_roster(view, load, load_profile):
         "server": sheet.region, "region": region.label, "zone": region_hours(region), "timezone": region.zone_label,
         "positions": [r.position for r in result.rows], "selection": result.target, "boards": [board],
         "mode": {"lines": "detail", "board": "list"}.get(result.view, result.view), "notes": [],
+        **(overview_artwork(result, files, window) if window
+           else artwork(result.blocks, files)),
     }
+    return model
+
+
+def build_arena_roster(view, load, load_profile):
+    return arena_roster_sheet((view,), load, load_profile)
+
+
+def arena_roster_sheet(views, load, load_profile):
+    """Share one season header, time axis and reply-wide artwork budget."""
+    from .arena_panels import overview_window
+
+    files = {}
+    window = overview_window(views) if len(views) > 1 else None
+    clocks = ([], [])
+    compact = sum(len(v.arena.standings.rows) for v in views) >= 96
+    art, profiles = _league_assets(views, files, load, load_profile, compact)
+    boards = []
+    for view in views:
+        model = _league(view, files, art, profiles, clocks, window)
+        if len(views) == 1:
+            return _sheet(model, files)
+        board = model['boards'][0]
+        board.update(band=model['band'], logo=model['logo'], color=model['color'],
+                     insights=model.pop('insights', None), insightHeight=model.pop('insightHeight', 0))
+        boards.append(board)
+    # The last summary contains the complete span across all displayed leagues.
+    model.update(grouped=True, boards=boards, logo=None, band=None, color='#91e8d5',
+                 event=dict(model['event'], title=model['title']), hasInsights=True)
     return _sheet(model, files)

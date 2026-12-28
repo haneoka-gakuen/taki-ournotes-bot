@@ -2355,6 +2355,37 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertLessEqual(len(after), 3_000_000)
 
+    def test_member_links_require_positive_evidence_for_limited_ticket_pools(self):
+        from ournotes_bot.application.member_facts import relates
+
+        doc = self.saved["documents"]["jp"]
+        doc["cards"]["1"]["type"] = "limited"
+        doc["events"] = {"9": {"id": 9, "kind": "game-event", "title": ["Event"], "effects": None}}
+        doc["gacha"] = {"7": {"id": 7, "title": ["Ticket"], "category": "ticket", "featured": None,
+                              "image": "/assets/jp/Assets/AddressableResources/Gacha/Banner/gacha_banner_00007.png"}}
+        self.saved["documents"]["intl"]["gacha"] = {}
+        detail = {"id": 7, "ticket": None, "rewards": [[2, 1, 4, None, False]], "draws": []}
+        doc["gacha-details"] = {"identity": self.saved["identities"]["jp"], "pools": {"7": detail}}
+
+        def linked_pools():
+            result = source.validate(self.saved, self.now)
+            member = next(c for c in result[0][1] if c.id == 1)
+            catalog = SimpleNamespace(source_snapshot=self.saved, gachas=result.info.gachas)
+            links = relates(member, 1, catalog, lambda name, _: name, "zh")
+            return [r["id"] for r in links["gachas"]]
+
+        self.assertEqual(linked_pools(), [7])
+        doc["events"]["9"]["effects"] = [{"targets": {}}]
+        doc["gacha"]["8"] = {"id": 8, "title": ["Other"], "category": "stars"}
+        self.assertEqual(linked_pools(), [7])
+        detail["rewards"].append([2, 9999, 4, None, False])
+        self.assertEqual(linked_pools(), [])
+        detail["rewards"].pop()
+        doc["gacha"]["7"]["category"] = "stars"
+        self.assertEqual(linked_pools(), [])
+        doc["gacha"]["7"]["featured"] = [{"resourceType": 2, "resourceId": 1, "pickup": False}]
+        self.assertEqual(linked_pools(), [7])
+
     def test_event_banner_asset_is_pinned_and_narrowly_allowlisted(self):
         release = "r-c7a157f812ca79b3a593"
         path = "/assets/jp/Assets/AddressableResources/Image/Event/04/Banner/event_banner_00004.png"

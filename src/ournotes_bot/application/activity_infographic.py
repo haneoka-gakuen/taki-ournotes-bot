@@ -92,7 +92,8 @@ class ActivityInfographic:
         schedule = (period.image_name, event.metadata_version)
         # The tracker revision is observable before an expensive capture. Keep
         # it separate from the actual resource identity returned by capture.
-        revision = [event.metadata_version if event.metadata_version != 'unknown' else '', scoring_pin_revision()]
+        revision = [event.metadata_version if event.metadata_version != 'unknown' else '',
+                    scoring_pin_revision(), 'challenge-rewards-1']
         retry_key = (period.image_name, revision)
         previous_retry, retry_until = self.retry_after.get(server, (None, 0))
         throttled = previous_retry == retry_key and retry_until > self.clock()

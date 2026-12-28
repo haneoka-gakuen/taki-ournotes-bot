@@ -1,13 +1,15 @@
 # L3: Regional, single-image activity guide, including verified scoreless previews.
 import logging
 
-from ..domain.activity_guide import MEMBER, SUPPORT, bonus_levels, formations, full_bonus_targets, guide_tracks
+from ..domain.activity_guide import (
+    MEMBER, SUPPORT, bonus_levels, formations, full_bonus_targets, guide_tracks,
+)
 from ..domain.activity_infographic import source_date, source_name
 from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..domain.regions import REGIONS
 from ..domain.trial_route import trial_steps
 from .guide_canvas import InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
-from .guide_rewards import rewards, shop, special_rewards, stickers
+from .guide_rewards import missions, rewards, shop, special_rewards, stickers
 from .haneoka_theme import font, lines
 from .image_output import encode_image, reclaim_after_render
 from .song_art import LINE, NIGHT, SOFT, TEXT, attribute, band_mark, fit, mark, wash
@@ -37,6 +39,25 @@ def _track_rows(c, tracks):
             c.level(695+index*89, cy, index, value)
         c.y += h
         c.rule()
+
+
+def _challenge_yields(c):
+    if not c.data.extras.challenge:
+        return
+    cost, rewards = c.data.extras.challenge
+    c.section('挑战演出基础收益', until=704)
+    c.text(RIGHT, c.y-42, f'每 {cost:,} CP', 35, MINT, True, 'right')
+    c.reserve(210)
+    for i, title in enumerate(('评级', 'PT', '徽章')):
+        y = c.y+i*68
+        if i == 1:
+            c.box((LEFT, y, RIGHT, y+66), PANEL, 0)
+        c.text(LEFT+16, y+34, title, 33, SOFT, True)
+        for j, (label, values) in enumerate(zip(('D', 'C', 'B', 'A', 'S', 'SS'), rewards, strict=True)):
+            value = label if not i else f'{values[i-1]:,}'
+            c.text(224+j*148, y+34, value, 34, MINT if j == 5 else TEXT, True, 'center')
+    c.y += 210
+    c.rule()
 
 
 def _route(c):
@@ -286,9 +307,11 @@ def render_infographic(period, data, *, load):
         tracks = guide_tracks(data.master, data.event) if data.master else ()
         stickers(canvas, tracks)
         _track_rows(canvas, tracks)
+        _challenge_yields(canvas)
         _route(canvas)
         _bonus_rows(canvas)
         _teams(canvas, tracks)
+        missions(canvas)
         shop(canvas, awards, loops)
         _pools(canvas)
         canvas.reserve(38)

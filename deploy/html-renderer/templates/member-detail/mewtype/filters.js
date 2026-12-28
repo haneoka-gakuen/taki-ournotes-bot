@@ -20,7 +20,11 @@ export default  function installFilterPanel({skills, liveNotes}) {
     ticks.className = 'tier-captions';
     for (let tier = 1; tier <= sequence.children.length; tier++) {
       const tick = document.createElement('span');
-      tick.textContent = 'Lv.' + tier;
+      // A fallback group may start above Lv.1. Its original level survives
+      // on the value cell; never renumber the group.
+      const level = sequence.children[tier - 1].dataset.level || String(tier);
+      tick.dataset.level = level;
+      tick.textContent = 'Lv.' + level;
       ticks.append(tick);
     }
     guide.append(ticks);

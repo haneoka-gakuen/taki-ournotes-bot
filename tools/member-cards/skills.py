@@ -1,17 +1,16 @@
 from decimal import Decimal, InvalidOperation
 from html import escape
-from itertools import groupby
 import re
 from unicodedata import normalize
 
-def signed_text(v, *, band_id=None):
-    text=escape(v)
-    text=text.replace('。达到 ', '。<br>达到 ')
-    units=(r'LUCKY RUSH|(?:获得 )?LUCK pt|激奏 COMBO|LIFE [≥≤] [0-9]+|LIFE 门槛|PERFECT|GOOD|MyGO!!!!!'
-           r'|(?:改为|提升|获得量) [+-]?[0-9]+(?:%| ?pt)?|得分提升|提升至|得分加成|[0-9]+(?: ?秒|%| ?pt)')
-    if band_id == 5:
-        units += r'|一家Dumb Rock!|成员的(?:表演|技巧|形象)值提升|抽选条累积量'
-    return re.sub(units,r'<span class="keep">\g<0></span>',text)
+# The production renderer owns source-wording and level-group projection.
+# Keep this preview runnable without installing the bot package.
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+from ournotes_bot.rendering.member_html.skills import (
+    contextual_clauses, gekisou_duration, original_effects, sections, signed_text,
+)
 
 NOTE_COPY = {
     "zh": {
@@ -192,88 +191,3 @@ def relation_name(title, group_ticket=False, *, keep_ticket=False):
     text = escape(title)
     phrases = r'#[A-Za-z0-9]+[～〜]?|(?:必得券|限定)?招募'
     return re.sub(phrases, r'<span class="keep">\g<0></span>', text)
-
-NUMBER = re.compile(r"(\d+(?:\.\d+)?(?:%|秒|次|pt)?)")
-
-
-def structure(text):
-    return NUMBER.sub("\0", text)
-
-
-def sections(descriptions):
-    groups = []
-    for _, indices in groupby(range(5), key=lambda i: structure(descriptions[i])):
-        levels = list(indices)
-        sample = levels[-1]
-        tokens = [NUMBER.split(descriptions[i]) for i in levels]
-        varying = [i for i in range(1, len(tokens[0]), 2) if len({t[i] for t in tokens}) > 1]
-        # When a sentence has two changing values, keep the whole sentence at each level.
-        if any("\n" not in tokens[-1][field + 1] for field in varying[:-1]):
-            for level in levels:
-                groups.append(dict(sample=level + 1, parts=[
-                    dict(before=descriptions[level], reading="", after="", values=[])]))
-            continue
-        # Keep each changing reading with its sentence, including its preceding condition.
-        parts = []
-        start = 0
-        for pos, field in enumerate(varying):
-            end = len(tokens[-1])
-            if pos + 1 < len(varying):
-                separator = tokens[-1][field + 1]
-                cut = separator.find("\n")
-                prefix = separator[:cut]
-                tail = separator[cut + 1:]
-                after = prefix
-                end = field + 1
-            else:
-                after = "".join(tokens[-1][field + 1:])
-            before = "".join(tokens[-1][start:field])
-            values = [""] * 5
-            for level, token in zip(levels, tokens):
-                values[level] = token[field]
-            parts.append(dict(before=before, reading=tokens[-1][field], after=after, values=values))
-            if pos + 1 < len(varying):
-                tokens[-1][end] = tail
-                start = end
-        if not varying:
-            parts.append(dict(before=descriptions[sample], reading="", after="", values=[]))
-        for level in levels:
-            reconstructed = "\n".join(x["before"] + (x["values"][level] if x["values"] else "") + x["after"] for x in parts)
-            if reconstructed != descriptions[level]:
-                raise ValueError(f"Cannot reproduce source at level {level+1}")
-        groups.append(dict(sample=sample + 1, parts=parts))
-    return groups
-
-
-def gekisou_duration(texts):
-    if not texts or len(texts) != 5:
-        return None
-    trigger, _, effect = texts[-1].partition("\n")
-    mode = re.fullmatch(r"(JUST|LUCK|COMBO)激奏(?:全程|期间)", trigger)
-    if not mode or not effect:
-        return None
-    prefix = mode[1] + "激奏"
-    values = []
-    for text in texts[:-1]:
-        trigger, _, other_effect = text.partition("\n")
-        duration = re.fullmatch(prefix + r"开始后(\d+秒)内", trigger)
-        if not duration or other_effect != effect:
-            return None
-        values.append(duration[1])
-    return {"mode": prefix, "start": f"从{prefix}开始生效", "effect": effect, "values": [*values, "全程"]}
-
-
-def original_effects(source):
-    groups = []
-    for group in source["groups"]:
-        effects = []
-        for part in group["parts"]:
-            reading = f'<mark class="source-reading">{escape(part["reading"])}</mark>' if part["reading"] else ''
-            text = escape(part["before"]) + reading + escape(part["after"])
-            cells = ''.join(f'<span class="level">{escape(v)}</span>' for v in part["values"])
-            row = f'<span class="sequence">{cells}</span>' if cells else ''
-            effects.append(f'<p class="effect"><span class="condition">{text}</span>{row}</p>')
-        sample = group["sample"]
-        groups.append(f'<div class="source-group" data-sample="{sample}"><span class="source-level">Lv.{sample} 原文</span>'
-                      + ''.join(effects) + '</div>')
-    return '<div class="clauses">' + ''.join(groups) + '</div>'

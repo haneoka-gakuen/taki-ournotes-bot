@@ -68,6 +68,36 @@ async function fitFolds() {
     const inset = parseFloat(pane.paddingLeft) + parseFloat(pane.paddingRight);
     minSkills = Math.max(minSkills, 286, Math.ceil(inset + 58 + 5 * (widest + 5)));
   }
+  // Five precise, long values must retain their authored size without touching
+  // adjacent tiers. Reuse the existing fold-width solver, not font shrinking.
+  if (millsage || sleeve) {
+    const pane = sheet.querySelector('.lyric-page');
+    const range = document.createRange();
+    let longRows = false;
+    for (const row of sheet.querySelectorAll('.skills .sequence')) {
+      const cells = [...row.children];
+      if (cells.length !== 5 || cells.filter(cell => cell.textContent.length >= 6).length < 3) continue;
+      row.classList.remove('wide-tiers');
+      const inset = pane.clientWidth - row.clientWidth;
+      const textWidth = cells.reduce((sum, cell) => {
+        range.selectNodeContents(cell);
+        return sum + range.getBoundingClientRect().width;
+      }, 0);
+      row.classList.add('wide-tiers');
+      const rowStyle = getComputedStyle(row);
+      const spacing = 4 * parseFloat(rowStyle.columnGap)
+        + parseFloat(rowStyle.paddingLeft) + parseFloat(rowStyle.paddingRight);
+      minSkills = Math.max(minSkills, Math.ceil(inset + textWidth + spacing + 2));
+      longRows = true;
+    }
+    if (longRows) {
+      const needed = minCover + minSkills + minExtras;
+      if (needed > width) {
+        width = needed;
+        sheet.style.width = (width + sheet.offsetWidth - sheet.clientWidth) + 'px';
+      }
+    }
+  }
   // Decimal bonuses can need more room than the usual clipping. Measure the
   // actual grid (including paper insets) before ruling out wider right folds.
   const clippings = sheet.querySelectorAll('main[data-band-id="1"] .events dd:has(.bonus-table)');

@@ -8,10 +8,10 @@ def signed_text(v, *, band_id=None):
     text=escape(v)
     text=text.replace('。达到 ', '。<br>达到 ')
     units=(r'LUCKY RUSH|(?:获得 )?LUCK pt|激奏 COMBO|LIFE [≥≤] [0-9]+|LIFE 门槛|PERFECT|GOOD|MyGO!!!!!'
-           r'|(?:改为|提升|获得量) [+-]?[0-9]+(?:%| ?pt)?|得分提升|提升至|得分加成|[0-9]+(?: ?秒|%| ?pt)')
+           r'|(?:改为|提升|获得量) [+-]?[0-9]+(?:\.[0-9]+)?(?:%| ?pt)?|得分提升|提升至|得分加成|[0-9]+(?:\.[0-9]+)?(?: ?秒|%| ?pt)')
     if band_id == 5:
         units += r'|一家Dumb Rock!|成员的(?:表演|技巧|形象)值提升|抽选条累积量'
-    return re.sub(units,r'<span class="keep">\g<0></span>',text)
+    return re.sub(units,r'<span class="keep">\g<0></span>',text).replace('\n', '<br>')
 
 NOTE_COPY = {
     "zh": {
@@ -51,7 +51,7 @@ def clause(x, marked_condition=None, *, band_id=None):
         cells = []
         for i, value in enumerate(values):
             style = "level full-duration" if band_id == 5 and i == len(values) - 1 and value == "全程" else "level"
-            cells.append(f'<span class="{style}">{escape(str(value))}</span>')
+            cells.append(f'<span class="{style}" data-level="{i + 1}">{escape(str(value))}</span>')
         seq = ''.join(cells)
     nums = f'<span class="sequence">{seq}</span>' if seq else ''
     label = f'<span class="duration-label">{escape(x["label"])}</span>' if x.get("label") else ''
@@ -200,7 +200,7 @@ def structure(text):
     return NUMBER.sub("\0", text)
 
 
-def sections(descriptions):
+def sections(descriptions, *, partial_tracks=True):
     groups = []
     for _, indices in groupby(range(5), key=lambda i: structure(descriptions[i])):
         levels = list(indices)
@@ -242,22 +242,73 @@ def sections(descriptions):
             if reconstructed != descriptions[level]:
                 raise ValueError(f"Cannot reproduce source at level {level+1}")
         groups.append(dict(sample=sample + 1, parts=parts))
+    if not partial_tracks and len(groups) > 1 and any(
+            part["values"] for group in groups for part in group["parts"]):
+        # Older filter-panel JS labels each numeric sequence from Lv.1,
+        # regardless of its data-level. A partial track cannot be safely
+        # delivered across a mixed Python/renderer deployment.
+        return [dict(sample=i+1, parts=[dict(before=text, reading="", after="", values=[])])
+                for i,text in enumerate(descriptions)]
     return groups
+
+
+def contextual_clauses(texts, kind):
+    """Only compact a whole verified five-level sentence shape; never infer values.
+
+    A teammate cap and its independent attribute bonus are separate readings.
+    Recognize the copy, not a list of card/skill IDs, and preserve each tier's
+    authored decimal precision (the displayed per-person value need not be
+    the displayed cap divided by the number of teammates).
+    """
+    if len(texts or ()) != 5 or not all(isinstance(t, str) and t for t in texts):
+        return None
+    pct = r"\d+(?:\.\d+)?%"
+    if kind == "leader":
+        definition = (r"(?P<first>每编入\s*1\s*名除自身外的[^%]+?成员[，,]\s*全体成员的(?:全部|全)能力值提升)"
+                      rf"(?P<a>{pct})\s*[（(](?P<cap>最高|最大|上限)\s*(?P<b>{pct})[）)]\s*"
+                      r"(?P<extra>并且[^%]+?成员的(?:全部|全)能力值提升)"
+                      rf"(?P<c>{pct})(?P<end>[。.]?)")
+        fields = (("first", "a", "每名队友"), ("cap", "b", "叠加上限"), ("extra", "c", "属性加成"))
+    elif kind == "live":
+        definition = (rf"(?P<first>[^%]+?得分提升)(?P<a>{pct})\s*[。；，,;]?\s*"
+                      r"(?P<extra>仅由「[^」]+」成员编队时[，,]\s*得分提升(?:至)?)"
+                      rf"(?P<b>{pct})(?P<end>[。.]?)")
+        fields = (("first", "a", "通常"), ("extra", "b", "纯团"))
+    else:
+        return None
+    matches = [re.fullmatch(definition, t.strip(), re.S) for t in texts]
+    if not all(matches):
+        return None
+    # Any change in conditions or punctuation between levels is not a table.
+    if any(len({m[part] for m in matches}) != 1 for part in (*[f[0] for f in fields], "end")):
+        return None
+    rows = []
+    for caption, field, label in fields:
+        condition = matches[-1][caption].replace("\n", "").strip()
+        values = [m[field] for m in matches]
+        if len(set(values)) == 1:
+            condition += values[-1]
+            values = []
+        rows.append(dict(condition=condition, values=values, rowLabel=label))
+    if matches[-1]["end"] and not rows[-1]["values"]:
+        rows[-1]["condition"] += matches[-1]["end"]
+    return rows
 
 
 def gekisou_duration(texts):
     if not texts or len(texts) != 5:
         return None
-    trigger, _, effect = texts[-1].partition("\n")
-    mode = re.fullmatch(r"(JUST|LUCK|COMBO)激奏(?:全程|期间)", trigger)
-    if not mode or not effect:
+    # Old and new pure-band variants differ only in their time window. Match
+    # the whole prefix and retain the entire effect, including nested clauses.
+    full = re.fullmatch(r"(JUST|LUCK|COMBO)激奏(?:全程|期间)(?:\s*[,，]\s*|\s*\n\s*)(.+)", texts[-1], re.S)
+    if not full:
         return None
-    prefix = mode[1] + "激奏"
+    prefix = full[1] + "激奏"
+    effect = full[2].strip()
     values = []
     for text in texts[:-1]:
-        trigger, _, other_effect = text.partition("\n")
-        duration = re.fullmatch(prefix + r"开始后(\d+秒)内", trigger)
-        if not duration or other_effect != effect:
+        duration = re.fullmatch(re.escape(prefix) + r"开始后(\d+(?:\.\d+)?秒)内(?:\s*[,，]\s*|\s*\n\s*)(.+)", text, re.S)
+        if not duration or duration[2].strip() != effect:
             return None
         values.append(duration[1])
     return {"mode": prefix, "start": f"从{prefix}开始生效", "effect": effect, "values": [*values, "全程"]}
@@ -265,15 +316,25 @@ def gekisou_duration(texts):
 
 def original_effects(source):
     groups = []
-    for group in source["groups"]:
+    first = 1
+    sections = source["groups"]
+    for group in sections:
+        sample = group["sample"]
         effects = []
         for part in group["parts"]:
-            reading = f'<mark class="source-reading">{escape(part["reading"])}</mark>' if part["reading"] else ''
-            text = escape(part["before"]) + reading + escape(part["after"])
-            cells = ''.join(f'<span class="level">{escape(v)}</span>' for v in part["values"])
-            row = f'<span class="sequence">{cells}</span>' if cells else ''
+            # Keep the actual wording, without a diagnostic "original" tag or
+            # emergency yellow mark. Show only the levels in this group.
+            reading = f'<span class="keep">{escape(part["reading"])}</span>' if part["reading"] else ''
+            text = (escape(part["before"]) + reading + escape(part["after"])).replace("\n", "<br>")
+            values = part["values"][first - 1:sample]
+            cells = ''.join(f'<span class="level" data-level="{level}">{escape(v)}</span>'
+                            for level, v in enumerate(values, first))
+            style = f' style="grid-template-columns:repeat({len(values)},minmax(0,1fr))"' if values and len(values) != 5 else ''
+            row = f'<span class="sequence"{style}>{cells}</span>' if cells else ''
             effects.append(f'<p class="effect"><span class="condition">{text}</span>{row}</p>')
-        sample = group["sample"]
-        groups.append(f'<div class="source-group" data-sample="{sample}"><span class="source-level">Lv.{sample} 原文</span>'
+        label = f'Lv.{first}' + (f'–{sample}' if sample != first else '')
+        heading = f'<span class="source-level">{label}</span>' if len(sections) > 1 else ''
+        groups.append(f'<div class="source-group" data-sample="{sample}">{heading}'
                       + ''.join(effects) + '</div>')
+        first = sample + 1
     return '<div class="clauses">' + ''.join(groups) + '</div>'

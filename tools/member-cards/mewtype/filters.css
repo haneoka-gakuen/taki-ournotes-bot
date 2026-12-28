@@ -94,7 +94,7 @@ main.foldsheet[data-band-id="3"] .filter-panel {
     font-variant-numeric: tabular-nums;
     color: #6d6473; text-align: center;
   }
-  & .tier-captions > :last-child { color: #8c5a20; }
+  & .tier-captions > :last-child[data-level="5"] { color: #8c5a20; }
   & .skills .sequence {
     display: grid; grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr;
     min-width: 0; padding: 0; margin: 0; gap: 0;
@@ -112,7 +112,7 @@ main.foldsheet[data-band-id="3"] .filter-panel {
     font: 500 14px/1.35 "Roboto Variable", "Noto Sans SC Variable",sans-serif;
     font-variant-numeric: tabular-nums;
   }
-  & .skills .sequence > .level:last-child, & .score-pair td:last-child .level {
+  & .skills .sequence > .level:last-child:is([data-level="5"],:not([data-level])), & .score-pair td:last-child .level {
     color: #584032; font-weight: 650; background: linear-gradient(#faecc6,#fff5da);
     border-color: #dac9a4;
   }

@@ -32,6 +32,11 @@ function applyFacts(facts) {
   if (articles.length !== facts.articles.length) throw Error('Skill count changed');
   for (const [i, article] of articles.entries()) {
     const original = facts.articles[i];
+    if (original.contextual) {
+      // The shared five-level projection already retained every verified condition.
+      article.querySelector('.clauses').classList.add('ave-source');
+      continue;
+    }
     const head = article.querySelector('.skillhead');
     const icon = article.querySelector('.skill-icon');
     article.replaceChildren(...[icon, head].filter(Boolean));
@@ -77,6 +82,9 @@ function applyFacts(facts) {
         if (part.values.length) {
           const track = document.createElement('div');
           track.className = 'sequence';
+          if (group.sample - first + 1 < 5) {
+            track.style.gridTemplateColumns = `repeat(${group.sample - first + 1},minmax(0,1fr))`;
+          }
           if (/(?:LIFE|生命值)在$/i.test(part.before) && part.after.startsWith('以上时') && /^\d+$/.test(part.reading)) {
             const caption = document.createElement('div');
             caption.className = 'ave-track-caption';

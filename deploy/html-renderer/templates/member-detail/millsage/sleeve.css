@@ -759,3 +759,9 @@ main[data-band-id="4"] .lily-readings .initial-total {
   fill: #5a5261;
   font-weight: 480;
 }
+
+/* Give long precise values real column room without altering their type. */
+main[data-band-id="4"] .sequence.wide-tiers {
+  grid-template-columns: repeat(5, minmax(max-content, 1fr));
+  column-gap: 5px;
+}

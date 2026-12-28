@@ -44,7 +44,7 @@
   & .fader-bank .read-full .rv, & .master-axis .master-full-value {
     font-weight:700; stroke:none;
   }
-  & .skills .sequence > .level:last-child, & .score-pair td:last-child .level {font-weight:700;}
+  & .skills .sequence > .level:last-child:is([data-level="5"],:not([data-level])), & .score-pair td:last-child .level {font-weight:700;}
 }
 
 /* Each wrapped line carries its own brush stroke. */

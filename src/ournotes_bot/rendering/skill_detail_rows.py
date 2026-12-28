@@ -41,13 +41,9 @@ def band_rows(meta, entry, locale="zh"):
             unit = label(fact.unit, locale)
             return [row("通常", lambda v: f"{v.base:g}{unit}"),
                     row("指定团", lambda v: f"{v.maximum:g}{unit}")]
-    if (fact.kind == "leaderSkill" and fact.stats == ("All",) and any(t == "同团" for t, _ in fact.targets)
-            and all(v.teammate_limit and v.teammate_limit > 0 for v in levels)):
-        rows = [row("每名队友", lambda v: f"{v.base / v.teammate_limit:g}%"),
-                row("叠加上限", lambda v: f"{v.base:g}%")]
-        if len({v.maximum - v.base for v in levels}) > 1:
-            rows.append(row("同色加成", lambda v: f"{v.maximum - v.base:g}%"))
-        return rows
+    # Do not infer a displayed per-teammate percentage from the cumulative
+    # cap. Game copy may round the two independently; the renderer uses the
+    # authored per-level texts for this family instead.
     if fact.kind == "liveSkill" and fact.effect == "分" and fact.band_id:
         return [row("混团", lambda v: f"{v.base:g}%"), row("纯团", lambda v: f"{v.maximum:g}%")]
     if fact.kind == "gekisouSkill" and fact.effect == "纯团" and all(v.duration is not None for v in levels):

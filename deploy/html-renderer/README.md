@@ -20,6 +20,12 @@
 
 在本目录运行 `python -B build_controls.py`，将源码和生成的 `templates/*/controls.generated.js` 一起提交。`python -B build_controls.py --check` 只核对文件是否一致。每个模板只加载本目录内的脚本，部署和运行时无需生成文件。
 
+## MyGO 自制正文字体
+
+成员卡和留影卡的两组自制正文字体随版本模板一同下发。渲染器先读 `templates/`，再读外部 `assets/`，因此已核准的外部素材包（包括其中旧版正文字体的摘要）仍可原样使用，不需要重下载或重写旧包。
+
+维护者按成员卡／留影卡设计工具说明重建两套 TTF 后，从仓库根目录运行 `python -B deploy/html-renderer/sync_mygo_fonts.py`，同步四份字体至模板，和笔画源稿一起提交。CI 的 `--check` 核对两处字库字节一致。正常渲染服务切换时使用同一提交的完整模板目录。
+
 ## 可选查询字体
 
 获得使用许可后，可额外挂载[查询字体缓存](../../docs/IMAGE_OUTPUT.md#查询字体)。例如为容器添加 `--mount type=bind,src=/srv/taki/query-fonts,dst=/opt/query-fonts,readonly -e OURNOTES_QUERY_FONT_DIR=/opt/query-fonts`，Python 侧设置为宿主机实际路径。目录包含 `regular.ttf`、`bold.ttf`、`coverage.json`、`NotoSansJP-Regular.otf`、`Pretendard-SemiBold.otf` 和对应许可文件。只有摘要固定的字库可供常规模板在本次绘制时使用。

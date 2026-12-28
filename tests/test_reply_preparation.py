@@ -1,5 +1,6 @@
 """Captured replies and drawing source boundaries without QQ transport."""
 import sys
+import tempfile
 import subprocess
 import os
 import threading
@@ -75,6 +76,94 @@ class ReplyPreparationTests(unittest.TestCase):
                 finally:
                     variable.reset(token)
         self.assertFalse(gate._render_batches)
+
+    def test_authorized_and_private_captures_reserve_delivery_time(self):
+        sheet = html_sheet.HtmlSheet("member-detail", {}, {}, 1200)
+        socket_path = str(Path.cwd() / "unconnected.sock")
+        # Hold the actual renderer slot. With a late query, both batching
+        # and non-batching must stop waiting while text can still be sent.
+        with patch.dict(os.environ, OURNOTES_HTML_SOCKET=socket_path):
+            for authorized, private, batched in (
+                (True, False, False), (False, True, False), (False, False, True),
+            ):
+                with self.subTest(authorized=authorized, private=private, batched=batched):
+                    policy = CURRENT_POLICY.set(ExecutionPolicy(haneoka_unpublished=authorized))
+                    privacy = replies.PRIVATE_IMAGE_OUTPUT.set(private)
+                    deadline = replies.CURRENT_CONTENT_DEADLINE.set(time.monotonic() + 5.05)
+                    batch = replies._RENDER_BATCH.set(html_sheet.RenderBatch() if batched else None)
+                    started = time.monotonic()
+                    try:
+                        with html_sheet._SLOT, self.assertRaises(TimeoutError):
+                            replies._capture(sheet, candidate=SimpleNamespace(version=("v", "")),
+                                             catalog=SimpleNamespace(cache_state="cached"))
+                        self.assertLess(time.monotonic() - started, 1)
+                    finally:
+                        replies._RENDER_BATCH.reset(batch)
+                        replies.CURRENT_CONTENT_DEADLINE.reset(deadline)
+                        replies.PRIVATE_IMAGE_OUTPUT.reset(privacy)
+                        CURRENT_POLICY.reset(policy)
+
+    def test_nonshared_renderer_socket_read_respects_deadline(self):
+        # A stalled local renderer accepts metadata but produces no frame.
+        # Test the real IPC read/capture code against a controlled socket.
+        sheet = html_sheet.HtmlSheet("member-detail", {}, {}, 1200)
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+
+        def stalled(_):
+            timeout = stream.settimeout.call_args.args[0]
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, .1)
+            time.sleep(timeout)
+            raise TimeoutError("renderer timeout")
+
+        stream.recv_into.side_effect = stalled
+        endpoint = str(Path.cwd() / "unconnected.sock")
+        with patch.dict(os.environ, OURNOTES_HTML_SOCKET=endpoint), \
+             patch.object(html_sheet.socket, "socket", return_value=stream):
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                html_sheet.render_html(sheet, private=True, deadline=started + .08)
+            self.assertLess(time.monotonic() - started, 1)
+        stream.recv_into.assert_called_once()
+
+    def test_authorized_card_deadline_keeps_captured_detail_text(self):
+        from ournotes_bot.data import Card, SongRepository
+        from ournotes_bot.sources.yatta import BASE
+
+        # Synthetic card identity; no unreleased skill information is used.
+        card = Card(id=94, asset_id=94, title="fixture", character="Oblivionis", band="Ave Mujica",
+                    rarity=4, card_type=5, performance=100, technic=100, visual=100, start_at="",
+                    skill_name="", full_url="", thumbnail_url="", localized={})
+        sheet = html_sheet.HtmlSheet("member-detail", {}, {}, 1200)
+        policy = CURRENT_POLICY.set(ExecutionPolicy(haneoka_unpublished=True))
+        deadline = replies.CURRENT_CONTENT_DEADLINE.set(time.monotonic() + 5.05)
+        started = time.monotonic()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                repo = SongRepository(BASE, Path(temp) / "cache.json")
+                repo.cards = [card]
+                repo.metadata = {"cached_at": "test"}
+                with patch.dict(os.environ, OURNOTES_HTML_SOCKET=str(Path.cwd() / "unconnected.sock")), \
+                     patch.object(repo, "card_with_detail", return_value=card), \
+                     patch("ournotes_bot.application.member_html.build_member_detail", return_value=sheet) as model, \
+                     html_sheet._SLOT:
+                    result = replies.prepare_reply("/查卡 94", repo, None)
+                model.assert_called_once()
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertIn("ID 94", result.text)
+                self.assertIn("Oblivionis", result.text)
+                self.assertIsNone(result.image)
+                for path in ("capture_context", "render_prepared"):
+                    with patch.object(repo, "card_with_detail", return_value=card), \
+                         patch.object(replies, path, side_effect=ValueError("fixture")):
+                        result = replies.prepare_reply("/查卡 94", repo, None)
+                    self.assertIn("ID 94", result.text)
+                    self.assertIsNone(result.image)
+        finally:
+            replies.CURRENT_CONTENT_DEADLINE.reset(deadline)
+            CURRENT_POLICY.reset(policy)
 
     def test_failed_owner_does_not_fail_waiting_or_queued_requests(self):
         batch = html_sheet.RenderBatch()
@@ -257,3 +346,29 @@ class ReplyPreparationTests(unittest.TestCase):
                     if module is chart_layout:result=module.render(song,song.charts,score,'EXPERT',load=load)
                     else:result=module.render(song,score,load=load)
                     self.assertTrue(result)
+
+
+class CommandFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_explicit_card_query_is_not_silently_dropped(self):
+        async def prepare(content):
+            if content == "/查卡 93":
+                return replies.PreparedReply("card 93")
+            raise ValueError("fixture")
+
+        with self.assertLogs("ournotes_bot.replies", level="ERROR"):
+            parts, _ = await replies.prepare_commands(
+                ["/查卡 93", "/查卡 94", "ordinary chat"], replies.QueryGate(2, 4),
+                None, None, 5, prepare=prepare)
+        self.assertEqual([part.text for part in parts], ["card 93", "查询暂时失败，请稍后重试。"])
+        self.assertEqual(parts[1].business_status, "unavailable")
+        self.assertEqual(parts[1].command_index, 1)
+
+    async def test_cancelled_command_does_not_send_error_reply(self):
+        import asyncio
+        async def cancelled(content):
+            raise asyncio.CancelledError()
+
+        with self.assertLogs("ournotes_bot.replies", level="ERROR"):
+            parts, _ = await replies.prepare_commands(
+                ["/查卡 94"], replies.QueryGate(2, 4), None, None, 5, prepare=cancelled)
+        self.assertEqual(parts, [])

@@ -197,16 +197,17 @@ def render_html(sheet: HtmlSheet, *, private=False, batch=None, identity=None, d
     endpoint = os.environ.get("OURNOTES_HTML_SOCKET", "")
     if not Path(endpoint).is_absolute():
         raise HtmlRenderError("Renderer socket must be a local absolute path")
-    header = _metadata(sheet)
     end = time.monotonic() + 100
+    if deadline is not None:
+        end = min(end, deadline)
+    _remaining(end)
+    header = _metadata(sheet)
     if batch is not None and identity is not None and not private:
         # The header includes the ordered names and lengths of every asset, the
         # model, template, scale and width. Never merge by command or URL alone.
         digest = sha256(header)
         for blob in sheet.assets.values():
             digest.update(blob)
-        if deadline is not None:
-            end = min(end, deadline)
         return batch.capture((endpoint, identity, digest.digest()),
                              lambda: _render(endpoint, header, sheet, end, private), end)
     return _render(endpoint, header, sheet, end, private)

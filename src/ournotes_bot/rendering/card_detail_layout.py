@@ -13,6 +13,7 @@ from ..data import SupportCard, localized_text
 from ..domain.regions import CURRENT_REGION
 from ..domain.skill_facts import skill_entries
 from .skill_detail_rows import band_rows
+from .member_html.skills import contextual_clauses, gekisou_duration
 from .haneoka_theme import Canvas, MUTED, ACCENT, SOFT, SURFACE, frame, lines, font, prepared_render_assets
 from .readable_pages import render_parts
 from .image_output import _release_image_memory
@@ -114,11 +115,32 @@ def _render(card,locale,load,shared,game_names,fitted_logo,notice=''):
                 # Full translated effects supply units and conditions; the short form
                 # is used only for the audited whole-fever duration variant.
             tiers=band_rows(card.catalog,entries[index],locale)
-            extracted=[(row["label"],row["values"]) for row in tiers] if tiers else table_rows(descriptions)
+            # Keep the authored per-level values for contextual member skills.
+            # The cap's displayed precision is not a source for a per-hit rate.
+            family={'leaderSkill':'leader','liveSkill':'live'}.get(skill.kind)
+            fact=entries[index] and entries[index].get('fact')
+            team_stack=(family=='leader' and fact and fact.stats==('All',)
+                        and any(target=='同团' for target,_ in fact.targets))
+            contextual=contextual_clauses(descriptions,family) if not support and locale=='zh' else None
+            duration=gekisou_duration(descriptions) if skill.kind=='gekisouSkill' and locale=='zh' else None
+            if contextual:
+                # This form has source-authored decimal places (e.g. 13.0%
+                # cap versus 3.2% per member); retain them in both the body
+                # and each reading, exactly as in the five themed HTML sheets.
+                body=lines(descriptions[-1],972,38)
+                extracted=[(row['rowLabel'],row['values']) for row in contextual if row['values']]
+            elif duration:
+                extracted=[('持续时间',duration['values'])]
+            elif team_stack:
+                body=lines(descriptions[-1],972,38)
+                extracted=table_rows(descriptions)
+            else:
+                extracted=[(row["label"],row["values"]) for row in tiers] if tiers else table_rows(descriptions)
             if brief and all('COMBO获取' in v for v in brief):
                 extracted=[('',[re.search(r'开场(.+)',v).group(1) if '开场' in v else '整个激奏' for v in brief])]
             for label,values in extracted:
-                values=[re.sub(r'\d+\.\d+',lambda m:f'{float(m.group()):g}',v) for v in values]
+                if not contextual and not duration and not team_stack:
+                    values=[re.sub(r'\d+\.\d+',lambda m:f'{float(m.group()):g}',v) for v in values]
                 values=[ui_label(v,locale) if v=='整个激奏' else re.sub(r'([0-9.]+)秒',r'\1s',v) if locale=='en' else v for v in values]
                 if len(extracted)==1 and label.startswith('效果'):
                     last=contract['levels'].get('5') if contract and locale=='zh' else None

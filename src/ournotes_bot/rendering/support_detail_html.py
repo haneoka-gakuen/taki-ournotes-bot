@@ -78,6 +78,14 @@ def _tier_rows(text, bands):
     return rows
 
 
+def _detail_rows(meta, entry, text, bands):
+    fact = entry and entry.get('fact')
+    # The song band is not the card holder's band. Prefer the validated
+    # two-branch mechanic, never infer it from the characters pictured.
+    tiers = band_rows(meta, entry)
+    return tiers if fact and fact.song_bonus else (_tier_rows(text, bands) or tiers)
+
+
 def _bonus_event(card, bands, record, banner):
     """Dedicated effects and same-rank generic effects must share both benefit curves."""
     colors, teams = set(), set()
@@ -244,7 +252,7 @@ def build_support_detail(card, art, locale='zh', *, activities=()):
         text = [t.get('zh') for t in terms]
         if len(text) != 5 or not all(text) or text[-1] != skill.description:
             return None
-        rows = _tier_rows(text, bands) or band_rows(meta, entry)
+        rows = _detail_rows(meta, entry, text, bands)
         if not rows:
             return None
         requests['live-' + filename] = icon

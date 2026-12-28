@@ -375,24 +375,26 @@ def composition(c, y, pool):
     return y + 15
 
 
-def items(c, y, pool):
-    rewards = sorted(pool.items, key=lambda p: -p.id)
+def items(c, y, pool, loot, kind, title):
+    rewards = sorted(loot, key=lambda p: -p.id)
     if not rewards:
         return y
     names = {'メンバーEXP': '成员经验', 'スナップEXP': '留影经验', 'コイン': '金币'}
-    odds = pool.category != 'ticket'
+    odds = pool.category != 'ticket' or bool(pool.stickers and pool.rates)
     same = odds and len(rewards) > 1 and rewards[0].rate is not None and all(p.rate == rewards[0].rate for p in rewards)
-    totals = [r.weight for r in pool.rates if r.resource_type == 1]
+    totals = [r.weight for r in pool.rates if r.resource_type == kind]
     hint = '每种 ' + percent(rewards[0].rate) + '   ' if same else ''
     if totals and odds:
-        hint += percent(Decimal(sum(totals))/10000)
-    y = c.title(y+5, '道具', hint, height=44)
+        total = sum(r.weight for r in pool.rates) if pool.stickers else 10000
+        hint += ('单抽 ' if pool.stickers else '') + percent(Decimal(sum(totals))/total)
+    y = c.title(y+5, title, hint, height=44)
+    name_width = 103 if pool.stickers else 113
     for row in batches(rewards, 3):
         h = 0
         for index, prize in enumerate(row):
             x = 18+(index+.5)*354/len(row)
             c.picture(prize.image_url, x-29, y+2, 58, 58, '暂无图像')
-            lines = wrap(names.get(prize.title, prize.title) or f'#{prize.id}', 113, 13.4)
+            lines = wrap(names.get(prize.title, prize.title) or f'#{prize.id}', name_width, 13.4)
             lines.append(f'×{prize.count}')
             if odds and not same and prize.rate is not None:
                 lines.append(percent(prize.rate))
@@ -561,7 +563,8 @@ def layout(c, view):
     y = ticket(c, pool, sheet.events, y, offset)
     y = lineup(c, y, pool, faces, sheet)
     y = composition(c, y, pool)
-    y = items(c, y, pool)
+    y = items(c, y, pool, pool.stickers, 17, '贴纸')
+    y = items(c, y, pool, pool.items, 1, '道具')
     y = exchange(c, y, sheet, faces, offset)
     if pool.category != 'ticket' or pool.ticket_from_event:
         y = related(c, y, sheet.events, offset)

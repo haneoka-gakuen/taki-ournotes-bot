@@ -276,6 +276,9 @@ section:has(.event-layout) .title{min-height:32px}
 .items b{font-size:19px;line-height:27px;font-weight:485}
 .items div div{font-size:19px;color:#edf4ff;font-weight:515;line-height:27px;margin-top:2px}
 .items img{width:86px}
+.sticker-loot .items>div{padding-inline:9px;min-width:0}
+.sticker-loot .items b{display:block;text-wrap:balance}
+.sticker-loot .items .unknown{display:grid;min-height:86px;margin:0 auto 4px}
 #sheet.text-only{width:max-content;margin:24px auto;background:#303449;font-size:16px;line-height:1.5;padding:10px 14px;border-radius:4px 14px 14px 14px}
 
 

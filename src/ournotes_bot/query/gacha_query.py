@@ -160,6 +160,12 @@ def _percent(rate):
 def _pool_size(record):
     if 'detail' not in record.available_relations:
         return '未取得同版卡池详情，可抽对象及用券条件未确认。'
+    if record.stickers:
+        total = sum(r.weight for r in record.rates)
+        shares = {r.resource_type: ' ' + _percent(Decimal(r.weight) / total) for r in record.rates}
+        parts = [f'{name} {len(values)} 种{shares.get(kind, "")}'
+                 for kind, name, values in ((17, '贴纸', record.stickers), (1, '道具', record.items)) if values]
+        return ('单抽 ' if shares else '') + '　'.join(parts)
     if record.pool_size is None:
         return f'道具 {len(record.items)} 种' if record.items and record.rates else '全池对象未确认。'
     members, total = record.pool_size.members, record.pool_size.total
@@ -196,7 +202,7 @@ def _draw_rows(record):
         terms = [f'{draw.count} 抽 {cost}{_limit(draw, "")}']
         if draw.first_price > 0:
             terms.append(f'首次 {draw.first_price}')
-        if draw.points:
+        if draw.points and not record.point_conversion_disabled:
             terms.append(f'获 {draw.points} 招募点数')
         if draw.pass_ids:
             terms.append('关联通行证 ' + '/'.join(map(str, draw.pass_ids)))
@@ -251,6 +257,8 @@ def _exchange_rows(record, catalog):
                           reference=(p.reward_type, p.reward_id))
     if 'partial_sp_links' in record.available_relations:
         yield InfoRow('兑换资料', ('同期有券池详情缺失，SP 券只列已核对的关联。',))
+    if record.stickers:
+        return
     if 'sp' not in record.available_relations and record.category in ('stars', 'ticket'):
         yield InfoRow('兑换资料', ('未取得同版 SP 贴纸兑换信息。',))
     if record.category == 'stars' and 'points' not in record.available_relations:
@@ -258,6 +266,12 @@ def _exchange_rows(record, catalog):
 
 
 def _composition(record):
+    if record.stickers:
+        for label, loot in (('贴纸', record.stickers), ('道具', record.items)):
+            for item in sorted(loot, key=lambda p: -p.id):
+                rate = f' {_percent(item.rate)}' if item.rate is not None else ''
+                yield InfoRow(f'{label} #{item.id} {item.title}'.rstrip(), (f'×{item.count}{rate}',), item.image_url)
+        return
     if not record.rates:
         return
     rows = []
@@ -356,7 +370,7 @@ def _detail(record, catalog, now, notes, visual_notes, selection):
         show_all = size.total <= 40 or (record.category == 'ticket' and size.all_ssr)
     else:
         show_all = record.category == 'ticket' and len(record.prizes) <= 40
-    pool = [_pickup_status(record)]
+    pool = [] if record.stickers else [_pickup_status(record)]
     if size and len(record.prizes) < size.total:
         pool.append(f'卡牌详情不完整，当前可核对 {len(record.prizes)} 张。')
     if size and not show_all and record.pickup_cards:

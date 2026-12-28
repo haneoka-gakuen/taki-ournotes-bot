@@ -150,6 +150,8 @@ class GachaInfo:
     special_draws: tuple[str, ...] = ()
     ticket_sale: NoticePeriod | None = None
     ticket_reward_count: int | None = None
+    stickers: tuple[GachaItem, ...] = ()
+    point_conversion_disabled: bool = False
 
 
 CHALLENGE_EVENT = 1

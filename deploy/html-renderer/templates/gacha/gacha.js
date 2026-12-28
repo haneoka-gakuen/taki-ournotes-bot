@@ -202,16 +202,19 @@ function rest(g){
   return block((g.picks.length?'其他 ':'')+(first.grade||'')+' '+kinds[first.kind],cards.length+' 张',smallGrid(cards,first.kind))
  }).join('')
 }
-function adLoot(g){
- const share=g.groups.find(r=>r.kind==='Item')
- const rewards=g.items
+function loot(g,rewards,kind,title){
+ if(!rewards?.length)return ''
+ const share=g.groups.find(r=>r.kind===kind)
  const same=rewards.length>1&&rewards[0].prob&&rewards.every(p=>p.prob===rewards[0].prob)
  const label=same?'<span class="each">每种 '+rewards[0].prob+'</span>':''
  const rows=rewards.map(p=>'<div>'+img(p.src)+'<b>'+p.name+'</b><div>×'+p.quantity+'</div>'+(same?'':'<strong>'+p.prob+'</strong>')+'</div>').join('')
- return block('道具',label+'<strong>'+(share?.prob||'')+'</strong>','<div class="items">'+rows+'</div>')
+ const total=g.stickers?.length&&share?.prob?'单抽 '+share.prob:share?.prob||''
+ return block(title,label+'<strong>'+total+'</strong>','<div class="items">'+rows+'</div>')
 }
 function detail(g){
- const odds=g.items.length?'<div class="odds">'+mix(g)+adLoot(g)+'</div>':mix(g)
+ const prizes=loot(g,g.stickers,'Degree','贴纸')+loot(g,g.items,'Item','道具')
+ const cls=g.stickers?.length?'odds sticker-loot':'odds'
+ const odds=prizes?'<div class="'+cls+'">'+mix(g)+prizes+'</div>':mix(g)
  return recruitHeader(g)+ticketBand(g)+showcase(g)+rest(g)+odds+exchange(g)+g.events.map(related).join('')
 }
 function catalogueName(g){

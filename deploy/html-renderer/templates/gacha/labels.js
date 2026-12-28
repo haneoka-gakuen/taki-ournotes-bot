@@ -35,7 +35,7 @@ function renderLabels(root,locale){
     "招募点数兑换":["ガチャポイント交換","Point exchange"],"SP 贴纸":["SPシール","SP seals"],"SP 贴纸交换所":["SPシール交換所","SP shop"],
     "用券截止":["利用期限","Use by"],"活动券截止":["利用期限","Use by"],"用券":["利用","Use"],"销售":["販売","Sale"],
     "点":["pt","pt"],"枚":["枚","seals"],"不限":["無制限","∞"],"不限次":["無制限","∞"],
-    "卡牌":["カード","Cards"],"道具":["アイテム","Items"],"装饰贴纸":["ステッカー","Sticker"],"每日":["毎日","Daily"],"每周":["毎週","Weekly"],"每月":["毎月","Monthly"],
+    "卡牌":["カード","Cards"],"道具":["アイテム","Items"],"贴纸":["ステッカー","Stickers"],"装饰贴纸":["ステッカー","Sticker"],"每日":["毎日","Daily"],"每周":["毎週","Weekly"],"每月":["毎月","Monthly"],
   }
   const walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT)
   while(walk.nextNode()){
@@ -46,6 +46,7 @@ function renderLabels(root,locale){
       value=value.replace(/^未找到卡池 ID/,index?'Gacha IDs not found':'見つからないガチャ ID')
       if(index)value=value.replaceAll('、',', ')
     }
+    if(node.parentElement.closest('.sticker-loot .title'))value=value.replace(/^单抽 /,index?'Per draw ':'単発 ')
     if(node.parentElement.matches('.gh-zone,.gl-srv')){
       value=value.replace(/^(日服|港澳台服|韩服|英服)(?= UTC)/,name=>labels[name][index])
     }

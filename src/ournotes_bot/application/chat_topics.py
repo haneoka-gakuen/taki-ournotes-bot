@@ -62,6 +62,9 @@ def _public_guide(text, previous=''):
     return destination
 
 
+_GUIDE_SWITCH = re.compile(r'(?:那|再|换到|切到)?(?:这个(?:效果|技能))?(?:日服|国际服)的?呢')
+
+
 def direct_guide(question, previous=''):
     """Only a standalone navigation request can finish without the model."""
     text = unicodedata.normalize('NFKC', question).strip().rstrip('。!?')
@@ -84,6 +87,9 @@ def direct_guide(question, previous=''):
                  r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|多久|几(?:秒|分钟)|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
                  r'对不对|真的吗|靠谱吗|是不是|依据|说了什么|不要|不用|不想|别发|[，,]再|[，,]还|[，,]也', text):
         return ''
+    if _GUIDE_LOCATION.search(text) and any(
+            _GUIDE_SWITCH.fullmatch(part.strip()) for part in re.split(r'[,?;。\n]', text)):
+        return ''
     if not _GUIDE_LOCATION.search(text):
         if not previous or not re.fullmatch(r'那?[\w ]{1,20}呢', text):
             return ''
@@ -100,7 +106,12 @@ def guide_quantity_parts(question):
         left, right = text[:cut.start()].strip(), text[cut.end():].strip()
         for nav, value in ((left, right), (right, left)):
             value = re.sub(r'^(?:顺便|另外|还有|再问)(?:问下|问一下|问)?', '', value)
-            if (not re.fullmatch(r'[\w ·%+.-]{2,64}', value)
+            # Keep a separate server follow-up intact. Only the chat agent may
+            # bind it to an acknowledged earlier subject from the same speaker.
+            if _GUIDE_SWITCH.fullmatch(value):
+                if re.fullmatch(r'攻略在哪[里儿]?', nav):
+                    nav = '羽丘' + nav
+            elif (not re.fullmatch(r'[\w ·%+.-]{2,64}', value)
                     or not re.search(r'多少|多久|几(?:秒|分钟)', value)
                     or not re.search(r'技能|持续|倍率|概率|加成|上限|时长', value)
                     or re.search(r'攻略|入口|链接|翻译|改写|假设|只要|不用|不要|取消|库存|代抽', value)):

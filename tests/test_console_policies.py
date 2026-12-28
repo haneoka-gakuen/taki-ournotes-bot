@@ -4188,6 +4188,30 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
 
+    async def test_guide_and_server_followup_keep_separate_subjects(self):
+        from ournotes_bot.application.chat_topics import direct_guide, guide_quantity_parts
+
+        url = 'https://haneoka.org/zh-CN/guides/?topic=all'
+        self.client.request.return_value = self.result('也是26秒。')
+        for seq, (question, switch) in enumerate((
+                ('攻略在哪，国际服的呢？', '国际服的呢'),
+                ('国际服的呢？羽丘攻略在哪？', '国际服的呢'),
+                ('羽丘攻略在哪，那日服呢？', '那日服呢'),
+        ), 1):
+            with self.subTest(question=question):
+                self.current_user = 'reader' + str(seq)
+                self.assertFalse(direct_guide(question))
+                self.assertEqual(guide_quantity_parts(question)[1], switch)
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertEqual(len(attempts), 1)
+                text = plan['parts'][0]['text']
+                self.assertEqual(text.count(url), 1)
+                self.assertNotIn('26秒', text)
+        self.assertIn(url, direct_guide('羽丘攻略在哪'))
+        self.assertEqual(guide_quantity_parts('羽丘攻略在哪，帮我登录国际服的账号'), ('', ''))
+
     async def test_mixed_guide_keeps_only_matching_region_in_the_quoted_value(self):
         async def respond(profile, body, **kwargs):
             if not any(m['role'] == 'tool' for m in body['messages']):

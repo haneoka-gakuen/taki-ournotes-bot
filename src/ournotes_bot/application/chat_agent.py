@@ -2658,7 +2658,7 @@ class ChatAgent:
         if work.proactive is None and retain_turn:
             # A quoted public heading can itself look like a JUST question
             # or an event lookup. Require a verified standalone request below.
-            if (plain_request and (pages or '《' in user_question or '「' in user_question)
+            if (plain_request and (pages or '攻略' in user_question or '《' in user_question or '「' in user_question)
                     and not (work.chat_task.goal or work.chat_additions or request.attachments or mechanic or transition)):
                 if not (route or lookup or event_lookup or topics):
                     guide_link, value_question = guide_quantity_parts(user_question)
@@ -3295,7 +3295,7 @@ class ChatAgent:
                     else:
                         text = result.text
                     if guide_link:
-                        if (work.chat_task.goal or web_citations or site.source_notes or activity_result
+                        if (work.chat_task.goal or web_citations or activity_result
                                 or re.match(r'已取消|不能|无法|抱歉|我不能|我无法', text)):
                             guide_link = ''
                         else:
@@ -3329,10 +3329,10 @@ class ChatAgent:
                                                                       check_recent=check_recent)
                         elif text is None:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
-                    if guide_link and status == 'success' and not (reply_prefix or sources or attribution):
+                    if guide_link and status == 'success' and not (reply_prefix or sources):
                         if text == '光凭这几句，我还不能确认。':
                             text = '这个数值我还不能确认。'
-                        elif text == '没查到能确认的资料。':
+                        elif text == '没查到能确认的资料。' + attribution:
                             text = '数值还没查到能核实的原文。'
                         for direction in (guide_link, guide_link.splitlines()[0].split()[-1]):
                             if len(chat_text(text + '\n' + direction)) <= work.text_limit:

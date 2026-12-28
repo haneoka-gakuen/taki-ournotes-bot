@@ -1,7 +1,5 @@
 """Synthetic skill forms: complete authored readings, not unreleased card data."""
 from dataclasses import replace
-from pathlib import Path
-import json
 import re
 import unittest
 from unittest.mock import patch
@@ -17,6 +15,32 @@ from ournotes_bot.rendering.member_html.skills import (
 )
 from ournotes_bot.rendering.member_html.sheet import make
 from ournotes_bot.rendering.support_detail_html import _detail_rows
+
+
+def skill_sheet_model(band):
+    """Self-contained model: no design-gallery or release-archive dependencies."""
+    names = ("MyGO!!!!!", "Ave Mujica", "梦限大MewType", "millsage", "一家Dumb Rock!")
+    stats = [dict(label=label, initial=100, max=200, color=color)
+             for label, color in zip(("表演", "技巧", "形象"), ("#FF8899", "#77BBDD", "#FFDD88"))]
+    keys = ("performance", "technique", "visual")
+    growth = dict(maxLevel=2, trainingStage=2, awakeningStage=2,
+                  trainingBonus=60, awakeningBonus=60, total=720,
+                  trainingRateBp=1000, awakeningRateBp=1000,
+                  stats=[dict(key=key, initial=100, base=200, trainingBonus=20,
+                              awakeningBonus=20, full=240) for key in keys])
+    return dict(id=900+band, characterId=(band-1)*5+1, bandId=band,
+                title="测试卡", jpTitle="テストカード", character="测试角色",
+                band=names[band-1], bandColor="#3388BB", category="常驻",
+                maxLevel=2, stats=stats, cultivation=growth,
+                levelCurve={key: [100, 200] for key in keys},
+                portrait="portrait-test.png", frame="frame-test.png", rarityIcon="rarity-test.png",
+                attributeIcon="attr-test.png", attributeName="测试属性", rarityLabel="SSR",
+                logo="wordmark-test.png", emblem="band-test.png",
+                relations=dict(events=[], gachas=[]), skills=[
+                    dict(role=role, kind=kind, name=role+"测试", icon="icon_skill_test.png",
+                         skillId=ident, clauses=[])
+                    for ident, (role, kind) in enumerate((
+                        ("队长", "leader"), ("演出", "live"), ("激奏", "gekisou")), 1)])
 
 
 class MemberSkillDetailsTests(unittest.TestCase):
@@ -70,9 +94,9 @@ class MemberSkillDetailsTests(unittest.TestCase):
         self.assertNotIn('source-level',whole)
 
     def test_all_five_themes_share_new_contextual_rows(self):
-        for filename in ('card-4.json','card-7.json','card-61.json','card-65.json','card-69.json'):
-            with self.subTest(theme=filename):
-                model=json.loads((Path('tools/member-cards/examples')/filename).read_text())
+        for band in range(1, 6):
+            with self.subTest(theme=band):
+                model=skill_sheet_model(band)
                 for skill, source in zip(model['skills'],(self.leader,self.live,self.rush)):
                     skill['sourceTexts']=source;skill['clauses']=[];skill.pop('annotation',None)
                 sheet=make(model)
@@ -104,7 +128,7 @@ class MemberSkillDetailsTests(unittest.TestCase):
                         self.assertEqual(first,6)
 
     def test_mew_partial_group_is_safe_with_older_filter_js(self):
-        model=json.loads(Path('tools/member-cards/examples/card-80.json').read_text())
+        model=skill_sheet_model(3)
         skill=model['skills'][1]
         texts=['普通得分提升11%','普通得分提升12%','普通得分提升13%',
                '特定条件得分提升14%','特定条件得分提升15%']

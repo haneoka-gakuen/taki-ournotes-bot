@@ -97,6 +97,20 @@ class ContinuationCoreTests(Fixture, unittest.TestCase):
         result, _ = execute_followup(ordinary, Operation("difficulty", "HARD"), self.repo)
         self.assertFalse(result.spec.chart_mirror)
 
+    def test_another_chart_followup_keeps_filtered_ids_and_options(self):
+        from dataclasses import replace
+
+        self.repo.songs = [replace(s, catalog={"music_categories": (6 if s.id in (100002, 100004) else 1,)})
+                           for s in self.repo.songs]
+        result = resolve_command("/查谱面 Another EX 镜像 7.25", self.repo)
+        self.assertEqual([s.id for s in result.songs], [100002, 100004])
+        context = capture_context(result, self.repo, complete=True)
+        answer, _ = execute_followup(context, parse_operation("/2 HD"), self.repo)
+        self.assertEqual(answer.chart[0].id, 100004)
+        self.assertEqual(answer.chart[1][0].difficulty, "HARD")
+        self.assertTrue(answer.spec.chart_mirror)
+        self.assertEqual(answer.spec.chart_coverage, (7.25,)*5)
+
     def test_chart_row_selection_is_scoped_and_overrides_only_the_given_options(self):
         from ournotes_bot.application.replies import recognizes_message
         from ournotes_bot.commands import split_commands

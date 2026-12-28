@@ -45,6 +45,42 @@ class CorrectnessTests(unittest.TestCase):
                 self.assertEqual(resolve_command("/查谱面 " + text, self.repo).songs, (expected,))
         self.assertEqual(resolve_command("/查谱面 母鸡卡", self.repo).songs, (other, named))
 
+    def test_another_is_a_separate_category_and_keeps_versions_selectable(self):
+        from ournotes_bot.query.song_parameters import serialize_filter
+        from ournotes_bot.query.song_query import parse_filter
+
+        def song(n, title, band, category):
+            return replace(self.repo.songs[0], id=100000+n, title=title, titles=(title,), band=band,
+                           localized={}, catalog={"music_categories": (category,) if category else ()})
+
+        self.repo.songs = [
+            song(1, "Echo", "Ave Mujica", 1), song(2, "Echo(MyGO!!!!! ver.)", "MyGO!!!!!", 6),
+            song(3, "Waves", "MyGO!!!!!", 1), song(4, "Waves (Ave Mujica ver.)", "Ave Mujica", 6),
+            song(5, "Another Song", "MyGO!!!!!", 7), song(6, "Fog(MyGO!!!!! ver.)", "MyGO!!!!!", None),
+        ]
+        for text, expected in (("Another", [2, 4]), ("アナザー", [2, 4]), ("原创", [1, 3]),
+                               ("翻唱", [5]), ("其他", [5]), ("Another Song", [5]),
+                               ("Echo", [1, 2]), ("Waves", [3, 4]), ("MyGO Another EX25", [2]),
+                               ("Echo another", [2]), ("アナザー Waves", [4]), ("100002", [2]),
+                               ("Another 100001", []), ("100004 100001 100002 アナザー", [4, 2])):
+            with self.subTest(text=text):
+                result = resolve_command("/查曲 " + text, self.repo)
+                self.assertEqual([s.id for s in result.songs], [100000+i for i in expected])
+        self.assertEqual(resolve_command("/查曲 Another", self.repo).song_selection.missing_count, 1)
+        request = parse_filter("アナザー", self.repo, direct_syntax=True)
+        self.assertEqual(serialize_filter(request), "Another")
+        for text, expected in (("Echo Another", 2), ("アナザー Waves", 4), ("Ave Mujica Echo", 1),
+                               ("Another Song", 5), ("100002", 2), ("Echo(MyGO!!!!! ver.)", 2)):
+            with self.subTest(chart=text):
+                result = resolve_command("/查谱面 " + text + " EX 镜像 7.25", self.repo)
+                self.assertEqual(result.parsed[0], "chart")
+                self.assertEqual([s.id for s in result.songs], [100000+expected])
+                self.assertTrue(result.chart_mirror)
+                self.assertEqual(result.chart_coverage, (7.25,)*5)
+        self.assertFalse(resolve_command("/查谱面 Fog Another", self.repo).songs)
+        self.assertFalse(resolve_command("/查谱面 100001 Another", self.repo).songs)
+        self.assertEqual(len(resolve_command("/查谱面 Echo EX", self.repo).songs), 2)
+
     def test_entity_name_before_difficulty_or_level(self):
         song = replace(self.repo.songs[0], title="A EX", titles=("A EX",), localized={})
         self.repo.songs = [song]

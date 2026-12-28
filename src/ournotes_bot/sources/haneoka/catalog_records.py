@@ -18,7 +18,7 @@ from .live_score import LIVE_TYPES, member_live_projection
 from .card_readings import tile_reading
 from .member_list_skill import member_leader_projection, member_skill_projection
 from .song_traits import SongTraits, MISSIONS, COLORS
-from .song_release import availability
+from .song_release import availability, music_categories
 from .support_list_skill import support_list_skill_copy, support_skill_projection
 
 
@@ -526,12 +526,9 @@ def song_visual_fields(row, documents, release):
                 'count':integer(value['resourceCount'],0),
                 'image':asset_url(resolved['image'],release) if resolved.get('image') else '',
                 'tier':value.get('liveScoreRank',value.get('comboRateType'))}
-    categories = row.get("musicCategories")
-    if not isinstance(categories, list) or not all(type(c) is int and c > 0 for c in categories):
-        categories = []
     order = row.get("sortOrder")
     return {'reference_metrics':song_reference_metrics(row,documents),
-            'music_categories': tuple(categories),
+            'music_categories': music_categories(row),
             'sort_order': order if type(order) is int else None,
             'duration_ms':row.get('musicSound',{}).get('durationMs'),
             'band_logos':[asset_url(documents['bands'][str(b)]['logo'],release)

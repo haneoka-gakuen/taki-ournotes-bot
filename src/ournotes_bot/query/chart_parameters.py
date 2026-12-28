@@ -12,7 +12,7 @@ import re
 from ..data import normalize
 from ..i18n import tr
 from .song_identity import protect_entity
-from .song_parameters import DIFFS, band_names, normalize_band_words, normalize_ids, song_ids
+from .song_parameters import ANOTHER_WORDS, DIFFS, band_names, normalize_band_words, normalize_ids, song_ids
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,12 @@ class ChartParameters:
     mirror: bool = False
     coverage: tuple[float, ...] = ()
     bands: tuple[str, ...] = ()
+    another: bool = False
+
+    @property
+    def subject(self):
+        name = self.query or " ".join(self.bands)
+        return f"{name} Another".strip() if self.another else name
 
 
 # LiveAtlas difficulty badges in song/ratings, independent of song attributes.
@@ -62,7 +68,11 @@ def parse_chart_parameters(text: str, repository=None, locale="zh", *, followup=
             words.append(protected)
     difficulty = ""
     mirror = False
+    another = False
     for word in text.split():
+        if not followup and word.casefold() in ANOTHER_WORDS:
+            another = True
+            continue
         requested = _DIFFICULTIES.get(word.upper().removesuffix("色"))
         if requested:
             if difficulty and difficulty != requested:
@@ -104,6 +114,6 @@ def parse_chart_parameters(text: str, repository=None, locale="zh", *, followup=
         words = [word for word in words if normalize(word) not in names]
     query = str(next(iter(ids))) if ids else " ".join(words)
     coverage = _coverage(values, locale) if values else ()
-    if not query and not bands and not followup and not allow_empty:
+    if not query and not bands and not another and not followup and not allow_empty:
         raise ValueError(tr(locale, "chart_needs_song"))
-    return ChartParameters(query, difficulty, mirror, coverage, bands)
+    return ChartParameters(query, difficulty, mirror, coverage, bands, another)

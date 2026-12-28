@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 from ..data import normalize
 from ..domain.attributes import ATTRIBUTE_NAMES, attribute_id
+from ..domain.info_catalog import ANOTHER_CATEGORY
 from .entity_lexicon import band_aliases, band_name_variants, resolve_exact_alias, song_alias_spellings
 from ..domain.bounds import Bounds
 from .number_filter import parse_bounds
@@ -26,12 +27,14 @@ DIFFS = {term: full for full, names in (
 ) for term in names.split()}
 _DIFFICULTY = re.compile(r"(?:diff=)?(" + "|".join(sorted(DIFFS, key=len, reverse=True)) +
                          r"|ALL|全难度)(?=$|lv|[<>=≥≤大于小至少多\d])", re.I)
+ANOTHER_WORDS = ("another", "アナザー")
 _CATEGORIES = {word: ident for ident, names in (
     (1, "原创 原创曲 原創 原創曲 original オリジナル"),
     (2, "虚拟 虚拟歌手 虛擬 虛擬歌手 virtual vocaloid v家 バーチャル"),
     (3, "jpop j-pop"), (4, "动画 動畫 动漫 動漫 anime アニメ"),
     (5, "游戏 遊戲 game ゲーム"), (7, "其他 其它 other その他"),
 ) for word in names.split()}
+_CATEGORIES.update(dict.fromkeys(ANOTHER_WORDS, ANOTHER_CATEGORY))
 _COVERS = {2, 3, 4, 5, 7}
 _MISSION = {"J": "JUST", "C": "COMBO", "L": "LUCK", "?": "?"}
 _ID = re.compile(r"(?:id[=:]?|#)?([1-9]\d{5,14})", re.I)
@@ -98,15 +101,15 @@ class SongFilter:
 
 
 def serialize_filter(request):
-    if request.ids:
-        return " ".join(map(str, request.ids))
-    parts = [request.term] if request.term else []
+    parts = [str(i) for i in request.ids]
+    if request.term:
+        parts.append(request.term)
     if request.bands:
         parts.append("乐队=" + "/".join(request.bands))
     if request.colors:
         parts.append("颜色=" + "/".join(ATTRIBUTE_NAMES[c] for c in request.colors))
     if request.categories:
-        labels = {1: "原创", 2: "虚拟", 3: "J-POP", 4: "动画", 5: "游戏", 7: "其他"}
+        labels = {1: "原创", 2: "虚拟", 3: "J-POP", 4: "动画", 5: "游戏", ANOTHER_CATEGORY: "Another", 7: "其他"}
         parts.append("翻唱" if set(request.categories) == _COVERS else "/".join(labels[k] for k in request.categories))
     if request.mode:
         prefix = {"pure": "纯", "all": "包含全部"}.get(request.mode, "")

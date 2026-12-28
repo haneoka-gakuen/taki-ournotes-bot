@@ -74,7 +74,7 @@ class Guide:
                     (t("战绩", "Results", "戦績"), "T10 历史 最近3季" if self.topic == "查激奏榜线"
                      else "T10 历史 最近3期"), *filters)
         return {
-            "查曲": (song, colors, (t("曲种", "Genre", "曲種"), "原创   翻唱   J-POP   动画"),
+            "查曲": (song, colors, (t("曲种", "Genre", "曲種"), "原创   翻唱   Another   动画"),
                      difficulty, (t("整数等级", "Level", "整数Lv"), "EX24    25-27    25以下"),
                      (t("激奏", "Arena", "激奏"), "JUST   COMBO   LUCK   J?L"), release),
             "查谱面": (song, release, difficulty, mirror, seconds),

@@ -152,6 +152,7 @@ class GachaInfo:
     ticket_reward_count: int | None = None
 
 
+ANOTHER_CATEGORY = 6
 CHALLENGE_EVENT = 1
 TRIAL_EVENT = 2
 ACTIVITY_ATTRIBUTES = ATTRIBUTE_NAMES

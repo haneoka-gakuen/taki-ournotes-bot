@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from ...domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ...domain.regions import REGIONS
 from .schedule_notices import notice_period
-from .song_release import launch_song
+from .song_release import early_release_candidate, launch_song
 
 _OPENING = date(2026, 9, 24)
 _INITIAL = 1767193200000
@@ -48,7 +48,7 @@ def _first_play(row, document, server, difficulty):
         if not event or event.get("kind") != "game-event" or event.get("eventType") not in (CHALLENGE_EVENT, TRIAL_EVENT):
             continue
         start, end = _stamp(event, "startAt"), _stamp(event, "endAt")
-        if (event.get("musicId") != row["musicId"] or not start or not end
+        if (not early_release_candidate(row, event) or not start or not end
                 or not start < end < published or link.get("startAt") != start
                 or row["eventPublishedAt"] != start):
             continue

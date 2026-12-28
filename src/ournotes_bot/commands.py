@@ -15,6 +15,7 @@ from typing import TypeVar
 
 from .data import Card, CatalogView, Skill, Song, SongRepository, SupportCard, character_identity, localized_text, normalize, resolve_character_alias
 from .query.entity_lexicon import alias_status, band_id, resolve_exact_alias, unverified_alias_count
+from .domain.info_catalog import ANOTHER_CATEGORY
 from .query.chart_parameters import parse_chart_parameters
 from .query.release_query import release_query, split_dated_head, unquote_title
 from .query.song_parameters import DECIMAL_LEVEL, SongFilter
@@ -318,7 +319,7 @@ def parse_query(content: str) -> tuple[str, str, str | int | None] | None:
             chart = parse_chart_parameters(query)
         except ValueError:
             return None
-        return "chart", chart.query, chart.difficulty or "EXPERT"
+        return "chart", chart.subject, chart.difficulty or "EXPERT"
     if kind == "cards":
         query, page = _split_page(query)
         return ("cards", query, page) if query else None
@@ -743,9 +744,11 @@ def _chart_command(text: str, repository: SongRepository, locale: str, date_regi
                                          allow_empty=bool(release))
     except ValueError as exc:
         return CommandResult(("chart", text, None), hint=str(exc), status="invalid_arguments")
-    query, difficulty = options.query or " ".join(options.bands), options.difficulty or "EXPERT"
+    query, difficulty = options.subject, options.difficulty or "EXPERT"
     parsed = ("chart", query, difficulty)
     matches, limit = direct_song_names(repository, options.query)
+    if options.another:
+        matches = tuple(song for song in matches if ANOTHER_CATEGORY in song.catalog.get("music_categories", ()))
     if options.bands:
         bands = {name.casefold() for name in options.bands}
         matches = tuple(song for song in matches if song.band.casefold() in bands)
@@ -761,7 +764,7 @@ def _chart_command(text: str, repository: SongRepository, locale: str, date_regi
                               short_typo=limit == SHORT_SONG_SUGGESTION_LIMIT, locale=locale)
         return CommandResult(parsed, hint=hint, status="ambiguous", candidates=candidates,
                              chart_mirror=options.mirror, chart_coverage=options.coverage)
-    if len(matches) > 1 or (not options.query and not release):
+    if len(matches) > 1 or (not options.query and not options.another and not release):
         spec = QuerySpec("chart", display_name=query, difficulty=difficulty, chart_mirror=options.mirror,
                          chart_coverage=options.coverage)
         return CommandResult(("songs", query, 1), songs=tuple(matches if release else sorted(matches, key=song_order)),

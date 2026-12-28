@@ -1620,6 +1620,41 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(order, sorted(order, reverse=True))
         self.assertEqual(len(order), 7)
 
+    def test_another_early_release_matches_detail_and_calendar_for_each_challenge_song(self):
+        from datetime import timezone, timedelta
+        from types import SimpleNamespace
+        from ournotes_bot.sources.haneoka.catalog_dates import _first_play
+        from ournotes_bot.sources.haneoka.info_catalog import _event_songs
+        from ournotes_bot.sources.haneoka.song_release import availability
+
+        start, normal = 1798524000000, 1799301600000
+        event = dict(id="300", kind="game-event", eventType=1, musicId=100003,
+                     startAt=[start], endAt=[normal-1000], title=["Test"])
+        events = {"300": event}
+        zone = timezone(timedelta(hours=8))
+        for ident, category, link, published, early in (
+            (100001, 6, start, start, True), (100002, 6, start, start, True),
+            (100003, 3, start, start, True), (100004, 3, start, start, False),
+            (100005, 6, start+1, start, False), (100006, 6, start, start+1, False),
+        ):
+            with self.subTest(song=ident):
+                row = dict(musicId=ident, musicTitle=["Track"], musicCategories=[category],
+                           publishedAt=[normal], eventPublishedAt=published,
+                           challengeEvents=[dict(id="300", startAt=link)],
+                           difficulty=[dict(difficultyName="expert"), dict(difficultyName="easy", publishedAt=[normal+1])])
+                doc = {"songs": {str(ident): row}, "events": events}
+                tracks = _event_songs(doc, event, start/1000, "")
+                activity = SimpleNamespace(id=300, trial_songs=(), challenge_songs=tracks, notice=None,
+                                           start_at=start/1000, end_at=normal/1000-1, names={}, details=(),
+                                           image_url="", title="Test")
+                facts = availability(row, (), events, [activity], zone=zone)
+                self.assertEqual(facts["available_at"], "2026/12/29 14:00" if early else "2027/01/07 14:00")
+                self.assertEqual([r["normal"] for r in facts["song_events"] if r["normal"]],
+                                 ["2027/01/07 14:00"] if early else [])
+                self.assertEqual(_first_play(row, doc, "jp", ""), start if early else normal)
+                self.assertEqual(_first_play(row, doc, "jp", "expert"), start if early else normal)
+                self.assertEqual(_first_play(row, doc, "jp", "easy"), normal+1)
+
     def test_calendar_early_track_and_separate_difficulty_only_from_matching_region(self):
         from datetime import date
         from ournotes_bot.sources.haneoka.catalog_dates import release_days

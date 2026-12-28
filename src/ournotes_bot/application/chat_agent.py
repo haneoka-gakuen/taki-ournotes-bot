@@ -2631,8 +2631,10 @@ class ChatAgent:
                 content=json.dumps(data,ensure_ascii=False)
             context.append({'role':message['role'],'content':content})
         if work.proactive is None and retain_turn:
-            if (plain_request and pages and not (work.chat_task.goal or work.chat_additions
-                                                  or request.attachments or mechanic or transition)):
+            # A quoted public heading can itself look like a JUST question
+            # or an event lookup. Require a verified standalone request below.
+            if (plain_request and (pages or '《' in user_question or '「' in user_question)
+                    and not (work.chat_task.goal or work.chat_additions or request.attachments or mechanic or transition)):
                 settings_reply = direct_guide(user_question)
             # Tied QQ timestamps may put older ACKs next to the newest one.
             # The last ACK must reply to the most recent fitted user turn.

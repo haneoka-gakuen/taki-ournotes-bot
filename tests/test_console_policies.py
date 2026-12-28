@@ -4077,9 +4077,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for key, (_, name, chapters) in ARTICLES.items():
             question = f'Haneoka 机制解析里《{name}》在哪？'
             self.assertIn(directory + key + '/\n', site_page_hint(question), question)
+            self.assertTrue(direct_guide(question).endswith(directory + key + '/'), question)
             for anchor, heading, _ in chapters:
                 question = f'Haneoka 机制解析《{name}》里的「{heading}」在哪？'
                 self.assertIn(f'{directory}{key}/#{anchor}\n', site_page_hint(question), question)
+                self.assertTrue(direct_guide(question).endswith(f'{directory}{key}/#{anchor}'), question)
         for question, path in (
                 ('羽丘全新攻略在哪？', '?topic=all'),
                 ('我想看 Haneoka 新手攻略', '?topic=start'),
@@ -4111,6 +4113,23 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(direct_guide(follow, prior), follow)
             self.assertNotIn(directory, site_page_hint(follow, prior), follow)
 
+    def test_only_the_matched_guide_labels_can_contain_question_text(self):
+        from ournotes_bot.application.chat_topics import direct_guide, site_page_hint
+
+        target = '羽丘攻略《激奏舞台的计分公式与配队取舍》里的「区间名次值多少分」'
+        self.assertTrue(direct_guide(target + '在哪？').endswith('/arena-teams/#scoring'))
+        for question in (target + '在哪，实际多少分？', target + '在哪，技能持续几秒呢？',
+                         target + '在哪，国际服的数值呢？', target + '在哪，帮我登录账号',
+                         target + '在哪，解释「区间名次值多少分」', target + '在哪，另外说说奖励',
+                         target + '在哪，为什么？', target + '靠谱吗？',
+                         target.replace('多少分', '多少分，能替我查吗') + '在哪？',
+                         target.replace('多少分', '多少分啊') + '在哪？',
+                         '羽丘攻略“自拟小节”在哪？', '羽丘攻略《为什么》在哪？', '羽丘攻略「MyGO!!!!! 多少分」在哪？'):
+            self.assertFalse(direct_guide(question), question)
+        account = '羽丘攻略《国际服与日服的换机、账号继承和星钻余额》在哪'
+        self.assertTrue(direct_guide(account).endswith('/account-faq/'))
+        self.assertNotIn('/guides/', site_page_hint(account + '，替我登录账号'))
+
     async def test_public_guide_navigation_and_same_speaker_chapter_followup(self):
         self.client.request.return_value = self.result('可以从目录进去。')
         for seq, (user, question, path) in enumerate((
@@ -4123,7 +4142,15 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 ('u1', '羽丘新攻略在哪', '?topic=all'),
                 ('u1', '那国际服的数值呢', ''),
                 ('u1', '求个 Haneoka 攻略链接', '?topic=all'),
-                ('u1', '这个技能持续几秒呢', '')), 1):
+                ('u1', '这个技能持续几秒呢', ''),
+                ('u1', '羽丘攻略《配队工具使用指南》里的「同一支队伍的达标率为什么会突然下降」在哪？',
+                 'team-builder-manual/#moving-target'),
+                ('u1', '羽丘攻略《激奏配队的人数下限与技能搭配》里的「MyGO!!!!! 的八种 SSR 成员组合」在哪？',
+                 'team-builder/#example'),
+                ('u1', '羽丘攻略《激奏演出的区间排名与名次加成计算》里的「课题成绩相同时的逐层比较」在哪？',
+                 'gekiso-ranking/#tie'),
+                ('u1', '羽丘攻略《活动 pt、挑战 pt 与 LIVE BOOST 的分配》里的「最后一场普通演出前还剩多少挑战 pt」在哪？',
+                 'event-points/#remainder')), 1):
             self.current_user = user
             plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
             text = plan['parts'][0]['text']

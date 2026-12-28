@@ -42,32 +42,51 @@ def _site_private(text):
     return private_context(audience)
 
 
+_GUIDE_LOCATION = re.compile(
+    r'入口|[链連][接結]|网址|地址|目[录錄]|在哪|哪[里裡儿兒篇章一]|哪[个個]小[节節]|'
+    r'上哪|[从從]哪|怎[么麼][进進搜找看]|想[找看读讀]|有哪些专题|求指路|发我|给我')
+
+
+def _outside_guide_labels(text, destination):
+    # The matched public path supplies the only trusted labels. A chapter may
+    # contain its own song title or Japanese corner quotes. Remove each once.
+    for label in re.findall(r'《[^》]+》|「.+」', unicodedata.normalize('NFKC', destination)):
+        text = text.replace(label, '', 1)
+    return text
+
+
 def _public_guide(text, previous=''):
     destination = guide_directions(text, previous)
-    if _OTHER.search(text):
-        # Only exact, quoted public labels can mention account transfer.
-        # An account request anywhere else in the turn remains out of scope.
-        remaining = text
-        for label in re.findall(r'《[^》]+》|「[^」]+」', destination):
-            remaining = remaining.replace(label, '')
-        if _OTHER.search(remaining):
-            return ''
+    if _OTHER.search(text) and _OTHER.search(_outside_guide_labels(text, destination)):
+        return ''
     return destination
 
 
 def direct_guide(question, previous=''):
     """Only a standalone navigation request can finish without the model."""
     text = unicodedata.normalize('NFKC', question).strip().rstrip('。!?')
-    if (len(text) > 120 or _OTHER.search(previous) or _site_private(text) or _site_private(previous)
-            or re.search(r'[。!?;\n]|顺便|另外|同时|还想|以及|再问|还有|帮我算|讲解|解释|总结|'
-                         r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
-                         r'对不对|真的吗|靠谱吗|是不是|依据|说了什么|不要|不用|不想|别发|[，,]再|[，,]还|[，,]也', text)):
+    if len(text) > 120 or _OTHER.search(previous) or _site_private(text) or _site_private(previous):
         return ''
-    if not re.search(r'入口|[链連][接結]|网址|地址|目[录錄]|在哪|哪[里裡儿兒篇章一]|哪[个個]小[节節]|'
-                     r'上哪|[从從]哪|怎[么麼][进進搜找看]|想[找看读讀]|有哪些专题|求指路|发我|给我', text):
+    destination = _public_guide(text, previous)
+    if not destination:
+        return ''
+    if re.search(r'[《》「」『』“”‘’"]', text):
+        # A heading like “MyGO!!!!!” or “区间名次值多少分” is a label only
+        # when the rest of the request consists entirely of navigation cues.
+        text = _outside_guide_labels(text, destination)
+        remaining = _GUIDE_LOCATION.sub('', text)
+        if re.sub(r'haneoka|羽丘站?|our\s*notes|网站|日服|国际服|台服|[机機]制解析|(?:全?新)?攻略|'
+                  r'请问|麻烦|请|我想|帮我|求个?|看|找|读|一下|这篇|这章|这节|小节|文章|'
+                  r'[我在里裡的那呢呀啊吗嘛个下, \t]', '', remaining, flags=re.I):
+            return ''
+    if re.search(r'[。!?;\n]|顺便|另外|同时|还想|以及|再问|还有|帮我算|讲解|解释|总结|'
+                 r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
+                 r'对不对|真的吗|靠谱吗|是不是|依据|说了什么|不要|不用|不想|别发|[，,]再|[，,]还|[，,]也', text):
+        return ''
+    if not _GUIDE_LOCATION.search(text):
         if not previous or not re.fullmatch(r'那?[\w ]{1,20}呢', text):
             return ''
-    return _public_guide(text, previous)
+    return destination
 
 
 def site_page_hint(question, previous='', *, delivered=''):

@@ -20,6 +20,35 @@ class MemberDetailVisualTests(unittest.TestCase):
                                       for kind in ("leaderSkill", "liveSkill", "gekisouSkill")),
                          catalog={"stats_level1": [10, 20, 30], "detail_stale": True})
 
+    def test_member_detail_skips_preview_events_before_reading_bonus_values(self):
+        from ournotes_bot.application.member_facts import relates
+
+        # An upcoming public event can expose target-only effects, even for
+        # cards unrelated to the requested member.
+        preview = {'__contentPreview': True, 'effects': [{'targets': {}}]}
+        raw = {'_resourceTypeConstraint': 2, '_memberCardId': 1, '_characterId': 0,
+               '_bandId': 0, '_cardType': 0, '_tagId': 0, '_eventBonusType': 0,
+               **{f'_rank{rank}EffectValue': 100 * rank for rank in range(1, 6)}}
+        event = {'title': ['公开活动'], 'eventType': 1, 'startAt': [1000000], 'endAt': [2000000],
+                 'effects': [{'raw': raw}], 'rewards': []}
+        card = {'type': 'permanent', 'cardType': 1, 'characterId': 1}
+        doc = {'events': {'1': event, '10': preview}, 'gacha': {}}
+
+        def details(key):
+            return relates(key, card, 1, doc, {'events': {}}, {}, lambda name, _: name, 'zh', {'server': 'jp'})
+
+        with patch('ournotes_bot.application.member_facts.event_banner_path', return_value='banner') as banner:
+            self.assertEqual(details('2')['events'], [])
+            result = details('1')['events']
+            self.assertEqual([row['id'] for row in result], [1])
+            self.assertEqual(result[0]['cardBonuses']['rows'][0]['values'], [1, 2, 3, 4, 5])
+            self.assertEqual(banner.call_count, 1)
+            doc['events']['10'] = dict(event, __contentPreview=False)
+            self.assertEqual([row['id'] for row in details('1')['events']], [1, 10])
+            doc['events']['10'] = {'effects': [{'targets': {}}]}
+            with self.assertRaises(KeyError):
+                details('1')
+
     def test_full_art_corners_survive_containment_and_frame(self):
         art = Image.new("RGBA", (400, 800), "red")
         d = ImageDraw.Draw(art)

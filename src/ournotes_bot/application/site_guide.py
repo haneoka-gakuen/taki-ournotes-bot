@@ -227,6 +227,7 @@ _GUIDE_TERMS = {
     'team-builder-is-all-you-need': '配队论文 配队工具论文 配队算法',
     'team-builder-manual': '配队 配队工具 配队指南 配队手册 多曲 卡库',
     'team-builder': '激奏配队 人数下限', 'just-window': '扩窗 扩判 覆盖率 just窗口 just扩窗 just判定范围',
+    'auto-formation': '推荐编队', 'live-rng': '随机数',
     'arena-planner': '对战试算', 'judgement': '判定 音符', 'timing': '调速 校准 判定偏移',
     'all-ss': '全曲ss 挖石 挖矿', 'score-ranks': 'ss线', 'score-timing': '凹分',
     'note-score': '算分 计分', 'snapshot-picks': '留影搭配', 'snapshot-limits': '留影突破',
@@ -253,9 +254,11 @@ def _guide_index():
     for key, (topic, name, chapters) in ARTICLES.items():
         title = _fold(name)
         parts = re.findall(r'[a-z]+|[\u3400-\u9fff]{2,}', title.replace('与', ' '))
-        # A server alone is a scope, not a request for the account-transfer
-        # chapters that carry 日服 and 国际服 as search aliases.
-        headings = [(anchor, heading, _fold(heading), tuple(a for a in aliases if a not in ('日服', '国际服')))
+        # A server is a scope. Broad terms such as 新手攻略 still open
+        # their topic, even when a chapter lists them as search aliases.
+        headings = [(anchor, heading, _fold(heading), tuple(
+            _fold(a) for a in aliases if a not in ('日服', '国际服')
+            and a.removesuffix('攻略') not in _TOPIC_TERMS))
                     for anchor, heading, aliases in chapters]
         parts = [word for word in parts if word not in ('日服', '国际服')]
         entries.append((key, topic, name, title, parts, headings))
@@ -264,8 +267,8 @@ def _guide_index():
 
 def _guide_match(text):
     query = _fold(re.sub(r'[机機]制解析', '', text))
-    best = (False, False, 0, 0, 0)
-    result = ''
+    best = (False, 0, False, 0, 0)
+    matches = []
     for key, topic, name, title, parts, chapters in _guide_index():
         exact = title in query
         # A phrase in the article name alone is not a chapter request.
@@ -274,21 +277,34 @@ def _guide_match(text):
         keyword = max((len(term) for term in terms if term in query), default=0)
         partial = max((len(term) for term in parts if len(term) >= 2 and term in query), default=0)
         chapter = label = ''
-        strongest = (False, 0)
+        strongest = (0, False)
         for anchor, heading, folded, aliases in chapters:
-            matched = max((len(term) for term in aliases if len(term) >= 2 and term in rest), default=0)
+            matched = max((len(term.removesuffix('攻略')) for term in aliases
+                           if len(term) >= 2 and term in rest), default=0)
             heading_match = len(folded) >= 2 and folded in rest
-            strength = (heading_match, len(folded) if heading_match else matched)
+            strength = (max(len(folded) if heading_match else 0, matched), heading_match)
             if strength > strongest:
                 strongest, chapter, label = strength, anchor, heading
-        full_heading, length = strongest
-        score = (exact, full_heading, max(keyword, length), length, partial)
+            elif strength == strongest and (matched or heading_match):
+                # Several chapters share this alias. Keep the article only.
+                chapter = label = ''
+        length, full_heading = strongest
+        score = (exact, max(keyword, length), full_heading, keyword if not length else 0,
+                 partial if not length else 0)
         if score > best:
-            best = score
+            best, matches = score, []
+        if score == best and any(score):
             suffix = '#' + chapter if chapter else ''
             article = f'《{name}》' + (f' → 「{label}」' if chapter else '')
-            result = f'{_GUIDE_TOPICS[topic]} → {article} {_GUIDES}{key}/{suffix}'
-    return result
+            matches.append((topic, f'{_GUIDE_TOPICS[topic]} → {article} {_GUIDES}{key}/{suffix}'))
+    if len(matches) <= 1:
+        return matches[0][1] if matches else ''
+    # A common alias must not send people to whichever article comes first.
+    topics = {topic for topic, _ in matches}
+    if len(topics) == 1:
+        topic = topics.pop()
+        return f'{_GUIDE_TOPICS[topic]} {_GUIDES}?topic={topic}'
+    return f'全部攻略 {_GUIDES}?topic=all'
 
 
 def guide_directions(text, previous=''):

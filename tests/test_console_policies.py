@@ -4130,6 +4130,23 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(direct_guide(account).endswith('/account-faq/'))
         self.assertNotIn('/guides/', site_page_hint(account + '，替我登录账号'))
 
+    def test_public_guide_aliases_keep_shared_destinations_open(self):
+        from ournotes_bot.application.chat_topics import direct_guide
+
+        for term, destination in (
+                ('懒人日常', 'daily-route/#missions'), ('奶队', 'life-recovery/#heal'),
+                ('演出随机数', 'live-rng/#replay'), ('推荐编队', 'auto-formation/'),
+                ('游戏内推荐编队', 'auto-formation/#options'), ('解锁激奏舞台', 'live-boost/#level-five'),
+                ('短曲', 'short-songs/#length'), ('关闭激奏演出', 'live-settings/#clear-view'),
+                ('新手', '?topic=start'), ('随机种子', 'live-rng/'),
+                ('体力上限', '?topic=daily'), ('每日任务', '?topic=all')):
+            answer = direct_guide(f'羽丘{term}攻略在哪？')
+            self.assertTrue(answer.endswith('/guides/' + destination), (term, answer))
+        self.assertIn('/community/forums/guides/', direct_guide('羽丘社区短曲攻略在哪？'))
+        for question in ('羽丘回火攻略在哪，国际服多久回满？', '羽丘推荐编队攻略在哪，帮我登录账号',
+                         '日服 LIVE BOOST 多久回满？', '羽丘攻略里回复队能回多少？'):
+            self.assertFalse(direct_guide(question), question)
+
     async def test_public_guide_navigation_and_same_speaker_chapter_followup(self):
         self.client.request.return_value = self.result('可以从目录进去。')
         for seq, (user, question, path) in enumerate((
@@ -4149,6 +4166,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                  'team-builder/#example'),
                 ('u1', '羽丘攻略《激奏演出的区间排名与名次加成计算》里的「课题成绩相同时的逐层比较」在哪？',
                  'gekiso-ranking/#tie'),
+                ('u1', '羽丘游戏内推荐编队攻略在哪？', 'auto-formation/#options'),
+                ('u1', '羽丘攻略《游戏内的推荐编队与留影分配》里的「为 8 点综合能力放弃的 2.5 秒」在哪？',
+                 'auto-formation/#eight'),
+                ('u1', '羽丘攻略《演出画面设置、关闭特效与蓝牙判定》里的「关闭特效与移动激奏计数」在哪？',
+                 'live-settings/#clear-view'),
                 ('u1', '羽丘攻略《活动 pt、挑战 pt 与 LIVE BOOST 的分配》里的「最后一场普通演出前还剩多少挑战 pt」在哪？',
                  'event-points/#remainder')), 1):
             self.current_user = user

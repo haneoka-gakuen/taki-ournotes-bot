@@ -1,12 +1,19 @@
 """Bind visible members, level gains and event bonuses to a single catalog publication."""
+import logging
 from datetime import datetime
 from math import floor
 from struct import pack, unpack
-from ..sources.haneoka.catalog_text import language
+
+from ..domain.info_catalog import CardRef
+from ..domain.regions import CURRENT_REGION
 from ..sources.haneoka.catalog_assets import event_banner_path
+from ..sources.haneoka.catalog_text import language
 from ..sources.haneoka.schedule_notices import notice_period
 from ..rendering.member_html.facts import attributes
-from ..domain.regions import CURRENT_REGION
+
+
+logger = logging.getLogger(__name__)
+_RELATION_ERRORS = (KeyError, ValueError, IndexError, TypeError, OSError)
 
 
 def attr(n):
@@ -95,53 +102,79 @@ def dates(eid, e, server):
         lo, hi = (note.start_at, note.end_at)
     return {name: datetime.fromtimestamp(ts, CURRENT_REGION.get().tz).isoformat() for name, ts in [('startAt', lo), ('endAt', hi)]}
 
-def relates(k, c, b, j, i, gacha, asset, locale, identity):
-    ident = int(k)
-    events = []
-    gachas = []
-    for z, e in sorted(j['events'].items(), key=lambda kv: int(kv[0])):
-        # Preview effects can expose targets without the raw bonus values.
-        if e.get('__contentPreview') is True:
-            continue
-        rows = [a['raw'] for a in e['effects'] if a['raw']['_resourceTypeConstraint'] == 2]
-        if not any((r['_memberCardId'] == ident for r in rows)):
-            continue
-        eid = int(z)
-        targets = {'_memberCardId': ident, '_bandId': b, '_cardType': c['cardType'], '_characterId': c['characterId']}
-        match = [r for r in rows if all((r[t] in (0, x) for t, x in targets.items()))]
-        if any((r['_tagId'] for r in match)):
-            raise ValueError('inconsistent member data')
-        scopes = sorted({r['_eventBonusType'] for r in match})
-        if not scopes or any((s not in (0, 1, 2) for s in scopes)):
-            raise ValueError('unsupported event scope')
 
-        def values(scope, only):
-            v = [sum((r[f'_rank{lv}EffectValue'] for r in match if r['_eventBonusType'] == scope and (not only or r['_memberCardId'] == ident))) / 100 for lv in range(1, 6)]
-            return [int(x) if x.is_integer() else x for x in v]
-        if not all((values(scopes[0], only) == values(other, only) for only in (False, True) for other in scopes)):
-            raise ValueError('inconsistent member data')
-        bonuses = dict(scope='、'.join((['活动 PT', '活动徽章', '本卡活动综合力'][s] for s in scopes)), ranks='卡牌 Rank 1 → 5', rows=[dict(name=name, values=values(scopes[0], only)) for name, only in [('合计', False), ('其中专属', True)]])
-        attrs = sorted({r['_cardType'] for r in rows if r['_cardType']})
-        bands = sorted({r['_bandId'] for r in rows if r['_bandId']})
-        marks = dict(attributes=[dict(name=attributes[a], image=attr(a)) for a in attrs], bands=[dict(name=band_name(a, i, locale), image=emblem(a)) for a in bands])
-        banner = event_banner_path(j, identity, z)
-        ev = dict(id=eid, name=localized_name(e, i['events'].get(z), locale), role='加成', cardBonuses=bonuses,
-                  banner=asset(f'event-{z}.png', banner), targets=marks, **dates(eid, e, identity.get('server', 'jp')))
-        pt = [r['raw']['_eventPoint'] for r in e['rewards'] if r['resourceType'] == 2 and r['resourceId'] == ident]
-        if pt:
-            ev.update(isReward=True, rewardLabel=f'累计 {min(pt):,} PT 获得本卡')
-        if not bool(pt) == (c['type'] == 'event'):
-            raise ValueError('inconsistent member data')
-        events.append(ev)
-    # Include featured members and explicit limited-only ticket rewards, never generic pool contents.
-    for key, row in sorted(j['gacha'].items(), key=lambda kv: int(kv[0])):
-        shown = {x['resourceId'] for x in row['featured'] if x.get('resourceType') == 2}
-        members = {x[1] for x in gacha.get('pools', {}).get(key, {}).get('rewards', ()) if x[0] == 2}
-        dedicated = bool(members) and row['category'] == 'ticket' and all((j['cards'][str(v)]['type'] == 'limited' for v in members))
-        if ident not in shown and (not (dedicated and ident in members)):
-            continue
-        rec = dict(id=int(key), name=localized_name(row, i['gacha'].get(key), locale), banner=asset(f'gacha-{key}.png', row['image']))
-        if c['type'] == 'birthday':
-            rec.update(role='生日限定精选')
-        gachas.append(rec)
+def _event(key, ident, band, document, intl, locale, identity):
+    event = document['events'][key]
+    if event.get('__contentPreview') is True:
+        return None
+    rows = [effect['raw'] for effect in event['effects'] if effect['raw']['_resourceTypeConstraint'] == 2]
+    if not any(row['_memberCardId'] == ident for row in rows):
+        return None
+    card = document['cards'][str(ident)]
+    targets = {'_memberCardId': ident, '_bandId': band, '_cardType': card['cardType'],
+               '_characterId': card['characterId']}
+    match = [r for r in rows if all(r[t] in (0, x) for t, x in targets.items())]
+    if any(r['_tagId'] for r in match):
+        raise ValueError('inconsistent member data')
+    scopes = sorted({r['_eventBonusType'] for r in match})
+    if not scopes or any(s not in (0, 1, 2) for s in scopes):
+        raise ValueError('unsupported event scope')
+
+    def values(scope, only):
+        totals = [sum(r[f'_rank{lv}EffectValue'] for r in match
+                      if r['_eventBonusType'] == scope and (not only or r['_memberCardId'] == ident)) / 100
+                  for lv in range(1, 6)]
+        return [int(x) if x.is_integer() else x for x in totals]
+
+    if not all(values(scopes[0], only) == values(other, only) for only in (False, True) for other in scopes):
+        raise ValueError('inconsistent member data')
+    bonuses = dict(scope='、'.join(['活动 PT', '活动徽章', '本卡活动综合力'][s] for s in scopes),
+                   ranks='卡牌 Rank 1 → 5', rows=[dict(name=name, values=values(scopes[0], only))
+                                               for name, only in [('合计', False), ('其中专属', True)]])
+    attrs = sorted({r['_cardType'] for r in rows if r['_cardType']})
+    bands = sorted({r['_bandId'] for r in rows if r['_bandId']})
+    marks = dict(attributes=[dict(name=attributes[a], image=attr(a)) for a in attrs],
+                 bands=[dict(name=band_name(a, intl, locale), image=emblem(a)) for a in bands])
+    pt = [r['raw']['_eventPoint'] for r in event['rewards'] if r['resourceType'] == 2 and r['resourceId'] == ident]
+    if bool(pt) != (card['type'] == 'event'):
+        raise ValueError('inconsistent member data')
+    name = localized_name(event, intl['events'].get(key), locale)
+    result = dict(id=int(key), name=name, role='加成', cardBonuses=bonuses, targets=marks,
+                  **dates(int(key), event, identity['server']))
+    if pt:
+        result.update(isReward=True, rewardLabel=f'累计 {min(pt):,} PT 获得本卡')
+    return result
+
+
+def relates(card, band, catalog, asset, locale):
+    snapshot = catalog.source_snapshot
+    server = card.catalog['server']
+    document, intl = snapshot['documents'][server], snapshot['documents']['intl']
+    identity = snapshot['identities'][server]
+    events, gachas = [], []
+    event_ids = (link['id'] for link in card.catalog['relations'] if link['kind'] == '相关活动')
+    for key in sorted(event_ids, key=int):
+        try:
+            event = _event(key, card.id, band, document, intl, locale, identity)
+            if event is None:
+                continue
+            event['banner'] = asset(f'event-{key}.png', event_banner_path(document, identity, key))
+            events.append(event)
+        except _RELATION_ERRORS as exc:
+            logger.warning('Member relation omitted card=%s event=%s error=%s', card.id, key, type(exc).__name__)
+
+    ref = CardRef(2, card.id)
+    pools = (pool for pool in catalog.gachas if ref in pool.featured_cards
+             or (pool.limited_member_ticket and any(p.card == ref for p in pool.prizes)))
+    for pool in sorted(pools, key=lambda pool: pool.id):
+        key = str(pool.id)
+        try:
+            row = document['gacha'][key]
+            name = localized_name(row, intl['gacha'].get(key), locale)
+            rec = dict(id=pool.id, name=name, banner=asset(f'gacha-{key}.png', row['image']))
+            if card.catalog['acquisition'] == 'birthday':
+                rec.update(role='生日限定精选')
+            gachas.append(rec)
+        except _RELATION_ERRORS as exc:
+            logger.warning('Member relation omitted card=%s gacha=%s error=%s', card.id, key, type(exc).__name__)
     return dict(events=events, gachas=gachas)

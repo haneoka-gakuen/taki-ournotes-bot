@@ -136,6 +136,7 @@ class GachaInfo:
     source_id: str = ""
     fetched_at: str = ""
     ticket_id: int | None = None
+    limited_member_ticket: bool = field(default=False, kw_only=True)
     ticket_from_event: bool = False
     prizes: tuple[GachaPrize, ...] = ()
     pool_size: GachaPoolSize | None = None

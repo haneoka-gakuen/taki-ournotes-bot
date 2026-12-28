@@ -1,6 +1,6 @@
 # L3
 # Input: direct/NL query text and the server-scoped EventCutoffRepository.
-# Output: Captured single-song boards and explicit per-event total-ranking availability.
+# Output: Captured single-song boards, explicit total-ranking availability and independent event PT.
 # Pos: Query / Deterministic challenge-song cutoffs; see L2-2.md.
 # Effects: explicit activities read local history and optional public total-score archives; no model/QQ.
 from __future__ import annotations
@@ -30,7 +30,7 @@ from ..domain.query_dates import DateFilter, extract_dates
 from ..domain.ranking_changes import BoardChanges, board_changes
 from ..domain.player_watch import project
 
-HELP = ('/查榜线 [区服] [id7、第7期或日期] [总榜或单曲] [T10、1-20 或 1 3 10]。'
+HELP = ('/查榜线 [区服] [id7、第7期或日期] [总榜、单曲或积分榜] [T10、1-20 或 1 3 10]。'
         '不写排名看六档，单个排名显示前后各十位，最多自选六档。id7 只看该期已保存的观测。')
 FORBIDDEN = re.compile(r"预测|預測|推荐|推薦|配队|配隊|编成|攻略|代练|代肝|账号|帐号|賬號|最强|怎么打|如何打|抽卡建议")
 SONG_HELP = '榜线按活动查询。单曲榜会一起展示本期全部课题曲，请去掉歌名等多余条件。'
@@ -90,7 +90,7 @@ class CutoffRequest:
             error, values = error or "无法识别排名模式。", ()
         if lock_event and (not event_id or event_name):
             error = error or '锁定活动需要一个明确的活动 ID。'
-        if board_scope not in {'all', 'song', 'total'}:
+        if board_scope not in {'all', 'song', 'total', 'points'}:
             error = error or '无法识别榜单类型。'
         for name, value in (("server", server), ("radius", radius), ("relative", relative), ("ranks", tuple(sorted(set(values)))),
                             ("error", error), ("code", code), ("server_hint", server_hint), ("numeric_only", numeric_only),
@@ -108,7 +108,7 @@ class CutoffRequest:
     def command_label(self):
         parts = ['查榜线', 'hk' if self.server == 'tw' else self.server]
         if self.board_scope != 'all':
-            parts.append('总榜' if self.board_scope == 'total' else '单曲')
+            parts.append({'total':'总榜','song':'单曲','points':'积分榜'}[self.board_scope])
         if self.periods:
             parts.extend(f'id{a}' if a == b else f'id{a}-{b}' for a, b in self.periods)
         if self.dates:
@@ -188,11 +188,15 @@ def parse_cutoff(text: str) -> CutoffRequest:
         return CutoffRequest(error=str(exc))
     scopes = set()
     for token in rest.split():
-        if token not in SONG_SCOPES:
+        if token.casefold() in {'积分榜', '積分榜', '活动积分榜', '活動積分榜', 'pt榜'}:
+            scopes.add('points')
+        elif token in SONG_SCOPES:
+            scopes.add(SONG_SCOPES[token])
+        else:
             return CutoffRequest(error=SONG_HELP + '\n' + HELP)
-        scopes.add(SONG_SCOPES[token])
     if len(scopes) > 1:
-        return CutoffRequest(error='不能同时指定总榜和单曲，请保留一种榜单选择。')
+        return CutoffRequest(error='请保留一种榜单选择。' if 'points' in scopes
+                             else '不能同时指定总榜和单曲，请保留一种榜单选择。')
     if locked_ids and (periods or event_names or dates or len(set(locked_ids)) > 1):
         return CutoffRequest(error='请保留一个活动选择。')
     identity = next(iter(locked_ids), '')
@@ -363,6 +367,8 @@ class CutoffAnswer:
         return self.display_ranks or self.request.ranks or NODES
 
     def song_label(self, board):
+        if self.request.board_scope == "points":
+            return "活动积分榜"
         if not self.event.challenge_order_verified:
             return f'挑战ID {board.song.challenge_id} · {board.song.title} · 曲ID={board.song.music_id}'
         number = next((i for i, song in enumerate(self.event.songs, 1)
@@ -425,6 +431,8 @@ class CutoffAnswer:
 
     def comparable(self, board, position):
         score = board.score(position)
+        if self.request.board_scope == "points":
+            return score
         if board is self.total:
             return None if board.source in ('haneoka', 'haneoka_archive') and score == 0 else score
         if position <= len(board.value_states) and board.value_states[position-1] == 'source_zero':
@@ -546,6 +554,15 @@ class CutoffAnswer:
         event = self.event
         if event is None:
             return "活动暂不可用。"
+        if self.request.board_scope == 'points':
+            board = self.boards[0]
+            lines = [f'{REGIONS[event.server].label} {event.title}', '活动积分榜',
+                     f'采样时间 {display_time(board.observed_ms, event.server)} {zone_label(event.server)}']
+            lines.extend(f'T{rank} {self.score_label(board, rank)}' +
+                         (' PT' if board.score(rank) is not None else '') +
+                         (f' {board.player_name(rank)}' if board.player_name(rank) else '')
+                         for rank in self.ranks)
+            return '\n'.join(lines)
         if not self.boards and self.total is not None:
             return "\n".join((self.total_text, *self.missing, *event.notes))
         lines = [f"{REGIONS[event.server].label} · {event.title} · {event_status(event)}", f"活动 {event.event_id} · {zone_label(event.server)}",
@@ -591,6 +608,8 @@ class CutoffAnswer:
 
     def score_label(self, board, rank):
         value = board.score(rank)
+        if self.request.board_scope == "points":
+            return "暂无" if value is None else str(value)
         if value is None:
             return '暂无数据'
         return f'异常分数 {value}' if value > self.score_display_limit else str(value)
@@ -612,8 +631,45 @@ def actual_rank(board, position):
     return (board.display_ranks[position - 1] if position <= len(board.display_ranks) else None) or '未知'
 
 
+def _execute_points(request, source):
+    if request.error:
+        return CutoffAnswer(request, message=request.error, status=request.code)
+    if request.server not in SERVERS or request.event_name or request.periods or request.dates or request.relative:
+        return CutoffAnswer(request, message='积分榜请指定区服或单个活动 ID。', status='invalid_arguments')
+    if not getattr(source, 'point_board', None):
+        return CutoffAnswer(request, message='暂无活动积分榜', status='data_unavailable')
+    deadline = source.deadline()
+    try:
+        try:
+            event = source.event(request.server, deadline)
+        except SourceError:
+            if not request.event_id:
+                raise
+            event = None
+        if request.event_id and (not event or event.event_id != request.event_id):
+            archive = getattr(getattr(source, 'total_rankings', None), 'archive', None)
+            if archive is None or request.lock_event:
+                raise SourceError('not_found')
+            event = archive.event(request.server, request.event_id, deadline)
+        if (event.server != request.server or (request.event_id and event.event_id != request.event_id)
+                or event.stale or event.point_ranking_enabled is not True):
+            raise SourceError('not_found')
+        board = source.point_board(event, deadline)
+    except SourceError as exc:
+        return CutoffAnswer(request, message='暂无活动积分榜', status=exc.code)
+    if not board.has_values:
+        return CutoffAnswer(request, message='暂无活动积分榜', status='data_unavailable')
+    # Point history is intentionally not inferred from challenge observations.
+    if request.mode == 'trend':
+        request = replace(request, mode='discrete', ranks=NODES)
+    return CutoffAnswer(request, event, (board,), score_display_limit=2**53-1)
+
+
 def execute_cutoff(request: CutoffRequest, repository) -> CutoffAnswer:
     source = repository.event_cutoffs
+    if request.board_scope == 'points':
+        with source.foreground():
+            return _execute_points(request, source)
     archive = getattr(getattr(source, 'total_rankings', None), 'archive', None)
     if request.board_scope == 'song' and getattr(source, 'player_observations', None) is None:
         archive = None

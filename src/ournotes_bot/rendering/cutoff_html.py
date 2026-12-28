@@ -180,9 +180,10 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
     decorate_event(model["event"], catalog, event.server, event.source, event.metadata_version, files, load)
     for board, group in zip(boards, details):
         total = board is answer.total
+        points = answer.request.board_scope == "points"
         stats = answer.movement(board)
         song = None
-        if not total:
+        if not total and not points:
             jacket = board.song.jacket
             song = {"id": board.song.music_id, "title": board.song.title or f"曲目 {board.song.music_id}",
                     "band": (song_bands or {}).get(str(board.song.music_id)),
@@ -203,7 +204,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
                                                                 and score > answer.score_display_limit),
                              gap=_exact(answer.gap(board, p)), thumbnail=profiles.get((board.player_id(p), _thumbnails(detail))),
                              **_changes(stats, p), **_identity(detail, catalogs, art)))
-        model["boards"].append(dict(title=song["title"] if song else "总榜", song=song, rows=rows,
+        model["boards"].append(dict(title="活动积分榜" if points else song["title"] if song else "总榜", song=song, rows=rows,
                                     status="", **_clock(stats, observed)))
     model["notes"] = []
     return _sheet(model, files)

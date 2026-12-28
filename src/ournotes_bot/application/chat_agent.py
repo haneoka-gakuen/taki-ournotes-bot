@@ -407,7 +407,7 @@ def _quoted_factor_gloss(question, preview, answer):
         _MECHANIC_FACTOR.fullmatch(preview) and gloss[1].endswith(preview) and gloss[1] in question)
 
 
-def _visible_factor_sources(messages, seen, question):
+def _visible_factor_sources(messages, seen, question, *, site_only=False):
     """Only current tool evidence can support a rule. A preview is not a verified message."""
     try:
         server = requested_server(question)
@@ -417,6 +417,8 @@ def _visible_factor_sources(messages, seen, question):
         if message['role'] != 'tool' or message.get('tool_call_id') not in seen:
             continue
         name = seen[message['tool_call_id']][0][0]
+        if site_only and name not in ('site_read', 'read_entity_fields'):
+            continue
         if name not in ('site_read', 'read_entity_fields', 'web_search', 'song_analysis'):
             continue
         result = json.loads(message['content'])
@@ -803,7 +805,7 @@ _RULE_DETAIL = re.compile(
     r'|触发条件|怎么触发|如何触发|兑换上限')
 _SWITCH_ASSERTION = re.compile(
     rf'(?:也(?:是这样|是如此|一样)|同样(?:是|如此)|相同|一致|不变|照旧)|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])'
-    rf'|(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}[。！!]*$')
+    rf'|(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}\s*(?:左右)?[吧呢啊呀]?[.。！!]*$')
 _RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
 _UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
 
@@ -821,10 +823,59 @@ def _rule_claim_requires_evidence(text, question, switch, scoped):
     # equivalence to the previous server without ever repeating a number.
     if text.rstrip().endswith(('?', '？')):
         return False
-    if (switch and (scoped or _SWITCH_ASSERTION.search(text))) or _direct_rule_request(question):
+    if ((switch and (scoped or _SWITCH_ASSERTION.search(text))) or _direct_rule_request(question)
+            or ('效果' in question and requests_skill_values(question))):
         return True
     # Without a bound question, do not infer a subject from another user.
     return bool(_RULE_CLAIM.search(text))
+
+
+def _site_duration_supported(messages, seen, question, text):
+    """A footer alone cannot confirm a skill. Require one visible, scoped value."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return False
+    if server not in ('jp', 'intl'):
+        return False
+
+    def compact(value):
+        return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
+
+    area = _REGION_NAME[server]
+    query = duration_question(compact(question).removeprefix('请问'))
+    query = re.sub(r'在?' + area + r'的?:?', '', query, count=1)
+    asked = re.fullmatch(r'([\w-]{2,32}?)(?:的|:)?持续时间(?:是多少|多少)?\??', query)
+    if not asked:
+        return False
+    owner = asked[1]
+    pattern = re.compile(r'(?:' + area + r':?)?(?:' + re.escape(owner)
+                         + r'(?:的|:)?)?持续(?:时间)?(?:为|是)?(\d+(?:\.\d+)?(?:秒钟?|分钟))')
+    answer = pattern.fullmatch(compact(text)) or re.fullmatch(r'(\d+(?:\.\d+)?(?:秒钟?|分钟))', compact(text))
+    if not answer:
+        return False
+    values = set()
+    for message in messages:
+        if message['role'] != 'tool' or message.get('tool_call_id') not in seen:
+            continue
+        name = seen[message['tool_call_id']][0][0]
+        if name not in ('site_read', 'read_entity_fields'):
+            continue
+        result = json.loads(message['content'])
+        data = result.get('data')
+        if result.get('status') != 'ok' or not isinstance(data, dict):
+            continue
+        for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
+            if row.get('server') != server:
+                continue
+            for skill in row.get('fields', {}).get('skills', ()):
+                if compact(skill.get('name') or '') != owner:
+                    continue
+                value = pattern.fullmatch(compact(skill.get('description') or ''))
+                if not value:
+                    return False
+                values.add(value[1])
+    return values == {answer[1]}
 
 
 def _carried_rule(task, question):
@@ -1522,7 +1573,7 @@ class ChatAgent:
         question = row['text'].removeprefix('/聊').strip()
         subject = re.sub(r'^(?:请问[，,\s]*)?(?:日服|国际服)的?[：:\s]*', '', question)
         if subject == question:
-            subject = re.sub(r'在?(?:日服|国际服)的?\s*(?=持续|触发条件|兑换上限)', '', subject, count=1)
+            subject = re.sub(r'在?(?:日服|国际服)的?[：:\s]*(?=持续|触发条件|兑换上限)', '', subject, count=1)
         if not subject or re.search(r'日服|国际服|双服|两服', subject):
             return ''
         if topic_id not in work.memory_sources:
@@ -3892,9 +3943,11 @@ class ChatAgent:
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
                     switch = _SHORT_SERVER.fullmatch(re.sub(r'\s+', '', work.public_question))
-                    prior = (self._prior_quantity_question(
-                        work, previous_lookup, answer_server, saved_scope if visible_knowledge else None)
-                        if switch else '')
+                    prior = ''
+                    if switch:
+                        direct_scope = saved_scope if visible_knowledge or site.source_notes else None
+                        area = answer_server or requested_server(work.public_question)
+                        prior = self._prior_quantity_question(work, previous_lookup, area, direct_scope)
                     quantity_question = prior or work.public_question
                     task = work.chat_task
                     carried = _carried_rule(task, prior)
@@ -3913,7 +3966,26 @@ class ChatAgent:
                         and (_MECHANIC_QUANTITY.search(quantity_question) or _RULE_DETAIL.search(quantity_question)
                              or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question
                              or '效果' in quantity_question and re.search(r'技能|、|和|与', quantity_question)))
-                    if cancelled:
+                    # Other tool results cannot vouch for a duration or a
+                    # number carried across servers. Keep exact site facts.
+                    check_duration = (
+                        switch and (rule_claim or _MECHANIC_VALUE.search(text))
+                        or '持续' in quantity_question and _direct_rule_request(quantity_question))
+                    site_list = (not task.goal and not cancelled and not marker and not visible_knowledge
+                                 and not (has_local_answer or activity_result or work.quote_turn_only)
+                                 and (site.source_notes or web_citations) and requests_skill_values(quantity_question)
+                                 and not _clarifying_subject(text, work.public_question))
+                    if site_list:
+                        # An attribution or a URL is not evidence for other named fields.
+                        # Keep the existing rejection of contradictory factor drafts.
+                        from .chat_tasks import site_list_reply
+                        values = tuple(_visible_factor_sources(messages, seen, quantity_question, site_only=True))
+                        if _unplanned_factor_missing(text, quantity_question, values):
+                            values = ()
+                        text, checked = site_list_reply(task, values, quantity_question, answer_server)
+                        if not checked['reply_confirmed']:
+                            reply = checked
+                    elif cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
                     elif ((not task.goal or carried)
                           and (check_quantity or (work.proactive is None
@@ -3921,8 +3993,12 @@ class ChatAgent:
                           and not _clarifying_subject(text, work.public_question)
                           and not (work.quote_turn_only and work.missing_anchor and not marker
                                    and _quoted_factor_gloss(work.public_question, preview, text))
-                          and ((check_quantity and not (has_local_answer or activity_result or site.source_notes
-                                                        or web_citations or work.quote_turn_only)
+                          and ((check_quantity and not (has_local_answer or activity_result or work.quote_turn_only)
+                                and (not (site.source_notes or web_citations)
+                                     or (visible_knowledge and requests_skill_values(quantity_question))
+                                     or check_duration and
+                                     (visible_knowledge or not _site_duration_supported(
+                                         messages, seen, quantity_question, text)))
                                 and (marker or _MECHANIC_VALUE.search(text)
                                      or rule_claim or '领取上限' in quantity_question
                                      or visible_knowledge and _UNKNOWN_RULE.fullmatch(text.strip())))

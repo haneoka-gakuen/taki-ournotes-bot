@@ -10205,6 +10205,47 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual(value in text, keep)
                                 self.assertNotIn('4月12日', text)
 
+    def test_regional_date_changes_consider_the_whole_calendar_and_inline_corrections(self):
+        for link in (None, 0):
+            def check(title, source, expected, server='jp'):
+                name = ('日服' if server == 'jp' else '国际服') + title + '截止时间'
+                with self.subTest(source=source, name=name, link=link):
+                    text, count, done = self._known_reply(name + '是哪天？', [name], [source], link=link,
+                                                           server=server)
+                    self.assertEqual((count, done), (int(bool(expected)), int(bool(expected) and link == 0)))
+                    if expected:
+                        self.assertIn(expected, text)
+                    for day in ('4月10日', '4月11日', '4月12日', '4月13日'):
+                        if day != expected:
+                            self.assertNotIn(day, text)
+
+            first = '双服月影祭活动截止时间为4月10日。'
+            second = '双服星辉祭活动截止时间为4月12日。'
+            calendar = first + '\n维护时间为4月11日。\n' + second
+            for change, days in [('日服改为4月13日，国际服不变。', ('', '')),
+                                 ('日服星辉祭改为4月13日。', ('4月10日', '4月13日')),
+                                 ('日服月影祭截止时间改为4月13日。', ('4月13日', '4月12日'))]:
+                for title, new, old in zip(('月影祭活动', '星辉祭活动'), days, ('4月10日', '4月12日')):
+                    check(title, calendar + '\n' + change, new)
+                    check(title, calendar + '\n' + change, old, 'intl')
+            body = first + '星辉祭兑换截止时间为4月15日。日服改为4月13日，国际服不变。'
+            check('月影祭活动', body, '')
+            check('月影祭活动', body, '4月10日', 'intl')
+            body = '双服月影祭活动开始时间为4月1日，月影祭活动截止时间为4月10日。日服月影祭截止时间改为4月13日。'
+            check('月影祭活动', body, '4月13日')
+            check('月影祭活动', body, '4月10日', 'intl')
+            field = '日服月影祭活动开始时间'
+            self.assertIn('4月1日', self._known_reply(field + '是哪天？', [field], [body], link=link, server='jp')[0])
+            for heading in ('', '## 双服共用\n'):
+                for comma in ('，', ', '):
+                    for change in ('日服月影祭改为4月12日。', '日服改为4月12日，国际服不变。'):
+                        body = heading + '月影祭截止时间为4月10日' + comma + change
+                        check('月影祭', body, '')
+                        check('月影祭', body, '4月10日', 'intl')
+                        body = heading + '月影祭活动截止时间为4月10日' + comma + change
+                        check('月影祭活动', body, '4月12日')
+                        check('月影祭活动', body, '4月10日', 'intl')
+
     def test_explicit_deadline_correction_can_omit_the_generic_event_suffix(self):
         for old, new in [('月影祭活动', '月影祭'), ('月影祭', '月影祭活动')]:
             fact = old + '截止时间为4月10日。'
@@ -10789,6 +10830,123 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('76%', text)
                 self.assertIn('没查到', text)
 
+    def test_claim_evidence_requires_the_requested_item_even_on_a_short_followup(self):
+        for ask in ('青羽牌怎么领？', '那这个怎么领？', '青羽牌的领取条件是什么？'):
+            for label in ('青羽牌的领取条件', '青羽牌领取条件'):
+                for name in ('青羽牌', '浅青羽牌', '青羽牌强化', '青羽兑换牌'):
+                    with self.subTest(ask=ask, label=label, name=name):
+                        fact = name + '的领取条件为完成新手任务。'
+                        text, n, done = self._known_reply(ask, [label], [fact], link=0)
+                        good = int(name == '青羽牌')
+                        self.assertEqual((n, done), (good, good))
+                        self.assertEqual('新手任务' in text, bool(good))
+
+    def test_claim_limit_question_preserves_each_named_subject(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply
+
+        fact = '甲灯兑换上限为2次。乙灯领取上限为1次。浅乙灯领取上限为3次。'
+        chunk = SimpleNamespace(chunk_id='rule:1', text=fact, chunk_sha256='4' * 64)
+        leases = [SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])]
+        for owner in ('乙灯', '甲灯和乙灯'):
+            for ending in ('是否有领取上限？', '有领取上限吗？', '的领取上限是多少？'):
+                with self.subTest(owner=owner, ending=ending):
+                    q = owner + ending
+                    task = ResearchTask()
+                    task.refresh_knowledge(leases, q, server='jp')
+                    text, info = unplanned_quantity_reply(task, leases, q, 'jp')
+                    self.assertEqual(info['reply_confirmed'], 1)
+                    self.assertIn('1次', text)
+                    self.assertNotIn('2次', text)
+                    self.assertNotIn('3次', text)
+                    self.assertEqual('没查到' in text, '甲灯' in owner)
+
+    def test_scoped_effect_label_matches_only_the_requested_region(self):
+        body = '日服甲灯的加成为10%。日服乙灯的持续时间为5秒。国际服甲灯的加成为41%。'
+        for prefix in ('日服', '日服：'):
+            q = prefix + '甲灯的效果和乙灯的持续时间分别是多少？'
+            for link in (None, 0):
+                for label in ('日服甲灯的效果', '日服甲灯的加成'):
+                    with self.subTest(prefix=prefix, label=label, link=link):
+                        text, n, done = self._known_reply(q, [label, '乙灯的持续时间'], [body], link=link)
+                        self.assertEqual((n, done), (2, 2 if link == 0 else 0))
+                        self.assertIn('10%', text)
+                        self.assertIn('5秒', text)
+                        self.assertNotIn('41%', text)
+            text, n, done = self._known_reply(q, ['国际服甲灯的加成'], [body], link=0)
+            self.assertEqual((n, done), (0, 0))
+
+    def test_exact_skill_selector_drops_other_listed_fields(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply
+
+        ask = '焰环、潮汐、流萤这几个技能都有什么效果，只问'
+        body = '焰环伤害倍率2.4倍、潮汐持续时间17秒、流萤触发概率29%。'
+        labels = ['焰环伤害倍率', '潮汐持续时间', '流萤触发概率']
+        chunk = SimpleNamespace(chunk_id='rule:1', text=body, chunk_sha256='4' * 64)
+        leases = [SimpleNamespace(scope=SimpleNamespace(server='jp'), chunks=[chunk])]
+        for field, value in (('伤害倍率', '2.4倍'), ('持续时间', '17秒'), ('触发概率', '29%')):
+            with self.subTest(field=field):
+                q = ask + field
+                task = ResearchTask()
+                task.refresh_knowledge(leases, q, server='jp')
+                direct, info = unplanned_quantity_reply(task, leases, q, 'jp')
+                bound, n, done = self._known_reply(q, labels, [body], link=0)
+                self.assertEqual((info['reply_confirmed'], n, done), (1, 1, 1))
+                for reply in (direct, bound):
+                    self.assertEqual([v for v in ('2.4倍', '17秒', '29%') if v in reply], [value])
+
+    async def test_skill_lists_without_sources_cannot_publish_qualitative_drafts(self):
+        ask = '焰环、潮汐、流萤这几个技能都有什么效果，具体数值？'
+        for seq, (q, draft, keep) in enumerate((
+                (ask, '焰环提高伤害、潮汐延长判定、流萤增加概率。', False),
+                ('请改写焰环和潮汐的效果。', '焰环提高伤害、潮汐延长判定。', True)), 1):
+            with self.subTest(ask=q):
+                self.client.request.side_effect = [self.result(draft)]
+                plan, attempts = await self.prepare_native('/聊 ' + q, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertEqual(len(attempts), 1)
+                expected = draft if keep else '没查到能确认的资料。'
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected.rstrip('。'))
+
+    async def test_notice_cannot_stand_in_for_the_requested_skill_fields(self):
+        from datetime import datetime, timezone
+
+        self.skill_cards()
+        names = '甲灯和乙灯的加成分别是多少？'
+        facts = '甲灯的加成为10%。乙灯的加成为20%。'
+        skills = '焰环、潮汐、流萤这几个技能都有什么效果，只问伤害倍率？'
+        for seq, (question, body, draft, present, absent) in enumerate((
+                (names, facts, '甲灯的加成为10%。', ('10%', '20%'), ()),
+                (names, '甲灯的加成为10%。', '甲灯的加成为10%。', ('10%', '乙灯', '没查到'), ('20%',)),
+                (skills, '焰环伤害倍率2.4倍、潮汐持续时间17秒、流萤触发概率29%。',
+                 '焰环提高伤害。', ('2.4倍', '没查到'), ('17秒', '29%')),
+                (skills, '潮汐持续时间17秒。', '焰环提高伤害。', ('没查到',), ('17秒', '提高伤害')),
+                ('乙灯是否有领取上限？', '乙灯兑换上限为3次。', '可以领3次。', ('没查到',), ('3次',)),
+                ('乙灯是否有领取上限？', '乙灯领取上限为2次。', '可以领3次。', ('2次',), ('3次',)),
+        ), 1):
+            with self.subTest(question=question, body=body):
+                stamp = datetime.now(timezone.utc).isoformat()
+                row = dict(id=71, title='合成公告', startAt=100, endAt=200, updatedAt=0, html='<p>' + body + '</p>')
+                feed = dict(server='jp', available=True, actualSourceLocale='ja', fetchedAt=stamp,
+                            announcements=[row], **row)
+                self.client.request.side_effect = [
+                    self.result(calls=(self.call('site_search', resource='notices', server='jp',
+                                                 query='合成公告', notice_view='index'),)),
+                    self.result(calls=(self.call('site_read', handle='item1'),)),
+                    self.result(draft)]
+                with patch('ournotes_bot.sources.haneoka.notices.get',
+                           return_value=(feed, {'x-haneoka-announcement-fetched-at': stamp})):
+                    plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                text = plan['parts'][0]['text']
+                for value in present:
+                    self.assertIn(value, text)
+                for value in absent:
+                    self.assertNotIn(value, text)
+
     def test_effect_owners_follow_each_member_and_its_region(self):
         ask = '得分加成和速度加成分别是多少？'
         for link in (None, 0):
@@ -11109,6 +11267,78 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 for term in ('银章', '12张'):
                     self.assertEqual(term in text, term in expected)
 
+    async def test_scope_switch_duration_colons_bind_the_entire_skill(self):
+        self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+            ('day', '焰环', '日服焰环技能持续时间为26秒。', ('jp',)),
+            ('sea', '焰环', '国际服：焰环技能持续14秒。', ('intl',)),
+        ])
+
+        async def respond(profile, body, **kwargs):
+            tools = [json.loads(m['content']) for m in body['messages'] if m['role'] == 'tool']
+            if not tools or tools[-1]['status'] == 'knowledge_context':
+                return self.result(calls=(self.call('knowledge_search', server=server,
+                    query='焰环持续时间', followup=seq > 1, version=None, date=None),))
+            return self.result('也是26秒。')
+
+        self.client.request.side_effect = respond
+        for seq, (question, server, expected) in enumerate((
+                ('焰环技能在日服：持续时间是多少？', 'jp', '26秒'),
+                ('国际服的呢？', 'intl', '14秒')), 1):
+            plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            with self.subTest(question=question):
+                self.assertIn(expected, plan['parts'][0]['text'])
+
+    def test_scope_switch_duration_variants_keep_their_own_values(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply
+
+        for question in ('国际服焰环技能：持续26秒吗？', '焰环技能：国际服持续时间是多少？'):
+            for body in ('国际服焰环强化技能持续时间为14秒。', '国际服强化焰环技能持续时间为14秒。',
+                         '日服焰环技能持续14秒。', '国际服焰环持续14秒。'):
+                with self.subTest(question=question, body=body):
+                    chunk = SimpleNamespace(chunk_id='rule:1', chunk_sha256='4' * 64, text=body)
+                    leases = [SimpleNamespace(scope=SimpleNamespace(server='intl'), chunks=[chunk])]
+                    task = ResearchTask()
+                    task.refresh_knowledge(leases, question, server='intl')
+                    text, info = unplanned_quantity_reply(task, leases, question, 'intl')
+                    self.assertEqual(info['reply_confirmed'], 0)
+                    self.assertNotIn('14秒', text)
+
+    async def test_scope_switch_duration_site_requires_matching_skill_and_server(self):
+        from ournotes_bot.data import Skill
+
+        self.skill_cards()
+        for seq, (description, expected) in enumerate((
+                ('焰环的持续时间为26秒。', '26秒'), ('星环的持续时间为26秒。', '没查到'),
+                ('国际服焰环持续26秒。', '没查到'), ('焰环持续14秒。', '没查到')), 1):
+            self.repo.support_cards = [replace(card, skills=(Skill('fixture', '焰环', description),))
+                                       for card in self.repo.support_cards]
+            self.client.request.side_effect = [
+                self.result(calls=(self.call('site_search', resource='support_cards', server='jp', query=''),)),
+                self.result(calls=(self.call('site_read', handle='item1', skill_view='text'),)),
+                self.result('焰环的持续时间为26秒。')]
+            plan, attempts = await self.prepare_native('/聊 日服焰环持续26秒吗？', seq=seq)
+            self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+            self.assertTrue(self.event(plan, 'ack')['recorded'])
+            with self.subTest(description=description):
+                self.assertEqual(len(attempts), 3)
+                self.assertIn(expected, plan['parts'][0]['text'])
+
+    async def test_scope_switch_duration_web_link_cannot_supply_a_missing_fact(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+
+        native = ChatWebTests.web_result(self)
+        self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2, 10000, 'fixture'))
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('web_search', query='焰环技能'),)), native, self.result('也是26秒。')]
+        plan, attempts = await self.prepare_native('/聊 国际服的呢？')
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+        self.assertIn('没查到', plan['parts'][0]['text'])
+
     async def test_scope_switch_fresh_search_reuses_only_the_acknowledged_subject(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('day', '焰环', '焰环持续时间为26秒。', ('jp',)),
@@ -11139,6 +11369,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 ('国际服活动技能持续多久？', '持续26秒。'),
                 ('国际服的呢？', '国际服也是这样。'),
                 ('国际服的呢？', '国际服同样是26。'),
+                ('国际服的呢？', '也是26吧。'),
+                ('国际服的呢？', '国际服也是26左右。'),
+                ('国际服', '也是26.'),
                 ('国际服的呢？', '国际服是二十秒。')), 1):
             self.client.request.side_effect = [self.result(draft)]
             plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)

@@ -17,7 +17,7 @@ NOW = 1798524100000
 
 def event_row(enabled=True):
     row = {'id':'10','startAtMs':NOW-10000,'endAtMs':NOW+1000000,'status':'nowOn',
-           'challenges':[], 'totalRankingEnabled':True}
+           'challenges':[], 'totalRankingEnabled':True, 'pointRankingStatus':'collecting'}
     if enabled is not None:
         row['pointRankingEnabled'] = enabled
     return row
@@ -113,6 +113,49 @@ class EventPointRankingTests(unittest.TestCase):
         source.total_rankings.archive.event.return_value=decode_event(newer,'kr')
         self.assertEqual(execute_cutoff(req,repo).message,'暂无活动积分榜')
         source.point_board.assert_not_called()
+
+    def test_live_point_clock_and_freshness_contract(self):
+        e=decode_event(event_row(),'jp')
+        data=frame('jp')
+        data['serverTimeMs']=NOW+600_000
+        self.assertEqual(decode_point_board(data,e).score(1),48_000_000)
+        for field,value in (('serverTimeMs',NOW+600_001),('stale',True),
+                            ('serverTimeMs',NOW-1001),('fetchedAtMs',None),
+                            ('serverTimeMs',None),('observedAtMs',None),
+                            ('fetchedAtMs',NOW-1),('observedAtMs',NOW-10001)):
+            bad=dict(data,**{field:value})
+            with self.subTest(field=field,value=value), self.assertRaises(SourceError):
+                decode_point_board(bad,e)
+
+    def test_stale_active_command_does_not_render_old_current_values(self):
+        with tempfile.TemporaryDirectory() as cache:
+            row=dict(event_row(),endAtMs=NOW+7_200_000)
+            old=dict(frame('jp'),serverTimeMs=NOW+3_600_000,stale=True)
+            def transport(url, _timeout):
+                payload=({'region':'jp','stale':False,'fetchedAtMs':NOW,'event':row}
+                         if url.endswith('/current') else old)
+                return json.dumps(payload).encode(), {}
+            source=HaneokaEventCutoffRepository(Path(cache),transport=transport)
+            answer=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜 T1'),SimpleNamespace(event_cutoffs=source))
+            self.assertEqual(answer.message,'暂无活动积分榜')
+            self.assertFalse(answer.boards)
+            self.assertEqual(answer.status,'stale')
+
+    def test_archived_last_observed_sample_and_explicit_status(self):
+        row=dict(event_row(),status='result',pointRankingStatus='archived',endAtMs=NOW+1)
+        e=decode_event(row,'jp')
+        old=dict(frame('jp'),serverTimeMs=NOW+1_000_000,stale=True)
+        self.assertEqual(decode_point_board(old,e).score(1),48_000_000)
+        finalizing=decode_event(dict(row,pointRankingStatus='finalizing'),'jp')
+        self.assertEqual(decode_point_board(dict(frame('jp'),serverTimeMs=NOW+2),finalizing).score(1),48_000_000)
+        with self.assertRaises(SourceError):decode_point_board(old,finalizing)
+        for status in ('upcoming','pending','missed','disabled','unknown',None):
+            source=Mock()
+            source.foreground.return_value=__import__('contextlib').nullcontext()
+            source.event.return_value=decode_event(dict(row,pointRankingStatus=status),'jp')
+            answer=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜'),SimpleNamespace(event_cutoffs=source))
+            self.assertEqual(answer.message,'暂无活动积分榜')
+            source.point_board.assert_not_called()
 
     def test_older_or_missing_capability_does_not_read_points(self):
         for enabled in (False,None):

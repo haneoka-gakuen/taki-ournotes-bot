@@ -315,6 +315,7 @@ class EventSnapshot:
     api_end_ms: int | None = None
     provider: str | None = None
     point_ranking_enabled: bool | None = None
+    point_ranking_status: str | None = None
 
     @property
     def stale(self) -> bool:

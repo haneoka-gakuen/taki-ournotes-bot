@@ -652,7 +652,8 @@ def _execute_points(request, source):
                 raise SourceError('not_found')
             event = archive.event(request.server, request.event_id, deadline)
         if (event.server != request.server or (request.event_id and event.event_id != request.event_id)
-                or event.stale or event.point_ranking_enabled is not True):
+                or event.stale or event.point_ranking_enabled is not True
+                or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
             raise SourceError('not_found')
         board = source.point_board(event, deadline)
     except SourceError as exc:

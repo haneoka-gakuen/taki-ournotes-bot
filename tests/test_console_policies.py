@@ -10742,6 +10742,18 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('31%', text)
                 self.assertNotIn('29%', text)
 
+    def test_shared_bonus_matches_each_named_modifier_but_not_a_partial_name(self):
+        for link in (None, 0):
+            for subject, actual in (('得分', '得分'), ('青灯', '青灯'), ('青灯', '浅青灯')):
+                with self.subTest(subject=subject, source=actual, link=link):
+                    text, quoted, complete = self._known_reply(
+                        subject + '加成是多少？', [subject + '加成'],
+                        [actual + '和速度加成均为10%。'], link=link)
+                    expected = int(subject == actual)
+                    self.assertEqual(quoted, expected)
+                    self.assertEqual(complete, expected if link is not None else 0)
+                    self.assertEqual('10%' in text, bool(expected))
+
     def test_short_effect_labels_match_the_full_source_name(self):
         from types import SimpleNamespace
         from ournotes_bot.application.chat_tasks import ResearchTask, unplanned_quantity_reply

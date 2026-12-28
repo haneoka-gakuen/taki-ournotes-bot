@@ -1648,9 +1648,13 @@ def _matches_owner(question, label, claim, context, section):
         named = _EFFECT_HEAD.match(claim)
         target = _normalize_label(slot[1])
         if (named and named[2].endswith(slot[2]) and not _REGION.search(named[1])
-                and not _BOTH.search(named[1]) and target in _normalize_label(named[1])
-                and _normalize_label(named[1]) != target):
-            return False
+                and not _BOTH.search(named[1])):
+            source = _normalize_label(named[1])
+            # An explicitly shared predicate can supply one value for
+            # several complete names. A substring is still insufficient.
+            if (target in source and target != source
+                    and not (_shared_value(claim) and target in _NAMED_LIST.split(source))):
+                return False
     field = label.rsplit('的', 1)[-1].strip()
     owner = _SUBJECT.match(claim)
     if not owner:

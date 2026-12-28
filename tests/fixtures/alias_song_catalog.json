@@ -457,6 +457,11 @@
       "id": 100077,
       "title": "ドラマツルギー",
       "band": "millsage"
+    },
+    {
+      "id": 100086,
+      "title": "ハレ晴レユカイ",
+      "band": "一家Dumb Rock!"
     }
   ],
   "additional_sources": {
@@ -467,6 +472,10 @@
     "100077": {
       "url": "https://haneoka.org/jp/ja/songs/100077/",
       "accessed": "2026-12-16"
+    },
+    "100086": {
+      "url": "https://haneoka.org/jp/ja/songs/100086/",
+      "accessed": "2026-12-28"
     }
   }
 }

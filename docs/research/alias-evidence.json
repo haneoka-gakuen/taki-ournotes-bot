@@ -1581,6 +1581,131 @@
       ],
       "accessed": "2026-12-21",
       "reason": "Apple Music 与 marumaru 均将 SPYAIR 的歌曲称为「武士之心」，核对原曲完整标题后对应 ON 一家Dumb Rock! 翻唱（https://haneoka.org/intl/zh-CN/songs/100085/）；只收录歌名，不转载翻译或歌词。"
+    },
+    {
+      "kind": "song",
+      "alias": "吞噬过去",
+      "target": "100112",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/video/BV1wJ41187Kd/",
+        "https://news.para-daily.com/2023/04/10/kaf-i-am-here-beyond-you/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "花谱官方 B 站中文标题与独立繁中音乐报道分别使用简繁译名；ON 日服及国际服公开目录确认 MyGO!!!!! 翻唱 (100112)，作词作曲为カンザキイオリ。仅收录歌曲检索名，不转载正文、歌词或音频。"
+    },
+    {
+      "kind": "song",
+      "alias": "吞噬過去",
+      "target": "100112",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/video/BV1wJ41187Kd/",
+        "https://news.para-daily.com/2023/04/10/kaf-i-am-here-beyond-you/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "花谱官方 B 站中文标题与独立繁中音乐报道分别使用简繁译名；ON 日服及国际服公开目录确认 MyGO!!!!! 翻唱 (100112)，作词作曲为カンザキイオリ。仅收录歌曲检索名，不转载正文、歌词或音频。"
+    },
+    {
+      "kind": "song",
+      "alias": "太阳无用",
+      "target": "100087",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "official",
+      "sources": [
+        "https://www.sonymusic.com.tw/album/all-singles-2cddvd-%E6%A9%98%E5%AD%90%E6%96%B0%E6%A8%82%E5%9C%92-orange-range-88697745832/",
+        "https://www.bilibili.com/list/1944456233?bvid=BV1kPuUz7Enw&oid=114874688605453"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "台湾索尼发行正式译名的简体写法，B 站曲目识别也使用该名称。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100087/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "太陽無用",
+      "target": "100087",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "official",
+      "sources": [
+        "https://www.sonymusic.com.tw/album/all-singles-2cddvd-%E6%A9%98%E5%AD%90%E6%96%B0%E6%A8%82%E5%9C%92-orange-range-88697745832/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "台湾索尼发行正式繁中译名。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100087/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "失常的太阳",
+      "target": "100087",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/list/1944456233?bvid=BV1kPuUz7Enw&oid=114874688605453",
+        "https://wiki.bemani.cc/index.php?title=%E5%A4%B1%E5%B8%B8%E7%9A%84%E5%A4%AA%E9%98%B3"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "翻唱字幕和 BEMANI 中文曲目资料均使用此译名，原作 ORANGE RANGE。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100087/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "革命途中",
+      "target": "100088",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "official",
+      "sources": [
+        "https://www.avex.com.tw/Artist/artist_disco_songlist.asp?CatalogNo=ANTCD-A0000017039",
+        "https://www.marumaru-x.com/japanese-song/play-1zn4q15jre"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "台湾爱贝克思的发行译名，另有独立中文曲名使用。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100088/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "晴天好心情",
+      "target": "100086",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/video/BV1XA411i7ew/",
+        "https://www.bilibili.com/video/BV1QL411M773/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "凉宫春日的忧郁片尾曲中文惯用名，演出记录与粉丝团舞教程独立使用。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100086/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "残酷天使的行动纲领",
+      "target": "100041",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/video/BV1Q54y1J7c7/",
+        "https://www.bilibili.com/video/BV1HJ411i7LK/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "两组独立翻唱者使用完整中文歌名，原唱高桥洋子。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100041/ 。仅收录检索名。"
+    },
+    {
+      "kind": "song",
+      "alias": "洗海带",
+      "target": "100075",
+      "status": "accepted",
+      "language": "zh",
+      "evidence_kind": "community",
+      "sources": [
+        "https://www.bilibili.com/video/BV1AdabznEH9/",
+        "https://www.bilibili.com/video/BV1Uk4y1179Q/"
+      ],
+      "accessed": "2026-12-28",
+      "reason": "独立投稿以该空耳称呼指向 unravel；不扩展到泛称海带。 日服与国际服公开目录核对 ON 身份：https://haneoka.org/intl/zh-CN/songs/100075/ 。仅收录检索名。"
     }
   ]
 }

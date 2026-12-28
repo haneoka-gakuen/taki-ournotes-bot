@@ -139,7 +139,7 @@ class InfographicCanvas(Canvas):
         ImageDraw.Draw(mask).rounded_rectangle(bounds, radius=h*.28, fill=255, corners=corners)
         ImageDraw.Draw(tile).rounded_rectangle(bounds, radius=h*.28, outline=light, corners=corners)
         self.image.paste(tile, (x, top), mask)
-        self.text(x+w/2, cy, str(level), round(size*.54), TEXT, True, 'center')
+        fit(self, x+w/2, cy, f'{level:g}', w-12, round(size*.54), TEXT, True, 'center')
 
     def _portrait(self, event, height):
         self.draw.rectangle((0, 0, self.width, height), fill='#20294b')

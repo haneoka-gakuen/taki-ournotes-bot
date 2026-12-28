@@ -152,7 +152,68 @@ def _engine_file(directory, fetch):
     return path
 
 
+
+def _check_pinned_engine_conditions(input_data):
+    try:
+        _check_condition_references(input_data)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ChartDataError('activity scoring condition references pending') from exc
+
+
+def _check_condition_references(input_data):
+    # Both currently vetted WASM hashes predate candidate-roster contextual
+    # conditions in ordinary live and support skills. An old engine may accept
+    # these records without accounting for the condition in its proof.
+    master = input_data.get('master')
+    if master is None and not input_data.get('members') and not input_data.get('snaps'):
+        return
+    if not isinstance(master, dict) or not master.get('skillReference'):
+        raise ChartDataError('activity scoring condition references pending')
+    reference = master['skillReference']
+    conditions = {row['id']: row for row in reference['conditions']}
+    if len(conditions) != len(reference['conditions']):
+        raise ChartDataError('ambiguous activity scoring condition IDs')
+    sets = {}
+    for row in reference['conditionSets']:
+        # One group can contain multiple alternative master rows. Inspect
+        # every alternative, not merely the last row assigned to the group.
+        sets.setdefault(row['group'], set()).update(row['conditionIds'])
+    groups = ('conditionGroup', 'skillConditionGroup', 'triggerConditionGroup',
+              'skillTriggerConditionGroup', 'releaseConditionGroup', 'skillReleaseConditionGroup',
+              'executeLimitResetConditionGroup', 'effectExecuteLimitResetConditionGroup')
+
+    def check(family, ident):
+        if not ident:
+            return
+        try:
+            effects = master['skills'][family][str(ident)]['effects']
+            for effect in effects:
+                for field in groups:
+                    group = effect.get(field, 0)
+                    if not group:
+                        continue
+                    for condition_id in sets[group]:
+                        condition = conditions[condition_id]
+                        kind = condition['conditionType']
+                        if (kind == 4013 or
+                                (kind in (3000, 3001) and
+                                 (family != 'leader' or condition.get('isPositive') is not True))):
+                            raise ChartDataError('activity scoring engine condition support pending')
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ChartDataError('activity scoring condition references pending') from exc
+
+    for row in input_data.get('members', ()):
+        member = master['members'][str(row['cardId'])]
+        check('leader', member.get('leaderSkillId'))
+        check('live', member.get('liveSkillId'))
+    for row in input_data.get('snaps', ()):
+        snap = master['snapshots'][str(row['cardId'])]
+        for ident in snap.get('supportSkillIds', ()):
+            check('support', ident)
+
+
 def run_engine(input_data, directory, fetch=public_get):
+    _check_pinned_engine_conditions(input_data)
     node = os.environ.get('OURNOTES_INFOGRAPHIC_NODE')
     release = Path(os.environ.get('OURNOTES_RELEASE_SOURCE', '')).parent.name
     if not node and os.name != 'nt' and re.fullmatch('[a-f0-9]{40}', release):

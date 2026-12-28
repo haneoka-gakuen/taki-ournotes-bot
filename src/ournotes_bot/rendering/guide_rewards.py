@@ -1,10 +1,14 @@
 """Shared card milestones, activity rewards, stickers and limited exchange."""
-from ..domain.activity_guide import ITEM, MEMBER, STAMP, SUPPORT, guide_achievements, limited_shop
+import logging
+
+from ..domain.activity_guide import IMMERSIVE_HOME, ITEM, MEMBER, STAMP, SUPPORT, event_special_rewards, guide_achievements, limited_shop
 from ..domain.activity_infographic import ITEM_LABELS, exchange_summary, source_name
 from ..domain.attributes import ATTRIBUTE_NAMES
 from .guide_canvas import GOLD, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
-from .haneoka_theme import font
+from .haneoka_theme import font, prepared_render_assets
 from .song_art import NIGHT, SOFT, TEXT, fit, wash
+
+logger = logging.getLogger(__name__)
 
 _BANDS = ('MyGO!!!!!', 'Ave Mujica', '梦限大MewType', 'millsage', '一家Dumb Rock!')
 _ITEMS = {**ITEM_LABELS, 1: '星钻', 33: '希望棱晶', 57: 'SR 成员兑换券', 2000002: '常规招募券',
@@ -122,7 +126,7 @@ def rewards(c):
         kind, key = item['resourceType'], item['resourceId']
         if kind in (MEMBER, SUPPORT):
             cards.append((item, levels, False))
-        elif kind == STAMP or (kind == ITEM and (key in (1, 57) or 22 <= key <= 33)):
+        elif kind in (STAMP, IMMERSIVE_HOME) or (kind == ITEM and (key in (1, 57) or 22 <= key <= 33)):
             rows.append((item, total, levels))
     if c.data.exchange:
         shop = limited_shop(c.data.exchange, event)
@@ -138,6 +142,51 @@ def rewards(c):
         if ticket:
             _ticket(c, ticket)
     return awards, loops
+
+
+
+def special_rewards(c):
+    try:
+        global_rows, rank_rows = event_special_rewards(c.data.event)
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning('Activity special rewards pending type=%s', type(exc).__name__)
+        return
+    if global_rows:
+        c.section('全服累计 PT')
+        for i in range(0, len(global_rows), 2):
+            c.reserve(98)
+            for j, (points, item) in enumerate(global_rows[i:i+2]):
+                x = LEFT+512*j
+                if i % 4 == 0:
+                    c.box((x, c.y, x+487, c.y+96), PANEL, 0)
+                target = f'{points//100000000:,} 亿' if points % 100000000 == 0 else _amount(points)
+                fit(c, x+20, c.y+49, target, 190, 38, TEXT, True)
+                c.art(item.image, x+223, c.y+16, 66, 66)
+                label = _ITEMS.get(item.id, item.name)
+                fit(c, x+302, c.y+28, label, 171, 32, SOFT)
+                fit(c, x+302, c.y+70, f'×{item.count:,}', 171, 37, MINT, True)
+            c.y += 98
+        c.rule()
+    if rank_rows:
+        c.section('活动 PT 排名贴纸')
+        for i in range(0, len(rank_rows), 4):
+            rows = rank_rows[i:i+4]
+            width = WIDTH/len(rows)
+            urls = [c.data.image(item['image']) if item.get('image') else '' for _, _, item in rows]
+            with prepared_render_assets([(url, (160, 160)) for url in urls if url], c.load) as assets:
+                arts = [assets[url, (160, 160)] if url else None for url in urls]
+                height = 220 if any(art is not None for art in arts) else 90
+                c.reserve(height)
+                for j, ((first, last, _), art) in enumerate(zip(rows, arts)):
+                    cx = round(LEFT+width*(j+.5))
+                    if art is not None:
+                        c.paste(art, cx-80, c.y+5, 160, 160, contain=True)
+                    else:
+                        c.text(cx, c.y+(85 if height == 220 else 25), '暂无', 32, SOFT, align='center')
+                    label = f'{first:,}' if first == last else f'{first:,}–{last:,}'
+                    fit(c, cx, c.y+height-29, label, width-15, 32, TEXT, True, 'center')
+                c.y += height
+        c.rule()
 
 
 def stickers(c, tracks):

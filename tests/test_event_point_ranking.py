@@ -1,0 +1,286 @@
+"""Event PT is an independent, public Haneoka board, never challenge score."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from ournotes_bot.commands import resolve_command
+from ournotes_bot.query.event_cutoff_query import parse_cutoff, execute_cutoff
+from ournotes_bot.sources.haneoka.event_cutoffs import HaneokaEventCutoffRepository, decode_point_board, decode_event
+from ournotes_bot.sources.moenotes_events import SourceError
+from ournotes_bot.rendering.cutoff_html import build_cutoff
+
+NOW = 1798524100000
+
+
+def event_row(enabled=True):
+    row = {'id':'10','startAtMs':NOW-10000,'endAtMs':NOW+1000000,'status':'nowOn',
+           'challenges':[], 'totalRankingEnabled':True, 'pointRankingStatus':'collecting'}
+    if enabled is not None:
+        row['pointRankingEnabled'] = enabled
+    return row
+
+
+def frame(region):
+    return {'region':region, 'eventId':'10','provider':'official','start':1,'end':100,
+            'observedAtMs':NOW,'fetchedAtMs':NOW,'serverTimeMs':NOW,'stale':False,
+            'rows':[{'rank':1, 'point':48_000_000,'score':123,'name':'A','profileId':'12345678901'},
+                    {'rank':2, 'score':999,'name':'missing'},
+                    {'rank':3, 'point':0,'score':333,'name':'zero'}]}
+
+
+class EventPointRankingTests(unittest.TestCase):
+    def test_independent_point_parser(self):
+        for region in ('jp','tw','en','kr'):
+            req=parse_cutoff(f'/查榜线 {region} 积分榜 id10 T3')
+            self.assertEqual((req.server,req.board_scope,req.event_id),(region,'points','10'))
+            self.assertFalse(req.error)
+            self.assertEqual(parse_cutoff(req.command_label()),req)
+        self.assertEqual(parse_cutoff('/查榜线 总榜').board_scope,'total')
+        self.assertEqual(parse_cutoff('/查榜线 单曲').board_scope,'song')
+        self.assertEqual(parse_cutoff('/查榜线').board_scope,'all')
+        self.assertTrue(parse_cutoff('/查榜线 积分榜 总榜').error)
+
+    def test_point_not_score_and_identity(self):
+        for region in ('jp','tw','en','kr'):
+            e=decode_event(event_row(),region)
+            b=decode_point_board(frame(region),e)
+            self.assertEqual(b.scores,(48_000_000,None,0))
+            self.assertEqual(b.player_names,('A',None,'zero'))
+            self.assertEqual(b.game_region,region)
+            for field,value in (('region','foreign'),('eventId','9'),('provider','other'),('start',2)):
+                wrong=frame(region); wrong[field]=value
+                with self.assertRaises(SourceError):decode_point_board(wrong,e)
+            for bad in (True,-1,1.5,'100'):
+                payload=frame(region); payload['rows'][0]['point']=bad
+                self.assertIsNone(decode_point_board(payload,e).score(1))
+
+    def test_command_and_source_actual_route_all_four_regions(self):
+        with tempfile.TemporaryDirectory() as cache:
+            urls=[]
+            def transport(url, _timeout):
+                urls.append(url)
+                region=url.split('/records/')[1].split('/')[0]
+                if url.endswith('/current'):
+                    payload={'region':region,'stale':False,'fetchedAtMs':NOW,'event':event_row()}
+                elif url.endswith('/events/10/points/ranking'):
+                    payload=frame(region)
+                else:raise AssertionError(url)
+                return json.dumps(payload).encode(), {}
+            source=HaneokaEventCutoffRepository(Path(cache),transport=transport)
+            repo=SimpleNamespace(event_cutoffs=source)
+            for region in ('jp','tw','en','kr'):
+                answer=execute_cutoff(parse_cutoff(f'/查榜线 {region} 积分榜 id10 T1 T3'),repo)
+                self.assertFalse(answer.message)
+                self.assertEqual(answer.boards[0].score(1),48_000_000)
+                self.assertIn('48000000 PT',answer.text)
+                self.assertIn('0 PT',answer.text)
+                self.assertNotIn('123 PT',answer.text)
+                self.assertIsNone(answer.total)
+                sheet=build_cutoff(answer,assets={},load=lambda *_:None,server_label=region)
+                self.assertEqual(sheet.model['boards'][0]['title'],'活动积分榜')
+                self.assertIsNone(sheet.model['boards'][0]['song'])
+                if region == 'jp':
+                    from io import BytesIO
+                    from PIL import Image
+                    from ournotes_bot.rendering.ranking_layout import render_sheet
+                    with Image.open(BytesIO(render_sheet(sheet))) as image:
+                        self.assertGreater(image.width, 100)
+            self.assertEqual(sum(url.endswith('/points/ranking') for url in urls),4)
+            self.assertFalse(any(key.startswith('board:') for key in source._entries))
+            default=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜'),repo)
+            self.assertEqual(default.request.mode,'discrete')
+            self.assertEqual(default.ranks,(1,2,3,10,50,100))
+            result=resolve_command('/查榜线 jp 积分榜 id10 T1 T3',repo)
+            self.assertEqual(result.cutoff.request.board_scope,'points')
+
+    def test_explicit_activity_never_uses_another_current_event(self):
+        source=Mock()
+        source.foreground.return_value=__import__('contextlib').nullcontext()
+        newer=event_row(); newer['id']='11'
+        source.event.return_value=decode_event(newer,'kr')
+        requested=decode_event(event_row(),'kr')
+        source.total_rankings.archive.event.return_value=requested
+        source.point_board.return_value=decode_point_board(frame('kr'),requested)
+        repo=SimpleNamespace(event_cutoffs=source)
+        req=parse_cutoff('/查榜线 kr 积分榜 id10 T1')
+        answer=execute_cutoff(req,repo)
+        self.assertEqual(answer.event.event_id,'10')
+        self.assertEqual(source.point_board.call_args.args[0],requested)
+        source.point_board.reset_mock()
+        source.total_rankings.archive.event.return_value=decode_event(newer,'kr')
+        self.assertEqual(execute_cutoff(req,repo).message,'暂无活动积分榜')
+        source.point_board.assert_not_called()
+
+    def test_live_point_clock_and_freshness_contract(self):
+        e=decode_event(event_row(),'jp')
+        data=frame('jp')
+        data['serverTimeMs']=NOW+600_000
+        self.assertEqual(decode_point_board(data,e).score(1),48_000_000)
+        for field,value in (('serverTimeMs',NOW+600_001),('stale',True),
+                            ('serverTimeMs',NOW-1001),('fetchedAtMs',None),
+                            ('serverTimeMs',None),('observedAtMs',None),
+                            ('fetchedAtMs',NOW-1),('observedAtMs',NOW-10001)):
+            bad=dict(data,**{field:value})
+            with self.subTest(field=field,value=value), self.assertRaises(SourceError):
+                decode_point_board(bad,e)
+
+    def test_stale_active_command_does_not_render_old_current_values(self):
+        with tempfile.TemporaryDirectory() as cache:
+            row=dict(event_row(),endAtMs=NOW+7_200_000)
+            old=dict(frame('jp'),serverTimeMs=NOW+3_600_000,stale=True)
+            def transport(url, _timeout):
+                payload=({'region':'jp','stale':False,'fetchedAtMs':NOW,'event':row}
+                         if url.endswith('/current') else old)
+                return json.dumps(payload).encode(), {}
+            source=HaneokaEventCutoffRepository(Path(cache),transport=transport)
+            answer=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜 T1'),SimpleNamespace(event_cutoffs=source))
+            self.assertEqual(answer.message,'暂无活动积分榜')
+            self.assertFalse(answer.boards)
+            self.assertEqual(answer.status,'stale')
+
+    def test_archived_last_observed_sample_and_explicit_status(self):
+        row=dict(event_row(),status='result',pointRankingStatus='archived',endAtMs=NOW+1)
+        e=decode_event(row,'jp')
+        old=dict(frame('jp'),serverTimeMs=NOW+1_000_000,stale=True)
+        self.assertEqual(decode_point_board(old,e).score(1),48_000_000)
+        finalizing=decode_event(dict(row,pointRankingStatus='finalizing'),'jp')
+        self.assertEqual(decode_point_board(dict(frame('jp'),serverTimeMs=NOW+2),finalizing).score(1),48_000_000)
+        with self.assertRaises(SourceError):decode_point_board(old,finalizing)
+        for status in ('upcoming','pending','missed','disabled','unknown',None):
+            source=Mock()
+            source.foreground.return_value=__import__('contextlib').nullcontext()
+            source.event.return_value=decode_event(dict(row,pointRankingStatus=status),'jp')
+            answer=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜'),SimpleNamespace(event_cutoffs=source))
+            self.assertEqual(answer.message,'暂无活动积分榜')
+            source.point_board.assert_not_called()
+
+    def test_older_or_missing_capability_does_not_read_points(self):
+        for enabled in (False,None):
+            source=Mock()
+            source.foreground.return_value=__import__('contextlib').nullcontext()
+            source.event.return_value=decode_event(event_row(enabled),'jp')
+            answer=execute_cutoff(parse_cutoff('/查榜线 jp 积分榜'),SimpleNamespace(event_cutoffs=source))
+            self.assertEqual(answer.message,'暂无活动积分榜')
+            source.point_board.assert_not_called()
+
+class CombinedPointsTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        from contextlib import nullcontext
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot
+
+        self.now = NOW
+        self.calls = []
+        self.missing = set()
+        self.swap = False
+        event = event_row()
+        event.update(totalRankingEnabled=False, challenges=[
+            dict(id='123', musicId='456', enabled=True, status='collecting')])
+        self.current = decode_event(event, 'jp', 'official')
+        song = BoardSnapshot(self.current.songs[0], tuple(range(100, 0, -1)),
+                             observed_ms=NOW, fetched_ms=NOW, server_ms=NOW, source='haneoka',
+                             game_region='jp', provider='official', freshness='fresh', status='正常')
+        self.source = SimpleNamespace(source='haneoka', foreground=nullcontext, history=None,
+                                      monotonic=time.monotonic, deadline=lambda: time.monotonic()+12,
+                                      event=lambda *a: self.current, boards=Mock(return_value=(song,)))
+        self.repo = SimpleNamespace(event_cutoffs=self.source,
+                                    public_queries=PublicQueries(fetch=self.fetch, clock=self.clock))
+
+    def clock(self):
+        return (self.now + 1000)/1000
+
+    def fetch(self, url, limit, timeout):
+        from urllib.parse import parse_qs, urlsplit
+
+        uri = urlsplit(url)
+        args = parse_qs(uri.query)
+        self.calls.append(uri.path)
+        page = dict(frame('jp'), observedAtMs=self.now, fetchedAtMs=self.now, serverTimeMs=self.now,
+                    maxRank=10000)
+
+        def row(p):
+            idx = 3-p if self.swap and p <= 2 else p
+            return dict(point=20000-p+(self.now-NOW)//1000, rank=p, name=f'玩家{idx}',
+                        profileId=str(8000000000+idx))
+
+        if uri.path.endswith('/points/ranking'):
+            first = int(args['start'][0])
+            if first in self.missing:
+                return 503, b'{}', {}
+            page.update(start=first, end=first+99, rows=[row(i) for i in range(first, first+100)])
+        elif uri.path.endswith('/points/search'):
+            page.update(profileId=args['profileId'][0], searchedTo=100, row=row(1))
+        else:
+            self.assertTrue(uri.path.endswith('/points/timeline'))
+            page = dict(samples=[], nextBefore=None)
+        return 200, json.dumps(page).encode(), {}
+
+    def test_pt_first_song_unchanged_and_explicit_scopes(self):
+        from ournotes_bot.application.replies import prepare_reply
+        from ournotes_bot.rendering.cutoff_html import cutoff_sheets
+
+        for args in ('', ' T10', ' 1-20'):
+            answer = resolve_command('/查榜线'+args, self.repo).cutoff
+            sheets = tuple(cutoff_sheets(answer, assets={}, load=lambda *_: None, server_label='日服'))
+            self.assertEqual(len(sheets), 2)
+            self.assertFalse(sheets[1].model.get('eventPoints'))
+            self.assertNotIn('·', answer.text)
+            if not args:
+                self.assertEqual([r.position for r in answer.point_board.lines],
+                                 [1, 2, 3, 10, 100, 1000, 5000, 10000])
+                self.assertEqual(sheets[0].template, 'point-lines')
+            else:
+                self.assertTrue(sheets[0].model['eventPoints'])
+        with unittest.mock.patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False):
+            reply = prepare_reply('/查榜线', self.repo, None)
+            self.assertEqual(len(reply.pages), 2)
+            self.assertTrue(all(p.image for p in reply.pages))
+        self.source.boards.reset_mock()
+        for arg in ('pT', 'PT榜', '积分榜', 'T5000'):
+            self.assertIsNotNone(resolve_command('/查榜线 '+arg, self.repo).cutoff.point_board)
+        self.source.boards.assert_not_called()
+        self.calls.clear()
+        self.assertIsNone(resolve_command('/查榜线 歌榜', self.repo).cutoff.point_board)
+        self.assertFalse(self.calls)
+
+    def test_missing_pt_window_preserves_song_and_does_not_issue_predictions(self):
+        self.missing.add(4901)
+        answer = resolve_command('/查榜线', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        self.assertTrue(answer.boards)
+        self.assertIsNone(answer.point_board.lines[-2].score)
+        self.assertIsNone(answer.point_board.lines[-2].forecast)
+        self.assertEqual(answer.point_board.lines[-1].score, 10000)
+        self.assertNotIn('503', answer.text)
+
+    def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
+        from ournotes_bot.application.point_sampling import PointSampler
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = self.repo.point_experiment = PointExperiment(Path(temp)/'pt.db', clock=self.clock)
+            sampler = PointSampler(self.repo, store)
+            for i in range(4):
+                self.now = NOW+i*100000
+                self.swap = i == 3
+                self.assertEqual(sampler.sample_points()['written'], 8 if i in (0, 3) else 0)
+            self.assertEqual(len(self.calls), 16)
+            self.assertNotIn(b'8000000001', store.path.read_bytes())
+            self.assertNotIn('玩家1'.encode(), store.path.read_bytes())
+            for action in ('PT 查岗 T1 记录', 'PT 查岗 8000000002 记录'):
+                result = resolve_command('/查榜线 '+action, self.repo).watch
+                self.assertEqual(result.sections[0].profile, '8000000002')
+                self.assertEqual(result.sections[0].records[0].delta, 301)
+            for action in ('查睡眠 T1', '稼动 T2', 'PT 分速表', 'PT 时速表', 'T1vsT2', '竞速', 'PT 人数',
+                           'PT 单档 T10 历史', 'PT id10 查岗 T10'):
+                result = resolve_command('/查榜线 '+action, self.repo).watch
+                self.assertEqual(result.status, 'success', (action, result.text))
+                self.assertIn('PT', result.text)
+                self.assertNotRegex(result.text, '赛季|AP|·|•')
+
+
+if __name__=='__main__':unittest.main()

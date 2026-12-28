@@ -54,6 +54,7 @@ class GachaRate:
     rarity: int
     count: int
     weight: int
+    total_weight: int = 10000
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class GachaItem:
     count: int
     rate: float | None
     names: dict[str, str] = field(default_factory=dict)
+    resource_type: int = 1
 
 
 @dataclass(frozen=True)
@@ -150,11 +152,21 @@ class GachaInfo:
     special_draws: tuple[str, ...] = ()
     ticket_sale: NoticePeriod | None = None
     ticket_reward_count: int | None = None
+    show_prize_ratio: bool = True
 
 
 CHALLENGE_EVENT = 1
 TRIAL_EVENT = 2
 ACTIVITY_ATTRIBUTES = ATTRIBUTE_NAMES
+
+
+def event_song_attribute(value, event_type):
+    return value if type(value) is int and (value in ACTIVITY_ATTRIBUTES
+                                            or event_type == CHALLENGE_EVENT and value == 99) else None
+
+
+def track_level(value):
+    return value if type(value) in (int, float) and 0 < value < 100 else None
 
 
 def activity_ranking_modes(row: dict) -> tuple[str, ...] | None:
@@ -215,7 +227,14 @@ class TrialSong:
     attribute: int | None
     regular_attribute: int | None
     published_at: float | None
-    levels: tuple[tuple[str, float], ...] = ()
+    levels: tuple[tuple[str, int], ...] = ()
+    display_levels: tuple[tuple[str, int | float | None], ...] = ()
+
+    @property
+    def visible_levels(self):
+        # Older records retain integer scoring levels. Explicitly invalid
+        # display levels remain unknown instead of substituting a value.
+        return self.display_levels or self.levels
 
 
 @dataclass(frozen=True)

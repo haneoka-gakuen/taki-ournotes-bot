@@ -50,7 +50,7 @@ def render_watch(answer, repository, *, load, capture):
     snapshot = getattr(repository, 'capture_catalog', None)
     catalog = snapshot() if snapshot else None
     saved = catalog.source_snapshot if catalog else None
-    if answer.arena:
+    if answer.arena and not answer.points:
         saved = arena_catalog(saved, REGIONS[answer.region].catalog, answer.arena_release, answer.arena_source_id)
     records = cards_for(saved, answer.region)
     catalogs = tuple({key: cls(**value) for key, value in values.items()}

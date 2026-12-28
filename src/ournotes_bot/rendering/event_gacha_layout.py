@@ -176,7 +176,7 @@ class Sheet:
         ImageDraw.Draw(mask).rounded_rectangle(box, fill=255, **options)
         ImageDraw.Draw(tile).rounded_rectangle(box, outline='#c1ddec', width=max(1, self.px(.6)), **options)
         self.image.paste(tile, self.point(x, cy-13), mask)
-        self.text(x+14, cy, value, 15.4 if value != '未知' else 10.5, align='m')
+        self.text(x+14, cy, value, 15.4 if value != '未知' else 10.5, align='m', space=25)
 
     def title(self, y, label, hint='', *, left=18, size=16, height=40):
         cy = y + height / 2

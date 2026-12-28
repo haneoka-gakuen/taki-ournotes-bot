@@ -1,6 +1,6 @@
 # L3
 # Input: Explicit four-region Game Records event/challenge identities and bounded DTOs.
-# Output: Captured same-row Top 100 observations; unknown static associations remain unknown.
+# Output: Captured same-row Top 100 challenge or event PT observations; no cross-board substitution.
 # Pos: Data / Sources Haneoka challenge cutoffs; see docs/HANEOKA_CUTOFFS.md.
 # Effects: Anonymous Haneoka-only requests and independent cache; no legacy network fallback.
 """Game Records adapter. Static resource mapping is deliberately not inferred."""
@@ -91,11 +91,19 @@ def decode_event(row, region, provider_name=None):
     if not isinstance(status, str) or len(status) > 40:
         raise SourceError("invalid_event")
     total = row.get('totalRankingEnabled')
+    points = row.get('pointRankingEnabled')
+    point_status = row.get('pointRankingStatus')
+    if not isinstance(point_status, str) or point_status not in {
+        'upcoming', 'collecting', 'finalizing', 'archived', 'disabled', 'missed', 'pending', 'unknown'
+    }:
+        point_status = None
     if total is not None and type(total) is not bool:
         raise SourceError('invalid_event')
     return EventSnapshot(region, ident, f"活动 {ident}", status, start, end, tuple(songs),
                          source="haneoka", challenge_order_verified=False, metadata_version="",
-                         total_ranking_enabled=total, provider=provider_name)
+                         total_ranking_enabled=total, provider=provider_name,
+                         point_ranking_enabled=points if type(points) is bool else None,
+                         point_ranking_status=point_status)
 
 
 def provider(data):
@@ -148,6 +156,59 @@ def decode_board(data, event, song, *, include_details=True):
             "normalization_version": NORMALIZATION}
 
 
+def decode_point_board(data, event):
+    """The independent event PT board. The challenge score is never a substitute."""
+    if (not matches_game_region(data.get('region'), event.server)
+            or data.get('eventId') != event.event_id or data.get('provider') != 'official'
+            or type(data.get('stale')) is not bool or type(data.get('start')) is not int
+            or data['start'] != 1 or type(data.get('end')) is not int or data['end'] != 100):
+        raise SourceError('invalid_identity')
+    observed = timestamp(data.get('observedAtMs'))
+    fetched, server = timestamp(data.get('fetchedAtMs')), timestamp(data.get('serverTimeMs'))
+    rows = data.get('rows')
+    state = event.point_ranking_status
+    if state not in {'collecting', 'finalizing', 'archived'}:
+        raise SourceError('not_found')
+    if (observed is None or fetched is None or server is None
+            or observed > fetched or fetched > server + 1000):
+        raise SourceError('invalid_time')
+    if (event.start_ms is None or event.end_ms is None or observed < event.start_ms
+            or (state == 'collecting' and (observed > event.end_ms or server >= event.end_ms))
+            or (state != 'collecting' and server < event.end_ms)
+            or not isinstance(rows, list) or len(rows) > 100):
+        raise SourceError('invalid_board')
+    # Archived points are the last saved observation, not a current sample.
+    # During collection/finalization match the challenge board's 600s limit.
+    if state != 'archived' and (data['stale'] or server - observed > 600_000):
+        raise SourceError('stale')
+    scores, ranks, ids, names, details, states = [], [], [], [], [], []
+    previous = 0
+    for position, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise SourceError('invalid_board')
+        rank = row.get('rank')
+        if type(rank) is not int or not max(1, previous) <= rank <= position:
+            raise SourceError('invalid_rank')
+        previous = rank
+        value = row.get('point')
+        valid = type(value) is int and 0 <= value <= MAX_SCORE
+        scores.append(value if valid else None)
+        ranks.append(rank)
+        states.append('value' if valid else 'missing' if 'point' not in row else 'null' if value is None else 'invalid')
+        public_id = row.get('profileId')
+        ids.append(_player_id(public_id) if valid and isinstance(public_id, str) else None)
+        names.append(_player_name(row.get('name')) if valid else None)
+        details.append(player_detail(row) if valid else None)
+    return BoardSnapshot(EventSong('points', '', '活动积分榜'), tuple(scores),
+                         fetched_ms=fetched, server_ms=server, observed_ms=observed,
+                         source='haneoka', provider='official', game_region=event.server,
+                         quality='valid' if scores and any(v is not None for v in scores) else 'no_values',
+                         freshness='stale' if data['stale'] else 'fresh',
+                         player_ids=tuple(ids), player_names=tuple(names), player_details=tuple(details),
+                         display_ranks=tuple(ranks), value_states=tuple(states),
+                         contract_version='haneoka:event-point-ranking/1')
+
+
 class HaneokaEventCutoffRepository(EventCutoffRepository):
     source = "haneoka"
 
@@ -177,7 +238,7 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
     def _get(self, url, deadline):
         parts = urlsplit(url)
         if (parts.scheme != "https" or parts.netloc != "haneoka.org" or parts.query or parts.fragment
-                or not re.fullmatch(r"/api/v1/game/records/(jp|tw|kr|en)/events/(?:current|[1-9][0-9]{0,18}/(?:challenges/[1-9][0-9]{0,18}/ranking|total/latest))", parts.path)):
+                or not re.fullmatch(r"/api/v1/game/records/(jp|tw|kr|en)/events/(?:current|[1-9][0-9]{0,18}/(?:challenges/[1-9][0-9]{0,18}/ranking|total/latest|points/ranking))", parts.path)):
             raise SourceError("invalid_url")
         # Only foreground JP challenge reads may borrow spare time from the
         # original query deadline. Leave discovery, total and sampling budgets alone.
@@ -271,6 +332,14 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
         return {"x-fetched-at": str(payload.get("fetched") or ""),
                 "x-server-time": str(payload.get("server") or ""),
                 "x-stale": str(payload.get("stale", False)).lower()}
+
+    def point_board(self, event, deadline):
+        if (event.point_ranking_enabled is not True or event.point_ranking_status not in
+                {'collecting', 'finalizing', 'archived'}):
+            raise SourceError('not_found')
+        # A direct bounded read, deliberately outside challenge caches and archives.
+        data, _ = self._json(f"{API}/{event.server}/events/{identifier(event.event_id)}/points/ranking", deadline)
+        return decode_point_board(data, event)
 
     def event(self, server, deadline):
         if server not in SERVERS:

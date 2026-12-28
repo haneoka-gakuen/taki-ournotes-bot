@@ -4,16 +4,17 @@ from decimal import Decimal
 from hashlib import sha256
 import re
 
-from ..domain.info_catalog import TRIAL_EVENT
+from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT, event_song_attribute, track_level
 from ..query.contracts.info import InfoView
 from .activity_sheet import curves, facts, last_bonus, mode, shared_targets, status, times, zone
 from .event_gacha_layout import CATEGORY, TYPES, dates, stamp
 from .gacha_sheet import guaranteed_lineup, percent, recruitment_zone
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY
-from .html_sheet import HtmlSheet
+from .html_sheet import HtmlSheet, register_artwork
+from .night_assets import icon
 
 _LANES = {2: "member", 3: "support"}
-_KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree"}
+_KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree", 18: "Background"}
 
 
 def _title(record, locale):
@@ -110,12 +111,12 @@ def _bonus_tables(record, src):
     return ([common] if common else []) + special
 
 
-def _track(song, src):
-    levels = dict(song.levels)
+def _track(song, src, event_type, all_attribute):
+    levels = dict(song.visible_levels)
+    attribute = event_song_attribute(song.attribute, event_type)
     return dict(id=song.id, title=song.title, cover=src(song.image_url), regular=_attribute(song.regular_attribute),
-                event=_attribute(song.attribute),
-                levels=[n if type(n) is int and 0 < n < 100 else None
-                        for n in (levels.get(k) for k in ("EASY", "NORMAL", "HARD", "EXPERT"))])
+                event=all_attribute if attribute == 99 else _attribute(attribute), allAttribute=attribute == 99,
+                levels=[track_level(levels.get(k)) for k in ("EASY", "NORMAL", "HARD", "EXPERT")])
 
 
 def event_boosters(groups, src):
@@ -124,7 +125,7 @@ def event_boosters(groups, src):
             for (color, rate), targets in groups]
 
 
-def _event(view, row, record, src, locale):
+def _event(view, row, record, src, locale, all_attribute=''):
     sheet, schedule = view.activity_sheet, row.schedule
     start, end = times(schedule)
     base = dict(id=record.id if record else schedule.identity.split()[-1],
@@ -135,7 +136,8 @@ def _event(view, row, record, src, locale):
     if view.layout == "list":
         boosters = event_boosters(shared_targets(record), src)
         return dict(base, banner=src(record.image_url), boosters=boosters, cards=_event_cards(record, src))
-    tracks = [_track(song, src) for song in record.trial_songs or record.challenge_songs] if record else []
+    tracks = [_track(song, src, record.event_type_id, all_attribute)
+              for song in record.trial_songs or record.challenge_songs] if record else []
     tracks.extend(dict(id=r.song_id, title=r.title, cover=src(r.image_url), regular="", event="", levels=[])
                   for r in view.rows if r.kind == "song")
     links = []
@@ -174,7 +176,7 @@ def _lineup(pool, sheet, faces, src, locale):
             continue
         face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
         if complete or up:
-            prob = "" if ticket else percent(p.rate)
+            prob = "" if ticket or not pool.show_prize_ratio else percent(p.rate)
             picks[face["kind"], p.rarity, prob].append(dict(face, up=up, prob=prob))
         else:
             rest[face["kind"], p.rarity].append(face)
@@ -235,11 +237,11 @@ def _pool(view, src, locale, offset):
     faces = {(f.kind, f.id): f for f in sheet.cards}
     ticket = pool.category == "ticket"
     groups = [dict(kind=_KINDS[r.resource_type], count=r.count, rarity=r.rarity,
-                   prob="" if ticket else percent(Decimal(r.weight) / 10000))
-              for r in pool.rates if r.resource_type in (1, 2, 3)]
+                   prob="" if ticket or not pool.show_prize_ratio else percent(Decimal(r.weight) / r.total_weight))
+              for r in pool.rates if r.resource_type in _KINDS]
     names = {"メンバーEXP": "成员经验", "スナップEXP": "留影经验", "コイン": "金币"} if locale == "zh" else {}
-    items = [dict(id=p.id, name=names.get(p.title, _title(p, locale)) or f"#{p.id}", src=src(p.image_url),
-                  quantity=p.count, prob="" if ticket else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
+    items = [dict(id=p.id, kind=_KINDS[p.resource_type], name=names.get(p.title, _title(p, locale)) or f"#{p.id}", src=src(p.image_url),
+                  quantity=p.count, prob="" if ticket or not pool.show_prize_ratio else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
     tens = [d for d in pool.draws if d.count == 10]
     minimum = bool(tens and pool.pickup_cards and "10回目は確定枠" in pool.slot_rule
                    and all(d.guarantee_count == 1 and d.guarantee_rarity == 3 and d.guarantee_type in (1, 4)
@@ -247,7 +249,7 @@ def _pool(view, src, locale, offset):
     events = [dict(id=a.id, title=_title(a, locale), banner=src(a.image_url), **_period(a, offset)) for a in sheet.events
               if pool.category != "ticket" or pool.ticket_from_event]
     draws = [dict(drawCount=d.count, price=d.price, resetType=d.reset_type, limitCount=d.limit) for d in pool.draws]
-    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items,
+    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items, showPrizeRatio=pool.show_prize_ratio,
                 draws=draws, minimum=minimum, events=events, groups=groups, campaign=pool.ticket_from_event,
                 hideMix=bool(pool.category == "ticket" and pool.pool_size and pool.pool_size.all_ssr),
                 ticket=_ticket(pool, sheet.events, src, locale, offset),
@@ -311,7 +313,18 @@ def build_event_gacha(view: InfoView, art, locale="zh") -> HtmlSheet | None:
                 pools.append(header)
             model.update(heading=sheet.heading, entries=pools)
     elif view.activity_sheet:
-        model["detail"] = _event(view, view.rows[0], sheet.records[0] if sheet.records else None, src, locale)
+        record = sheet.records[0] if sheet.records else None
+        all_attribute = ''
+        if record and record.event_type_id == CHALLENGE_EVENT and any(
+            song.attribute == 99 for song in record.challenge_songs
+        ):
+            # The renderer only permits paths under its own template or /live.
+            # Reuse the verified song asset, not an invented or duplicated icon.
+            mark = icon('song/assets/attr99.png', (68, 68))
+            if mark is not None:
+                with mark:
+                    all_attribute = register_artwork(assets, mark, source='event all attribute')
+        model["detail"] = _event(view, view.rows[0], record, src, locale, all_attribute)
     else:
         model["detail"] = _pool(view, src, locale, offset)
     wide = directory or bool(view.activity_sheet)

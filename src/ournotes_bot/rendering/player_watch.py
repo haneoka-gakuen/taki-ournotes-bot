@@ -173,7 +173,7 @@ def _ticks(start, end, region, intervals, fmt='%m/%d %H:%M'):
             for i in range(intervals + 1)]
 
 
-def _measurements(data, region, speed):
+def _measurements(data, region, speed, unit='AP'):
     """Project the same table groups and signed scatter coordinates for both renderers."""
     tables = []
     if data.rows:
@@ -192,7 +192,7 @@ def _measurements(data, region, speed):
         if low == high:
             low, high = low - 1, high + 1
         # Keep the full AP label at 41 px, including the sign, separators and unit.
-        upper, lower = f'{high:,} AP', f'{low:,} AP'
+        upper, lower = f'{high:,} {unit}', f'{low:,} {unit}'
         left = max(230, 52 + max(len(upper), len(lower)) * 22)
         intervals = min(4, max(1, (1540 - left) // 265))
         plot = {'ticks': _ticks(start, end, region, intervals), 'high': upper, 'low': lower, 'left': left,
@@ -265,7 +265,7 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
     def section(row):
         changed = row.deck_changed
         recent = None
-        measured = _measurements(row.measurement, region, answer.mode == 'speed')
+        measured = _measurements(row.measurement, region, answer.mode == 'speed', 'PT' if answer.points else 'AP')
         measured.update(artwork(row.measurement.blocks, files))
         gains = () if resting else row.gains
         if personal and row.entry:
@@ -322,6 +322,10 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
              'sections': [section(row) for row in answer.sections],
              'histories': [{'player': player(h.profile, h.entry), 'origins': h.origins, **artwork(h.blocks, files),
                             'periods': [past(period, rows) for period, rows in h.periods]} for h in answer.histories]}
+    if answer.points:
+        model['eventPoints'] = True
+        # The source observation is a lower bound for the display clock.
+        model['now'] = max([model['now'], *(s.observed for s in answer.sections if s.observed)])
     if any(row.get('insights') for row in (*model['sections'], *model['histories'])):
         model['hasInsights'] = True
     # Older cutoff templates accept watch payloads but silently omit all AP measurements.
@@ -332,6 +336,8 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
             state = '尚未开始' if model['now'] < period.start else '已结束' if model['now'] > period.end else '进行中'
         dates = [(key, clock(at, '%Y/%m/%d %H:%M'))
                  for key, at in (('赛季开始', period.start), ('赛季结束', period.end)) if at]
+        if answer.points:
+            dates = [(k.replace('赛季', '活动'), v) for k, v in dates]
         model.update(personal=True, title=answer.heading, labels=dates,
                      filter='　'.join(filter(None, (state, filters, model['pages']))))
         return HtmlSheet('cutoff-ap-detail', model, files, 1680, 1)

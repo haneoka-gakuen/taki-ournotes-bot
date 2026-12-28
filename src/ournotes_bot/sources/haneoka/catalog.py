@@ -699,7 +699,7 @@ def _gacha_details(ident, entries, history, get, previous=None, records=()):
         if isinstance(previous.get("pools"), dict):
             valid = ({str(r.id) for r in records if "detail" in r.available_relations}
                      if ident["server"] == "jp" else entries.keys())
-            data["pools"].update((k, v) for k, v in previous["pools"].items() if k in valid)
+            data["pools"].update((k, v) for k, v in previous["pools"].items() if k in valid and isinstance(v, dict) and type(v.get('showPrizeRatio')) is bool)
         if "sp" in previous and (ident["server"] == "intl" or any("sp" in r.available_relations for r in records)):
             data["sp"] = previous["sp"]
     try:
@@ -740,7 +740,7 @@ def _exchange_details(documents, ident, get):
            if row.get("category", [])[:1] == ["イベント交換所"] and row.get("startAt")
            and row["startAt"][0] in starts]
     ids.extend(key for key, shop in points.items() if key in shops and any(
-        p.get("reward", {}).get("resourceType") == 17 for p in shop.get("products", ())))
+        p.get("reward", {}).get("resourceType") in (17, 18) for p in shop.get("products", ())))
     badges = []
     for offset in range(0, len(ids), GACHA_BATCH_SIZE):
         requested = ids[offset:offset + GACHA_BATCH_SIZE]
@@ -754,13 +754,15 @@ def _exchange_details(documents, ident, get):
             if key in points:
                 if (shop["currency"]["resourceType"] == 7 and
                         shop["currency"]["resourceId"] == points[key]["currency"]["resourceId"]):
-                    stickers = {r["id"]: r["reward"] for r in shop["products"]
-                                if r["reward"]["resourceType"] == 17 and r["reward"]["kind"] == "Degree"}
+                    specials = {r["id"]: r["reward"] for r in shop["products"]
+                                if (r["reward"]["resourceType"], r["reward"]["kind"])
+                                in {(17, "Degree"), (18, "Background")}}
                     for product in points[key]["products"]:
                         reward = product["reward"]
-                        full = stickers.get(product["id"])
-                        if full and reward["resourceType"] == 17 and full["resourceId"] == reward["resourceId"]:
-                            reward.update(name=full["name"], image=full["image"])
+                        full = specials.get(product["id"])
+                        if (full and reward["resourceType"] == full["resourceType"]
+                                and full["resourceId"] == reward["resourceId"]):
+                            reward.update(name=full.get("name", []), image=full.get("image") or "")
                 continue
             if shop["currency"]["resourceType"] != 1 or not shop.get("products"):
                 continue

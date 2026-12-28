@@ -177,7 +177,7 @@ class CutoffTests(unittest.TestCase):
         from ournotes_bot.structured_query import QuerySpec
         for code, name in (("jp", "日服"), ("hk", "港澳台服"), ("kr", "韩服"), ("en", "英服")):
             direct = self.ask(f"/查榜线 {code} T50")
-            self.assertTrue(direct.text.startswith(name + " · "))
+            self.assertTrue(direct.text.startswith(name + "　"))
             natural = execute_cutoff(parse_natural_cutoff(name + "前50现在多少分"), self.repo)
             self.assertEqual(natural.text, direct.text)
             label = QuerySpec("event_cutoff", cutoff_request=direct.request).command_label()

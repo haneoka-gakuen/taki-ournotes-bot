@@ -74,7 +74,7 @@ def elapsed_time(ms):
     return f'{minutes // 60}:{minutes % 60:02}:{seconds:02}' if ms >= 1000 else '<1秒'
 
 
-def samples(frames, profile, period):
+def samples(frames, profile, period, *, allow_zero=False):
     """Keep missing rows as breaks. Never move an archive confirmation to the closing instant."""
     if period.start is None or period.end is None:
         return []
@@ -83,7 +83,7 @@ def samples(frames, profile, period):
         if not period.start <= frame.stamp <= period.end:
             continue
         item = frame.rows.get(profile)
-        value = item.comparison_score() if item and item.score > 0 else None
+        value = item.comparison_score() if item and (allow_zero or item.score > 0) else None
         previous = frames[i - 1] if i else None
         if (frame.legacy_archive or frame.unreliable or previous and frame.stamp <= previous.stamp
                 or i + 1 < len(frames) and frames[i + 1].stamp <= frame.stamp):
@@ -315,7 +315,7 @@ def _speed_summary(frames, selected, region):
     return tuple(blocks)
 
 
-def duel(frames, players, minutes, region):
+def duel(frames, players, minutes, region, *, allow_zero=False):
     """Both curves, the gap and lead changes always refer to the same two identities."""
     if not frames:
         return ()
@@ -329,7 +329,7 @@ def duel(frames, players, minutes, region):
         scores = []
         for key in players:
             item = frame.rows.get(key)
-            scores.append(item.comparison_score() if item and item.score > 0 and not frame.unreliable else None)
+            scores.append(item.comparison_score() if item and (allow_zero or item.score > 0) and not frame.unreliable else None)
         gap = scores[0]-scores[1] if None not in scores else None
         broken = not previous or previous.truncated or not 0 < frame.stamp-previous.stamp <= MAX_PAIR
         for path, value in zip(curves, (*scores, gap)):

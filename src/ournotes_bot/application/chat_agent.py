@@ -350,6 +350,46 @@ def _clarifying_subject(text, question):
     return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
 
 
+_FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
+_FACTOR_CHECK = re.compile(r'核实|查证|确认|真假|真的(?=[吗嘛么吧？?]|$)|属实|是否|对吗|正确吗|是不是')
+_QUOTE_GLOSS = re.compile(
+    r'(?:引文|引用|原文)(?:里)?写的是?([^，,。！？!?；;\n]+)[，,](?:我)?还?没(?:有)?核实[。！!]?')
+
+
+def _factor_request(question, preview, answer):
+    """A direct game-rule question need not have made a knowledge call."""
+    text = re.sub(r'[\s的]', '', question)
+    material = text + (preview or '')
+    if not (re.search(r'加成|掉率', material)
+            or (re.search(r'得分|抽卡|出货|卡池|日服|国际服|谱面', material)
+                and re.search(r'倍率|概率|效率', material))):
+        return False
+    if _FACTOR_CHECK.search(question) or (preview and _QUOTE_GLOSS.fullmatch(answer.strip())):
+        return True
+    if re.search(r'假设|给定|已知|如果', text) and re.search(r'相加|相乘|乘以|加上|减去|除以|[+×÷=]', text):
+        return False
+    for clause in re.split(r'[，,。；;！？!?\n]', text):
+        if _FACTOR_REQUEST.search(clause) and not re.search(r'假设|给定|已知|如果|改写|翻译|复述', clause):
+            return True
+    return False
+
+
+def _quoted_factor_gloss(question, preview, answer):
+    """A literal gloss may report what a quotation says without verifying it."""
+    if not preview or not re.search(r'什么意思|复述|原文|写了什么', question):
+        return False
+    if _FACTOR_CHECK.search(question) or _MECHANIC_QUANTITY.search(question):
+        return False
+    preview = preview.strip().rstrip('。')
+    if answer.strip().rstrip('。') == preview:
+        return True
+    gloss = _QUOTE_GLOSS.fullmatch(answer.strip())
+    if not gloss:
+        return False
+    return gloss[1] == preview or bool(
+        _MECHANIC_FACTOR.fullmatch(preview) and gloss[1].endswith(preview) and gloss[1] in question)
+
+
 def _visible_factor_sources(messages, seen, question):
     """Only current tool evidence can support a rule. A preview is not a verified message."""
     try:
@@ -368,18 +408,18 @@ def _visible_factor_sources(messages, seen, question):
         data = result.get('data')
         if isinstance(data, str):
             if not server or (server in ('jp', 'intl') and data.startswith(_REGION_NAME[server])):
-                yield name, data
+                yield server, data
         elif isinstance(data, dict):
             for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
-                if server and row.get('server') != server:
+                if server and server != 'common' and row.get('server') != server:
                     continue
                 fields = row.get('fields', {})
                 for skill in fields.get('skills', ()):
                     if skill.get('description'):
-                        yield name, skill['description']
+                        yield row.get('server'), skill['description']
                 for key in ('body', 'text', 'description'):
                     if isinstance(fields.get(key), str):
-                        yield name, fields[key]
+                        yield row.get('server'), fields[key]
 
 
 def _unplanned_factor_missing(text, question, sources):
@@ -387,8 +427,11 @@ def _unplanned_factor_missing(text, question, sources):
     def compact(value):
         return re.sub(r'[\s的]', '', value).replace('％', '%')
 
-    asked = re.search(r'^(?:请问)?(?:日服|国际服)?(?:这个|这张卡)?(.{0,50}?(加成|倍率|概率|掉率|效率))'
-                      r'(?:是|有|为)?(?:多少|几倍|多高|多大)?[?？。]*$', compact(question))
+    asked = re.search(r'(?:^|[?？。；;，,！!])(?:请问)?(?:日服|国际服|两服)?(?:这个|这张卡)?'
+                      r'([^?？。；;，,！!]{0,50}?(加成|倍率|概率|掉率|效率))'
+                      r'(?:是|有|为)?(?:多少|几倍|多高|多大)?[呢呀啊嘛]*($|[?？。；;，,！!])', compact(question))
+    date = r'(?:\d{4}年)?\d{1,2}月\d{1,2}日'
+    calendar = rf'(?:活动|开放|举办)?(?:时间|日期|期间)[:：]?{date}(?:至|到|[-~～]){date}。'
 
     def short_facts(value):
         # A suffix, limitation or correction cannot be dropped. Allow only
@@ -408,7 +451,7 @@ def _unplanned_factor_missing(text, question, sources):
         return True
 
     def claims(value, origin):
-        for part in re.split(r'[，。；;\n]|,(?!\d)', value):
+        for part in re.split(r'[，。；;！!\n]|,(?!\d)', value):
             clause = compact(part)
             if origin != 'answer' and clause.endswith(('?', '？')):
                 continue
@@ -418,13 +461,18 @@ def _unplanned_factor_missing(text, question, sources):
                 if suffix:
                     subject += suffix[0]
                 if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|约|等于|[=≈])$', '', subject)):
-                    if not (asked and not subject and item.end() == len(clause)):
+                    if not (asked and subject in ('', '你是说', '大约', '约', '大概')
+                            and re.fullmatch(r'[呢呀啊吧嘛哦啦吗?？]*', clause[item.end():])):
                         continue
                 if asked:
                     owner = asked[1].removesuffix(asked[2])
                     if origin == 'answer' and subject in ('', owner, asked[2]):
                         subject = asked[1]
                     elif origin != 'answer' and (not owner or subject != asked[1]):
+                        # A duration is part of the claim, including in an exact quotation.
+                        timed = re.fullmatch(r'\d+(?:\.\d+)?秒内(.+)', subject)
+                        if timed and timed[1] == asked[1]:
+                            yield subject, item[0]
                         continue
                 yield subject, item[0]
 
@@ -432,10 +480,28 @@ def _unplanned_factor_missing(text, question, sources):
     if not required:
         return False
     draft = compact(re.sub(r'\[W\d+\]', '', text)).rstrip('。')
-    for _, source in sources:
-        if compact(source).rstrip('。') != draft and not short_facts(source):
+    try:
+        comparing = requested_server(question) == 'common'
+    except ModelError:
+        return True
+    regions = {}
+    for server, source in sources:
+        # Ignore only a standalone date-range header, never a correction or a qualifier.
+        body = re.sub('^' + calendar, '', compact(source)).rstrip('。')
+        region = _REGION_NAME.get(server)
+        if body != draft and (not region or region + body != draft) and not short_facts(body):
             continue
-        required.difference_update(claims(source, 'source'))
+        for subject, value in claims(body, 'source'):
+            if region:
+                required.discard((region + subject, value))
+            if not comparing:
+                required.discard((subject, value))
+            elif server in ('jp', 'intl'):
+                matched = regions.setdefault((subject, value), set())
+                matched.add(server)
+                if len(matched) == 2:
+                    required.discard((subject, value))
+                    required.discard(('两服' + subject, value))
     return bool(required)
 
 
@@ -3679,16 +3745,21 @@ class ChatAgent:
                                               for key, _ in seen.values()))
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
+                    check_quantity = (
+                        (marker or work.chat_task.turn_evidence_rejected
+                         or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
+                        and (_MECHANIC_QUANTITY.search(work.public_question)
+                             or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question))
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
                     elif (not work.chat_task.goal
-                          and (marker or work.chat_task.turn_evidence_rejected
-                               or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
-                          and (_MECHANIC_QUANTITY.search(work.public_question)
-                               or _ON_MECHANICS.search(work.public_question) or '加成' in work.public_question)
+                          and (check_quantity or (work.proactive is None
+                               and _factor_request(work.public_question, preview, text)))
                           and not _clarifying_subject(text, work.public_question)
-                          and ((not (has_local_answer or activity_result or site.source_notes
-                                     or web_citations or work.quote_turn_only)
+                          and not (work.quote_turn_only and work.missing_anchor and not marker
+                                   and _quoted_factor_gloss(work.public_question, preview, text))
+                          and ((check_quantity and not (has_local_answer or activity_result or site.source_notes
+                                                        or web_citations or work.quote_turn_only)
                                 and (marker or _MECHANIC_VALUE.search(text)))
                                or _unplanned_factor_missing(text, work.public_question,
                                     _visible_factor_sources(messages, seen, work.public_question)))):
@@ -3697,17 +3768,25 @@ class ChatAgent:
                         # a matching, visible source without creating a task.
                         text, reply = unplanned_quantity_reply(
                             work.chat_task, visible_knowledge, work.public_question, answer_server)
-                        if mixed_countdown and activity_result in ('ok', 'partial') and not reply['reply_confirmed']:
+                        if not reply['reply_confirmed']:
                             # Retain only the calendar the host supplied for this request.
                             for message in messages:
                                 call_id = message.get('tool_call_id')
-                                if (message['role'] == 'tool' and call_id in seen
-                                        and seen[call_id][0][0] == 'catalog_info'):
-                                    schedule, status = self.calendar_reply(
-                                        json.loads(message['content']), confirm_day, queried_day)
-                                    if status == 'success':
-                                        text = schedule + '\n' + text
-                                        break
+                                if message['role'] != 'tool' or call_id not in seen:
+                                    continue
+                                name = seen[call_id][0][0]
+                                if name == 'activity_schedule':
+                                    if not re.search(r'活动|这期|当期|下期', work.public_question):
+                                        continue
+                                elif name != 'catalog_info' or not activity_questions:
+                                    continue
+                                result_data = json.loads(message['content'])
+                                if result_data.get('status') not in ('ok', 'partial'):
+                                    continue
+                                schedule, status = self.calendar_reply(result_data, confirm_day, queried_day)
+                                if status == 'success':
+                                    text = schedule + '\n' + text
+                                    break
                     elif ((work.chat_task.goal and not quote_only) or marker
                           or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected
                               and not _clarifying_subject(text, work.public_question))):

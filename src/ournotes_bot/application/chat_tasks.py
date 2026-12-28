@@ -380,6 +380,7 @@ _REDEMPTION = re.compile(
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
     r'(?:在|当|遇)?[\u3400-\u9fff]{1,10}(?:天|期间|状态下|时)(?:停用|禁用|不生效|不可用|无法使用)(?=$|[,，。；;！!\n])|'
+    r'[\u3400-\u9fff]{1,12}后(?:生效|适用)|(?:不可|不能|无法|不支持)叠加|'
     r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外|' + _REDEMPTION.pattern + ')')
 _QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
 _NAMED_ENTRY = re.compile(r'(?:「[^」\n]{1,40}」|“[^”\n]{1,40}”|《[^》\n]{1,40}》)(?:任务|委托|挑战|活动)')
@@ -518,7 +519,7 @@ def _fact_scope(sentence, section):
     return frozenset(titles), frozenset(modes), frozenset(headings)
 
 
-def _withdraws(withdrawal, sentence, section, question):
+def _withdraws(withdrawal, sentence, section, question, *, explicit_owner=False):
     name, scope = withdrawal
     key = _claim_key(sentence)
     # A change to the amount does not amend a separately stated cap.
@@ -538,7 +539,7 @@ def _withdraws(withdrawal, sentence, section, question):
         return False
     # Ordinary headings (e.g. table vs appendix) are not scopes unless
     # the question identifies one as the otherwise implicit subject.
-    if scope[2]:
+    if scope[2] and not explicit_owner:
         for heading in target[2]:
             if heading in question and heading not in scope[2] and _claim_key(heading) not in name:
                 return False
@@ -565,7 +566,7 @@ _MEASURE_VALUE = r'[+-]?\d+(?:\.\d+)?\s*[%％倍点]'
 _REGIONAL_PAIR = re.compile(
     r'(日服|国际服)[:： ]*(\w{1,24}' + _MEASURE + r')([为是]\s*' + _MEASURE_VALUE + r')'
     r'[,，]\s*(日服|国际服)[:： ]*([为是]\s*' + _MEASURE_VALUE + r')'
-    r'(?=$|[,，]\s*(?:' + _POST_LIMIT.pattern + '))')
+    r'(?=$|[,，])')
 _INDEPENDENT_VALUE = re.compile(
     r'(?P<field>\w{1,32}?' + _MEASURE + r')\s*(?:[为是]|' + _REPLACEMENT + r')\s*' + _MEASURE_VALUE)
 
@@ -762,17 +763,39 @@ def _notice_update(current, section, sentence, claim, server):
 # A date exception may refer to the preceding deadline without repeating
 # its owner. A trailing "other region unchanged" is not another correction.
 _REGIONAL_DATE = re.compile(
-    r'(?P<region>日服|国际服)\s*[:：]?\s*(?P<owner>' + _NOTICE_OWNER.pattern + r')?'
+    r'(?P<region>日服|国际服)\s*[:：]?\s*(?P<owner>' + _NOTICE_OWNER.pattern + r'|[\w《》]{2,36}?)??'
     r'(?P<field>(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r')\s*'
     r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])(?:[,，]\s*(?P<same>日服|国际服)不变)?$')
 
 
+# Bare event names have no mandatory suffix. Only a literal time field
+# can end such a name. Substrings of a longer name are not aliases.
 def _date_owner(text):
-    owner = _NOTICE_OWNER.match(text)
-    if not owner:
+    due = _DATE_SLOT.search(text)
+    if not due:
         return ''
-    prefix = _BOTH.match(text) or _REGION.match(text)
-    return owner[0][prefix.end():].lstrip(' ：:') if prefix else owner[0]
+    title = text[:due.start()].strip()
+    prefix = _BOTH.match(title) or _REGION.match(title)
+    if prefix:
+        title = title[prefix.end():].lstrip(' ：:')
+    return title if _NOTICE_OWNER.fullmatch(title) or re.fullmatch(r'[\w《》]{2,36}', title) else ''
+
+
+# An auxiliary date in an announcement makes a bare change ambiguous.
+# It cannot establish a second event, or supply a replacement deadline.
+_AUX_DATE = re.compile(
+    r'(?P<title>[\w《》「」“”]{0,36}?)(?:维护|检修|兑换|领取|领奖|报名|申请|购买|使用)'
+    r'(?:开始|结束|截止|开放|关闭)?(?:时间|日期|时刻)?\s*[为是:：]?\s*' + _DATE_VALUE + r'$')
+
+
+def _date_key(title):
+    return _normalize_label(title).removesuffix('的')
+
+
+def _auxiliary_date(text, owner=''):
+    _, body = _scope_parts(text)
+    match = _AUX_DATE.fullmatch(body)
+    return match and (not match['title'] or _date_key(match['title']) == _date_key(owner))
 
 
 def _regional_date(change, section, current, withdrawn, server):
@@ -780,12 +803,15 @@ def _regional_date(change, section, current, withdrawn, server):
     other = (server == 'jp' and region == '国际服') or (server == 'intl' and region == '日服')
     previous = current[-1][0] if current and current[-1][1] == section else ''
     owner, field = change['owner'], change['field']
+    if owner and not field and _schedule_name(owner):
+        # A named start, release or other action has its own correction path.
+        return change[0][:change.end('date')]
     start = _NOTICE_OWNER.match(previous)
     due = start and _DATE_SLOT.match(previous, start.end())
     if due and all(_POST_LIMIT.match(part) for part in re.split(r'[,，]\s*', previous[due.end():])[1:]):
         prior_region = None if _BOTH.match(previous) else _REGION.match(previous)
         subject = _date_owner(previous)
-        if ((not owner or _claim_key(owner) == _claim_key(subject))
+        if ((not owner or _date_key(owner) == _date_key(subject))
                 and (not field or field[:2] == due['name'][:2])
                 and (not prior_region or prior_region[0] == region)):
             # Only a local, unambiguous deadline can supply an omitted name.
@@ -807,25 +833,41 @@ def _regional_date(change, section, current, withdrawn, server):
         for term in terms:
             withdrawn.add(((term, _fact_scope(change[0], section)), other, owner))
     if not other:
-        # A separated change can cast doubt on one earlier deadline in
-        # this section, but cannot supply its replacement or erase a reward.
+        # An isolated date is not proof of which deadline changed.
+        # Retire possible dates within the notice, keeping other clauses.
         candidates = []
+        qualifiers = set()
         for index in range(len(current) - 1, -1, -1):
             text, area = current[index]
             if not text or area != section:
-                break
-            if owner and _claim_key(owner) != _claim_key(_date_owner(text)):
-                continue
+                if not owner:
+                    break
+                if not text or not any(_withdraws((term, _fact_scope(change[0], section)),
+                                                   text, area, '', explicit_owner=True) for term in terms):
+                    continue
             if set(_REGION.findall(_BOTH.sub('', text))) - {region}:
                 continue
-            if (not field and _WHEN.search(_DATE_SLOT.sub('', text))
-                    and (_date_owner(text) or _schedule_name(text))):
-                return ''  # A named event or another scheduled action intervenes.
-            candidates.extend(index for slot in _DATE_SLOT.finditer(text) if slot['name'][:2] in terms)
-        if len(candidates) == 1:
-            index = candidates[0]
-            if not _AWARD_SLOT.search(current[index][0]):
-                current.pop(index)
+            parts = re.split(r'[,，]\s*', text)
+            for i in range(len(parts) - 1, -1, -1):
+                part = parts[i]
+                if owner and _date_key(owner) != _date_key(_date_owner(part)):
+                    continue
+                aux = _AUX_DATE.fullmatch(_scope_parts(part)[1])
+                if aux and aux['title']:
+                    qualifiers.add(_date_key(aux['title']))
+                due = _DATE_SLOT.search(part)
+                if due and due['name'][:2] in terms:
+                    candidates.append((index, i, parts))
+                elif (not owner and not field and _WHEN.search(part) and not aux
+                      and (_NOTICE_OWNER.match(part) or _schedule_name(part))):
+                    return ''
+        # Two separate named notices do not establish a common antecedent.
+        owners = {_date_key(_date_owner(parts[i])) for _, i, parts in candidates
+                  if not _AUX_DATE.fullmatch(_scope_parts(parts[i])[1])}
+        if len(owners | qualifiers) <= 1:
+            for index, i, parts in candidates:
+                parts[i] = ''
+                current[index] = '，'.join(filter(None, parts)), section
     return ''
 
 
@@ -901,8 +943,9 @@ def _current_statements(statements, server, withdrawn, question, label=''):
             if name and current and current[-1][1] == section and _POST_LIMIT.match(claim):
                 current.pop()
             withdrawal = name, _fact_scope(sentence, section)
+            date_owner = date['owner'] if date and date['field'] else None
             if name and withdrawn is not None:
-                withdrawn.add((withdrawal, other, None))
+                withdrawn.add((withdrawal, other, date_owner))
             if other:
                 continue
             if name:
@@ -911,7 +954,8 @@ def _current_statements(statements, server, withdrawn, question, label=''):
                 if schedule:
                     rescheduled.append(withdrawal)
                 current = [(part, h) for text, h in current for part in _parallel_values(text, question, name)
-                           if not _withdraws(withdrawal, part, h, question)
+                           if date_owner and _date_key(_date_owner(part)) != _date_key(date_owner)
+                           or not _withdraws(withdrawal, part, h, question, explicit_owner=bool(date_owner))
                            or dated and _current_value(part) != part]
             elif current and (correction or (denial and scopes)):
                 # A plural reference withdraws the preceding group in this
@@ -1779,9 +1823,11 @@ def _resolve_claim(sources, label, entity, question, ids, *, server='', bound=Fa
         if same_passage and jp[0] != intl[0]:
             # A generic label cannot combine two differently named bonuses.
             amounts = paired_value and all(
-                text.startswith(area + '：') and (value := _INDEPENDENT_VALUE.fullmatch(text.removeprefix(area + '：')))
+                text.startswith(area + '：') and (value := _INDEPENDENT_VALUE.fullmatch(parts[0]))
                 and _claim_key(_measure_label(value['field'])) == _claim_key(_measure_label(field))
-                for text, area in ((jp[0], '日服'), (intl[0], '国际服')))
+                and all(_POST_LIMIT.match(part) for part in parts[1:])
+                for text, area in ((jp[0], '日服'), (intl[0], '国际服'))
+                for parts in [re.split(r'[,，]\s*', text.removeprefix(area + '：'))])
             limited = _REGIONAL_LIMIT.search(jp[1].text) and any(
                 _POST_LIMIT.match(part.strip()) for text in (jp[0], intl[0]) for part in re.split('[，,]', text)[1:])
             if paired_value and not amounts:
@@ -1832,8 +1878,6 @@ def _shared_deadline_notice(match, update, sources):
     if (not owner or not change or not hasattr(original, 'applicability') or not hasattr(update, 'applicability')
             or original.applicability != update.applicability or original.servers != update.servers):
         return False
-    if change['owner']:
-        return _claim_key(change['owner']) == _claim_key(owner)
     refs = original.source_refs
     if len(refs) != 1 or not refs[0].uri or not refs[0].locator or update.source_refs != refs:
         return False
@@ -1848,8 +1892,13 @@ def _shared_deadline_notice(match, update, sources):
             part = _PASSAGE_PART.fullmatch(chunk.chunk_id)
             if (part and part[1] == a[1] and start < int(part[2]) < end
                     and getattr(chunk, 'key', None) == original.key):
-                if _WHEN.search(chunk.text) or _NOTICE_OWNER.search(chunk.text) or _REGION.search(chunk.text):
+                if (chunk.source_refs != refs or chunk.applicability != original.applicability
+                        or chunk.servers != original.servers or _REGION.search(chunk.text)):
                     return False
+                for clause in re.split(r'[。！!；;，,\n]', chunk.text):
+                    if _WHEN.search(clause) or _NOTICE_OWNER.search(clause):
+                        if not _auxiliary_date(clause.strip(), owner):
+                            return False
                 seen.add(int(part[2]))
         if not seen or len(seen) != end - start - 1:
             return False
@@ -1861,6 +1910,8 @@ def _shared_deadline_notice(match, update, sources):
                 or chunk.servers != original.servers):
             continue
         for index, sentence in enumerate(_SENTENCE_BREAK.split(chunk.text)):
+            if _auxiliary_date(sentence.strip(), owner):
+                continue
             for due in _DATE_SLOT.finditer(sentence.strip()):
                 candidates.add((chunk.chunk_id, index, due.start()))
     return len(candidates) == 1 and next(iter(candidates))[0] == original.chunk_id
@@ -1938,13 +1989,18 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
         # An approved correction can arrive in a *different* visible
         # passage, in either order. Local corrections were applied above.
         for source, item, other, owner in withdrawals:
-            if owner and _claim_key(owner) != _claim_key(_date_owner(match[0])):
+            if owner and _date_key(owner) != _date_key(_date_owner(match[0])):
                 continue
-            if not _withdraws(item, match[0], match_section, question):
+            if not _withdraws(item, match[0], match_section, question, explicit_owner=bool(owner)):
                 continue
-            if (item[0] in ('截止', '结束') and source.chunk_id != match[1].chunk_id
-                    and not _may_follow(match, source) and not _shared_deadline_notice(match, source, sources)):
-                continue
+            if (owner or item[0] in ('截止', '结束')) and source.chunk_id != match[1].chunk_id:
+                # Even adjacent passages need the same applicability. An
+                # exact name can cross headings, an anonymous note cannot.
+                if any(getattr(source, key, None) != getattr(match[1], key, None)
+                       for key in ('applicability', 'servers')):
+                    continue
+                if not owner and not _may_follow(match, source) and not _shared_deadline_notice(match, source, sources):
+                    continue
             if not other and source.chunk_id != match[1].chunk_id:
                 return None
             # A local exception on the opposite server is not grounds
@@ -2130,6 +2186,9 @@ def _asked_schedule(name, query):
     return False
 
 
+_DIRECT_PROPERTY = re.compile(r'(?:奖励|报酬|奖品|步骤|' + _REQUEST_FIELD.pattern + r')$')
+
+
 def _asked_for_fact(row, question, requirements) -> bool | None:
     """True for a named request, False for a conflict, None for implicit scope.
 
@@ -2214,6 +2273,23 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
                 return False
             other = _REQUEST_FIELD.search(part)
             if other and other.start() >= 2 and len(other[0]) >= 4:
+                return False
+    # A new lookup can supply a valid link for a different question. Reject
+    # a conflicting, explicitly requested property, not an implicit follow-up.
+    slot = _DIRECT_PROPERTY.search(name)
+    if slot and not any(slot[0] in part for part in parts):
+        owner = name[:slot.start()].rstrip('的 ')
+        conflict = False
+        for part in parts:
+            item = re.sub(r'(?:是|有|为)?(?:什么|哪些|多少|几点|几次|呢|吗)?$', '', part)
+            wanted = _DIRECT_PROPERTY.search(item)
+            if wanted and wanted.start() >= 2 and wanted[0] not in name:
+                conflict = True
+            elif owner and owner in part:
+                # Another clause can ask for this owner in natural language.
+                break
+        else:
+            if conflict:
                 return False
     if (re.search(r'每[日周月年次]|单次', name)
             and re.search(r'每[天日周月年次]|单次', query)):
@@ -2700,6 +2776,20 @@ class ResearchTask:
             if not row['entity_refs']:
                 names, prop = owners(row['label'])
                 subjects.setdefault(prop, set()).update(names)
+        # Separate a request or server prefix only before an exact first
+        # owner. Keep the server in this turn's view and the saved plan intact.
+        join = _NAMED_LIST.search(query)
+        if join and len(set(_REGION.findall(query))) <= 1:
+            head = query[:join.start()]
+            known = {n for names in subjects.values() for n in names}
+            known.update(self.entities.get(ref, {}).get('name') for row in self.requirements
+                         for ref in row['entity_refs'])
+            title = _ASK_PREFIX.sub('', head).lstrip()
+            region = _EXCHANGE_REGION.match(title)
+            if region:
+                title = title[region.end():]
+            if head not in known and title in known:
+                query = (region[1] + '，' if region else '') + title + query[join.start():]
         for prop, names in subjects.items():
             if not 2 <= len(names) <= 6:
                 continue
@@ -2751,9 +2841,14 @@ class ResearchTask:
                 # Keep the unsplit plan instead of discarding pending owners.
                 return self.plan_question, True
             later = order['later']
-            if later and later not in ('其他', '其余', '剩下的') and not any(
-                    _focus_parts(later) == _focus_parts(row['label']) for row in scoped):
-                return '', False
+            if later and later not in ('其他', '其余', '剩下的'):
+                # Accept a whole deferred owner only outside the selected rows.
+                selected = {_focus_parts(r['label'])[0] for r in matches}
+                remaining = {_focus_parts(r['label']) for r in scoped if r not in matches}
+                others = {subject for subject, _ in remaining if subject} - selected
+                implicit = later == '另一张' and len(others) == len(selected) == 1 and '' not in selected
+                if not implicit and _normalize_label(later) not in others and _focus_parts(later) not in remaining:
+                    return '', False
             if order[2] == '只' and not later:
                 self.requirements = matches
                 refs = {ref for item in matches for ref in item['entity_refs']}

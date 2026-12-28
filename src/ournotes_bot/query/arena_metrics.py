@@ -16,7 +16,7 @@ from ..domain.watch_activity import MINUTE, Measurement, speed_table
 from ..domain.watch_records import Board, Standing
 from .arena_history import _collect, _rank_scores
 from .ranking_positions import KEY_POSITIONS
-from .watch_arena import arena_frames, arena_pages, arena_race_frames
+from .watch_arena import arena_pages, arena_race_frames
 
 
 def report_row(board, at, blocks):
@@ -87,7 +87,7 @@ def last_stamp(scores):
     return max((t for series in scores.values() for t, value in series.items() if value is not None), default=None)
 
 
-def _fixed(reader, answer, data, period, boards, pages):
+def _fixed(reader, answer, data, period, boards, pages, explicit):
     r = reader.request
     rows, stamps, sections = [], [], []
     archives = None
@@ -111,7 +111,8 @@ def _fixed(reader, answer, data, period, boards, pages):
         latest = last_stamp(scores)
         if latest is None:
             continue
-        start, stop = bounds(r, period, latest)
+        # A dated window belongs to the season. An older league cannot move it or invalidate it.
+        start, stop = explicit or bounds(r, period, latest)
         end = max((t for seq in scores.values() for t, score in seq.items()
                    if start <= t <= stop and score is not None), default=None)
         if end is None or end <= start:
@@ -138,19 +139,14 @@ def _fixed(reader, answer, data, period, boards, pages):
 
 
 def reference_key(reader, r, data, band, frames, selected):
-    """Bind a public ID only via its verified rank and score on the same end observation."""
+    """Only follow profiles with a confirmed identity at the selected end observation."""
     if not r.profile:
         return selected.get(r.position)
     if r.profile in frames[-1].rows:
         return r.profile
-    history = arena_frames(reader.repository, r.region, data, band, {r.profile})
-    for f in reversed(history):
-        if f.stamp == frames[-1].stamp and not f.unreliable and r.profile in f.rows:
-            row = f.rows[r.profile]
-            key = selected.get(row.position)
-            other = frames[-1].rows.get(key)
-            if other and other.score == row.score:
-                return key
+    lookup = getattr(reader.repository.arena_history, 'race_reference', None)
+    if lookup:
+        return lookup(r.region, band, data, r.profile, frames[-1], selected)
     return None
 
 
@@ -163,7 +159,7 @@ def speed_report(reader, answer, data, period, boards):
     pages = {} if explicit and not fixed else arena_pages(
         reader.repository, r.region, data, tuple(b for _, b in boards), 1, reader.deadline)
     if fixed:
-        return _fixed(reader, answer, data, period, boards, pages)
+        return _fixed(reader, answer, data, period, boards, pages, explicit)
     duration = period.end-period.start if r.window.whole else r.duration*MINUTE
     rows = []
     for board, band in boards:

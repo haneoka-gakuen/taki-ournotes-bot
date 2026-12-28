@@ -320,6 +320,34 @@ class ArenaHistory:
         self._min_bytes = max(0, min_free_mb) * 1024 * 1024
         self._clock = clock
 
+    def race_reference(self, region, band, season, profile, finish, selected):
+        """Confirm a requested ID in the scoped end page before matching a race token."""
+        if not self.enabled or not self.path.is_file() or self.path.is_symlink() or finish.unreliable:
+            return None
+        if not season['startAt'] <= finish.stamp <= season['endAt']:
+            return None
+        sid = season['seasonId']
+        now = int(self._clock() * 1000)
+        with _transaction(self.path, now, readonly=True) as (db, secret):
+            board, key = _board(secret, self._scope, region, band, sid)
+            record = db.execute("""SELECT observed,snapshot,scores,players,conflict FROM observations
+                WHERE board=? AND first_pos=1 AND observed=? AND received>? AND received<=?""",
+                (board, finish.stamp, now - _IDENTITY_MS, now)).fetchone()
+            if not record or record[4] or not record[3]:
+                return None
+            direct = _token(key, profile)
+            page = _decode(sid, 1, record, (), True)
+            entry = _player_frame(page, {direct: profile}, None).rows.get(profile)
+            if not entry:
+                return None
+            token = selected.get(entry.position)
+            other = finish.rows.get(token)
+            if not other or other.score != entry.score or other.rank != entry.rank:
+                return None
+            # Equal rank and AP alone cannot bind an unrelated sample to this profile.
+            _, shared = _board(secret, _samples(*self._scope[:2]), region, band, sid)
+            return token if token in (direct, _token(shared, profile)) else None
+
     def player_frames(self, region, band, season, players):
         """Resolve only requested public IDs against the scoped first-page tokens still in retention."""
         if not self.enabled or not players or not self.path.is_file() or self.path.is_symlink():

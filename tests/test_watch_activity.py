@@ -408,6 +408,30 @@ class RankingOptionsTests(TestCase):
         repo.arena_history.player_frames.return_value = (before, replace(after, rows={ids[0]: after.rows[ids[1]]}))
         self.assertTrue(all(r.previous_rank is None for r in query().rows))
 
+    def test_dated_tables_keep_other_leagues_when_one_stops_before_the_requested_day(self):
+        from ournotes_bot.query.entity_lexicon import BANDS
+        repo = arena_repository((frame(0, 52),))
+        season = dict(seasonId=2, startAt=PERIOD.start, endAt=PERIOD.end, title='激奏舞台',
+                      leagues=[dict(bandId=i, name=name) for i, name in BANDS.items()])
+        catalog = PublicSnapshot(json.dumps({'entries': {'2': season}}).encode(), NOW/1000, 'jp', game_region='jp')
+        repo.public_queries.arena = lambda *a, **kw: catalog
+
+        def scores(repository, region, data, band, positions, *args, **kwargs):
+            end = NOW - (1440 * MINUTE if band == 1 else 0)
+            return {p: {end-MINUTE: 42, end: 52} for p in positions}
+
+        with patch('ournotes_bot.query.arena_metrics.cutoff_series', side_effect=scores):
+            for action in ('时速表', '分速表'):
+                prefix = '/查激奏榜线 ' + action
+                for date in ('第3天', '12月24日'):
+                    with self.subTest(action=action, date=date):
+                        result = resolve_command(f'{prefix} {date} 11:59-12:00', repo).watch
+                        self.assertEqual(result.status, 'success')
+                        self.assertNotIn(BANDS[1], result.text)
+                        for band in list(BANDS)[1:]:
+                            self.assertIn(BANDS[band], result.text)
+                self.assertEqual(resolve_command(prefix+' 第4天', repo).watch.status, 'invalid_arguments')
+
     def test_speed_absent_endpoint_is_not_a_zero_or_a_shorter_hour(self):
         from ournotes_bot.domain.ranking_tables import cutoff_rates
         a = NOW - 60*MINUTE
@@ -611,6 +635,30 @@ class WatchActivityTests(TestCase):
         self.assertNotIn('稼动', command_help('/帮助 查榜线').text())
         for args in ('稼动 T10', '分速表 60分'):
             self.assertIsNone(resolve_command('/查榜线 ' + args, repo).watch)
+
+    def test_historical_race_needs_matching_identity_even_at_the_same_rank_and_ap(self):
+        def pair(minute, ap, leader):
+            return Frame(NOW + minute*MINUTE, {leader: Entry(1, 1, ap, '同名'),
+                         '11000000003': Entry(2, 2, ap-50, '同名')}, False)
+
+        season = dict(seasonId=2, startAt=PERIOD.start, endAt=PERIOD.end)
+        now = NOW + MINUTE
+        for leader, expected in ((PLAYER, 'success'), ('11000000022', 'no_history')):
+            repo = arena_repository((pair(-5, 1250, leader), pair(0, 1280, leader)))
+            samples = repo.arena_history.exchange.return_value
+            direct = arena_repository((pair(0, 1280, PLAYER),)).arena_history.exchange.return_value
+            with self.subTest(leader=leader), TemporaryDirectory() as root, patch(
+                    'ournotes_bot.sources.arena_store.arena_free_bytes', return_value=2**35):
+                path = Path(root) / 'arena.db'
+                repo.arena_history = store = ArenaHistory(path, scope=('bot', 'app', 'x', 'y', 'z'),
+                    access='public', enabled=True, min_free_mb=0, clock=lambda: now / 1000)
+                for page in samples:
+                    record_arena_sample(path, 'bot', 'app', 'jp', 1, page, now)
+                store.exchange('jp', 1, [season], (), direct, race=False, start_ms=None, end_ms=None)
+                for args in (f'对比 {PLAYER} T2', f'前十竞速 对比 {PLAYER}'):
+                    result = resolve_command(f'/查激奏榜线 MyGO {args} 第3天', repo).watch
+                    self.assertEqual(result.status, expected)
+                self.assertEqual(resolve_command('/查激奏榜线 MyGO T1vsT2 第3天', repo).watch.status, 'success')
 
     def test_real_store_private_and_sampled_history_are_scoped(self):
         frames = tuple(frame(i, score, 1) for i, score in [(-10, 1300), (-5, 1250), (0, 1280)])

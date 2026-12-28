@@ -4,6 +4,8 @@
 # Pos: Rendering / Core; source names and descriptions keep their own translations.
 # Effects: None.
 LABELS = {
+ 'Fes限定':('Fes Limited', 'フェス限定'),
+ '任务奖励':('Mission Reward', 'ミッション報酬'),
  '得分奖励':('Score rewards', 'スコア報酬'),
  '曲长':('Duration', '曲の長さ'),
  '实装时间':('Released', '実装日'),

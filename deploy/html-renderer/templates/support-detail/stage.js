@@ -308,7 +308,7 @@ function normalizeCard(raw) {
     title: String(raw.title || '').trim(),
     originalTitle: String(raw.originalTitle || '').trim(),
     category,
-    isLimited: category === '限定',
+    isLimited: raw.isLimited === true || category === '限定',
     startDate: String(raw.startDate || '').trim(),
     attribute: raw.attribute && String(raw.attribute.image || '').trim()
       ? {name: String(raw.attribute.name || '').trim(), image: String(raw.attribute.image).trim()}

@@ -1860,6 +1860,19 @@ class CatalogTests(unittest.TestCase):
         return replace(snap, catalog={**snap.catalog, "acquisition": "gift", "skill_levels": levels,
                                       "level_limits": limits})
 
+    def test_support_detail_fes_and_mission_sources(self):
+        from ournotes_bot.rendering.support_detail_html import build_support_detail
+
+        snap = self._complete_ex_snap(self.records()[2])
+        for kind, labels in (("dreamfes", ("Fes限定", "フェス限定", "Fes Limited")),
+                             ("mission", ("任务奖励", "ミッション報酬", "Mission Reward"))):
+            card = replace(snap, catalog={**snap.catalog, "acquisition": kind})
+            for locale, label in zip(("zh", "ja", "en"), labels):
+                with self.subTest(kind=kind, locale=locale):
+                    sheet = build_support_detail(card, lambda _: b"art", locale)
+                    self.assertEqual(sheet.model["category"], label)
+                    self.assertEqual(sheet.model.get("isLimited", False), kind == "dreamfes")
+
     def test_mixed_detail_uses_each_members_band_and_rejects_inconsistent_links(self):
         from ournotes_bot.rendering.support_detail_html import build_support_detail
 

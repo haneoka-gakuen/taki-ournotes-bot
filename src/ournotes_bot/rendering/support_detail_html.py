@@ -11,7 +11,8 @@ from .labels import label as ui_label
 from .skill_detail_rows import band_rows
 
 _RARITY = {2: 'R', 3: 'SR', 4: 'SSR', 10: 'EX'}
-_CATEGORIES = {'permanent': '常驻', 'limited': '限定', 'event': '活动', 'gift': '赠送', 'pass': '通行证'}
+_CATEGORIES = {'permanent': '常驻', 'limited': '限定', 'event': '活动', 'gift': '赠送', 'pass': '通行证',
+               'dreamfes': 'Fes限定', 'mission': '任务奖励'}
 _BANDS = {1: 'MyGO!!!!!', 2: 'Ave Mujica', 3: '梦限大MewType', 4: 'millsage', 5: '一家Dumb Rock!'}
 _ATTR = {1: 'Red', 2: 'Blue', 3: 'Green', 4: 'Yellow', 5: 'Purple'}
 # MasterParameter.type_link_base_bonus_rate, before MasterSupportCardRank increments.
@@ -149,7 +150,7 @@ def _translate(model, locale):
     idx = 0 if locale == 'ja' else 1
 
     def label(text):
-        if text in ('其他曲', '指定曲', '累计上限', '指定团', '持续时间'):
+        if text in ('其他曲', '指定曲', '累计上限', '指定团', '持续时间', 'Fes限定', '任务奖励'):
             return ui_label(text, locale)
         if text.endswith('成员上限'):
             return ('バンド上限', 'Band cap')[idx]
@@ -294,6 +295,8 @@ def build_support_detail(card, art, locale='zh', *, activities=()):
                  attribute=_attribute(card.card_type), ranks=[r['_rank'] for r in ranks], stats=stats,
                  growth=[['等级上限', *limits], ['同属性联动', *links]], skills=skills, events=events,
                  gachas=sorted(pools, key=lambda p: p['id']))
+    if meta['acquisition'] == 'dreamfes':
+        model['isLimited'] = True
     if len(bands) > 1:
         model['lineup'] = [dict(bandId=b, members=names) for b, names in lineup.items()]
     if locale != 'zh':

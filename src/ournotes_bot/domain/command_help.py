@@ -51,7 +51,8 @@ class Guide:
         release = (t("首发日期", "Release", "初登場"), "11月    9月2日    jp 2026-11")
         colors = (t("属性", "Color", "属性"), t("红    蓝    绿    黄    紫", "red  blue  green  yellow  purple",
                                               "绯红   绀碧   翡翠   琉金   紫苑"))
-        source = (t("获取", "Source", "入手"), "限定   常驻   活动   通行证")
+        sources = "限定  Fes  常驻  活动  任务" if self.topic == "查卡" else "限定  Fes  常驻  活动  通行证"
+        source = (t("获取", "Source", "入手"), sources)
         roster = (t("角色 / 团", "Cast", "メンバー"), "灯    tomori    MyGO")
         song = (t("歌曲", "Song", "楽曲"), "迷星叫    #100001    MyGO")
         difficulty = (t("难度", "Difficulty", "難易度"), "EZ    NM    HD    EX")

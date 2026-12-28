@@ -115,7 +115,7 @@ def render_sheet(sheet) -> bytes:
 
 
 def render(answer, *, assets, load, display_time, server_label, timezone_label, catalogs=({}, {}),
-           bonus_marks=(), song_bands=None, load_profile=None):
+           bonus_marks=(), song_bands=None, load_profile=None, catalog=None):
     if answer.event is None or answer.message or answer.request.numeric_only or not (answer.boards or answer.total):
         return ()
     from .cutoff_html import cutoff_sheets
@@ -123,7 +123,7 @@ def render(answer, *, assets, load, display_time, server_label, timezone_label, 
     text = captured_text(answer)
     sheets = cutoff_sheets(answer, assets=assets, load=load, display_time=display_time,
                            server_label=server_label, timezone_label=timezone_label,
-                           catalogs=catalogs, song_bands=song_bands, load_profile=load_profile)
+                           catalogs=catalogs, catalog=catalog, song_bands=song_bands, load_profile=load_profile)
     pages = []
     for sheet in sheets:
         pages.append(CutoffPage(render_sheet(sheet), text))

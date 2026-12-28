@@ -1,0 +1,39 @@
+.list .intro{display:grid;grid-template-columns:308px minmax(0,1fr);align-items:center;gap:22px}
+.list .front{min-width:0}
+.list .banner{width:308px;height:132px;object-fit:contain;border-radius:4px;outline:1px solid #dce5ff42;outline-offset:-1px;box-shadow:0 4px 12px #080d262e}
+.list .desc{min-width:0}
+.list .meta{display:flex;align-items:center;gap:14px;color:#bdcce9;font-size:20px;font-weight:485;line-height:28px}
+.list .meta .id{font-size:24px;line-height:28px;color:#d6e6f7;font-weight:600}
+.list .state{margin-left:auto;font-size:19px;line-height:28px;color:#afbddb;font-weight:435}
+.list .on{color:#80eee3;clip-path:none;border:0;background:none;font-weight:575;padding:0}
+.list .active .id{color:#b8f6f8}
+.list .eventname{display:block;line-height:36px;color:#fcfcff;font-size:27px;font-weight:630;margin:4px 0;overflow-wrap:anywhere;letter-spacing:0;text-wrap:balance}
+.list .eventname[lang=ja]{font-size:26px;font-weight:650}
+.list .meta{gap:4px 12px;flex-wrap:wrap}
+.list .region{margin-left:auto;font-size:18px;color:#c0cdea}
+.list .region span{margin-left:2px}
+.list .state{margin-left:4px}
+.list .eventname{line-height:38px;margin:12px 0 14px}
+.list .schedule{display:grid;gap:4px;line-height:34px;white-space:nowrap}
+.list .when{display:flex;align-items:baseline;justify-content:space-between}
+.list .when>span{font-size:20px;font-weight:455;color:#b8c8e8}
+.list .when time{font-size:24px;font-weight:460;color:#d8e2f6}
+.list .when time b{font-size:25px;font-weight:560;color:#f7f9ff;margin-left:16px}
+.list .boost{width:100%;min-width:0;min-height:46px;flex-wrap:wrap;margin-top:2px;display:flex;align-items:center;gap:32px;justify-content:center}
+.list .logos,.list .colors{display:flex;align-items:center;justify-content:center;max-width:100%;min-width:0;gap:2px}
+.list .boost .rate{flex:none}
+.list .boost img{min-width:0;flex-shrink:1}
+.list .boost:has(.band:nth-child(3)){justify-content:center;gap:4px 16px}
+.list .colors{gap:5px}
+.list .logos img{height:46px;width:104px;object-fit:contain}
+.list .logos .band1{position:relative;top:3px}
+.list .logos .band2{position:relative;top:-2px}
+.list .logos .band5{position:relative;top:-1px}
+.list .colors img{width:32px;height:32px}
+.list .boost:has(.band+.band){gap:4px 3px;justify-content:space-between}
+.list .boost:has(.band+.band) .band{width:60px}
+.list .boost:has(.band+.band) .colors{gap:3px}
+.list .boost:has(.band+.band) .orb{width:24px;height:24px}
+.list .boost:has(.band+.band) .rate{margin-left:2px;font-size:21px}
+.list .rate{font-size:24px;line-height:28px;font-weight:610;display:inline-block;color:#d6f7fb;margin-left:7px}
+.list .rate span{font-size:.82em;font-weight:520}

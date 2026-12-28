@@ -13,6 +13,7 @@ from ..data import Card, SupportCard
 from ..domain.public_queries import arena_catalog
 from ..domain.regions import REGIONS
 from ..rendering.event_cutoff_visuals import load_artwork
+from ..rendering.ranking_header import decorate_watch
 from ..rendering.ranking_html_assets import artwork_time
 from ..rendering.player_watch import build_watch, paginate, periods, profiles
 from ..sources.haneoka.arena_profiles import profile_pages, profile_thumbnail
@@ -47,7 +48,8 @@ def render_watch(answer, repository, *, load, capture):
     if not capture:
         from ..rendering.watch_pillow import render as capture
     snapshot = getattr(repository, 'capture_catalog', None)
-    saved = snapshot().source_snapshot if snapshot else None
+    catalog = snapshot() if snapshot else None
+    saved = catalog.source_snapshot if catalog else None
     if answer.arena:
         saved = arena_catalog(saved, REGIONS[answer.region].catalog, answer.arena_release, answer.arena_source_id)
     records = cards_for(saved, answer.region)
@@ -65,6 +67,9 @@ def render_watch(answer, repository, *, load, capture):
                     assets.update(load_artwork(repository.event_cutoffs, period, urls))
             sheet = build_watch(page, catalogs=catalogs, assets=assets, load=load, thumbnails=thumbnails,
                                 page=index, pages=len(pages))
+            if not page.arena:
+                same_region = (period for period, _ in periods(page) if period.server == page.region)
+                decorate_watch(sheet, same_region, catalog, load)
             yield page.text, capture(sheet)
         finally:
             for asset in assets.values():

@@ -20,7 +20,9 @@ function recruitHeader(g){
  const state=g.state&&g.state!=='时间未确认'?'<span class="gh-status'+(g.state==='开放中'?' now-open':'')+'">'+g.state+'</span>':''
  const meta='<div class="gh-meta"><b>#'+g.id+'</b><span>'+g.type+'</span>'+tag+'<span class="gh-zone">'+view.server+(g.start||g.end?' '+view.zone:'')+'</span>'+state+'</div>'
  const title='<h1>'+(compact?ticketTitle(g):catalogueName(g))+'</h1>'
- const name=['pass','ad'].includes(g.category)&&g.draws.length===1&&g.draws[0].limitCount&&cycle(g.draws[0].resetType)?'<div class="gh-caption">'+title+frequency(g.draws[0])+'</div>':title
+ const recurring=['pass','ad'].includes(g.category)&&g.draws.length===1&&g.draws[0].limitCount&&cycle(g.draws[0].resetType)
+ const count=g.freeTen?'<span class="access-count">限 1 次</span>':recurring?frequency(g.draws[0]):''
+ const name=count?'<div class="gh-caption">'+title+count+'</div>':title
  const stamp=(term,s)=>s?'<div class="gh-time"><span>'+term+'</span><time>'+s.slice(0,10)+' <b>'+s.slice(11)+'</b></time></div>':''
  const d=stamp('开始',g.start)+stamp('结束',g.end)
  const times=d&&!compact&&!g.ticket.obtain?'<div class="gh-dates">'+d+'</div>':''
@@ -66,17 +68,41 @@ function card(p,showName=true){
  const caption=showName?`<figcaption class="${p.name.endsWith('！')?'end-mark':''}">${p.name}</figcaption>`:''
  return `<figure class="${p.kind}" data-id="${p.kind}${p.id}">${cardArt(p)}${caption}</figure>`
 }
+function pickupHeader(p){
+ const rate=p.prob?'<b>每张 <strong>'+p.prob+'</strong></b>':''
+ const grade=p.up?gradeMark(p.rarity):''
+ return `<div class="sub"><b>${grade}${kinds[p.kind]}</b>${rate}</div>`
+}
+function pickupGrid(cards){
+ return '<div class="gallery">'+cards.map(item=>card(item)).join('')+'</div>'
+}
 function showcase(g){
  if(!g.picks.length)return ''
  const both=g.picks.length===2&&g.picks[0][0].kind!==g.picks[1][0].kind
- const html=g.picks.map(group=>{
-  const p=group[0],k=p.kind
-  const rate=p.prob?'<b>每张 <strong>'+p.prob+'</strong></b>':''
-  const grid=group.map(item=>card(item)).join('')
-  const grade=p.up?gradeMark(p.rarity):''
-  return `<div class="cast ${k}"><div class="sub"><b>${grade}${kinds[k]}</b>${rate}</div><div class="gallery">${grid}</div></div>`
- }).join('')
- return block('UP 卡','',`<div class="showcase ${both?'duet':'solo'}">${html}</div>`)
+ const titles=g.pickupTitles
+ let html=''
+ if(titles&&both){
+  html=g.picks.map(group=>pickupHeader(group[0])).join('')
+  for(const title of titles){
+   html+='<h3>'+title+'</h3>'
+   for(const group of g.picks){
+    const cards=group.filter(p=>p.pickupTitle===title)
+    html+=`<div class="cast ${group[0].kind}">${pickupGrid(cards)}</div>`
+   }
+  }
+ }else{
+  for(const group of g.picks){
+   html+=`<div class="cast ${group[0].kind}">${pickupHeader(group[0])}`
+   if(titles){
+    for(const title of titles){
+     const cards=group.filter(p=>p.pickupTitle===title)
+     if(cards.length)html+='<h3>'+title+'</h3>'+pickupGrid(cards)
+    }
+   }else html+=pickupGrid(group)
+   html+='</div>'
+  }
+ }
+ return block('UP 卡','',`<div class="showcase ${both?'duet':'solo'}${titles?' grouped':''}">${html}</div>`)
 }
 function priceRow(name,r,unit,many=false){
  const max=cap(r,many)
@@ -95,13 +121,16 @@ function groupedPoints(goods,compact){
  const rows=Array.from(sets.values(),group=>{
   group.sort((a,b)=>a.id-b.id)
   const r=group[0],batch=r.count>1?' ×'+r.count:''
+  if(r.kind==='GachaPoint'){
+   return priceRow('<div class="trade-item">换为 #'+r.id+' 池 '+r.count+' 点</div>',r,'点')
+  }
   if(compact){
    const type=r.kind==='MemberCard'?'point':'seal'
    const h='<div class="price-head '+type+'"><h3>'+(r.grade||'')+' '+kinds[r.kind]+batch+'</h3><span>'+r.cost+' 点</span><span>'+cap(r,group.length>1)+'</span></div>'
    return h+smallGrid(group,r.kind)
   }
   const art=kinds[r.kind]?'<div class="trade-pair">'+group.map(p=>cardArt(p)).join('')+batch+'</div>':
-    '<div class="trade-item">'+img(r.src,'sticker')+'<span><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.kind==='Background'?('背景 '+(r.name||'')).trim():r.name)+batch+'</span></div>'
+    '<div class="trade-item">'+img(r.src,'sticker')+'<span class="point-good"><b>#'+r.id+'</b>'+(r.kind==='Degree'?'装饰贴纸':r.kind==='Background'?('背景 '+(r.name||'')).trim():r.name)+batch+'</span></div>'
   return priceRow(art,r,'点',group.length>1)
  })
  return (compact?'':priceHead('招募点数','point'))+rows.join('')
@@ -178,19 +207,21 @@ function rest(g){
   return block((g.picks.length?'其他 ':'')+(first.grade||'')+' '+kinds[first.kind],cards.length+' 张',smallGrid(cards,first.kind))
  }).join('')
 }
-function adLoot(g){
- return [['Item','道具'],['Degree','贴纸'],['Background','背景']].map(([kind,title])=>{
-  const rewards=g.items.filter(p=>(p.kind||'Item')===kind)
-  if(!rewards.length)return ''
-  const share=g.groups.find(r=>r.kind===kind)
-  const same=rewards.length>1&&rewards[0].prob&&rewards.every(p=>p.prob===rewards[0].prob)
-  const label=same?'<span class="each">每种 '+rewards[0].prob+'</span>':''
-  const rows=rewards.map(p=>'<div>'+img(p.src)+'<b>'+p.name+'</b><div>×'+p.quantity+'</div>'+(same?'':'<strong>'+p.prob+'</strong>')+'</div>').join('')
-  return block(title,label+'<strong>'+(share?.prob||'')+'</strong>','<div class="items">'+rows+'</div>')
- }).join('')
+function loot(g,rewards,kind,title){
+ if(!rewards?.length)return ''
+ const share=g.groups.find(r=>r.kind===kind)
+ const same=rewards.length>1&&rewards[0].prob&&rewards.every(p=>p.prob===rewards[0].prob)
+ const label=same?'<span class="each">每种 '+rewards[0].prob+'</span>':''
+ const rows=rewards.map(p=>'<div>'+img(p.src)+'<b>'+p.name+'</b><div>×'+p.quantity+'</div>'+(same?'':'<strong>'+p.prob+'</strong>')+'</div>').join('')
+ const total=g.singleDrawRates&&share?.prob?'单抽 '+share.prob:share?.prob||''
+ return block(title,label+'<strong>'+total+'</strong>','<div class="items">'+rows+'</div>')
 }
 function detail(g){
- const odds=g.items.length?'<div class="odds">'+mix(g)+adLoot(g)+'</div>':mix(g)
+ const kindsOfLoot=g.singleDrawRates?[['Degree','贴纸'],['Item','道具']]:[['Item','道具'],['Degree','贴纸']]
+ kindsOfLoot.push(['Background','背景'])
+ const prizes=kindsOfLoot.map(([kind,title])=>loot(g,g.items.filter(p=>(p.kind||'Item')===kind),kind,title)).join('')
+ const cls=g.items.some(p=>p.kind==='Degree')?'odds sticker-loot':'odds'
+ const odds=prizes?'<div class="'+cls+'">'+mix(g)+prizes+'</div>':mix(g)
  return recruitHeader(g)+ticketBand(g)+showcase(g)+rest(g)+odds+exchange(g)+g.events.map(related).join('')
 }
 function catalogueName(g){
@@ -218,6 +249,7 @@ function poolIndex(entries){
  return '<div class="gl-title"><h1>'+name+'</h1><span>'+entries.length+' 池</span><span class="gl-srv">'+view.server+' '+view.zone+'</span></div>'+entries.map(poolLine).join('')
 }
 const pool=view.detail
+if(pool?.compactPointCards)pool.compactShop=true
 sheet.className=view.list?'directory':'pool '+pool.category+(pool.rest.length?' roster':'')+
   (pool.campaign?' campaign-pool':'')+(pool.compactShop?' point-pool':'')
 sheet.innerHTML=view.list?poolIndex(view.entries):detail(pool)

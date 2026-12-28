@@ -7,7 +7,7 @@
 from dataclasses import dataclass, field
 from typing import Literal
 from ...domain.arena_history import ArenaPlayer, ArenaResult
-from ...domain.info_catalog import ActivityInfo, CharacterInfo, GachaInfo
+from ...domain.info_catalog import ActivityInfo, CardRef, CharacterInfo, GachaInfo
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,7 @@ class GachaSheet:
     region: str = "jp"
     date_label: str = ""
     missing: tuple[str, ...] = ()
+    pickup_groups: tuple[tuple[str, tuple[CardRef, ...]], ...] = ()
 
 
 @dataclass(frozen=True)

@@ -89,7 +89,7 @@ def named_matches(records, query):
                                            for n in (r.title, *r.names.values()) if n))
 
 
-def card_rows(refs, catalog, label):
+def card_rows(refs, catalog, label, *, title_separator=' · '):
     lookup = {(2, card.id): card for card in catalog.cards}
     lookup.update({(3, card.id): card for card in catalog.support_cards})
     result = []
@@ -107,7 +107,7 @@ def card_rows(refs, catalog, label):
                                   label=label, kind='card', group=kind,
                                   image_kind='wide' if ref.resource_type == 3 else 'portrait',tags=(label,) if label else ()))
         else:
-            result.append(InfoRow(f'{kind} {card.id} · {card.title}', (f'{kind} ID {card.id}', card.character),
+            result.append(InfoRow(f'{kind} {card.id}{title_separator}{card.title}', (f'{kind} ID {card.id}', card.character),
                                   card.thumbnail_url, command, label, card.rarity,
                                   image_kind='wide' if ref.resource_type==3 else 'portrait',
                                   attribute_url=card.catalog.get('attribute_icon',''),kind='card',group=kind,

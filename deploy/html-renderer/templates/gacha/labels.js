@@ -29,22 +29,26 @@ function renderLabels(root,locale){
     "红色":["赤","Red"],"蓝色":["青","Blue"],"绿色":["緑","Green"],"黄色":["黄","Yellow"],"紫色":["紫","Purple"],
     "星钻招募":["スターガチャ","Star gacha"],"票券招募":["チケットガチャ","Ticket gacha"],"通行证招募":["パスガチャ","Pass gacha"],
     "广告招募":["広告ガチャ","Ad gacha"],"限定":["限定","Limited"],"UP 卡":["ピックアップ","Featured"],"全池构成":["ラインナップ","Lineup"],
+    "Fes限定":["フェス限定","Fes Limited"],
+    "免费十连":["無料10連","Free 10-pull"],"限 1 次":["1回限定","Once only"],
     "每张":["各","Each"],"十连第 10 抽":["10連の10回目","10th slot"],"及以上":["以上","or above"],
     "兑换":["交換","Exchange"],"单价":["単価","Cost"],"限换":["上限","Limit"],"招募点数":["ガチャポイント","Gacha points"],
     "招募点数兑换":["ガチャポイント交換","Point exchange"],"SP 贴纸":["SPシール","SP seals"],"SP 贴纸交换所":["SPシール交換所","SP shop"],
     "用券截止":["利用期限","Use by"],"活动券截止":["利用期限","Use by"],"用券":["利用","Use"],"销售":["販売","Sale"],
     "点":["pt","pt"],"枚":["枚","seals"],"不限":["無制限","∞"],"不限次":["無制限","∞"],
-    "卡牌":["カード","Cards"],"道具":["アイテム","Items"],"装饰贴纸":["ステッカー","Sticker"],"每日":["毎日","Daily"],"每周":["毎週","Weekly"],"每月":["毎月","Monthly"],
+    "卡牌":["カード","Cards"],"道具":["アイテム","Items"],"贴纸":["ステッカー","Stickers"],"装饰贴纸":["ステッカー","Sticker"],"每日":["毎日","Daily"],"每周":["毎週","Weekly"],"每月":["毎月","Monthly"],
   }
   const walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT)
   while(walk.nextNode()){
     const node=walk.currentNode, text=node.textContent.trim()
     if(!text||node.parentElement.closest('.eventname,.song strong,.pool-name strong,.recruit h1,article h2,figcaption,.event-layout h3,.summary h1'))continue
     let value=Object.hasOwn(labels,text)?labels[text][index]:text
+    if(node.parentElement.matches('.point-good'))value=value.replace(/^背景(?= |$)/,index?'Background':'背景')
     if(node.parentElement.matches('.query-missing')){
       value=value.replace(/^未找到卡池 ID/,index?'Gacha IDs not found':'見つからないガチャ ID')
       if(index)value=value.replaceAll('、',', ')
     }
+    if(node.parentElement.closest('.sticker-loot .title'))value=value.replace(/^单抽 /,index?'Per draw ':'単発 ')
     if(node.parentElement.matches('.gh-zone,.gl-srv')){
       value=value.replace(/^(日服|港澳台服|韩服|英服)(?= UTC)/,name=>labels[name][index])
     }
@@ -57,7 +61,8 @@ function renderLabels(root,locale){
       .replace(/^其他 /,index?'Other ':'その他 ').replace(/ 成员卡$/,index?' members':' メンバー')
       .replace(/ 留影卡$/,index?' snaps':' スナップ').replace(/^第 (\d+) 期演出试炼$/,index?'LIVE trials #$1':'ライブ試練 #$1')
       .replace(/^(\d+) 券 (\d+) 抽$/,(_,n,k)=>index?n+(n==='1'?' ticket':' tickets')+' → '+k:n+'枚 '+k+'回')
-      .replace(/^(\d+) 枚$/,index?'$1 seals':'$1枚')
+      .replace(/^(\d+) 枚$/,index?'$1 seals':'$1枚').replace(/^(\d+) 点$/,'$1 pt')
+      .replace(/^换为 #(\d+) 池 (\d+) 点$/,index?'$2 pt for gacha #$1':'ガチャ #$1 の $2 pt に交換')
       .replace(/^限换 (\d+) 次$/,index?'$1×':'$1回').replace(/^各 (\d+) 次$/,index?'$1× each':'各$1回')
     if(value!==text)node.textContent=node.textContent.replace(text,()=>value)
   }

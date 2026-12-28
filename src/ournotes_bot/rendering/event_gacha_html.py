@@ -8,7 +8,7 @@ from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT, event_song_attri
 from ..query.contracts.info import InfoView
 from .activity_sheet import curves, facts, last_bonus, mode, shared_targets, status, times, zone
 from .event_gacha_layout import CATEGORY, TYPES, dates, stamp
-from .gacha_sheet import guaranteed_lineup, percent, recruitment_zone
+from .gacha_sheet import compact_shop, percent, recruitment_zone, shop_offers, split_lineup
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet, register_artwork
 from .night_assets import icon
@@ -153,7 +153,8 @@ def _event(view, row, record, src, locale, all_attribute=''):
 
 def _pool_header(record, row, src, locale, stale, offset):
     state = {"时间窗内": "开放中", "尚未开始": "未开始", "已结束": "已结束"}.get(row.schedule.status, "")
-    return dict(id=record.id, title=_title(record, locale), type=CATEGORY.get(record.category, ""),
+    return dict(id=record.id, title=_title(record, locale),
+                type="免费十连" if record.free_ten else CATEGORY.get(record.category, ""),
                 limited=record.limited, banner=src(record.image_url), state="" if stale or row.schedule.stale else state,
                 **_period(record, offset))
 
@@ -168,19 +169,23 @@ def _pool_face(faces, kind, ident, src, locale, image="", rarity=None):
 
 def _lineup(pool, sheet, faces, src, locale):
     ticket = pool.category == "ticket"
-    complete = guaranteed_lineup(pool)
-    picks, rest = defaultdict(list), defaultdict(list)
-    for p in sorted(pool.prizes, key=lambda item: (item.card.resource_type, item.card.id)):
-        up = p.card in pool.pickup_cards
-        if not (complete or up or sheet.show_all):
-            continue
-        face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
-        if complete or up:
+    sections, others = split_lineup(pool, sheet)
+    groups, rest = defaultdict(list), defaultdict(list)
+    for title, prizes in sections:
+        for p in prizes:
+            face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
             prob = "" if ticket or not pool.show_prize_ratio else percent(p.rate)
-            picks[face["kind"], p.rarity, prob].append(dict(face, up=up, prob=prob))
-        else:
-            rest[face["kind"], p.rarity].append(face)
-    return dict(picks=list(picks.values()), rest=list(rest.values()))
+            if title:
+                face["pickupTitle"] = title
+            groups[face["kind"], p.rarity, prob].append(dict(face, up=p.card in pool.pickup_cards, prob=prob))
+    for p in others:
+        face = _pool_face(faces, p.card.resource_type, p.card.id, src, locale, rarity=p.rarity)
+        rest[face["kind"], p.rarity].append(face)
+    lineup = dict(picks=list(groups.values()), rest=list(rest.values()))
+    if sheet.pickup_groups:
+        lineup["pickupTitles"] = [title for title, _ in sections]
+        lineup["picks"].sort(key=lambda group: group[0]["kind"])
+    return lineup
 
 
 def _offer(o, offset):
@@ -189,12 +194,13 @@ def _offer(o, offset):
 
 def _shop(pool, sheet, faces, src, locale, offset):
     groups = defaultdict(list)
-    for o in pool.offers:
-        if pool.category == "ticket" and not pool.ticket_from_event and o.reward_id == pool.ticket_id:
-            continue
+    visible = shop_offers(pool)
+    for o in visible:
         if o.currency_type == 7:
             if o.reward_type in _LANES:
                 item = _pool_face(faces, o.reward_type, o.reward_id, src, locale, o.image_url)
+            elif o.reward_type == 7:
+                item = dict(id=o.reward_id, kind="GachaPoint", name="招募点数", src="")
             else:
                 item = dict(id=o.reward_id, kind=_KINDS.get(o.reward_type, ""), name=o.title, src=src(o.image_url))
             groups[o.currency_type, o.shop_id, dates(o, offset)].append(dict(item, **_offer(o, offset)))
@@ -205,9 +211,11 @@ def _shop(pool, sheet, faces, src, locale, offset):
                 groups[o.currency_type, o.shop_id, dates(o, offset)].append(dict(
                     id=t.id if t else None, kind="Ticket", src=src(o.image_url or (t.ticket_image if t else "")),
                     name=name.replace("SSR", "SSR "), useBy=_period(t, offset)["end"] if t else "", **_offer(o, offset)))
-    compact = all(k == 7 and all(v["kind"] in ("MemberCard", "SupportCard") for v in values)
-                  for (k, _, _), values in groups.items()) and (not pool.pickup_cards or len(pool.offers) > 4)
+    compact = compact_shop(pool, visible)
     shops = [dict(points=k == 7, goods=values, end=_date(window[1])) for (k, _, window), values in groups.items()]
+    # Renderers predating GachaPoint assume every compact entry is a card.
+    if compact and any(o.reward_type == 7 for o in visible):
+        return dict(shops=shops, compactShop=False, compactPointCards=True)
     return dict(shops=shops, compactShop=compact)
 
 
@@ -235,13 +243,13 @@ def _pool(view, src, locale, offset):
     sheet = view.gacha_sheet
     pool, = sheet.records
     faces = {(f.kind, f.id): f for f in sheet.cards}
-    ticket = pool.category == "ticket"
+    show_odds = pool.show_item_odds
     groups = [dict(kind=_KINDS[r.resource_type], count=r.count, rarity=r.rarity,
-                   prob="" if ticket or not pool.show_prize_ratio else percent(Decimal(r.weight) / r.total_weight))
+                   prob="" if not show_odds else percent(Decimal(r.weight) / r.total_weight))
               for r in pool.rates if r.resource_type in _KINDS]
     names = {"メンバーEXP": "成员经验", "スナップEXP": "留影经验", "コイン": "金币"} if locale == "zh" else {}
     items = [dict(id=p.id, kind=_KINDS[p.resource_type], name=names.get(p.title, _title(p, locale)) or f"#{p.id}", src=src(p.image_url),
-                  quantity=p.count, prob="" if ticket or not pool.show_prize_ratio else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
+                  quantity=p.count, prob="" if not show_odds else percent(p.rate)) for p in sorted(pool.items, key=lambda p: -p.id)]
     tens = [d for d in pool.draws if d.count == 10]
     minimum = bool(tens and pool.pickup_cards and "10回目は確定枠" in pool.slot_rule
                    and all(d.guarantee_count == 1 and d.guarantee_rarity == 3 and d.guarantee_type in (1, 4)
@@ -249,8 +257,9 @@ def _pool(view, src, locale, offset):
     events = [dict(id=a.id, title=_title(a, locale), banner=src(a.image_url), **_period(a, offset)) for a in sheet.events
               if pool.category != "ticket" or pool.ticket_from_event]
     draws = [dict(drawCount=d.count, price=d.price, resetType=d.reset_type, limitCount=d.limit) for d in pool.draws]
-    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items, showPrizeRatio=pool.show_prize_ratio,
-                draws=draws, minimum=minimum, events=events, groups=groups, campaign=pool.ticket_from_event,
+    return dict(_pool_header(pool, view.rows[0], src, locale, sheet.stale, offset), category=pool.category, items=items,
+                showPrizeRatio=pool.show_prize_ratio, singleDrawRates=pool.single_draw_rates,
+                draws=draws, freeTen=pool.free_ten, minimum=minimum, events=events, groups=groups, campaign=pool.ticket_from_event,
                 hideMix=bool(pool.category == "ticket" and pool.pool_size and pool.pool_size.all_ssr),
                 ticket=_ticket(pool, sheet.events, src, locale, offset),
                 **_lineup(pool, sheet, faces, src, locale), **_shop(pool, sheet, faces, src, locale, offset))

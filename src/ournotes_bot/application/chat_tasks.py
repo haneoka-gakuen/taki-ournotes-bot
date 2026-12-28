@@ -206,16 +206,15 @@ def _effect_notice_only(clause):
     # a separate value or a predicate with its own object on either side
     # of the date. A connector before the date cannot bind words after it.
     tail = clause.partition('效果')[2]
-    if re.fullmatch(r'(?:为|是|[:：])?(?:最新|正式)?(?:公告|公告日期|发布日期|更新时间|上线日期)(?:说明)?[。！!]*', tail):
-        return True
     parts = _NOTICE_STAMP.split(tail)
     if len(parts) == 1 and _NOTICE_ACTION.search(tail):
         parts = re.split(_HOUR + _ZONE, tail)
-    if len(parts) == 1:
+    if len(parts) == 1 and not _PUBLICATION.search(tail):
         return False
-    # Publication text after a date is not a gameplay effect.
-    return not any(_EFFECT_VALUE.search(re.sub(r'(?:为|是)(?:最新|正式)?(?:公告|说明|通知|日期|时间)', '', part))
-                   for part in parts)
+    # Treat a publication label as a whole. A qualifier before a label
+    # (for example, the publisher or the region) is not an effect value.
+    return not any(_EFFECT_VALUE.search(part) and not _PUBLICATION.search(part) for part in parts)
+
 
 
 _CONTINUATION = re.compile(r'(?:且|并|期间|单次|每次|单日|每日)\s*')
@@ -426,7 +425,7 @@ _SCOPE_LINE = re.compile(
     r'(?:日服|国际服|双服|两服|日服与国际服)(?:适用|通用|共用|有效|生效|限定|专属|如下|规则|机制|说明|[:：\s])*$')
 _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION + ')')
 _REDEMPTION = re.compile(
-    r'每(?:个|位)?(?:账号|帐号|用户|人|玩家|角色)(?:每天|每日|每周)?(?:仅可|只可|只能|最多可?|限|限于)'
+    r'每(?:个|位|名)?(?:账号|帐号|用户|人|玩家|角色)(?:每天|每日|每周)?(?:仅可|只可|只能|最多可?|限|限于)'
     r'(?:领(?:取)?|兑换)\s*(?:[一二两三四五六七八九十]+|\d+)\s*次')
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
@@ -660,23 +659,26 @@ def _measure_label(label, question=''):
                        for part in _asked_items(query)) else label
 
 
-def _parallel_values(sentence, question, changed=''):
+def _parallel_values(sentence, question=None, changed=''):
     # A changed field may share a sentence with a separate, untouched
     # measure. Only split values whose names are independently known.
-    if '，' not in sentence and ',' not in sentence:
+    if not re.search('[，,、]', sentence):
         return (sentence,)
     scope, body = _scope_parts(sentence)
     if not scope and (region := _REGION.match(body)):
         scope, body = region[0], body[region.end():]
     if _REGION.search(body):
         return (sentence,)
-    parts = [s.strip() for s in re.split('[，,]', body)]
-    # A named start and a named deadline can share one calendar line.
-    # Split complete dates only, carrying any shared server restriction.
-    if all(_CALENDAR_FIELD.fullmatch(part) for part in parts):
+    parts = [s.strip() for s in re.split('[，,、]', body)]
+    # Treat only independently identified dates as calendar entries.
+    # Maintenance dates qualify corrections but never supply a deadline.
+    if (any(_CALENDAR_FIELD.fullmatch(part) for part in parts)
+            and all(_CALENDAR_FIELD.fullmatch(part) or _AUX_DATE.fullmatch(part) for part in parts)):
         if not scope and (shared := _BOTH.match(parts[0])):
             scope, parts[0] = shared[0], parts[0][shared.end():]
         return [scope + '：' + part if scope else part for part in parts]
+    if question is None or '、' in body:
+        return (sentence,)
     for part in parts:
         item = _INDEPENDENT_VALUE.fullmatch(part)
         if not item or (item['field'] != changed and item['field'] not in question):
@@ -689,6 +691,7 @@ _DATE_VALUE = _WHEN.pattern + _ZONE
 _NOTICE_STAMP = re.compile(
     r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE)
 _NOTICE_ACTION = re.compile(r'公告|通知|维护|检修|日期|时间|时刻|公布|发布|调整|更新|变更|开放|生效|上线|开始|结束')
+_PUBLICATION = re.compile(r'公告|通知|通告|公示|公布|发布|公开|维护|检修|说明|日期|(?:更新|上线|实装)时间')
 _EFFECT_VALUE = re.compile(r'\d+(?:\.\d+)?\s*(?:[%％倍点次层秒]|分钟|小时|回合)|(?:为|是|使|让|令)\s*\w{2,}')
 _PRIZE = r'[\w·]{1,24}?\s*\d+\s*(?:枚|张|个|次|份|点|颗|件)'
 _DEFER = r'(?:现已|已经|现|已)?(?:延期|延后|推迟|提前|延长)(?:至|到)'
@@ -1319,6 +1322,8 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
     if '分别' in body and '日服' in body and '国际服' in body:
         statements = ((_server_date(s, server), section) for s, section in statements)
+    if '截止' in label or '结束' in label:
+        statements = ((part, section) for s, section in statements for part in _parallel_values(s))
     if '截止' in label and body.count('截止') > 1:
         statements = ((part, section) for s, section in statements for part in _parallel_dates(s))
     if ('奖励' in body or '获得' in body) and ('截止' in body or '结束' in body):
@@ -1703,7 +1708,7 @@ def _asked_items(phrase):
 def _check_adjacent_subject(previous, field, source, section):
     if not re.fullmatch(r'[\u3400-\u9fff]{4,20}', previous):
         return False
-    if section or (len(source) >= 2 and not _NAMED_LIST.search(source)):
+    if section or (source and not _NAMED_LIST.search(source)):
         return True
     # Keep independently named measures parallel when no object is
     # given. Repeating the pair must not turn one into the other's owner.
@@ -1855,7 +1860,7 @@ def _matches_owner(question, label, claim, context, section):
                         subject = previous[:boundary.start()]
                         if not owner and re.fullmatch(re.escape(previous) + r'[为是][^,，]+[,，]\s*', prefix):
                             source = subject
-                    elif len(source) >= 2 and not _NAMED_LIST.search(source):
+                    elif source and not _NAMED_LIST.search(source):
                         # The preceding field can introduce this one
                         # through a reporting verb, without naming an object.
                         if owner or not source.startswith(previous) or source[len(previous):] not in _REPORTS:
@@ -2099,8 +2104,8 @@ def _calendar_amendments(match, sources):
         # each passage. Section identity was already checked above.
         body = re.sub(r'^(?:#{1,4} [^\n]*\n)+', '', page.text)
         lines = _SENTENCE_BREAK.split(body.replace('\n', '。'))
-        for line in lines:
-            line = line.strip()
+        # Apply the same calendar boundaries when collecting owners across pages.
+        for line in (part for text in lines for part in _parallel_values(text.strip())):
             if not line or (_BOTH.match(line) and _SCOPE_LINE.fullmatch(line)):
                 continue
             if auxiliary := _AUX_DATE.fullmatch(_scope_parts(line)[1]):
@@ -2509,7 +2514,7 @@ def _effect_requests(query):
     query = re.sub(r'[,，]\s*具体数值$', '', query)
     selected = re.search(r'[,，]\s*只(?:说|要|问|查|看)' + _EFFECT_FIELD + r'$', query)
     if selected:
-        query = query[:selected.start()]
+        query = re.sub(r'[,，]\s*具体数值$', '', query[:selected.start()])
     parts = [part.strip() for part in _NAMED_LIST.split(query)]
     if not 2 <= len(parts) <= _MAX_OPEN_GAPS:
         return []

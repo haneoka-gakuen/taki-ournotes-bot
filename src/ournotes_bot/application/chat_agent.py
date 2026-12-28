@@ -832,9 +832,9 @@ _RULE_DETAIL = re.compile(
     rf'持续(?:时间|时长|多久|多长|几(?:秒|分钟)|多少|\s*(?:为|是)?\s*{_MECHANIC_NUMBER}\s*(?:秒|分钟))'
     r'|触发条件|怎么触发|如何触发|兑换上限')
 _SWITCH_ASSERTION = re.compile(
-    rf'(?:也是(?:这样|如此)|一样|同样|相同|一致|不变|没变|照旧|不同|有区别|^也是[。!！]?$)'
-    rf'|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])'
-    rf'|(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}\s*(?:左右)?[吧呢啊呀]?(?=\s*(?:[.。！!，,；;\n]|$))')
+    rf'(?:(?:也|还|仍|依然)是(?:[这那]样|如此)|一样|同样|相同|一致|不变|没变|照旧|不同|有区别|^也是[。!！]?$)'
+    rf'|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])|\d+\s*(?:个|件|张)'
+    rf'|(?:(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}|\d+(?:[.,]\d+)*)\s*(?:左右)?[吧呢啊呀]?(?=\s*(?:[.。！!，,；;\n]|$))')
 _RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
 _UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
 
@@ -872,13 +872,13 @@ def _rule_claim_requires_evidence(text, question, switch, scoped):
 
 
 def _site_duration_quote(messages, seen, question, text, *, followup):
-    """Use one scoped sentence. A link, a different skill or an omitted condition is insufficient."""
+    """None leaves other questions alone. An empty quote is a checked but unsupported duration."""
     try:
         server = requested_server(question)
     except ModelError:
-        return ''
+        return None
     if server not in ('jp', 'intl'):
-        return ''
+        return None
 
     def compact(value):
         return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
@@ -887,25 +887,23 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     query = duration_question(compact(question).removeprefix('请问'))
     query = re.sub(r'在?' + area + r'的?:?', '', query, count=1)
     asked = re.fullmatch(r'([\w-]{2,32}?)(?:的|:)?持续时间(?:是多少|多少)?\??', query)
-    if not asked:
-        return ''
+    if not asked or requests_skill_values(question):
+        return None
     owner = asked[1]
     prefix = rf'(?:{area}:?)?'
     label = re.escape(owner) + r'(?:的|:)?'
     amount = r'(\d+(?:\.\d+)?(?:秒钟?|分钟))'
     duration = r'持续(?:时间)?(?:为|是)?' + amount
-    # A plain verdict can be wrong in either direction. Only quote the unique
-    # matching source below, without carrying over the draft's number or polarity.
-    draft = compact(text)
-    verdict = r'(?:不是|不对|对|是的|没错|正确|是)'
-    stripped = re.sub(r'^(?:' + verdict + r',(?:是)?|(?:也|还)?是,?)', '', draft)
-    if estimate := re.search(amount + r'吗?\??$', compact(question)):
-        stripped = re.sub(r'^不是' + re.escape(estimate[1]) + r',(?:而)?是', '', stripped)
-    answer = re.fullmatch(prefix + rf'(?:{label})?' + duration, stripped) or re.fullmatch(amount, stripped)
-    rebuild = followup or bool(re.search(r'多少|几(?:秒|分钟)|多久|多长', question))
-    if not (answer or _UNKNOWN_RULE.fullmatch(draft) or estimate and re.fullmatch(verdict, draft)
-            or rebuild and _SWITCH_ASSERTION.search(draft)):
-        return ''
+    # Reconstruct the answer from the whole source. A draft, including any
+    # web citation, cannot establish a value. Do not simplify a second
+    # conditional value into a single unconditional answer.
+    draft = compact(_WEB_MARKER.sub('', text))
+    if not followup:
+        # A correction can reject the user's estimate before or after the fact.
+        if estimate := re.search(amount + r'吗?\??$', compact(question)):
+            draft = re.sub(r'(?:不是|并非)' + re.escape(estimate[1]), '', draft)
+        if len(set(re.findall(amount, draft))) > 1:
+            return ''
     values = {}
     names = set()
     for message in messages:
@@ -929,6 +927,8 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                 short = compact(title)
                 if not short or owner not in (short, short + '技能'):
                     continue
+                if fields.get('skills_complete') is not True:
+                    return ''
                 names.add(short)
                 if len(names) > 1:
                     return ''
@@ -4057,6 +4057,10 @@ class ChatAgent:
                     bound_switch = lookup_attempted or (switch and (saved_scope or prior) and not bare)
                     rule_claim = _rule_claim_requires_evidence(
                         text, quantity_question, switch, bound_switch)
+                    # Entity progress from an earlier turn cannot substantiate
+                    # a fresh claim about another server.
+                    entity_switch = (switch and rule_claim and task.goal and not site.source_notes
+                                     and not any(row['knowledge'] for row in task.requirements))
                     # A web citation points into a model summary. Rebuild game
                     # values from this turn's original passages, including partial hits.
                     web_rule = (getattr(work, 'web_rounds_used', 0)
@@ -4085,12 +4089,18 @@ class ChatAgent:
                                  and (web_rule or (site.source_notes or web_citations)
                                       and requests_skill_values(quantity_question))
                                  and not _clarifying_subject(text, work.public_question))
-                    site_quote = ''
-                    if (check_duration and site.source_notes and (not task.goal or site_list)
+                    site_quote = None
+                    if (check_duration and site.source_notes and (not task.goal or site_plan)
                             and not (cancelled or marker or visible_knowledge or work.quote_turn_only
-                                     or has_local_answer or activity_result)):
+                                     or has_local_answer or activity_result)
+                            and not _clarifying_subject(text, work.public_question)):
                         site_quote = _site_duration_quote(messages, seen, quantity_question, text, followup=bool(prior))
-                    if site_list and not site_quote:
+                    if site_quote == '':
+                        # A general list lookup could split off a condition or
+                        # accept a value from an incomplete skill index.
+                        text = '没查到能确认的资料。'
+                        reply = dict(reply_confirmed=0, reply_source='unverified')
+                    elif site_list and not site_quote:
                         # Named skill effects are rebuilt from original fields only.
                         # The discarded draft may omit field names or quote a wrong value.
                         from .chat_tasks import requests_skill_effects, site_list_reply
@@ -4109,7 +4119,7 @@ class ChatAgent:
                         reply = dict(reply_confirmed=1, reply_source='local')
                     elif cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif ((not task.goal or carried)
+                    elif ((not task.goal or carried or entity_switch)
                           and (check_quantity or (work.proactive is None
                                and _factor_request(work.public_question, preview, text)))
                           and not _clarifying_subject(text, work.public_question)

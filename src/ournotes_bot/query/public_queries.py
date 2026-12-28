@@ -178,11 +178,11 @@ def rule_text(rule, song=None):
     song = song or {}
     attribute = rule.get('musicType') or song.get('musicType', 0)
     attributes = {0: '原曲属性', 1: '红', 2: '蓝', 3: '绿', 4: '黄', 5: '紫', 99: '全属性'}
-    original = song.get('arenaMissions', [0, 0, 0])
+    original = song.get('arenaMissions') if song else (0, 0, 0)
     missions = rule.get('missions', [0, 0, 0])
     names = {0: '原曲任务', 1: 'COMBO', 2: 'LUCK', 3: 'JUST'}
     return attributes.get(attribute, f'属性{attribute}') + ' · ' + '/'.join(
-        names.get(value or original[i], '未确认') for i, value in enumerate(missions))
+        names.get(value or (original[i] if original else None), '未确认') for i, value in enumerate(missions))
 
 
 def inside(row, now):

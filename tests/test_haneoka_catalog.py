@@ -2355,6 +2355,16 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertLessEqual(len(after), 3_000_000)
 
+    def test_member_links_skip_malformed_effect_data(self):
+        doc = self.saved["documents"]["jp"]
+        doc["events"] = {"9": {"id": 9, "kind": "game-event", "title": ["Event"], "effects": [
+            {"targets": {}, "raw": ["bad"]}, {"targets": {}, "raw": {"_memberCardId": 1}},
+        ]}}
+        result = source.validate(self.saved, self.now)
+        member = next(c for c in result[0][1] if c.id == 1)
+        events = [r["id"] for r in member.catalog["relations"] if r["kind"] == "相关活动"]
+        self.assertEqual(events, ["9"])
+
     def test_member_links_require_positive_evidence_for_limited_ticket_pools(self):
         from ournotes_bot.application.member_facts import relates
 

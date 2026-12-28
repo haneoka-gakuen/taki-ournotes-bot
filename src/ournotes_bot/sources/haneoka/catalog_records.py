@@ -454,8 +454,9 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
                 for rid,entry in document.get(relation_resource,{}).items():
                     if relation_resource == 'events':
                         target = '_supportCardId' if support else '_memberCardId'
-                        linked = any((effect.get('raw') or {}).get(target) == card_id
-                                     for effect in entry.get('effects') or ())
+                        linked = any(raw.get(target) == card_id
+                                     for effect in entry.get('effects') or ()
+                                     if isinstance(raw := effect.get('raw'), dict))
                     else:
                         linked = any(item.get('resourceId') == card_id and item.get('resourceType') == (3 if support else 2)
                                      and item.get('pickup') is True for item in entry.get('featured') or ())

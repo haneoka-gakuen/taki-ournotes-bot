@@ -437,8 +437,17 @@ def _visible_factor_sources(messages, seen, question, *, site_only=False):
                 if site_only and (fields.get('text_truncated') or fields.get('body_truncated')):
                     continue
                 for skill in fields.get('skills', ()):
-                    if skill.get('description'):
-                        yield row.get('server'), skill['description']
+                    description = skill.get('description')
+                    if not description:
+                        continue
+                    if site_only and fields.get('skills_complete'):
+                        # A bare field belongs to the name in this same structured row.
+                        # Never attach that name to a sentence naming another owner.
+                        from .chat_tasks import _EFFECT_FIELD
+                        title = (skill.get('name') or '').strip()
+                        if re.fullmatch(r'[\w-]{2,32}', title) and re.match(_EFFECT_FIELD, description.lstrip()):
+                            description = title + ' ' + description
+                    yield row.get('server'), description
                 for key in ('body', 'text', 'description'):
                     if isinstance(fields.get(key), str):
                         yield row.get('server'), fields[key]
@@ -450,6 +459,8 @@ def _unplanned_factor_missing(text, question, sources, *, rebuilding=False):
 
     def compact(value):
         value = re.sub(r'[\s的]', '', value).replace('％', '%')
+        # A colon can separate the exact owner from its field in a site row.
+        value = re.sub(r'(?<=\w)[:：](?=加成|倍率|概率|掉率|效率)', '', value)
         return re.sub(r'(^|[，,。；;])(日服|国际服)[:：]', r'\1\2', value)
 
     # Consume the entire unit. “99个百分点” is neither “99%” nor “百分”.
@@ -821,8 +832,9 @@ _RULE_DETAIL = re.compile(
     rf'持续(?:时间|时长|多久|多长|几(?:秒|分钟)|多少|\s*(?:为|是)?\s*{_MECHANIC_NUMBER}\s*(?:秒|分钟))'
     r'|触发条件|怎么触发|如何触发|兑换上限')
 _SWITCH_ASSERTION = re.compile(
-    rf'(?:也(?:是这样|是如此|一样)|同样(?:是|如此)|相同|一致|不变|没变|照旧|^也是[。!！]?$)|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])'
-    rf'|(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}\s*(?:左右)?[吧呢啊呀]?[.。！!]*$')
+    rf'(?:也是(?:这样|如此)|一样|同样|相同|一致|不变|没变|照旧|不同|有区别|^也是[。!！]?$)'
+    rf'|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])'
+    rf'|(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}\s*(?:左右)?[吧呢啊呀]?(?=\s*(?:[.。！!，,；;\n]|$))')
 _RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
 _UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
 
@@ -882,14 +894,17 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     label = re.escape(owner) + r'(?:的|:)?'
     amount = r'(\d+(?:\.\d+)?(?:秒钟?|分钟))'
     duration = r'持续(?:时间)?(?:为|是)?' + amount
-    # The quote, not the model's polarity or prose, is used in the reply.
-    draft = re.sub(r'^(?:(?:不是|不对|对|是的|没错|正确),|(?:也|还)?是,?)', '', compact(text))
-    answer = re.fullmatch(prefix + rf'(?:{label})?' + duration, draft) or re.fullmatch(amount, draft)
-    # An open lookup asks for the actual value. For a concrete estimate,
-    # keep requiring agreement between the checked value and a direct answer.
+    # A plain verdict can be wrong in either direction. Only quote the unique
+    # matching source below, without carrying over the draft's number or polarity.
+    draft = compact(text)
+    verdict = r'(?:不是|不对|对|是的|没错|正确|是)'
+    stripped = re.sub(r'^(?:' + verdict + r',(?:是)?|(?:也|还)?是,?)', '', draft)
+    if estimate := re.search(amount + r'吗?\??$', compact(question)):
+        stripped = re.sub(r'^不是' + re.escape(estimate[1]) + r',(?:而)?是', '', stripped)
+    answer = re.fullmatch(prefix + rf'(?:{label})?' + duration, stripped) or re.fullmatch(amount, stripped)
     rebuild = followup or bool(re.search(r'多少|几(?:秒|分钟)|多久|多长', question))
-    if not answer and not (rebuild and (_SWITCH_ASSERTION.search(compact(text))
-                                       or _UNKNOWN_RULE.fullmatch(compact(text)))):
+    if not (answer or _UNKNOWN_RULE.fullmatch(draft) or estimate and re.fullmatch(verdict, draft)
+            or rebuild and _SWITCH_ASSERTION.search(draft)):
         return ''
     values = {}
     names = set()
@@ -938,8 +953,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                     values[matched[1]] = body
                 elif owner in body and '持续' in body:
                     return ''
-    # A switched server may have a new value even if the model repeats the old one.
-    if len(values) == 1 and (rebuild or answer[1] in values):
+    if len(values) == 1:
         return next(iter(values.values()))
     return ''
 
@@ -4072,23 +4086,25 @@ class ChatAgent:
                                       and requests_skill_values(quantity_question))
                                  and not _clarifying_subject(text, work.public_question))
                     site_quote = ''
-                    if (check_duration and site.source_notes and not (task.goal or cancelled or marker
-                            or visible_knowledge or work.quote_turn_only or has_local_answer or activity_result)):
+                    if (check_duration and site.source_notes and (not task.goal or site_list)
+                            and not (cancelled or marker or visible_knowledge or work.quote_turn_only
+                                     or has_local_answer or activity_result)):
                         site_quote = _site_duration_quote(messages, seen, quantity_question, text, followup=bool(prior))
                     if site_list and not site_quote:
-                        # Rebuild mixed replies from site text alone. A contradictory
-                        # draft without a web result still needs the usual check.
-                        from .chat_tasks import site_list_reply
+                        # Named skill effects are rebuilt from original fields only.
+                        # The discarded draft may omit field names or quote a wrong value.
+                        from .chat_tasks import requests_skill_effects, site_list_reply
                         values = tuple(_visible_factor_sources(messages, seen, quantity_question, site_only=True))
                         exact = any(body.strip().rstrip('。') == text.strip().rstrip('。') for _, body in values)
-                        if (not exact and not web_citations
+                        if (not exact and not web_citations and not requests_skill_effects(quantity_question)
                                 and _unplanned_factor_missing(text, quantity_question, values, rebuilding=True)):
                             values = ()
                         text, reply = site_list_reply(task, values, quantity_question, answer_server)
                         if reply['reply_confirmed']:
                             site_quote = text
                     elif site_quote:
-                        task.turn_site_topic = work.knowledge_topic_id if prior else work.request.message_id
+                        if not task.goal:
+                            task.turn_site_topic = work.knowledge_topic_id if prior else work.request.message_id
                         text = site_quote
                         reply = dict(reply_confirmed=1, reply_source='local')
                     elif cancelled:

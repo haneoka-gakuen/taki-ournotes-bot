@@ -206,12 +206,16 @@ def _effect_notice_only(clause):
     # a separate value or a predicate with its own object on either side
     # of the date. A connector before the date cannot bind words after it.
     tail = clause.partition('效果')[2]
+    if re.fullmatch(r'(?:为|是|[:：])?(?:最新|正式)?(?:公告|公告日期|发布日期|更新时间|上线日期)(?:说明)?[。！!]*', tail):
+        return True
     parts = _NOTICE_STAMP.split(tail)
     if len(parts) == 1 and _NOTICE_ACTION.search(tail):
         parts = re.split(_HOUR + _ZONE, tail)
     if len(parts) == 1:
         return False
-    return not any(_EFFECT_VALUE.search(part) for part in parts)
+    # Publication text after a date is not a gameplay effect.
+    return not any(_EFFECT_VALUE.search(re.sub(r'(?:为|是)(?:最新|正式)?(?:公告|说明|通知|日期|时间)', '', part))
+                   for part in parts)
 
 
 _CONTINUATION = re.compile(r'(?:且|并|期间|单次|每次|单日|每日)\s*')
@@ -1744,6 +1748,9 @@ def _matches_owner(question, label, claim, context, section):
     if requested_claim := _CLAIM_OWNER.fullmatch(effect_label):
         source = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[:： ]*', '', claim)
         candidate = _CLAIM_OWNER.match(source)
+        if (requested_claim[2] == '上限' and _adjacent_cap_owner(query)
+                and (not candidate or candidate[2] != '上限')):
+            return False
         if (candidate and candidate[2] == requested_claim[2]
                 and _normalize_label(requested_claim[1]) != _normalize_label(candidate[1])):
             return False
@@ -2062,7 +2069,7 @@ def _may_follow(match, second):
     return True
 
 
-def _ambiguous_calendar_regions(match, sources):
+def _calendar_amendments(match, sources):
     """Page boundaries cannot decide which event a bare correction refers to."""
     excerpt, origin = match
     owner = _date_owner(excerpt)
@@ -2084,24 +2091,38 @@ def _ambiguous_calendar_regions(match, sources):
     index = int(anchor[2])
     while index - 1 in pages:
         index -= 1
-    dates = set()
+    dates, qualifiers = set(), set()
     while index in pages:
         page = pages[index]
         index += 1
-        for line in _SENTENCE_BREAK.split(page.text.replace('\n', '。')):
+        # split_document repeats the heading chain at the start of
+        # each passage. Section identity was already checked above.
+        body = re.sub(r'^(?:#{1,4} [^\n]*\n)+', '', page.text)
+        lines = _SENTENCE_BREAK.split(body.replace('\n', '。'))
+        for line in lines:
             line = line.strip()
-            if not line or _AUX_DATE.fullmatch(_scope_parts(line)[1]):
+            if not line or (_BOTH.match(line) and _SCOPE_LINE.fullmatch(line)):
+                continue
+            if auxiliary := _AUX_DATE.fullmatch(_scope_parts(line)[1]):
+                qualifiers.add(auxiliary['title'])
                 continue
             if change := _REGIONAL_DATE.fullmatch(line):
                 if (not change['owner'] and (not change['field'] or change['field'][:2] == field)
-                        and (origin.chunk_id, _date_key(owner)) in dates
-                        and len({name for _, name in dates}) > 1):
-                    yield change['region']
+                        and (origin.chunk_id, _date_key(owner)) in dates):
+                    if (len({name for _, name in dates}) > 1
+                            or any(_auxiliary_for(title, owner) for title in qualifiers)):
+                        yield change['region'], None
+                    elif qualifiers and sum(bool(_REGIONAL_DATE.fullmatch(x.strip())) for x in lines) == 1:
+                        # An unrelated event's schedule separates a single
+                        # deadline from this particular anonymous change.
+                        yield change['region'], page.chunk_id
             elif ((due := _DATE_SLOT.search(line)) and due['name'][:2] == field
                   and not _REGION.search(_BOTH.sub('', line)) and (name := _date_owner(line))):
                 dates.add((page.chunk_id, _date_key(name)))
+                qualifiers.clear()
                 continue
             dates.clear()
+            qualifiers.clear()
 
 
 def _shared_deadline_notice(match, update, sources):
@@ -2229,8 +2250,12 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if match_server not in ('jp', 'intl') or area[0] == ('日服' if match_server == 'jp' else '国际服'):
                 return None
             match = _region_quote(match[0], match_server), match[1]
+    unrelated = set()
     if match and len(sources) > 1 and _DATE_SLOT.search(match[0]):
-        for region in _ambiguous_calendar_regions(match, sources):
+        for region, separate in _calendar_amendments(match, sources):
+            if separate:
+                unrelated.add(separate)
+                continue
             if match_server not in ('jp', 'intl') or region == ('日服' if match_server == 'jp' else '国际服'):
                 return None
             match = _region_quote(match[0], match_server), match[1]
@@ -2238,6 +2263,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
         # An approved correction can arrive in a *different* visible
         # passage, in either order. Local corrections were applied above.
         for source, item, other, owner in withdrawals:
+            if not owner and item[0] in ('截止', '结束') and source.chunk_id in unrelated:
+                continue
             if owner and _date_key(owner) != _date_key(_date_owner(match[0])):
                 continue
             if not _withdraws(item, match[0], match_section, question, explicit_owner=bool(owner)):
@@ -2468,13 +2495,19 @@ def _effect_owners(claim, field):
 
 def _effect_requests(query):
     """Return a scope for each explicitly named skill, never a product of two lists."""
-    query = re.sub(r'^(?:日服|国际服)[:： ]*的?', '', query)
-    if '效果' not in query or _BOTH.search(query) or _REGION.search(query):
+    if '效果' not in query or _BOTH.search(query):
+        return []
+    # Remove a single shared region only for parsing the names. Validation
+    # still receives the original question with its region intact.
+    if len(_REGION.findall(query)) == 1:
+        query = re.sub(r'^(?:日服|国际服)[:： ]*的?|在\s*(?:日服|国际服)\s*(?:中|里)?'
+                       r'(?=的?(?:分别|都)?(?:是|有)?(?:什么|哪些)?效果)', '', query, count=1)
+    if _REGION.search(query):
         return []
     query = re.sub(r'^(?:请)?(?:给我|帮我)?(?:对比|比较|介绍|讲讲|说说)?(?:一下)?', '', query)
     query = _DIRECT_ASK.sub('', query)
     query = re.sub(r'[,，]\s*具体数值$', '', query)
-    selected = re.search(r'[,，]\s*只(?:说|要|问|查)' + _EFFECT_FIELD + r'$', query)
+    selected = re.search(r'[,，]\s*只(?:说|要|问|查|看)' + _EFFECT_FIELD + r'$', query)
     if selected:
         query = query[:selected.start()]
     parts = [part.strip() for part in _NAMED_LIST.split(query)]
@@ -2488,7 +2521,7 @@ def _effect_requests(query):
     if any(separate[:-1]):
         return []
     last = re.fullmatch(r'([\w-]{2,24}?)(?:这[几两二三四五六\d][个种项类])?(?:技能)?'
-                        r'的?(?:都)?(?:是|有)?(?:什么)?效果', parts[-1])
+                        r'的?(?:分别|都)?(?:是|有)?(?:什么|哪些)?效果', parts[-1])
     if not last:
         return []
     names = [*parts[:-1], last[1]]
@@ -2615,6 +2648,9 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
     latin, runs = _LATIN.findall(name), _CJK.findall(name)
     if not latin and not runs:
         return None
+    if (name.endswith('领取上限') and (owner := _adjacent_cap_owner(query))
+            and name.removesuffix('领取上限').removesuffix('的') == owner):
+        return True
     parts = list(dict.fromkeys(_question_parts(query, name, requirements)))
     if any(all(_ascii_match(word, item) for word in latin) and
            all(_cjk_covered(word, item) for word in runs) for item in parts):
@@ -2858,6 +2894,8 @@ def _direct_fields(label):
                 prefixes.add(owner)
             elif not owner:
                 return []
+            elif item == items[-1] and (subject := _adjacent_cap_owner(label)):
+                owner = subject
             elif len(prefixes) > 1 and _CLAIM_CAP.fullmatch(item) and not _SUBJECT.match(names[-1][1]):
                 # Distinct compact measures do not name a shared owner
                 # for a separate claim cap. Require the field itself.
@@ -2872,6 +2910,25 @@ def _direct_fields(label):
 _CLAIM_CAP = re.compile(r'领取上限(?:分别|各自|各|都)?(?:是|有|为)?(?:多少|几次|吗|呢)?[?!。]*$')
 
 
+def _adjacent_cap_owner(query):
+    # "B's refresh interval and claim cap" names B, not "B's refresh".
+    # The possessive identifies the requested owner. The quote must name it too.
+    parts = _NAMED_LIST.split(_normalize_label(query))
+    if len(parts) < 2 or not _CLAIM_CAP.fullmatch(parts[-1].strip()):
+        return ''
+    item = parts[-2].strip()
+    subject = _SUBJECT.match(item)
+    field = _DIRECT_RULE_FIELD.search(item)
+    if (subject and field and field.start() > subject.end() and '的' not in item[subject.end():]
+            and not _REGION.search(item) and not _BOTH.search(item)):
+        return subject[1]
+    return ''
+
+
+def requests_skill_effects(question):
+    return bool(_effect_requests(_ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())))
+
+
 def requests_skill_values(question):
     """An explicit multi-field rule question needs evidence even if search was skipped."""
     if re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
@@ -2881,6 +2938,10 @@ def requests_skill_values(question):
         return True
     if not _NAMED_LIST.search(query):
         return False
+    # A list can explicitly request skill values even when its regional
+    # qualifiers cannot be distributed safely across the individual names.
+    if '效果' in query and '技能' in query and re.search(r'什么|哪些|数值|多少|倍率|概率|持续时间|加成', query):
+        return True
     if _effect_requests(query):
         return bool(re.search(r'技能|数值|多少|倍率|概率|持续时间|加成', query))
     if not re.search(r'多少|几倍|几次|几点|多高|多大|数值', query):

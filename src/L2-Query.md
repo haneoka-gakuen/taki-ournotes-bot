@@ -12,7 +12,7 @@
 
 `/查活动` 通过 `CommandResult.activity` 返回当前活动文本，不请求排行。合同见 [统一来源说明](../docs/HANEOKA_UNIFIED.md)。
 
-活动榜线以 `QuerySpec.cutoff_request` 和结果的可选 `cutoff: CutoffAnswer` 接入，图文共用不可变快照。直接与自然语言入口均保留服务器／歌曲选择（Haneoka 原序号未确认则拒绝）、趋势／附近／区间／离散模式及目标排名；只有趋势读取曲线历史，查询观测写入仍由来源负责，不使用旧自然语言终态缓存；详见 [Deterministic](ournotes_bot/query/L2-2.md) 与 [Natural](ournotes_bot/natural_query/L2-2.md)。
+活动榜线以 `QuerySpec.cutoff_request` 和结果的可选 `cutoff: CutoffAnswer` 接入，图文共用不可变快照。直接与自然语言入口均保留区服、活动和榜单范围（单曲展示本期全部课题曲）、趋势／附近／区间／离散模式及目标排名；只有趋势读取曲线历史，查询观测写入仍由来源负责，不使用旧自然语言终态缓存；详见 [Deterministic](ournotes_bot/query/L2-2.md) 与 [Natural](ournotes_bot/natural_query/L2-2.md)。
 
 QQ 与 Rendering 共用查询契约，契约的维护归查询模块。
 

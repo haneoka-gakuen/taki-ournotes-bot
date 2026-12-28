@@ -284,8 +284,8 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
                 raise ValueError(f'请指定一个乐队，例如 /查激奏榜线 {action} MyGO ' + ('60分。' if speed else 'T10。'))
             raise ValueError('请指定一个乐队。' + usage(True))
     elif terms:
-        if scope == 'song' or any(t.startswith(('曲ID', '歌曲ID', '歌名')) for t in terms):
-            raise ValueError('单曲榜会一起展示本期全部课题曲，请去掉歌名或曲 ID。')
+        if scope == 'song' or any(t.startswith('歌名') for t in terms):
+            raise ValueError('单曲榜会一起展示本期全部课题曲，请去掉歌名等多余条件。')
         raise ValueError(usage())
     return WatchRequest(arena, region, mode, *targets[0], anchor, ranges, dates, anchor_dates, scope, band, hours,
                         rest_minutes, filters, opponent, duration)

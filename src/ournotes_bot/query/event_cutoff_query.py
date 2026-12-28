@@ -31,10 +31,10 @@ from ..domain.player_watch import project
 HELP = ('/查榜线 [区服] [id7、第7期或日期] [总榜或单曲] [T10、1-20 或 1 3 10]。'
         '不写排名看六档，单个排名显示前后各十位，最多自选六档。id7 只看该期已保存的观测。')
 FORBIDDEN = re.compile(r"预测|預測|推荐|推薦|配队|配隊|编成|攻略|代练|代肝|账号|帐号|賬號|最强|怎么打|如何打|抽卡建议")
-SONG_HELP = '榜线按活动查询。单曲榜会一起展示本期全部课题曲，请去掉歌名或曲 ID。'
+SONG_HELP = '榜线按活动查询。单曲榜会一起展示本期全部课题曲，请去掉歌名等多余条件。'
 MARKER = re.compile(r"榜线|榜線|档线|檔線|歌曲榜|(?:总榜|總榜|综合榜|綜合榜).*多少|(?:前\s*[+-]?\d+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?\s*线).*?(?:多少|分)|T\d+.*多少", re.I)
 _LOCKED_EVENT = re.compile(r'锁定活动([+-]?\d+(?:\.\d+)?)')
-_TOKEN = re.compile(r'(?:(活动ID|活动名称|活动|活动名稱|活動ID|活動名稱|活動|歌名|歌曲ID|曲ID)\s*=\s*'
+_TOKEN = re.compile(r'(?:(活动ID|活动名称|活动|活动名稱|活動ID|活動名稱|活動|歌名)\s*=\s*'
                     r'("(?:\\.|[^"\\])*"|[^\s]+))|\S+', re.I)
 _UNKNOWN_CODES = {'cn', 'us', 'eu', 'gb', 'sg'}
 
@@ -138,7 +138,7 @@ def parse_cutoff(text: str) -> CutoffRequest:
                 value = json.loads(value) if value.startswith('"') else value
             except ValueError:
                 return CutoffRequest(error='名称引号不完整，请使用 活动="完整名称"。')
-            if field.casefold() in {'歌曲id', '曲id', '歌名'}:
+            if field == '歌名':
                 return CutoffRequest(error=SONG_HELP)
             if not value:
                 return CutoffRequest(error='名称或ID不能为空。')

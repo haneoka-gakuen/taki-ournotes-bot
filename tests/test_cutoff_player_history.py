@@ -237,7 +237,7 @@ class PersonalStandingTests(unittest.TestCase):
         self.assertIsNone(r.anchor_dates)
         r = parse_watch('日服 55094686404 单曲 记录')
         self.assertEqual((r.profile, r.scope, r.mode), ('55094686404', 'song', 'records'))
-        for extra in ('曲ID=100119', '歌名="总榜"', '迷星叫'):
+        for extra in ('曲ID=100119', '歌曲ID=7', '歌名="总榜"', '迷星叫'):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, '全部课题曲'):
                 parse_watch('T10 单曲 ' + extra)
         r = parse_watch('赛季=2 Ave Mujica T134 记录', arena=True)

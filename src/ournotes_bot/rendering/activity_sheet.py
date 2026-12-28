@@ -2,7 +2,7 @@
 from collections import defaultdict
 import math
 
-from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
+from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT, event_song_attribute, track_level
 from ..query.contracts.info import CardFace
 from .event_gacha_layout import (BLUE, CATEGORY, KINDS, LINE, MINT, PALE, TYPES, WHITE,
                                  batches, stamp, width, wrap)
@@ -346,8 +346,9 @@ def rewards(c, r, y):
     return y + 74
 
 
-def track(c, y, name, ident, url, song=None):
-    changed = song and song.regular_attribute and song.attribute and song.regular_attribute != song.attribute
+def track(c, y, name, ident, url, song=None, *, event_type=None):
+    attribute = event_song_attribute(song.attribute, event_type) if song else None
+    changed = song and song.regular_attribute in TYPES and attribute and song.regular_attribute != attribute
     space = 116 if changed else 147
     lines = wrap(name, space, 13.4)
     h = max(69, 41 + 18 * len(lines))
@@ -361,14 +362,17 @@ def track(c, y, name, ident, url, song=None):
         if changed:
             c.attr(song.regular_attribute, 193, cy, 17)
             c.text(217, cy, '→', 11, PALE, align='m')
-        c.attr(song.attribute, 226, cy, 17)
-    levels = dict(song.levels) if song else {}
+        if attribute == 99:
+            c.picture('song/assets/attr99.png', 226, cy - 8.5, 17, 17, '全', static=True)
+        else:
+            c.attr(attribute, 226, cy, 17)
+    levels = dict(song.visible_levels) if song else {}
     palettes = (('#52bcc8', '#456aa3'), ('#5ab77d', '#4987af'),
                 ('#bead62', '#bd7d51'), ('#b16a57', '#ad3546'))
     for i, name in enumerate(('EASY', 'NORMAL', 'HARD', 'EXPERT')):
         x = 251 + i * 32.5
         level = levels.get(name)
-        value = str(level) if type(level) is int and 0 < level < 100 else '未知'
+        value = f'{level:g}' if track_level(level) is not None else '未知'
         c.difficulty(x, cy, value, palettes[i])
     c.line(13, y + h, 377)
     return y + h
@@ -412,7 +416,7 @@ def layout(c, view):
         y = c.title(y, '试炼曲' if r and r.event_type_id == TRIAL_EVENT else '挑战曲' if tracks or not r else '关联曲',
                     left=13, height=36)
         for song in tracks:
-            y = track(c, y, song.title, song.id, song.image_url, song)
+            y = track(c, y, song.title, song.id, song.image_url, song, event_type=r.event_type_id)
         for row in extra:
             y = track(c, y, row.title, row.song_id, row.image_url)
     return (linked(c, r, y, sheet) if r else y) + 12

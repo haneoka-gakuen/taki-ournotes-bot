@@ -4,8 +4,8 @@
 # Pos: Sources / Haneoka information catalog.
 # Effects: Logs invalid pool or exchange data. The catalog owner handles transport and persistence.
 from collections import Counter
-from math import fsum, isclose
 from dataclasses import replace
+from math import fsum, isclose
 import logging
 
 from ...domain.info_catalog import CardRef, GachaDraw, GachaOffer, GachaPoolSize, GachaPrize, GachaRate, GachaItem
@@ -15,6 +15,8 @@ from .schedule_notices import jp_exchange_period, jp_sp_pool, jp_sp_product, jp_
 
 logger = logging.getLogger(__name__)
 INVALID = (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError)
+KINDS = {'MemberCard': 2, 'SupportCard': 3, 'Item': 1, 'Degree': 17, 'Background': 18}
+NON_CARD = frozenset({1, 17, 18})
 
 
 def _key(prize):
@@ -22,19 +24,20 @@ def _key(prize):
             prize.get('rate'), prize.get('pickup'), prize.get('count'))
 
 
-def _single_draw_rates(row, groups):
-    # The game can hide its odds table. The guide derives one-draw odds from
-    # the visible prizes only when every lot agrees with its individual rates.
-    if not groups or row.get('pickUpSelectCount') or row.get('guaranteeRule') != 'slot':
+def _ordinary_single(rule, draws, selection):
+    # Only derive guide-style odds for an ordinary, non-selectable single.
+    if rule != 'slot' or type(selection) is not int or selection != 0:
         return False
-    singles = [d for d in row.get('drawOptions', ()) if d.get('drawCount') == 1]
-    if not singles or any(d.get('guaranteedNew') or d.get('guaranteedCount') for d in singles):
-        return False
-    for group in groups:
-        rates = [_rate(p.get('rate')) for p in group['prizes']]
-        if None in rates or not isclose(fsum(rates), group['rate'], rel_tol=0, abs_tol=1e-12):
-            return False
-    return True
+    singles = [d for d in draws if d.get('drawCount') == 1]
+    return bool(singles) and all(d.get('guaranteedNew', False) is False
+                                 and d.get('guaranteedCount', 0) == 0 for d in singles)
+
+
+def _complete_mass(values, expected):
+    """A known, complete probability mass; tolerate only numeric rounding, never renormalize."""
+    values = tuple(values)
+    return bool(values) and all(type(v) in (int, float) and 0 <= v <= 1 for v in values) and isclose(
+        fsum(values), expected, rel_tol=1e-8, abs_tol=1e-9)
 
 
 def compact_pool(row):
@@ -47,38 +50,46 @@ def compact_pool(row):
         raise ValueError('invalid sticker prize')
     # Sticker lotteries use a different weight scale. Validate the published
     # group ratios against their own total without changing ordinary pools.
-    total = sum(integer(g['weight']) for g in groups) if stickers else 10000
     rates = []
+    total_weight = sum(integer(group['weight']) for group in groups)
+    if groups and (not total_weight or (not stickers and total_weight != 10000)):
+        raise ValueError('invalid gacha total weight')
+    complete = bool(groups)
     for group in groups:
-        kind = {'MemberCard': 2, 'SupportCard': 3, 'Item': 1, 'Degree': 17}[group['resourceType']]
+        kind = KINDS[group['resourceType']]
         rarity = integer(group['rarity'])
         if not group['prizes'] or any(p['resourceType'] != kind or (p.get('rarity') or 0) != rarity
                                       for p in group['prizes']):
             raise ValueError('wrong gacha rate group')
         weight = integer(group['weight'])
-        if not total or group.get('rate') != weight / total:
-            raise ValueError('invalid gacha group weight')
+        expected = weight / total_weight
+        declared = _complete_mass((group.get('rate'),), expected)
+        if stickers and group.get('rate') is not None and not declared:
+            raise ValueError('invalid sticker group weight')
+        if not declared or not _complete_mass((prize.get('rate') for prize in group['prizes']), expected):
+            complete = False
         rates.append([kind, rarity, len(group['prizes']), weight])
     ticket = row.get('ticketItem') or {}
     detail = {
         'id': row['id'], 'ticket': ticket.get('id'),
         'ticketName': ticket.get('name', []), 'ticketImage': ticket.get('image'),
         'appeal': row.get('appeal') or [],
-        'rates': rates, 'warning': row.get('warning') or [], 'rule': row.get('guaranteeRule'),
-        'items': [[r['resourceId'], r['name'], r.get('image'), r['count'], r.get('rate')]
-                  for r in row['rewards'] if r['resourceType'] == 1],
+        'rates': rates, 'totalWeight': total_weight,
+        'showPrizeRatio': complete and row.get('showPrizeRatio') is True,
+        'warning': row.get('warning') or [], 'rule': row.get('guaranteeRule'),
+        'items': [[r['resourceType'], r['resourceId'], r['name'], r.get('image'), r['count'], r.get('rate')]
+                  for r in row['rewards'] if r['resourceType'] in NON_CARD],
         'rewards': [[r['resourceType'], r['resourceId'], r.get('rarity'), r.get('rate'), r.get('pickup')]
                     for r in row['rewards']],
         'draws': [{key: option[key] for key in ('drawCount', 'currency', 'currencyImage', 'price', 'gachaPoint',
                                                 'limitCount', 'resetType', 'monthlyPassIds', 'firstPrice',
-                                                'guaranteedCount', 'guaranteedRarity', 'guaranteedType')
+                                                'guaranteedCount', 'guaranteedRarity', 'guaranteedType', 'guaranteedNew')
                    if key in option} for option in row.get('drawOptions', [])],
     }
     if stickers:
-        detail['stickers'] = [[p['resourceId'], p.get('name') or [], p.get('image'), p['count'], p.get('rate')]
-                              for p in stickers]
-        detail['weightTotal'] = total
-        detail['singleDrawRates'] = _single_draw_rates(row, groups)
+        detail['pickUpSelectCount'] = row.get('pickUpSelectCount', 0)
+        detail['singleDrawRates'] = (complete and type(row.get('showPrizeRatio')) is bool
+                                     and _ordinary_single(detail['rule'], detail['draws'], detail['pickUpSelectCount']))
         detail['pointConversionDisabled'] = row.get('pointConversionDisabled', False)
     return detail
 
@@ -89,35 +100,24 @@ def _rate(value):
     return value
 
 
-def _reward_kind(value):
-    if integer(value) not in (1, 2, 3, 17):
-        raise ValueError('unknown gacha reward type')
-    return value
-
-
 def _rates(detail, counts):
     totals = Counter()
     weights = Counter()
     for kind, rarity, count, weight in detail.get('rates', ()):
-        key = _reward_kind(kind), integer(rarity)
+        kind = integer(kind, 1)
+        if kind not in KINDS.values():
+            raise ValueError('unknown gacha resource type')
+        key = kind, integer(rarity)
         totals[key] += integer(count, 1)
         weights[key] += integer(weight)
     if not totals:
         return ()
-    total = sum(weights.values())
-    expected = integer(detail['weightTotal'], 1) if detail.get('stickers') else 10000
-    if counts != totals or total != expected:
+    total_weight = sum(weights.values())
+    expected = detail.get('totalWeight', 10000)
+    if counts != totals or not total_weight or type(expected) is not int or total_weight != expected:
         raise ValueError('invalid gacha composition')
-    return tuple(GachaRate(kind, rarity, totals[kind, rarity], weights[kind, rarity])
+    return tuple(GachaRate(kind, rarity, totals[kind, rarity], weights[kind, rarity], total_weight)
                  for kind, rarity in sorted(totals, key=lambda key: (key[1], key[0])))
-
-
-def _loot(rows, image, *, sticker=False):
-    for key, name, path, count, rate in rows:
-        names = localized(name)
-        if sticker:
-            names = {lang: text.removeprefix('[ステッカー]').strip() for lang, text in names.items()}
-        yield GachaItem(integer(key, 1), names['zh'], image(path), integer(count, 1), _rate(rate), names)
 
 
 def _pool(record, detail, documents, image):
@@ -127,38 +127,68 @@ def _pool(record, detail, documents, image):
     if ticket is not None:
         ticket = integer(ticket, 1)
     prizes, pickups, known = {}, set(record.pickup_cards), True
-    items = tuple(_loot(detail.get('items', ()), image))
-    stickers = tuple(_loot(detail.get('stickers', ()), image, sticker=True))
+    # Older compact caches did not persist the game's publication flag.
+    show = detail.get('showPrizeRatio') is True
     disabled = detail.get('pointConversionDisabled', False)
-    show_ratio = detail.get('singleDrawRates', False)
-    if type(disabled) is not bool or type(show_ratio) is not bool:
-        raise ValueError('invalid gacha display flags')
+    if type(disabled) is not bool or 'stickers' in detail:
+        raise ValueError('invalid or ambiguous gacha detail')
+    items, expected_item_rates = [], Counter()
+    for item in detail.get('items', ()):
+        # Old schema-2 cache rows contain only the original Item resource.
+        kind, key, name, path, count, rate = item if len(item) == 6 else (1, *item)
+        if type(kind) is not int or kind not in NON_CARD:
+            raise ValueError('unknown non-card gacha prize')
+        rate = _rate(rate)
+        expected_item_rates[kind, integer(key, 1), rate] += 1
+        names = localized(name)
+        if kind == 17:
+            names = {lang: text.removeprefix('[ステッカー]').strip() for lang, text in names.items()}
+        items.append(GachaItem(integer(key, 1), names['zh'], image(path), integer(count, 1), rate, names, kind))
+    items = tuple(items)
+    stickers = any(item.resource_type == 17 for item in items)
     counts = Counter()
+    mass = {}
     item_rates = Counter()
     for kind, identity, rarity, rate, up in detail['rewards']:
-        if _reward_kind(kind) in (1, 17):
+        kind = integer(kind, 1)
+        rate = _rate(rate)
+        if kind in NON_CARD:
+            if rarity not in (0, None):
+                raise ValueError('unexpected non-card prize rarity')
             counts[kind, 0] += 1
-            item_rates[kind, integer(identity, 1), _rate(rate)] += 1
+            mass.setdefault((kind, 0), []).append(rate)
+            item_rates[kind, integer(identity, 1), rate] += 1
             continue
+        if kind not in (2, 3):
+            raise ValueError('unknown gacha prize type')
         card = CardRef(kind, integer(identity, 1))
         if card in prizes:
             raise ValueError('duplicate gacha reward')
-        counts[kind, integer(rarity, 1)] += 1
-        prizes[card] = GachaPrize(card, rarity, _rate(rate))
+        key = kind, integer(rarity, 1)
+        counts[key] += 1
+        mass.setdefault(key, []).append(rate)
+        prizes[card] = GachaPrize(card, rarity, rate if show else None)
         if up is True:
             pickups.add(card)
         if type(up) is not bool:
             known = False
-    if item_rates != Counter((kind, item.id, item.rate) for kind, loot in ((1, items), (17, stickers))
-                             for item in loot):
+    if item_rates != expected_item_rates:
         raise ValueError('incomplete item prizes')
     if stickers and prizes:
         raise ValueError('unsupported sticker and card combination')
     rates = _rates(detail, counts)
-    if stickers and not (show_ratio and rates):
+    # Independently check cached rows; older or partial data cannot certify odds.
+    complete = bool(rates) and all(_complete_mass(mass.get((r.resource_type, r.rarity), ()),
+                                                   r.weight / r.total_weight) for r in rates)
+    show = show and complete
+    single = (complete and stickers and record.category == 'ticket' and ticket is not None
+              and type(detail.get('showPrizeRatio')) is bool and detail.get('singleDrawRates') is True
+              and _ordinary_single(detail.get('rule'), detail['draws'], detail.get('pickUpSelectCount')))
+    if stickers and not complete:
         rates = ()
-        items = tuple(replace(p, rate=None) for p in items)
-        stickers = tuple(replace(p, rate=None) for p in stickers)
+    if not (show or single):
+        items = tuple(replace(item, rate=None) for item in items)
+        prizes = {card: replace(prize, rate=None) for card, prize in prizes.items()}
     if not pickups.issubset(prizes):
         raise ValueError('gacha pickup missing from rewards')
     draws = tuple(GachaDraw(integer(d['drawCount'], 1), language(d['currency']), integer(d['price']),
@@ -185,8 +215,8 @@ def _pool(record, detail, documents, image):
     warning = language(detail.get('warning', []), 'ja') if detail.get('rule') == 'slot' else ''
     return replace(record, prizes=tuple(prizes.values()), pool_size=size, draws=draws, ticket_id=ticket,
                    ticket_title=language(detail.get('ticketName', [])), ticket_image=image(detail.get('ticketImage')),
-                   rates=rates, items=items, stickers=stickers, slot_rule=warning,
-                   point_conversion_disabled=disabled,
+                   rates=rates, items=items, slot_rule=warning, show_prize_ratio=show,
+                   single_draw_rates=single, point_conversion_disabled=disabled,
                    ticket_from_event=bool(ticket and 'イベント報酬' in language(detail['appeal'], 'ja')),
                    pickup_cards=tuple(sorted(pickups)), available_relations=relations)
 
@@ -201,7 +231,9 @@ def _offers(shops, currency_type, parse_time, image):
             kind = integer(reward['resourceType'], 1)
             name = language(reward.get('name', []), 'ja')
             sticker = kind == 17 and reward.get('kind') == 'Degree' and name.startswith('[ステッカー]')
-            if kind not in ((2, 3) if currency_type == 7 else (1,)) and not (currency_type == 7 and sticker):
+            background = kind == 18 and reward.get('kind') == 'Background'
+            if kind not in ((2, 3) if currency_type == 7 else (1,)) and not (
+                    currency_type == 7 and (sticker or background)):
                 continue
             if product.get('paymentSteps') or product.get('paymentStepResourceCounts'):
                 continue
@@ -282,7 +314,7 @@ def with_gacha_details(records, documents, identity, parse_time, image):
                 related = ()
             elif kind == 7:
                 related = tuple(p for p in offers if p.currency_id == record.id
-                                and (p.reward_type == 17 or str(p.reward_id) in
+                                and (p.reward_type in (17, 18) or str(p.reward_id) in
                                      documents.get('cards' if p.reward_type == 2 else 'support-cards', {})))
             elif not jp:
                 related = tuple(links.get(record.id, ()))

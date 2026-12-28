@@ -137,6 +137,12 @@ def _wide_head(c, page, height):
 def _arena_head(c, page, board, art):
     c.rig(220)
     event = page['event']
+    if page.get('eventPoints'):
+        c.text(42, 76, page['title'], 69, INK, True, width=855)
+        c.text(c.width - 42, 76, f"活动 #{event['id']}　{_scope(page)}", 43, _UP, True,
+               align='right', width=c.width - 958)
+        _timings(c, 42, 166, c.width - 84, page['labels'], 40)
+        return
     offset = 42 if page.get('grouped') else 298
     if not page.get('grouped') and not art.paste(c, page.get('logo'), 38, 28, 228, 96):
         logo(c, page['server'], page['band'], 152, 76, 228, 96, board['title'])
@@ -178,7 +184,7 @@ def _arena_plot(c, page, plot, y):
         c.text(left - 22, py, number(ap), 33, MUTED, align='right', width=left - 40)
     fmt = ('%m/%d' if span >= 6 * _DAY else '%m/%d %H:%M' if span >= _DAY
            else '%H:%M' if span >= 360_000 else '%H:%M:%S')
-    count = min(6, span // 1000)
+    count = min(4 if page.get('eventPoints') else 6, span // 1000)
     for i in range(count + 1):
         t = first + span * i // max(count, 1)
         c.text(coord(t), bottom + 54, _date(page, t, fmt), 33, MUTED, align='center', width=204)
@@ -292,7 +298,7 @@ def _player(c, row, x, y, width, dense, compact):
                width=(width / len(visible)) - delta - 4)
 
 
-def _arena_profile(c, row, x, cy, width, dense):
+def _arena_profile(c, row, x, cy, width, dense, *, points=False):
     avatar = row.get('favorite') or {}
     face = (80 if dense else 92) if avatar.get('art') or avatar.get('id') else 0
     ident, level = row.get('profileId'), row.get('playerLevel')
@@ -301,7 +307,8 @@ def _arena_profile(c, row, x, cy, width, dense):
     center = cy - (20 if level is not None else 0) - 17*len(changes)
     left = x + face + (14 if face else 0)
     available = width - (left - x)
-    size = 33 if dense else 37
+    size = (45 if dense else 51) if points else (33 if dense else 37)
+    id_size = 39 if points else 27
     parts = wrap(row.get('name'), available, size, True)
     if len(parts) > 2:
         # Preserve every character while keeping the name in two lines.
@@ -309,11 +316,12 @@ def _arena_profile(c, row, x, cy, width, dense):
         split = (len(name) + 1) // 2
         parts = name[:split], name[split:]
     step = size + 7
-    height = len(parts) * step + (34 if ident else 0)
+    line = id_size + 7
+    height = len(parts) * step + (line if ident else 0)
     if parts:
-        c.paragraph(left, center - (17 if ident else 0), parts, size, step, INK, True, width=available)
+        c.paragraph(left, center - (line/2 if ident else 0), parts, size, step, INK, True, width=available)
     if ident:
-        c.text(left, center + (height - 34) / 2, f'ID {ident}', 27, MUTED, width=available)
+        c.text(left, center + (height - line) / 2, f'ID {ident}', id_size, MUTED, width=available)
     if level is not None:
         c.text(x, center + max(height, face) / 2 + 24, f'等级 {level}', 30, MUTED, width=width)
     for index, line in enumerate(changes):
@@ -357,6 +365,8 @@ def _score(c, page, row, right, y, width, height, limits):
         size, shift, gap_size = (48, 44, 33) if dense else (56, 52, 39)
     else:
         size, shift, gap_size = (45, 40, 33) if dense else (49, 45, 35)
+    if score is None and page.get('eventPoints'):
+        c.text(right, top, '—', size, MUTED, True, 'right', width)
     if score is not None:
         prefix = '异常 ' if row.get('abnormal') else ''
         c.text(right, top, prefix + number(int(score)), size, INK, True, 'right', width)
@@ -396,20 +406,21 @@ def _row(c, page, board, art, card_face, x, y, width, height, index, limits, dec
 
     # Reserve the same columns across a board. Missing portraits or slots never
     # shift a player's score or another member's deck into a different position.
-    left = x + (142 if arena else 125)
+    left = x + (187 if page.get('eventPoints') else 142 if arena else 125)
     span = 105 if dense else 114
     deck = x + width - 20 - (5 * span if deck_enabled else 0)
     right = deck - 20
     if arena:
         # An absent calling card gives its space to long player names.
         photo = bool(row.get('thumbnail'))
-        score_width = 220 if deck_enabled else 316
+        score_width = 465 if page.get('eventPoints') else 220 if deck_enabled else 316
     else:
         score_width = (245 if dense else 252) if photo and deck_enabled else 316
     picture_width = (269 if dense else 306) if photo else 0
     picture_x = right - score_width - picture_width - 20
     if arena:
-        avatar, avatar_y = _arena_profile(c, row, left, cy, picture_x - left - 18, dense)
+        avatar, avatar_y = _arena_profile(c, row, left, cy, picture_x - left - 18, dense,
+                                          points=page.get('eventPoints'))
     else:
         compact = not deck_enabled and not photo
         _player(c, row, left, cy, picture_x - left - 16, dense, compact)

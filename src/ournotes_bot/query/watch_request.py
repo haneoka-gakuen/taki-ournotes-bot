@@ -14,7 +14,7 @@ from ..domain.regions import REGION_ALIASES, REGIONS, ranking_tokens
 from ..domain.ranking_window import RankingWindow, extract_window
 from ..domain.watch_activity import REST_MINUTES
 from .ranking_options import PeriodScope, band_selection, extract_count, normalize_targets, period_scope
-from .ranking_positions import KEY_POSITIONS, select_positions
+from .ranking_positions import KEY_POSITIONS, PT_POSITIONS, select_positions
 from .ranking_periods import SONG_SCOPES, extract_period_ids
 
 
@@ -144,11 +144,11 @@ def _one(values, message):
     return next(iter(values), None)
 
 
-def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查岗'):
+def parse_watch(arguments, *, points=False, arena=False, default='jp', now=None, action='查岗'):
     text = normalize_targets(ranking_tokens(arguments)).replace('歷史', '历史').replace('記錄', '记录')
     if len(text) > 1024:
         raise ValueError('筛选条件过长，请精简后再查询。')
-    if not arena and action not in ('查岗', '查崗', '历届对比', '档线走势'):
+    if not (arena or points) and action not in ('查岗', '查崗', '历届对比', '档线走势'):
         raise ValueError(usage())
     if {'稼动', '稼動', '查岗', '查崗', '分速表', '时速表', '查睡觉', '查睡覺', '查睡眠', '前十竞速',
             '前十競速', '竞速', '双人竞速', '人数', '段位分布'}.intersection(text.split()):
@@ -262,10 +262,10 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
         raise ValueError('请指定一期，或用历史筛选多期。')
     positions = ()
     if periods or trend:
-        choice, rest = select_positions(rest, 999_999_999 if arena else 100)
+        choice, rest = select_positions(rest, 999_999_999 if arena or points else 100)
         if choice.mode == 'range':
             raise ValueError('历届对比请指定档位，例如 单档 T10 历史。')
-        positions = (choice.target,) if choice.target else (choice.positions or KEY_POSITIONS)
+        positions = (choice.target,) if choice.target else (choice.positions or (PT_POSITIONS if points else KEY_POSITIONS))
     # Exact days filter observations. A month still selects periods by their opening date.
     if anchor_dates and mode in ('main', 'records') and all(lo == hi for lo, hi in anchor_dates.ranges):
         mode = 'records'
@@ -277,9 +277,9 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
             scopes.append(SONG_SCOPES[token])
         elif match := re.fullmatch(r'([tT]?)([1-9][0-9]{0,19})', token):
             number = match[2]
-            if not match[1] and 10 <= len(number) <= (19 if arena else 20):
+            if not match[1] and 10 <= len(number) <= (19 if arena or points else 20):
                 targets.append((None, number))
-            elif int(number) <= (999_999_999 if arena else 100):
+            elif int(number) <= (999_999_999 if arena or points else 100):
                 targets.append((int(number), None))
             else:
                 raise ValueError('请使用有效名次或纯数字玩家 ID。' + usage(arena))
@@ -299,6 +299,8 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
     if len(targets) != 1:
         raise ValueError(usage(arena, action))
     scope = _one(scopes, '请保留一种榜单选择。') or 'all'
+    if points and scopes:
+        raise ValueError('请保留一种榜单选择。')
     if periods or trend:
         if scope == 'song':
             raise ValueError('历届对比请指定总榜档位，例如 /查榜线 总榜 单档 T10 历史 id3-7。')

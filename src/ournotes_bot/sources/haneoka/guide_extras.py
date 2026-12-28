@@ -6,6 +6,7 @@ import logging
 import re
 
 from ...domain.activity_infographic import exact_id, source_date, source_name
+from ...domain.activity_guide import event_special_rewards, event_special_rewards_pending
 from ...domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..errors import ChartDataError
 from .catalog_assets import asset_url
@@ -109,6 +110,16 @@ def guide_extras(data, resource, check_cancelled):
     event, identity = data.event, data.identity
     server = identity['server']
     pending = False
+    try:
+        if 'rewards' in event:
+            event_special_rewards(event)
+        # Both resource catalogs must supply the special table; do not
+        # interpret a missing table as zero rewards. Regional selection is
+        # evaluated by the individual renderer/worker, not this shared capture.
+        pending = event_special_rewards_pending(event)
+    except _DATA_ERRORS as exc:
+        pending = True
+        logger.warning('Activity special reward projection pending type=%s', type(exc).__name__)
     try:
         reviewed = _reviewed_trial(event, server, data.master)
     except _DATA_ERRORS:

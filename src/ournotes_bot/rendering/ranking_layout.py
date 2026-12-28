@@ -111,12 +111,15 @@ def card_face(c, card, kind, identity, x, y, w, h, art, *, level, rank, growth):
 
 def render_sheet(sheet) -> bytes:
     """Render a single captured song or Arena roster without resolving any URLs."""
+    if sheet.template == 'point-lines':
+        from .point_lines import render_lines
+        return render_lines(sheet.model)
     return paint(sheet, card_face)
 
 
 def render(answer, *, assets, load, display_time, server_label, timezone_label, catalogs=({}, {}),
            bonus_marks=(), song_bands=None, load_profile=None, catalog=None):
-    if answer.event is None or answer.message or answer.request.numeric_only or not (answer.boards or answer.total):
+    if answer.event is None or answer.message or answer.request.numeric_only or not (answer.boards or answer.total or answer.point_board):
         return ()
     from .cutoff_html import cutoff_sheets
 

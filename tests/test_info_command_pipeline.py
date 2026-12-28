@@ -122,7 +122,7 @@ class InfographicPipelineTests(unittest.TestCase):
         live = Mock(foreground_active=False)
         live.event.return_value = SimpleNamespace(event_id='7', title='挑战', start_ms=100000, end_ms=200000,
                                                  songs=(), metadata_version='r1')
-        data = InfographicData({}, None, (), None, {'server': 'jp'}, {})
+        data = InfographicData({}, None, (), None, {'server': 'jp', 'releaseId': 'fixture', 'sourceId': 'master'}, {})
         source = Mock()
         source.capture.side_effect = [ScoreUnavailable(data), data]
         old, new = b'\xff\xd8old\xff\xd9', b'\xff\xd8new\xff\xd9'
@@ -136,7 +136,7 @@ class InfographicPipelineTests(unittest.TestCase):
             self.assertFalse(store.current_layout(period))
             self.assertEqual(worker.refresh()['code'], 'incomplete')
             self.assertEqual(store.image(period), old)
-            self.assertEqual(worker.refresh()['code'], 'cached')
+            self.assertEqual(worker.refresh()['code'], 'incomplete')
             clock.return_value += 901
             self.assertEqual(worker.refresh()['code'], 'ready')
             self.assertEqual(store.image(period), new)
@@ -416,7 +416,8 @@ class InfographicPipelineTests(unittest.TestCase):
             source.capture.assert_not_called()
 
             live.event.return_value = event
-            source.capture.side_effect = [ChartDataError('activity detail identity not ready'), SimpleNamespace(event={})]
+            source.capture.side_effect = [ChartDataError('activity detail identity not ready'),
+                                          SimpleNamespace(event={}, identity={'server':'intl','releaseId':'fixture','sourceId':'master'})]
             with self.assertRaises(ChartDataError):
                 worker.refresh(server='tw')
             self.assertEqual(store.period(), last)
@@ -426,7 +427,7 @@ class InfographicPipelineTests(unittest.TestCase):
             source.capture.assert_called_with(current, ())
             self.assertEqual(store.period(), current)
             self.assertEqual(store.lookup()[1], jpg)
-            self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
+            self.assertEqual(worker.refresh(server='tw')['code'], 'incomplete')
             self.assertEqual(source.capture.call_count, 2)
 
     def test_repeated_cards_share_art_and_keep_attribute_and_badge_on_top(self):
@@ -476,6 +477,7 @@ class InfographicPipelineTests(unittest.TestCase):
         jpg = b'\xff\xd8data\xff\xd9'
         render = Mock(return_value=jpg)
         source = Mock()
+        source.capture.return_value = SimpleNamespace(event={}, identity={'server':'jp','releaseId':'fixture','sourceId':'master'})
         with tempfile.TemporaryDirectory() as directory:
             worker = ActivityInfographic(repository, directory=directory, source=source,
                                          clock=lambda: 201, render=render)
@@ -497,8 +499,10 @@ class InfographicPipelineTests(unittest.TestCase):
         original = b'\xff\xd8original\xff\xd9'
         corrected = b'\xff\xd8corrected\xff\xd9'
         render = Mock(return_value=original)
+        source = Mock()
+        source.capture.return_value = SimpleNamespace(event={}, identity={'server':'jp','releaseId':'fixture','sourceId':'master'})
         with tempfile.TemporaryDirectory() as directory:
-            worker = ActivityInfographic(repository, directory=directory, source=Mock(),
+            worker = ActivityInfographic(repository, directory=directory, source=source,
                                          clock=lambda: 150, render=render)
             self.assertEqual(worker.refresh()['code'], 'ready')
             old_period = worker.store.period()
@@ -532,7 +536,7 @@ class InfographicPipelineTests(unittest.TestCase):
             live = Mock(foreground_active=False)
             live.event.return_value = event
             repository = SimpleNamespace(event_cutoffs=live)
-            data = SimpleNamespace(event={})
+            data = SimpleNamespace(event={}, identity={'server':'jp','releaseId':'fixture','sourceId':'master'})
             source = Mock()
             source.capture.side_effect = [ChartDataError('pending rewards'), data]
             jpg = b'\xff\xd8data\xff\xd9'

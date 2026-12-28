@@ -1206,7 +1206,8 @@ class CatalogTests(unittest.TestCase):
 
         jp = self.saved["documents"]["jp"]
         jp["catalog"]["resources"]["gacha"] = {"count": 1}
-        entry = {"id": "73", "kind": "gacha", "title": ["道具招募"], "featured": [], "category": "ticket"}
+        entry = {"id": "73", "kind": "gacha", "title": ["道具招募"], "featured": [], "category": "ticket",
+                 "startAt": [1700000000000]}
         jp["gacha"] = {"73": entry}
         sticker = dict(resourceType=17, kind="Degree", resourceId=5, name=["[ステッカー]星空"], count=1,
                        rate=.25, pickup=False)
@@ -1242,9 +1243,13 @@ class CatalogTests(unittest.TestCase):
             self.assertNotIn(text, answer.public_text)
         view = answer.views[0]
         model = build_event_gacha(view, lambda _: None).model["detail"]
-        self.assertEqual([(p["id"], p["name"]) for p in model["stickers"]], [(6, "远方"), (5, "星空")])
-        self.assertEqual([(p["id"], p["quantity"]) for p in model["items"]], [(5, 25)])
-        self.assertEqual([p["prob"] for p in model["items"] + model["stickers"]], ["50%", "25%", "25%"])
+        stickers = [p for p in model["items"] if p["kind"] == "Degree"]
+        items = [p for p in model["items"] if p["kind"] == "Item"]
+        self.assertTrue(model["singleDrawRates"])
+        self.assertFalse(model["showPrizeRatio"])
+        self.assertEqual([(p["id"], p["name"]) for p in stickers], [(6, "远方"), (5, "星空")])
+        self.assertEqual([(p["id"], p["quantity"]) for p in items], [(5, 25)])
+        self.assertEqual([p["prob"] for p in items + stickers], ["50%", "25%", "25%"])
         self.assertEqual([(g["kind"], g["prob"]) for g in model["groups"]], [("Item", "50%"), ("Degree", "50%")])
         self.assertFalse(model["shops"] or model["picks"])
         self.assertTrue(render_sheet(view, None))
@@ -1302,10 +1307,15 @@ class CatalogTests(unittest.TestCase):
             resource = urlsplit(url).path.split("/")[-1]
             ids = parse_qs(urlsplit(url).query).get("id", [])
             if resource == "gacha" and ids:
-                value = {"items": {key: dict(jp["gacha"][key], ticketItem={"id": int(key)+100},
-                    rewards=[{"resourceType": 2, "resourceId": 51, "rarity": 4, "rate": rate, "pickup": False},
-                             {"resourceType": 3, "resourceId": 51, "rarity": 4, "rate": 1-rate, "pickup": False}])
-                    for key, rate in (("71", 0.25), ("72", 0.5))}, "missing": []}
+                def pool(key, rate):
+                    prizes = [{"resourceType": kind, "resourceId": 51, "rarity": 4, "rate": chance,
+                               "pickup": False, "count": 1} for kind, chance in ((2, rate), (3, 1-rate))]
+                    groups = [{"resourceType": name, "rarity": 4, "rate": prize["rate"],
+                               "weight": int(prize["rate"]*10000), "prizes": [prize]}
+                              for name, prize in zip(("MemberCard", "SupportCard"), prizes, strict=True)]
+                    return dict(jp["gacha"][key], ticketItem={"id": int(key)+100},
+                                showPrizeRatio=True, rewards=prizes, rates=groups)
+                value = {"items": {key: pool(key, rate) for key, rate in (("71", 0.25), ("72", 0.5))}, "missing": []}
             elif resource == "exchange":
                 entry = {"category": ["SPシール交換所"], "id": "91"}
                 shop = dict(entry, currency={"resourceType": 1, "resourceId": 543},
@@ -1322,13 +1332,16 @@ class CatalogTests(unittest.TestCase):
         self.repo.fetch = fetch
         bot = self.main_repo()
         bot.load(refresh=True)
-        first = resolve_command("/查卡池 71", bot).info.text
-        second = resolve_command("/查卡池 72", bot).info.text
-        self.assertIn("可抽 25%", first)
-        self.assertIn("可抽 75%", first)
-        self.assertIn("42 SP 贴纸", first)
-        self.assertEqual(second.count("可抽 50%"), 2)
-        self.assertNotIn("42 SP 贴纸", second)
+        first = resolve_command("/查卡池 71", bot).info
+        second = resolve_command("/查卡池 72", bot).info
+        self.assertIn("可抽 每张 25%", first.text)
+        self.assertIn("可抽 每张 75%", first.text)
+        self.assertIn("42 SP 贴纸", first.text)
+        for answer, expected in ((first, [.25, .75]), (second, [.5, .5])):
+            self.assertEqual(sorted(row.prize_rate for row in answer.views[0].rows
+                                    if row.reference and row.prize_rate is not None), expected)
+        self.assertIn("可抽 每张 50%", second.text)
+        self.assertNotIn("42 SP 贴纸", second.text)
         bot.load(refresh=True)
         self.assertEqual(calls, ["gacha", "exchange", "exchange"])
 

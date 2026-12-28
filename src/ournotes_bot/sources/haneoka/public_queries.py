@@ -191,6 +191,18 @@ class PublicQueries:
         self._history_reads = {}
         self.on_arena_release = None
 
+    def event_point_page(self, event, first, deadline, *, background=False):
+        from .event_points import page
+        return page(self, event, first, deadline, background=background)
+
+    def event_point_player(self, event, profile, deadline):
+        from .event_points import player
+        return player(self, event, profile, deadline)
+
+    def event_point_timeline(self, event, position, deadline, *, pages=4):
+        from .event_points import timeline
+        return timeline(self, event, position, deadline, pages=pages)
+
     def _acquire(self, deadline, limited, background):
         with self._capacity:
             if not background:

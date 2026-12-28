@@ -180,9 +180,10 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
     decorate_event(model["event"], catalog, event.server, event.source, event.metadata_version, files, load)
     for board, group in zip(boards, details):
         total = board is answer.total
+        points = answer.request.board_scope == "points"
         stats = answer.movement(board)
         song = None
-        if not total:
+        if not total and not points:
             jacket = board.song.jacket
             song = {"id": board.song.music_id, "title": board.song.title or f"曲目 {board.song.music_id}",
                     "band": (song_bands or {}).get(str(board.song.music_id)),
@@ -191,7 +192,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
         rows = []
         if reason := answer.unavailable_song(board):
             label = "数据已过期" if reason == "stale" else "暂未获取"
-            model["boards"].append(dict(title=f"{label} · {song['title']}", song=song, rows=[],
+            model["boards"].append(dict(title=f"{label}　{song['title']}", song=song, rows=[],
                                         status="", **_clock(None, None)))
             continue
         for p, detail in zip(ranks, group):
@@ -203,7 +204,7 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
                                                                 and score > answer.score_display_limit),
                              gap=_exact(answer.gap(board, p)), thumbnail=profiles.get((board.player_id(p), _thumbnails(detail))),
                              **_changes(stats, p), **_identity(detail, catalogs, art)))
-        model["boards"].append(dict(title=song["title"] if song else "总榜", song=song, rows=rows,
+        model["boards"].append(dict(title="活动积分榜" if points else song["title"] if song else "总榜", song=song, rows=rows,
                                     status="", **_clock(stats, observed)))
     model["notes"] = []
     return _sheet(model, files)
@@ -211,6 +212,10 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
 
 def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, timezone_label=None,
                   catalogs=({}, {}), song_bands=None, load_profile=None, catalog=None):
+    if answer.point_board is not None:
+        yield _point_sheet(answer.event, answer.point_board)
+        if not answer.boards and not answer.total:
+            return
     boards = ((answer.total,) if answer.total else ()) + answer.boards
     visible = [b for b in boards if any(b.score(i) is not None for i in answer.ranks)
                or answer.unavailable_song(b)]
@@ -222,6 +227,29 @@ def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, time
         yield _event_page(answer, visible[i * per_page:(i + 1) * per_page], assets=assets, load=load, catalogs=catalogs,
                           catalog=catalog, song_bands=song_bands, server_label=server_label, load_profile=load_profile, budget=budget,
                           pages=f"{i + 1}/{count}" if count > 1 else "")
+
+
+def _point_sheet(event, result):
+    if result.lines:
+        from .point_lines import point_sheet
+        return point_sheet(event, result.lines)
+    from .arena_panels import position_summary
+
+    region = REGIONS[event.server]
+    heading, changes = position_summary(result, event.server, event.end_ms, event=True)
+    profiles = dict(result.profiles)
+    rows = []
+    for row in result.rows:
+        gap, gains = changes[row.position]
+        rows.append(dict(position=row.position, rank=row.rank, suffix=rank_suffix(row.rank),
+                         profileId=profiles.get(row.position), name=row.name or "", score=_exact(row.ap),
+                         gap=_exact(gap), gains=[_exact(v) for v in gains], cards=[], favorite=None))
+    board = dict(title="累计 PT", rows=rows, song=None, status="")
+    return _sheet(dict(arena=True, eventPoints=True, pages="", filter="", **heading,
+                       event=dict(id=event.event_id, title=event.title, start=event.start_ms, end=event.end_ms),
+                       server=event.server, region=region.label, zone=region_hours(region), timezone=region.zone_label,
+                       positions=[r.position for r in result.rows], selection=result.target, boards=[board],
+                       mode={"lines": "detail", "board": "list"}.get(result.view, result.view), notes=[]), {})
 
 
 def build_cutoff(answer, **options) -> HtmlSheet | None:

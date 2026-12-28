@@ -147,7 +147,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         page, = cutoff_sheets(answer, assets={}, load=None, server_label='日服')
         first, missing, last = page.model['boards']
         self.assertEqual([len(b['rows']) for b in (first, missing, last)], [21, 0, 21])
-        self.assertEqual(missing['title'], '暂未获取 · ' + event.songs[1].title)
+        self.assertEqual(missing['title'], '暂未获取　' + event.songs[1].title)
         self.assertIsNone(missing['observed'])
         self.assertEqual(first['rows'][10]['position'], 50)
         self.assertEqual(last['rows'][10]['score'], 151)
@@ -159,7 +159,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual(old.status, 'partial')
         page, = cutoff_sheets(old, assets={}, load=None, server_label='日服')
         header = page.model['boards'][1]
-        self.assertEqual(header['title'], '数据已过期 · ' + event.songs[1].title)
+        self.assertEqual(header['title'], '数据已过期　' + event.songs[1].title)
         self.assertEqual(header['rows'], [])
 
     def test_full_sheets_pack_columns_and_keep_partial_results(self):
@@ -568,7 +568,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         overview = self.ask('50-50')
         self.assertEqual([(b.song.challenge_id, b.song.music_id) for b in overview.boards],
                          [('1', '101'), ('2', '101'), ('3', '103')])
-        self.assertIn('歌曲2 · 夢我夢中', overview.text)
+        self.assertIn('歌曲2　夢我夢中', overview.text)
         self.assertEqual(sum(u.endswith('/ranking') for u in self.fx.calls), 3)
 
     def test_supported_range_separators_and_invalid_chinese_numbers(self):  # A07/A18
@@ -635,7 +635,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         pages=render_cutoff(answer)
         text='\n'.join(p.text for p in pages)
         for n in range(1,6):
-            self.assertIn(f'歌曲{n} · 合成歌曲 {n}',text)
+            self.assertIn(f'歌曲{n}　合成歌曲 {n}',text)
 
     def test_flat_large_integer_overview_ticks_have_readable_signs(self):  # A22
         from ournotes_bot.rendering import cutoff_trends

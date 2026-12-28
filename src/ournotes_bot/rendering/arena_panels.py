@@ -311,7 +311,7 @@ def arena_panel(sheet):
     return panel
 
 
-def _single_plots(result, region):
+def _single_plots(result, region, *, event=False):
     out = []
     for trend in result.trends:
         if trend.kind not in ('season', 'day') or not trend.points:
@@ -323,7 +323,8 @@ def _single_plots(result, region):
         first, last = points[0][0], points[-1][0]
         extent = _span((first, last), region) if day else '–'.join(dict.fromkeys(
             stamp(t, region, '%m/%d') for t in (first, last)))
-        out.append(dict(title='昨日以来 AP' if day else '本季 AP', range=f'{len(points)} 个观测点　{extent}',
+        title = ('昨日以来 PT' if day else '本期 PT') if event else ('昨日以来 AP' if day else '本季 AP')
+        out.append(dict(title=title, range=f'{len(points)} 个观测点　{extent}',
                         color=RISE if day else '#80caff', points=points, segments=_segments(trend.points)))
     return out
 
@@ -339,7 +340,10 @@ def overview_window(views):
 
 def solo_summary(sheet, *, clocks=None):
     """Changes in a fixed AP cutoff are distinct from the history of its current owner."""
-    result, region = sheet.standings, sheet.region
+    return position_summary(sheet.standings, sheet.region, sheet.end, sheet=sheet, clocks=clocks)
+
+
+def position_summary(result, region, end, *, event=False, sheet=None, clocks=None):
     singles = result.view == 'lines' and len(result.rows) == 1
     compare = result.view == 'overview' or singles
     trends = {t.position: t for t in result.trends if t.kind == 'day'}
@@ -350,7 +354,7 @@ def solo_summary(sheet, *, clocks=None):
             observed.append(row.observed_ms)
         prior, bars = None, ()
         if row.state == 'value' and row.observed_ms and row.ap is not None:
-            prior, bars = _position_change(row, trends.get(row.position), sheet.end, region)
+            prior, bars = _position_change(row, trends.get(row.position), end, region)
         if prior:
             comparisons.append(prior[0])
         gap = (row.ap - prior[1] if prior else None) if compare else row.gap
@@ -372,6 +376,8 @@ def solo_summary(sheet, *, clocks=None):
         labels.append(('分差基准', base))
     if observed:
         labels.append(('观测', _span(observed, region)))
+    if event:
+        return dict(title='PT ' + title, labels=labels, seasonDates=[], plots=[], color=RISE), rows
     return dict(title=title, labels=labels, seasonDates=season_dates(sheet),
                 plots=_single_plots(result, region) if singles else [],
                 color=BAND_COLORS[result.band - 1]), rows

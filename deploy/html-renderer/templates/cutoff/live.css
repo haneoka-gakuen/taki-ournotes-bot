@@ -131,6 +131,16 @@ main.arena .entry {--line:222px}
 .arena .record .local {display:none}
 .arena .record .name {white-space:normal; line-height:1.12; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical}
 .arena .streak i.plus {color:var(--band)}
+/* PT has no deck or profile image. Use that space for names and values. */
+main.arena .points .entry {--score:465px; --rail:188px; --line:187px}
+.points .record {grid-template-rows:auto auto; grid-template-areas:"face name" "face pid"; row-gap:8px}
+.points .record .traits {display:none}
+.points .record .name {font-size:54px}
+.points .record .pid {font-size:40px}
+.points .values {grid-template-rows:auto auto auto; row-gap:4px}
+.points .values .streak:not(:has(.plus,.minus,.flat)),.points .gap:has(span:empty) {display:none}
+.points .values .score {font-size:62px}
+.points .values .gap,.points .rail {font-size:46px}
 .arena .ap-plot {padding:36px 30px 15px; border-top:2px solid #444760}
 .ap-plot h2 {display:flex; justify-content:space-between; align-items:center; padding-inline:14px; font-size:50px}
 .ap-plot h2 span {font-size:40px; color:var(--soft); font-weight:465}

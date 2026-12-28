@@ -84,6 +84,9 @@ RANKING_FILES = (
     '../rendering/player_watch.py', '../rendering/watch_pillow.py',
     '../rendering/ranking_html_assets.py', '../rendering/ranking_layout.py', '../rendering/ranking_pillow.py',
 )
+RANKING_FILES += ('../domain/point_forecasting.py', '../domain/point_lines.py',
+                  '../query/point_watch.py', '../query/event_points.py', '../rendering/point_lines.py',
+                  '../sources/haneoka/event_points.py', '../sources/point_experiment.py', 'point_sampling.py')
 CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 QUERY_CODE_FILES += CATALOG_QUERY_FILES + RANKING_FILES
 CODE_FILES += ('../domain/calculator.py',)

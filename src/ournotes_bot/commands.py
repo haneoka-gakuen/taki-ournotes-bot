@@ -611,6 +611,11 @@ def resolve_command(content: str, repository: SongRepository, *,
         subcommand = arguments.split(None, 1)
         if head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff":
             from .query.ranking_options import secondary
+            if head != "查激奏榜线" and hasattr(getattr(repository, 'public_queries', None), 'event_point_page'):
+                from .query.point_watch import point_action
+                result = point_action(arguments, repository, CURRENT_REGION.get().code)
+                if result is not None:
+                    return CommandResult(("player_watch", "", None), watch=result)
             comparison = secondary(arguments, head == "查激奏榜线")
             if (comparison and comparison[0] == '档线走势' and head != "查激奏榜线"
                     and getattr(getattr(repository, 'event_cutoffs', None), 'player_observations', None) is None):
@@ -627,7 +632,14 @@ def resolve_command(content: str, repository: SongRepository, *,
         if apply_ranking_region:
             arguments = ranking_arguments(arguments, CURRENT_REGION.get().code)
         if head in {"查榜线", "榜线", "查榜線", "榜線"}:
-            answer = execute_cutoff(parse_cutoff(f"{head} {arguments}"), repository)
+            request = parse_cutoff(f"{head} {arguments}")
+            if (request.error and getattr(repository.event_cutoffs, 'source', '') == 'haneoka'
+                    and hasattr(getattr(repository, 'public_queries', None), 'event_point_page')):
+                # Unqualified deep positions belong only to the PT board.
+                deep = parse_cutoff(f"{head} PT {arguments}")
+                if not deep.error and (deep.target_rank or min(deep.ranks, default=0)) > 100:
+                    request = deep
+            answer = execute_cutoff(request, repository)
             if answer.choices:
                 return CommandResult(("event_cutoff", "", None), info=answer.choices)
             return CommandResult(("event_cutoff", "", answer.request.rank), cutoff=answer)

@@ -92,13 +92,13 @@ def rank_text(rank):
     return f'T{rank}' if rank else '—'
 
 
-def _achievement(row, arena):
+def _achievement(row, arena, points=False):
     if not row.entry:
         return row.state
     rank = rank_text(row.entry.rank)
     if row.state:
         rank = f'{row.state}（末次 {rank}）'
-    return f'{rank}  {row.entry.score:,}' + (' AP' if arena else '')
+    return f'{rank}  {row.entry.score:,}' + (' PT' if points else ' AP' if arena else '')
 
 
 def _deck_text(detail):
@@ -120,6 +120,7 @@ class WatchAnswer:
     arena_release: str = ''
     arena_source_id: str | None = None
     title: str = ''
+    points: bool = False
 
     @property
     def heading(self):
@@ -148,7 +149,7 @@ class WatchAnswer:
             if not row.entry:
                 lines.append(f'{row.board.title}  {row.state}')
                 continue
-            lines.append(f'{row.board.title}  {row.entry.name or ""} ID {row.profile}  ' + _achievement(row, self.arena))
+            lines.append(f'{row.board.title}  {row.entry.name or ""} ID {row.profile}  ' + _achievement(row, self.arena, self.points))
             if row.visible:
                 lines.append('观测于 ' + datetime.fromtimestamp(row.visible / 1000, region.tz).strftime('%m/%d %H:%M'))
             if row.best:
@@ -162,7 +163,8 @@ class WatchAnswer:
             for block in data.blocks:
                 lines.extend(block.lines())
             if self.arena and self.mode == 'main' and (data.metrics or not row.daily_history):
-                lines.append('观测时间  AP 变化  AP  名次' if row.records else 'AP 变化  暂无')
+                unit = 'PT' if self.points else 'AP'
+                lines.append(f'观测时间  {unit} 变化  {unit}  名次' if row.records else f'{unit} 变化  暂无')
             for change in row.records:
                 time = datetime.fromtimestamp(change.stamp / 1000, region.tz).strftime('%m/%d %H:%M')
                 delta = ('首次观测' if change.initial else '—' if change.delta is None else f'{change.delta:+,}' if change.delta else '0')
@@ -187,7 +189,7 @@ class WatchAnswer:
                 if all(row.state == '未进前百' for row in rows):
                     lines.append('全部榜外')
                 else:
-                    lines.extend(f'{row.board.title}  {_achievement(row, self.arena)}' for row in rows)
+                    lines.extend(f'{row.board.title}  {_achievement(row, self.arena, self.points)}' for row in rows)
         return '\n'.join(lines)
 
 
@@ -334,7 +336,7 @@ def _rank_breaks(frames, trend, joined):
 
 
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
-              mode: str, region: str, arena: bool, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
+              mode: str, region: str, arena: bool, event_points=False, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
     last = frames[-1] if frames else None
     if not last or not profile:
@@ -412,7 +414,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     trend = _trend(points, offset, end)
     rank_breaks = ()
     if arena and mode in ('main', 'activity', 'rest'):
-        observations = samples(frames, profile, period)
+        observations = samples(frames, profile, period, allow_zero=event_points)
         if mode == 'main':
             measurement = rates(observations, last.stamp)
             joined = set()

@@ -43,7 +43,7 @@ from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
 from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, can_reuse_web_reply, catalog_profile_question, fixed_role_question, independent_topics,
-                          multi_song_setup, multiple_questions, premiere_question, previous_team_question,
+                          direct_guide, multi_song_setup, multiple_questions, premiere_question, previous_team_question,
                           private_context, public_source_question, required_card_setup, requires_public_source,
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
@@ -2631,6 +2631,9 @@ class ChatAgent:
                 content=json.dumps(data,ensure_ascii=False)
             context.append({'role':message['role'],'content':content})
         if work.proactive is None and retain_turn:
+            if (plain_request and pages and not (work.chat_task.goal or work.chat_additions
+                                                  or request.attachments or mechanic or transition)):
+                settings_reply = direct_guide(user_question)
             # Tied QQ timestamps may put older ACKs next to the newest one.
             # The last ACK must reply to the most recent fitted user turn.
             if len(context)>=3 and [m['role'] for m in context[-2:]]==['assistant','user']:
@@ -2646,14 +2649,16 @@ class ChatAgent:
                             and 'image_attachments' not in before):
                         prior = before['text']
                         task = work.chat_task
-                        if previous_team_question(prior) and (not task.goal or task.delivery==answer['message_id']):
+                        if not settings_reply and previous_team_question(prior) and (not task.goal or task.delivery==answer['message_id']):
                             settings_reply = required_card_setup(user_question, prior)
                             song_comparison = (len(task.targets)>=2 and
                                                all(ref.startswith('song:') for ref in task.targets))
                             if not settings_reply and (not task.goal or song_comparison):
                                 settings_reply = multi_song_setup(user_question)
                         unresolved = not (task.goal or directions or pages or settings_reply)
-                        if unresolved:
+                        if unresolved and not request.attachments:
+                            settings_reply = direct_guide(user_question, previous=prior)
+                        if unresolved and not settings_reply:
                             guide = site_page_hint(user_question, previous=prior, delivered=answer['text'])
                             if (not guide and previous_team_question(prior)
                                     and (followup:=site_directions(user_question,continuing=True))):

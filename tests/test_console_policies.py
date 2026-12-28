@@ -4069,7 +4069,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('配队工具', site_page_hint('网站的招募记录在哪里？'))
 
     def test_public_guide_index_keeps_articles_forum_and_tool_separate(self):
-        from ournotes_bot.application.chat_topics import site_page_hint
+        from ournotes_bot.application.chat_topics import direct_guide, site_page_hint
         from ournotes_bot.application.guide_directory import ARTICLES
 
         directory = 'https://haneoka.org/zh-CN/guides/'
@@ -4101,20 +4101,27 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                          '群里昨天发的羽丘攻略在哪？', '学校网站的攻略在哪？', '原神新手攻略在哪？',
                          '演唱会参战攻略在哪？', '帮我登录账号找羽丘攻略', '羽丘女子学园的攻略在哪？'):
             self.assertNotIn(directory, site_page_hint(question), question)
+            self.assertFalse(direct_guide(question), question)
+        for question in ('Haneoka 攻略在哪，顺便问下计分公式？', 'Haneoka 机制解析在哪，扩窗多少毫秒？',
+                         '羽丘攻略在哪？能不能帮我算分？', '羽丘的攻略靠谱吗？'):
+            self.assertFalse(direct_guide(question), question)
+        self.assertFalse(direct_guide('那日服是多少呢？', '国际服机制解析的扩窗攻略在哪？'))
 
     async def test_public_guide_navigation_and_same_speaker_chapter_followup(self):
-        bodies = self.capture_native_bodies()
         self.client.request.return_value = self.result('可以从目录进去。')
         for seq, (user, question, path) in enumerate((
                 ('u1', 'Haneoka 机制解析入口在哪？', '?topic=all'),
                 ('u1', '那扩窗几破呢？', 'just-window/#by-level'),
                 ('u1', '羽丘攻略在哪？', '?topic=all'),
-                ('u2', '那扩窗几破呢？', '')), 1):
+                ('u2', '那扩窗几破呢？', ''),
+                ('u1', '国际服 Haneoka 配队工具使用指南里的 CSV 导入在哪？', 'team-builder-manual/#csv'),
+                ('u1', '那日服呢？', 'team-builder-manual/#csv')), 1):
             self.current_user = user
             plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
-            self.assertEqual(len(attempts), 1, question)
-            prompt = ''.join(m['content'] for m in bodies[-1]['messages'] if m['role'] == 'system')
-            self.assertEqual('/zh-CN/guides/' + path in prompt, bool(path), question)
+            text = plan['parts'][0]['text']
+            self.assertEqual(len(attempts), 0 if path else 1, (question, text))
+            self.assertEqual('https://haneoka.org/zh-CN/guides/' + path in text, bool(path), (question, text))
+            self.assertNotIn('只据此指路', text)
             self.event(plan, 'intent')
             self.event(plan, 'ack')
 

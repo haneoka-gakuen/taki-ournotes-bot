@@ -55,6 +55,21 @@ def _public_guide(text, previous=''):
     return destination
 
 
+def direct_guide(question, previous=''):
+    """Only a standalone navigation request can finish without the model."""
+    text = unicodedata.normalize('NFKC', question).strip().rstrip('。!?')
+    if (len(text) > 120 or _OTHER.search(previous) or _site_private(text) or _site_private(previous)
+            or re.search(r'[。!?;\n]|顺便|另外|同时|还想|以及|再问|还有|帮我算|讲解|解释|总结|'
+                         r'怎么(?:算|打|配)|如何(?:算|打|配)|多少|为什么|什么规则|有几[个次种]|是几|能否|能不能|'
+                         r'对不对|真的吗|靠谱吗|是不是|依据|说了什么|不要|不用|不想|别发|[，,]再|[，,]还|[，,]也', text)):
+        return ''
+    if not re.search(r'入口|[链連][接結]|网址|地址|目[录錄]|在哪|哪[里裡儿兒篇章一]|哪[个個]小[节節]|'
+                     r'上哪|[从從]哪|怎[么麼][进進搜找看]|想[找看读讀]|有哪些专题|求指路|发我|给我', text):
+        if not previous or not re.fullmatch(r'那?[\w ]{1,20}呢', text):
+            return ''
+    return _public_guide(text, previous)
+
+
 def site_page_hint(question, previous='', *, delivered=''):
     """Use an overview for discovery, targeted pages for a specific request."""
     text = unicodedata.normalize('NFKC', question).strip()

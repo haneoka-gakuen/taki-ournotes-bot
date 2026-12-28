@@ -4188,6 +4188,46 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
             self.assertTrue(self.event(plan, 'ack')['recorded'])
 
+    async def test_guide_lookup_keeps_confirmation_separate_from_article_matching(self):
+        from ournotes_bot.application.chat_topics import direct_guide, guide_quantity_parts, site_page_hint
+
+        nav = '羽丘攻略在哪'
+        value = '国际服焰环技能持续26秒吗'
+        chapter = '羽丘攻略《激奏舞台的计分公式与配队取舍》里的「区间名次值多少分」在哪'
+        guide = 'https://haneoka.org/zh-CN/guides/'
+        self.client.request.return_value = self.result('是的，26秒。')
+        for seq, (question, lookup, suffix) in enumerate((
+                (nav + '，' + value + '？', value, '?topic=all'),
+                (value + '？' + nav, value, '?topic=all'),
+                (chapter + '，' + value, value, 'arena-teams/#scoring'),
+                (nav + '，日服星砂加成10%对吗？', '日服星砂加成10%对吗', '?topic=all'),
+                (nav + '，国际服焰环持续26秒？', '国际服焰环持续26秒?', '?topic=all')), 1):
+            with self.subTest(question=question):
+                self.current_user = 'confirm' + str(seq)
+                self.assertFalse(direct_guide(question))
+                destination, field = guide_quantity_parts(question)
+                self.assertEqual(field, lookup)
+                self.assertIn(guide + suffix, destination)
+                self.assertNotIn('account-faq', site_page_hint(question))
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertTrue(attempts)
+                text = plan['parts'][0]['text']
+                self.assertEqual(text.count(guide + suffix), 1, text)
+                self.assertNotIn('26秒', text)
+                self.assertNotIn('10%', text)
+                self.assertNotIn('account-faq', text)
+        for question in (nav + '，国际服开放了吗？', '能跨服吗，' + nav, nav + '，这条是真的吗？',
+                         nav + '，国际服焰环持续26秒。',
+                         nav + '，帮我登录国际服账号', '羽丘社区攻略在哪，' + value):
+            self.assertFalse(direct_guide(question), question)
+            self.assertEqual(guide_quantity_parts(question), ('', ''), question)
+            self.assertNotIn('account-faq', site_page_hint(question), question)
+        self.assertIn(guide + '?topic=all', direct_guide('国际服羽丘攻略在哪'))
+        self.assertIn('/account-faq/', direct_guide('羽丘攻略《国际服与日服的换机、账号继承和星钻余额》在哪'))
+        self.assertIn('/community/forums/guides/', direct_guide('羽丘社区攻略在哪'))
+
     async def test_guide_and_server_followup_keep_separate_subjects(self):
         from ournotes_bot.application.chat_topics import direct_guide, guide_quantity_parts
 

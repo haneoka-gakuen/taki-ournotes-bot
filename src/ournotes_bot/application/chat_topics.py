@@ -42,6 +42,7 @@ def _site_private(text):
     return private_context(audience)
 
 
+_GUIDE_SUBJECT = re.compile(r'攻略|[机機]制解析|使用指南')
 _GUIDE_LOCATION = re.compile(
     r'入口|[链連][接結]|网址|地址|目[录錄]|在哪|哪[里裡儿兒篇章一]|哪[个個]小[节節]|'
     r'上哪|[从從]哪|怎[么麼][进進搜找看]|想[找看读讀]|有哪些专题|求指路|发我|给我')
@@ -57,7 +58,17 @@ def _outside_guide_labels(text, destination):
 
 def _public_guide(text, previous=''):
     destination = guide_directions(text, previous)
-    if _OTHER.search(text) and _OTHER.search(_outside_guide_labels(text, destination)):
+    if not destination:
+        return ''
+    outside = _outside_guide_labels(text, destination)
+    if _OTHER.search(outside):
+        return ''
+    # A complete navigation clause must not borrow a topic or server from
+    # a second request. Only the matched headings may contain punctuation.
+    outside = re.sub(r',\s*帮我查一下$', '', outside)
+    parts = [p.strip() for p in re.split(r'[,?;。\n]', outside) if p.strip()]
+    clauses = [p for p in parts if p not in ('请问', '麻烦', '你好', '谢谢', '想问一下')]
+    if len(clauses) > 1 and any(_GUIDE_LOCATION.search(p) and _GUIDE_SUBJECT.search(p) for p in clauses):
         return ''
     return destination
 
@@ -96,27 +107,40 @@ def direct_guide(question, previous=''):
     return destination
 
 
+_GUIDE_ESTIMATE = re.compile(
+    r'(?:持续(?:时间)?|时长|倍率|概率|加成|上限)(?:是(?:不是)?|为|有)?\s*\d+(?:\.\d+)?\s*'
+    r'(?:秒钟?|分钟|倍|%|次|个)(吗|么|嘛|吧|呢|对吗|对不对|是吗|是真的吗)?$')
+
+
 def guide_quantity_parts(question):
     """Keep a separately requested guide out of the lookup subject."""
-    text = unicodedata.normalize('NFKC', question).strip().rstrip('。!?')
+    original = unicodedata.normalize('NFKC', question).strip()
+    text = original.rstrip('。!?')
     if (len(text) > 200 or _site_private(text) or _OTHER.search(text) or re.search(r'://|www\.|[a-z0-9]\.[a-z]', text, re.I)
-            or not re.search(r'攻略|机制解析|使用指南', text) or not _GUIDE_LOCATION.search(text)):
+            or not _GUIDE_SUBJECT.search(text) or not _GUIDE_LOCATION.search(text)):
         return '', ''
     for cut in re.finditer(r'[,?;。\n]', text):
         left, right = text[:cut.start()].strip(), text[cut.end():].strip()
         for nav, value in ((left, right), (right, left)):
             value = re.sub(r'^(?:顺便|另外|还有|再问)(?:问下|问一下|问)?', '', value)
+            estimate = _GUIDE_ESTIMATE.search(value)
             # Keep a separate server follow-up intact. Only the chat agent may
             # bind it to an acknowledged earlier subject from the same speaker.
             if _GUIDE_SWITCH.fullmatch(value):
                 if re.fullmatch(r'攻略在哪[里儿]?', nav):
                     nav = '羽丘' + nav
             elif (not re.fullmatch(r'[\w ·%+.-]{2,64}', value)
-                    or not re.search(r'多少|多久|几(?:秒|分钟)', value)
+                    or not (estimate or re.search(r'多少|多久|几(?:秒|分钟)', value))
                     or not re.search(r'技能|持续|倍率|概率|加成|上限|时长', value)
                     or re.search(r'攻略|入口|链接|翻译|改写|假设|只要|不用|不要|取消|库存|代抽', value)):
                 continue
             if (direction := direct_guide(nav)) and '/zh-CN/guides/' in direction:
+                if estimate and not estimate[1]:
+                    # Keep the question mark that made a bare value a question.
+                    marker = cut[0] if nav == right else original[-1]
+                    if marker != '?':
+                        continue
+                    value += marker
                 return direction, value
     return '', ''
 

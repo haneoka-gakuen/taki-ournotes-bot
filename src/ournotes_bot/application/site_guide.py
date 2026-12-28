@@ -257,6 +257,7 @@ def _guide_index():
         # chapters that carry 日服 and 国际服 as search aliases.
         headings = [(anchor, heading, _fold(heading), tuple(a for a in aliases if a not in ('日服', '国际服')))
                     for anchor, heading, aliases in chapters]
+        parts = [word for word in parts if word not in ('日服', '国际服')]
         entries.append((key, topic, name, title, parts, headings))
     return entries
 

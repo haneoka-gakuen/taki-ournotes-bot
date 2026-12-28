@@ -1,28 +1,29 @@
 # L3
 # Input: Same-release role-card effects, term references and already verified LIVE bands.
-# Output: Verified searchable Lv.5 facts and corresponding Chinese list wording.
+# Output: Verified skill facts for one level and corresponding Chinese list wording.
 # Pos: Sources / Haneoka Catalog conversion.
 # Effects: Pure projection. Missing or new mechanics use the existing source summary.
 """Bind the approved /查卡 list copy to mechanics rather than individual skills."""
 
 from ...domain.attributes import ATTRIBUTE_NAMES
 from ...domain.skill_facts import SkillFact, live_fact
-from .catalog_text import clean
+from .catalog_text import clean, language
 from .song_traits import MISSIONS
 from .leader_summary import TARGET_DEFAULTS
-from .live_score import life_threshold
 
 COPY = {
     "演01": "+{加分}%",
     "演02": "+{加分}%P",
     "演03": "+{达标加分}% LIFE≥{LIFE门槛}",
     "演04": "+{条件加分}%P 无{失效判定}",
+    "演05": "+{加分}%\n5名{乐队}时改为+{纯团加分}%",
     "队01": "同队全+{加成}%",
     "队02": "同队{能力}+{加成}%",
     "队03": "同队{能力}+{乐队加成}%，同色{能力}+{属性加成}%",
     "队04": "同队{能力}+{乐队加成}%，同技{能力}+{演出类型加成}%",
     "队05": "同队{能力}+{乐队加成}%，同激{能力}+{激奏类型加成}%",
     "队06": "同队{能力}+{乐队加成}%\n{人数上限}名非{排除属性} 全体{能力}+{加成上限}%",
+    "队07": "每名同团队友使全员三维+{每人加成}%\n上限+{加成上限}%，同色成员另+{属性加成}%",
     "激01": "JUST+{增加量}",
     "激02": "JUST累+{累计上限}",
     "激03": "JUST+{达标增量} LIFE≥{LIFE门槛}",
@@ -35,6 +36,7 @@ COPY = {
     "激10": "LUCK+{LUCK点数}pt",
     "激11": "开场充槽+{抽选条累积量}%\n触发{基础概率}%｜LIFE≥{LIFE门槛}时{达标概率}%",
     "激12": "抽选条累积量+{提升比例}% {减损判定}扣血−{减损比例}%",
+    "激13": "JUST+{增加量}\n5名{乐队}时改为+{纯团增量}",
 }
 
 _ATTRIBUTES = {1000: "全", 1001: "技巧", 1002: "形象", 1003: "表演"}
@@ -116,7 +118,7 @@ def lottery_chance(rows, refs):
     return None
 
 
-def _cumulative(refs, ident, kind):
+def cumulative_condition(refs, ident, kind):
     raw = refs["cumulativeConditions"][ident]["raw"]
     if (set(raw) != {"_id", "_skillCumulativeConditionType", "_conditionValues",
                      "_maxCumulativeCount", "_conditionTargetIDs"}
@@ -129,6 +131,25 @@ def _cumulative(refs, ident, kind):
     return step, count, tuple(map(_uint, raw["_conditionTargetIDs"]))
 
 
+def band_tiers(rows, refs):
+    """The normal and all-band bonuses are alternatives, independent of row order."""
+    gains = {}
+    target = None
+    for row in rows:
+        ((kind, positive, args, (ident,)),) = condition_group(refs, row["conditionGroup"])
+        raw = row.get("raw", {})
+        if (kind != 3001 or args or positive in gains or target not in (None, ident)
+                or row.get("targetIds") or not isinstance(raw, dict) or raw.get("_skillTargetIDs")):
+            raise ValueError("inconsistent all-band tiers")
+        target = ident
+        gains[positive] = _uint(row["effectValue"])
+    band = target_selector(refs, target, "_bandID")
+    name = language(refs["targets"][target]["name"])
+    if not name or gains[True] <= gains[False]:
+        raise ValueError("unconfirmed all-band bonus")
+    return band, name, gains[False], gains[True]
+
+
 _STATS = {1000: "All", 1001: "Tec", 1002: "Vis", 1003: "Pfm"}
 _LIVE_TYPES = {1: "分", 2: "血", 3: "P"}
 _TARGET_KEYS = {"_bandID": "同团", _COLOR_TARGET: "同色", _LIVE_TARGET: "同技", _GEKISOU_TARGET: "同激"}
@@ -139,8 +160,14 @@ def _leader_target(row, refs):
     effect = _uint(row["effectType"])
     if row["executeLimitCount"] or row["executeLimitResetConditionGroup"]:
         raise ValueError("limited leader bonus")
+    if effect == 1500 and not ids and not row.get("targetIds"):
+        step, count, targets = cumulative_condition(refs, row["cumulativeConditionId"], 3001)
+        (ident,) = targets
+        if step != 1 or count != 4 or condition_group(refs, row["conditionGroup"]) != ((3000, True, (), targets),):
+            raise ValueError("unconfirmed band teammate count")
+        return "同团", target_selector(refs, ident, "_bandID"), 1000, count
     if effect in _STACK_ATTRIBUTES and not ids:
-        step, count, targets = _cumulative(refs, row["cumulativeConditionId"], 3000)
+        step, count, targets = cumulative_condition(refs, row["cumulativeConditionId"], 3000)
         if not targets or step != 1 or condition_group(refs, row["conditionGroup"]) != ((3000, True, (), targets),):
             raise ValueError("unconfirmed leader stack")
         sample = refs["targets"][targets[0]]["raw"]
@@ -174,8 +201,11 @@ def _leader(skill, rows, refs, card, band_ids):
     # stats by the same amount; adding those two caps would double the gain.
     bonuses = {}
     stack_count = 0
+    teammate_limit = None
     for row in rows:
         key, target, stat, count = _leader_target(row, refs)
+        if row["effectType"] == 1500:
+            teammate_limit = count
         if key in ("异色", "异激"):
             stack_count = count
         group = bonuses.setdefault((key, target), {})
@@ -188,11 +218,13 @@ def _leader(skill, rows, refs, card, band_ids):
         raise ValueError("unsupported leader combination")
     if any(group.keys() != primary.keys() or len(set(group.values())) != 1 for group in bonuses.values()):
         raise ValueError("unequal leader stat caps")
+    if teammate_limit and not any(key == "同色" for key, _ in bonuses):
+        raise ValueError("missing color bonus for band teammate leader")
     base = next(iter(primary.values()))
     total = sum(next(iter(group.values())) for group in bonuses.values())
     stats = tuple(_STATS[k] for k in (1003, 1001, 1002, 1000) if k in primary)
     fact = SkillFact("leaderSkill", skill["id"], "队长", base / 100, total / 100,
-                     stats=stats, targets=tuple(bonuses), band_id=band)
+                     stats=stats, targets=tuple(bonuses), band_id=band, teammate_limit=teammate_limit)
     if band_ids != [band] or len(primary) != 1:
         return fact, ""
     stat = next(iter(primary))
@@ -206,6 +238,8 @@ def _leader(skill, rows, refs, card, band_ids):
         return fact, COPY["队06"].format(能力=ability, 乐队加成=band_bonus, 人数上限=stack_count,
                                        排除属性=excluded, 加成上限=bonus)
     if stat == 1000:
+        if teammate_limit and target == card["cardType"]:
+            return fact, COPY["队07"].format(每人加成=_pct(base // teammate_limit), 加成上限=band_bonus, 属性加成=bonus)
         return fact, ""
     skills = card["resolvedSkills"]
     if key == "同色" and target == card["cardType"]:
@@ -221,10 +255,15 @@ def _live(skill, rows, refs, bands):
     if not bands or len(rows) != len(bands):
         return None, ""
     family = bands[0]["condition"]
-    threshold = life_threshold(refs, rows[0]["conditionGroup"])[0] if family == "life" else None
+    threshold = None
+    if family == "life":
+        ((_, _, (threshold,), _),) = condition_group(refs, rows[0]["conditionGroup"])
     fact = live_fact(skill["id"], bands, threshold)
     if fact is None:
         return None, ""
+    if family == "band":
+        return fact, COPY["演05"].format(加分=_pct(bands[0]["value"]), 乐队=bands[0]["band_name"],
+                                      纯团加分=_pct(bands[1]["value"]))
     key = {"分": "演01", "纯P": "演02", "血": "演03", "条件P": "演04"}[fact.effect]
     shown = _pct(_uint(bands[-1]["value"]))
     return fact, COPY[key].format(加分=shown, 达标加分=shown, LIFE门槛=threshold,
@@ -242,7 +281,7 @@ def _gekisou_shape(row, refs, *, trigger_type, trigger, time=0, condition=(), re
             and condition_group(refs, row["conditionGroup"]) == condition)
 
 
-def _mission_trigger(refs, row, kind, mission):
+def mission_trigger(refs, row, kind, mission):
     trigger = condition_group(refs, row["triggerConditionGroup"])
     ((code, positive, values, (target,)),) = trigger
     if code != kind or not positive or values or target_selector(refs, target, _GEKISOU_TARGET, target_type=5) != mission:
@@ -286,7 +325,7 @@ def _gekisou(skill, rows, refs):
             threshold = _one_value(group, 7005)
             if threshold and _gekisou_shape(first, refs, trigger_type=2, trigger=group):
                 return result("连", COPY["激06"].format(增加量=values[0], 连击门槛=threshold))
-        trigger = _mission_trigger(refs, first, 7020, mission)
+        trigger = mission_trigger(refs, first, 7020, mission)
         params = {"增加量": values[0], "提升比例": _pct(values[0])}
         if len(rows) == 1 and _gekisou_shape(first, refs, trigger_type=2, trigger=trigger):
             return result("纯", COPY[basic].format(**params))
@@ -298,8 +337,8 @@ def _gekisou(skill, rows, refs):
             first, refs, trigger_type=1, trigger=((7000, True, (3,), ()),)):
         return result("点数", COPY["激10"].format(LUCK点数=values[0]))
     if mission == 3 and types == (13002,):
-        trigger = _mission_trigger(refs, first, 7010, mission)
-        step, limit, ids = _cumulative(refs, first["cumulativeConditionId"], 1000)
+        trigger = mission_trigger(refs, first, 7010, mission)
+        step, limit, ids = cumulative_condition(refs, first["cumulativeConditionId"], 1000)
         (target,) = ids
         if (step and target_selector(refs, target, "_judgement", target_type=4) == 6
                 and _gekisou_shape(first, refs, trigger_type=1, trigger=trigger, time=9999,
@@ -307,8 +346,22 @@ def _gekisou(skill, rows, refs):
             cap = values[0] * limit
             return result("叠", COPY["激02"].format(累计上限=cap), maximum=cap)
     if mission == 3 and types == (13000, 13000):
-        trigger = _mission_trigger(refs, first, 7010, mission)
         groups = [condition_group(refs, row["conditionGroup"]) for row in rows]
+        if groups[0] and groups[0][0][0] == 3001:
+            duration = first["activationTimeSecond"]
+            if type(duration) not in (int, float) or not 0 <= duration < float("inf"):
+                return None, ""
+            trigger = mission_trigger(refs, first, 7010 if duration else 7020, mission)
+            if all(_gekisou_shape(row, refs, trigger_type=1 if duration else 2, time=duration, trigger=trigger,
+                                   condition=group, release=() if duration else _SEGMENT_END)
+                   for row, group in zip(rows, groups)):
+                band, name, base, bonus = band_tiers(rows, refs)
+                fact = SkillFact("gekisouSkill", skill["id"], "纯团", base, bonus, "", "JUST",
+                                 band_id=band, duration=duration)
+                prefix = f"前{duration:g}秒 " if duration else ""
+                return fact, prefix + COPY["激13"].format(增加量=base, 乐队=name, 纯团增量=bonus)
+            return None, ""
+        trigger = mission_trigger(refs, first, 7010, mission)
         life = _life_pair(groups)
         if groups == [((2001, False, (life,), ()),), ((2001, True, (life,), ()),)] and all(
                 _gekisou_shape(row, refs, trigger_type=1, trigger=trigger, time=99999, condition=group,
@@ -322,7 +375,7 @@ def _gekisou(skill, rows, refs):
                 _gekisou_shape(row, refs, trigger_type=2, trigger=group) for row, group in zip(rows, groups)):
             return result("血", COPY["激07"].format(达标增量=values[1], LIFE门槛=life), maximum=max(values))
     if mission == 2 and types == (11003, 11003) and values[0] == values[1]:
-        trigger = _mission_trigger(refs, first, 7010, mission)
+        trigger = mission_trigger(refs, first, 7010, mission)
         groups = [condition_group(refs, row["conditionGroup"]) for row in rows]
         life = _life_pair(groups)
         chances = [_one_value(group, 4011) for group in groups]
@@ -337,17 +390,17 @@ def _gekisou(skill, rows, refs):
     return None, ""
 
 
-def _level_five_rows(skill):
-    rows = [row for row in skill["effects"] if row["level"] == 5]
+def _level_rows(skill, level):
+    rows = [row for row in skill["effects"] if row["level"] == level]
     if not rows or len({row["effectId"] for row in rows}) != len(rows):
-        raise ValueError("missing or duplicate Lv.5 skill effects")
+        raise ValueError("missing or duplicate skill effects")
     return rows
 
 
-def member_leader_projection(skill, refs, card, band_ids):
+def member_leader_projection(skill, refs, card, band_ids, level=5):
     """Read all targets, even when the old short list wording is inapplicable."""
     try:
-        rows = _level_five_rows(skill)
+        rows = _level_rows(skill, level)
         if all(set(row["raw"]) == _LEADER_FIELDS for row in rows):
             return _leader(skill, rows, refs, card, band_ids)
     except (KeyError, ValueError, TypeError, IndexError):
@@ -355,10 +408,10 @@ def member_leader_projection(skill, refs, card, band_ids):
     return None
 
 
-def member_skill_projection(kind, skill, refs, live_bands):
+def member_skill_projection(kind, skill, refs, live_bands, level=5):
     """Unknown mechanics keep the existing source summary and no searchable values."""
     try:
-        rows = _level_five_rows(skill)
+        rows = _level_rows(skill, level)
         if kind == "liveSkill":
             return _live(skill, rows, refs, live_bands)
         if kind == "gekisouSkill" and all(set(row["raw"]) == _GEKISOU_FIELDS for row in rows):

@@ -1,6 +1,6 @@
 # L3
 # Input: Same-release member LIVE effects and condition/target references.
-# Output: Verified Lv.5 score bands and a compact Chinese summary.
+# Output: Verified score bands and a compact Chinese summary for one skill level.
 # Pos: Sources / Haneoka Catalog conversion.
 # Effects: Pure projection. Unrecognised score mechanics remain unconfirmed.
 """Project displayed score bands, including the conditional sum in LIVE skill 9."""
@@ -8,6 +8,7 @@ import math
 import re
 
 from .catalog_text import clean
+from .member_list_skill import band_tiers
 
 
 LIVE_TYPES = {2000: "score", 2004: "score", 3001: "life", 12006: "judgement", 15000: "duration"}
@@ -82,6 +83,11 @@ def _project_score(rows, refs, template):
                 low, high = values[::-1] if first[1] else values
                 text = prefix + f"得分{_percent(low)}；发动时 LIFE≥{threshold} 则{_percent(high)}"
                 return [_score_band(value, "life") for value in (low, high)], text
+        if len(rows) == 2:
+            band, name, base, bonus = band_tiers(rows, refs)
+            text = prefix + f"得分{_percent(base)}\n5名成员均为{name}时改为{_percent(bonus)}"
+            return [dict(_score_band(value, "band"), band_id=band, band_name=name)
+                    for value in (base, bonus)], text
     if kinds == {2004} and all(not row.get("conditionGroup")
                                and _judgements(refs, row.get("targetIds", ())) == {5, 6} for row in rows):
         if len(rows) == 1 and not rows[0].get("releaseConditionGroup"):
@@ -98,8 +104,8 @@ def _project_score(rows, refs, template):
     raise ValueError("unconfirmed score bands")
 
 
-def member_live_projection(skill, refs):
-    rows = [row for row in skill.get("effects", ()) if row.get("level") == 5]
+def member_live_projection(skill, refs, level=5):
+    rows = [row for row in skill.get("effects", ()) if row.get("level") == level]
     if not rows or len({row.get("effectId") for row in rows}) != len(rows):
         return [None], None, ""
     categories = list(dict.fromkeys(LIVE_TYPES.get(row.get("effectType")) for row in rows))

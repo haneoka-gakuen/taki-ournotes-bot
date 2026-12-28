@@ -18,7 +18,7 @@ _SUPPORT = ("supportSkill", "gekisouSupportSkill")
 _EFFECTS = {
     "liveSkill": ("分", "纯P", "条件P", "血"),
     "supportSkill": ("延长", "转P", "回血", "免伤", "叠分", "转G"),
-    "gekisouSkill": ("纯", "叠", "连", "点数", "血", "概率", "减伤"),
+    "gekisouSkill": ("纯", "纯团", "叠", "连", "点数", "血", "概率", "减伤"),
     "gekisouSupportSkill": ("叠分", "加分", "扩判", "转P", "保底", "转J", "保连", "回槽"),
 }
 _STATS = ("All", "Pfm", "Tec", "Vis")

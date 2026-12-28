@@ -1,6 +1,7 @@
 """Member details in the five reviewed band themes, from one captured catalog."""
 
 from io import BytesIO
+import re
 
 from PIL import Image
 
@@ -27,6 +28,9 @@ def _skill(kind, role, raw, peer, refs, locale, band, asset):
         description = localized_text(value, "description", locale)
         if not complete or not description:
             raise ValueError("incomplete member skill text")
+        # Separate the cumulative cap for the existing one-value-per-line level tracks.
+        if kind == "leader" and any(".cCon.maxCount" in template for template in raw["description"]):
+            description = re.sub(r"(?<!\n)(?=[(（](?:最大|最高|上限|Max\.?))", "\n", description)
         texts.append(description)
     entry = {
         "kind": kind, "skillId": raw["id"], "role": role, "band": band,

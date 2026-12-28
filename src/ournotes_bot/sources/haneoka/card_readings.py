@@ -1,6 +1,8 @@
 """Lv.5 numeric readings for the two card lists, in captured skill-slot order."""
 from collections import defaultdict
 
+from ...domain.skill_facts import skill_reading
+
 
 def _limit(effect, refs):
     ident = effect.get("cumulativeConditionId")
@@ -83,12 +85,19 @@ def _support(rows, refs):
     return f"最多{cap}次"
 
 
-def tile_reading(kind, skill, refs, live_bands):
+def tile_reading(kind, skill, refs, live_bands, *, fact=None):
     """Only project a known effect family. Keep unknown effects out of the numbers."""
+    if fact is not None:
+        return skill_reading(fact, None, "zh")
     rows = [e for e in skill["effects"] if e["level"] == 5]
     if not rows or len({r["effectId"] for r in rows}) != len(rows):
         return None
     if any(type(e.get("effectValue")) is not int or e["effectValue"] < 0 for e in rows):
+        return None
+    # Two tiers can be mutually exclusive. Never infer a peak when their
+    # conditions could not be verified by the skill projection.
+    if ((len(rows) > 1 or rows[0].get("conditionGroup"))
+            and {row["effectType"] for row in rows} in ({13000}, {15000}, {2001})):
         return None
     if kind == "leaderSkill":
         return _leader(rows, refs)

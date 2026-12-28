@@ -11,7 +11,8 @@ from datetime import datetime
 from PIL import ImageOps
 from ..data import SupportCard, localized_text
 from ..domain.regions import CURRENT_REGION
-from ..domain.skill_facts import skill_ids
+from ..domain.skill_facts import skill_entries
+from .skill_detail_rows import band_rows
 from .haneoka_theme import Canvas, MUTED, ACCENT, SOFT, SURFACE, frame, lines, font, prepared_render_assets
 from .readable_pages import render_parts
 from .image_output import _release_image_memory
@@ -90,7 +91,7 @@ def _render(card,locale,load,shared,game_names,fitted_logo,notice=''):
     identity_lines=lines(identity,identity_width,30)
     header_h=40+len(titlelines)*56+max(44,len(identity_lines)*42)
     blocks.append(('stats',256 if support else 318,stats))
-    ids=skill_ids(card)
+    entries=skill_entries(card)
     levels=card.catalog.get('skill_levels',[])
     for index,skill in sorted(enumerate(card.skills),key=lambda pair:{'liveSkill':0,'gekisouSkill':1,'leaderSkill':2}.get(pair[1].kind,0)):
         desc=localized_text(skill,'description',locale)
@@ -112,7 +113,8 @@ def _render(card,locale,load,shared,game_names,fitted_logo,notice=''):
                 brief=[v['short'] if isinstance(v,dict) else v for v in brief]
                 # Full translated effects supply units and conditions; the short form
                 # is used only for the audited whole-fever duration variant.
-            extracted=table_rows(descriptions)
+            tiers=band_rows(card.catalog,entries[index],locale)
+            extracted=[(row["label"],row["values"]) for row in tiers] if tiers else table_rows(descriptions)
             if brief and all('COMBO获取' in v for v in brief):
                 extracted=[('',[re.search(r'开场(.+)',v).group(1) if '开场' in v else '整个激奏' for v in brief])]
             for label,values in extracted:
@@ -149,7 +151,7 @@ def _render(card,locale,load,shared,game_names,fitted_logo,notice=''):
         if locale=='zh' and skill.kind=='supportSkill':
             role='演出支援'
         heading=ui_label(role,locale)+' · '+name
-        ident=f'ID {ids[index]}' if ids[index] is not None else ''
+        ident=f"ID {entries[index]['id']}" if entries[index] else ''
         width=890-(round(font(34,True,True).getlength(ident))+24 if ident else 0)
         hh=len(lines(heading,width,40,True))*52
         height=hh+len(body)*50+94+(56+sum(r[2] for r in rows) if rows else 0)

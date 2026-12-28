@@ -1,6 +1,6 @@
 # L3
 # Input: SNAP effects with same-release references and verified Chinese Lv.5 text.
-# Output: Searchable Lv.5 facts and approved list copy for recognized support skills.
+# Output: Searchable skill facts and approved Lv.5 list copy for recognized support skills.
 # Pos: Sources / Haneoka Catalog conversion.
 # Effects: Pure projection; no network or per-card overrides.
 
@@ -8,7 +8,8 @@ import re
 from string import Formatter
 
 from ...domain.skill_facts import SUPPORT_EFFECTS, SkillFact
-from .member_list_skill import condition_group, lottery_chance, target_selector
+from .member_list_skill import (condition_group, cumulative_condition, lottery_chance,
+                                mission_trigger, target_selector)
 from .song_traits import MISSIONS
 
 
@@ -79,7 +80,18 @@ _RULES = {
 }
 
 
-def support_list_skill_copy(kind, description, band):
+def support_list_skill_copy(kind, description, band, fact=None):
+    """For a song bonus, band names the verified song target, independent of the wearer."""
+    if fact and fact.song_bonus:
+        if not band or fact.kind != kind:
+            return ""
+        if fact.effect == "延长":
+            return f"演出延长\n其他歌曲+{fact.base:g}s\n{band}歌曲+{fact.maximum:g}s"
+        if fact.effect == "叠分" and fact.increments:
+            base, matched = fact.increments
+            return (f"每次JUST · 累计上限{fact.maximum:g}%\n"
+                    f"其他歌曲+{base:g}%\n{band}歌曲+{matched:g}%")
+        return ""
     text = _without_spaces(description)
     for pattern, summary in _RULES.get(kind, ()):
         match = pattern.fullmatch(text)
@@ -113,9 +125,71 @@ _SUPPORT_VALUES = {
 }
 
 
-def _support_fact(kind, skill, refs):
+def _song_increments(kind, mission, refs, tiers):
+    """4013 tests the song's band. Its negative and positive branches never stack."""
+    other, matched = tiers[False], tiers[True]
+    for row in (other, matched):
+        if (row["triggerType"] != 1 or row["raw"]["_skillTargetIDs"]
+                or row["activationTimeSecond"] or row["effectLimitCount"]
+                or row["executeLimitCount"] or row["executeLimitResetConditionGroup"]
+                or type(row["effectValue"]) is not int or not 0 < row["effectValue"] <= 2**53 - 1):
+            raise ValueError("unsupported song bonus")
+        if kind == "supportSkill" and row["effectType"] == 15000:
+            if (condition_group(refs, row["triggerConditionGroup"]) != ((4010, True, (), ()),)
+                    or row["cumulativeConditionId"] or row["releaseConditionGroup"] or row["maxEffectValue"]):
+                raise ValueError("unsupported song extension")
+        elif mission == "JUST" and row["effectType"] == 2001:
+            mission_trigger(refs, row, 7010, 3)
+            step, limit, (target,) = cumulative_condition(refs, row["cumulativeConditionId"], 1000)
+            if (step != 1 or target_selector(refs, target, "_judgement", target_type=4) != 6
+                    or condition_group(refs, row["releaseConditionGroup"]) != ((7013, True, (), ()),)
+                    or row["maxEffectValue"] != other["maxEffectValue"]
+                    or row["effectValue"] * limit < row["maxEffectValue"]):
+                raise ValueError("unsupported JUST score accumulation")
+        else:
+            raise ValueError("unsupported song effect")
+    normal, bonus = other["effectValue"], matched["effectValue"]
+    if bonus < normal:
+        raise ValueError("inverted song bonus")
+    return (normal / 100, bonus / 100) if mission == "JUST" else None
+
+
+def _wearer_timing(effect, refs, tiers):
+    """Keep trigger thresholds and active time separate from the number of uses."""
+    if effect not in ("转J", "保连"):
+        return {}
+    try:
+        counts, seconds = [], set()
+        for row in (tiers[False], tiers[True]):
+            if condition_group(refs, row["releaseConditionGroup"]) != ((7013, True, (), ()),):
+                return {}
+            if effect == "转J":
+                triggers = condition_group(refs, row["triggerConditionGroup"])
+                (judge_code, positive, (count,), (judge,)), segment = sorted(triggers)
+                code, active, values, (mission,) = segment
+                if ((judge_code, positive) != (1030, True) or not count
+                        or (code, active, values) != (7020, True, ())
+                        or target_selector(refs, mission, "_gekisouMissionType", target_type=5) != 3
+                        or target_selector(refs, judge, "_judgement", target_type=4) != 5):
+                    return {}
+                counts.append(count)
+            else:
+                time = row["activationTimeSecond"]
+                if (type(time) not in (int, float) or not 0 <= time < 99999
+                        or row["triggerType"] != (1 if time else 2)):
+                    return {}
+                mission_trigger(refs, row, 7010 if time else 7020, 1)
+                seconds.add(time)
+        if counts:
+            return {"perfect_counts": tuple(counts)}
+        return {"duration": seconds.pop()} if len(seconds) == 1 else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def _support_fact(kind, skill, refs, level):
     mission = MISSIONS[skill["gekisouMissionType"]] if kind == "gekisouSupportSkill" else ""
-    rows = [row for row in skill["effects"] if row["level"] == 5]
+    rows = [row for row in skill["effects"] if row["level"] == level]
     if len(rows) not in (1, 2) or len({row["effectId"] for row in rows}) != len(rows):
         return None
     (code,) = {row["effectType"] for row in rows}
@@ -127,36 +201,40 @@ def _support_fact(kind, skill, refs):
     if (mission or "live") not in families:
         return None
     chance = lottery_chance(rows, refs) if field == "chance" else None
-    values = {}
-    band = None
+    tiers = {}
+    selector = band = None
     for row in rows:
-        value = chance if field == "chance" else row[field]
-        if type(value) is not int or value <= 0:
-            return None
         group = condition_group(refs, row["conditionGroup"])
         if field == "chance":
             group = [item for item in group if item[0] != 4011]
         enhanced = False
         if group:
             ((condition, enhanced, args, (ident,)),) = group
-            if condition != 5000 or args or len(rows) != 2:
+            if condition not in (5000, 4013) or args or len(rows) != 2:
                 return None
             target = target_selector(refs, ident, "_bandID")
-            if band is not None and target != band:
+            if selector is not None and (condition, target) != (selector, band):
                 return None
-            band = target
+            selector, band = condition, target
         elif len(rows) != 1:
             return None
-        if enhanced in values:
+        if enhanced in tiers:
             return None
-        values[enhanced] = value / divisor
-    return SkillFact(kind, skill["id"], effect, values[False], max(values.values()), unit,
-                     mission, band_id=band)
+        tiers[enhanced] = row
+    values = {key: chance if field == "chance" else row[field] for key, row in tiers.items()}
+    types = (int, float) if field == "activationTimeSecond" else (int,)
+    if any(type(value) not in types or not 0 < value <= 2**53 - 1 for value in values.values()):
+        return None
+    targets = (("歌曲", band),) if selector == 4013 else ()
+    increments = _song_increments(kind, mission, refs, tiers) if selector == 4013 else None
+    timing = _wearer_timing(effect, refs, tiers) if selector == 5000 else {}
+    return SkillFact(kind, skill["id"], effect, values[False] / divisor, max(values.values()) / divisor, unit,
+                     mission, targets=targets, band_id=band, increments=increments, **timing)
 
 
-def support_skill_projection(kind, skill, refs):
-    """Only recognized Lv.5 effects and complete complementary tiers are searchable."""
+def support_skill_projection(kind, skill, refs, level=5):
+    """Project one level's complete complementary tiers. Search defaults to Lv.5."""
     try:
-        return _support_fact(kind, skill, refs)
+        return _support_fact(kind, skill, refs, level)
     except (KeyError, TypeError, ValueError):
         return None

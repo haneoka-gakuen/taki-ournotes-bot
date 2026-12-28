@@ -102,6 +102,38 @@ def skill_record(kind, jp, other, jp_refs, other_refs, level=5):
     return _render_skill(kind, jp, _prepare_skill(jp, other, jp_refs, other_refs), level)
 
 
+def _conditional_levels(fact, skill, refs, row, band_ids, levels):
+    """Use each level's actual effects only when all five describe the same condition."""
+    if not fact or not all(valid for _, valid, _ in levels):
+        return ()
+    kind = fact.kind
+    if not (fact.teammate_limit or kind == "liveSkill" and fact.band_id
+            or kind == "gekisouSkill" and fact.effect == "纯团"
+            or fact.song_bonus or fact.perfect_counts
+            or fact.band_id and fact.effect in ("转G", "免伤", "保连", "回槽")):
+        return ()
+
+    def project(level):
+        if kind == "leaderSkill":
+            result = member_leader_projection(skill, refs, row, band_ids, level=level)
+            return result[0] if result else None
+        if kind in ("supportSkill", "gekisouSupportSkill"):
+            return support_skill_projection(kind, skill, refs, level=level)
+        bands = None
+        if kind == "liveSkill":
+            _, bands, summary = member_live_projection(skill, refs, level=level)
+            if not summary:
+                return None
+        return member_skill_projection(kind, skill, refs, bands, level=level)[0]
+
+    def shape(entry):
+        return (entry.kind, entry.id, entry.effect, entry.mission, entry.band_id, entry.targets,
+                entry.stats, entry.teammate_limit, entry.unit)
+
+    series = tuple(project(level) for level in range(1, 5)) + (fact,)
+    return series if all(entry and shape(entry) == shape(fact) for entry in series) else ()
+
+
 def level1(row, progression, support):
     name = "supportCard" if support else "memberCard"
     levels = [r for r in progression.get(name + "Levels", [])
@@ -303,6 +335,7 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
             list_skill_copy = {}
             member_leader_type = None
             skill_levels = []
+            conditional_levels = {}
             skill_icons = []
             tile_readings = []
             live_score_bands = None
@@ -377,9 +410,13 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
                         just_window_by_skill.append(expands)
                     if support and valid:
                         fact = support_skill_projection(kind, skill, refs)
-                    if support and valid and lang == "zh":
+                    song_target = fact and fact.song_bonus
+                    if support and valid and (lang == "zh" or song_target):
                         band = language(band_names[0]) if links_ready and len(band_names) == 1 else ""
-                        list_copy = support_list_skill_copy(kind, converted.description, band)
+                        if song_target:
+                            target, _ = names("bands", fact.band_id, "bandName", "bandId")
+                            band = language(target)
+                        list_copy = support_list_skill_copy(kind, converted.description, band, fact)
                         if list_copy:
                             short = {**short, "list_copy": list_copy}
                     if not support and valid and kind != "leaderSkill":
@@ -389,7 +426,12 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
                         )
                         if list_copy:
                             list_skill_copy[kind] = list_copy
-                    tile_readings.append(tile_reading(kind, skill, refs, live_score_bands) if valid else None)
+                    if valid and fact and [i for i in slot_values if i] == [skill_id]:
+                        series = _conditional_levels(fact, skill, refs, row, band_ids, levels)
+                        if series:
+                            conditional_levels[kind] = series
+                    reading = tile_reading(kind, skill, refs, live_score_bands, fact=fact) if valid else None
+                    tile_readings.append(reading)
                     compact_skills.append(short)
                     skill_levels.append([entry[0].localized['description'] for entry in levels])
                     skill_icons.append(asset_url(skill['icon'],release) if skill.get('icon') else '')
@@ -409,6 +451,8 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
                        "bands": [language(b) for b in band_names], "categories": cats, "skill_evidence": evidence,
                        "skill_languages": skill_languages, "stats_level1": lv1, "skill_slots": slots,
                        "detail_loaded": complete, "detail_stale": stale, "skill_index_complete": complete}
+            if conditional_levels:
+                catalog["conditional_skill_levels"] = conditional_levels
             if support:
                 if True in just_window_by_skill:
                     catalog["just_window_expand"] = True

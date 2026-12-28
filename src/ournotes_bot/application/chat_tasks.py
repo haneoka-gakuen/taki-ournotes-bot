@@ -201,7 +201,21 @@ def _clock_value(label, clause, sentence, section):
     return bool(note and _CLOCK.search(note[1]) and not _NUMBER.search(note[1]))
 
 
+def _effect_notice_only(clause):
+    # A publication date alone does not describe a skill. Keep dated
+    # claims that also state an effect. Only treat “点” as a clock
+    # when there is an explicit schedule or announcement.
+    tail = clause.partition('效果')[2]
+    remaining, dates = _NOTICE_STAMP.subn('', tail)
+    remaining, actions = _NOTICE_ACTION.subn('', remaining)
+    if actions and not dates:
+        remaining, dates = re.subn(_HOUR + _ZONE, '', remaining)
+    return bool(dates) and not _NOTICE_PART.sub('', remaining)
+
+
 def _label_supported(label, sentence, clause, server, regions, section=''):
+    if label.endswith('效果') and _effect_notice_only(clause):
+        return False
     if _clock_value(label, clause, sentence, section):
         return False
     # Names and numbers must be local. Do not borrow a neighbour's score.
@@ -647,6 +661,10 @@ def _parallel_values(sentence, question, changed=''):
 
 _ZONE = r'(?:\s*[(（](?:北京|日本|当地|东京|服务器|本地)时间[)）])?'
 _DATE_VALUE = _WHEN.pattern + _ZONE
+_NOTICE_STAMP = re.compile(
+    r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE)
+_NOTICE_ACTION = re.compile(r'公告|通知|维护|检修|日期|时间|时刻|公布|发布|调整|更新|变更|开放|生效|上线|开始|结束')
+_NOTICE_PART = re.compile(r'预计|计划|定于|将于|已经|正式|[为是在于的已将前后起至、,，:：()（）\s]')
 _PRIZE = r'[\w·]{1,24}?\s*\d+\s*(?:枚|张|个|次|份|点|颗|件)'
 _DEFER = r'(?:现已|已经|现|已)?(?:延期|延后|推迟|提前|延长)(?:至|到)'
 _AMENDMENT = re.compile(
@@ -1634,7 +1652,7 @@ _REPORTS = ('提示', '说明', '显示', '注明', '标注', '指出', '表明'
 
 _REQUEST_FIELD = re.compile(
     r'持续时间单位|(?:每[日周月年次])?(?:领取|购买|兑换|叠加|使用)上限|触发阈值|'
-    r'速度加成|加分倍率|触发条件|(?:生效|触发)时间单位|'
+    r'速度加成|加分倍率|伤害倍率|触发条件|(?:生效|触发)时间单位|'
     + _PROPERTY.pattern.removesuffix('$'))
 
 
@@ -2015,7 +2033,7 @@ def _may_follow(match, second):
 
 
 def _shared_deadline_notice(match, update, sources):
-    """An isolated date correction can disqualify a unique deadline, never supply one."""
+    """An anonymous date change can invalidate old deadlines, never certify a new one."""
     excerpt, original = match
     change = _REGIONAL_DATE.fullmatch(update.text.strip().rstrip('。！!；;'))
     owner = _date_owner(excerpt)
@@ -2058,6 +2076,11 @@ def _shared_deadline_notice(match, update, sources):
                 continue
             for due in _DATE_SLOT.finditer(sentence.strip()):
                 candidates.add((chunk.chunk_id, index, due.start()))
+    # In one fully visible section the previous passage can itself be
+    # a calendar. Do not guess which of its deadlines changed. Across
+    # documents a common citation alone still requires a unique date.
+    if original.doc_id == update.doc_id:
+        return {chunk_id for chunk_id, _, _ in candidates} == {original.chunk_id}
     return len(candidates) == 1 and next(iter(candidates))[0] == original.chunk_id
 
 
@@ -2390,11 +2413,14 @@ def _effect_requests(query):
     return [(name, selected[1] if selected else '效果') for name in names]
 
 
-def _scoped_effect_label(name, query):
-    # A repeated, single server prefix scopes the task. It is not part
-    # of a skill's name. Never erase a comparison or an opposing server.
-    if '效果' in query and (area := _REGION.match(name)):
-        if set(_REGION.findall(query)) == {area[0]} and not _BOTH.search(query):
+def _scoped_effect_label(name, query, server):
+    # Only compare names inside the requested scope. With no explicit
+    # server, use the active one, never a guess from the proposed label.
+    if '效果' in query and (area := _REGION.match(name)) and not _BOTH.search(query):
+        regions = set(_REGION.findall(query))
+        if not regions and server in ('jp', 'intl'):
+            regions = {'日服' if server == 'jp' else '国际服'}
+        if regions == {area[0]}:
             return name[area.end():].lstrip(':： ')
     return name
 
@@ -2442,7 +2468,7 @@ def _listed_effect(label, question, requirements, previous):
     return slot[1] in owners and (not specific or any(slot[2].endswith(f) for f in specific))
 
 
-def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
+def _asked_for_fact(row, question, requirements, previous='', *, server='') -> bool | None:
     """True for a named request, False for a conflict, None for implicit scope.
 
     A verified link can resolve an implicit request, never a contradiction.
@@ -2519,9 +2545,11 @@ def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
     # "A's effect and B's duration" asks for A by name. A visible
     # quote can answer it even when the plan omitted the citation. A
     # general skill overview still needs independently verified links.
-    effect_name = _scoped_effect_label(name, query)
+    effect_name = _scoped_effect_label(name, query, server)
     if '效果' in query and (slot := _EFFECT_LABEL.fullmatch(effect_name)):
         effects = _effect_requests(_ASK_PREFIX.sub('', query))
+        if (slot[1], slot[2]) in effects and slot[2] != '效果':
+            return True
         if (slot[1], '效果') in effects and any(field != '效果' for _, field in effects):
             return True
     if row.get('evidence'):
@@ -2725,6 +2753,9 @@ def _direct_fields(label):
     fields = [_DIRECT_RULE_FIELD.search(item) for item in items]
     if fields[-1] and not any(fields[:-1]):
         last = items[-1][:fields[-1].start()].rstrip('的 ')
+        # A shared skill descriptor belongs to the list, not the last name.
+        if re.fullmatch(_EFFECT_FIELD, fields[-1][0]):
+            last = re.sub(r'这[几两二三四五六\d][个种项类]技能$', '', last)
         if len(last) < 2:
             return []
         # A value with its own predicate should never become a name.
@@ -2812,8 +2843,8 @@ def _direct_list_result(parts, missing, total):
 
 
 def duration_question(question):
-    return re.sub(r'(?:能|会|可)?持续(?:(?:多少秒|几秒(?:钟)?|几分钟|多少分钟|多久|多长时间)(?:呢)?'
-                  r'|(?:为|是)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)(?:吗|(?=[?？])))(?=[?？。!！]*$)',
+    return re.sub(r'(?:(?<!技)能|会|可)?持续(?:(?:多少秒|几秒(?:钟)?|几分钟|多少分钟|多久|多长时间)(?:呢)?'
+                  r'|(?:时间)?(?:为|是)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)(?:吗|(?=[?？])))(?=[?？。!！]*$)',
                   '持续时间', question)
 
 
@@ -2856,7 +2887,7 @@ def _quantity_from_sources(task, sources, question, server):
         # scope from the original question; keep the complete skill name.
         if not _BOTH.search(question) and len(_REGION.findall(question)) == 1:
             query = re.sub(r'在?(?:日服|国际服)的?[:：\s]*(?=持续时间)', '', query, count=1)
-        query = re.sub(r'(?:是否有|有(?=领取上限吗))领取上限吗?[?。!]*$', '领取上限', query)
+        query = re.sub(r'(?:是否有|有没有|有(?=领取上限吗))领取上限吗?[?。!]*$', '领取上限', query)
         label = _DIRECT_ASK.sub('', query).strip()
         if label and _QUESTION_LIST.search(label) and not task.turn_evidence_rejected:
             if requests := _effect_requests(label):
@@ -2901,6 +2932,9 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     sources = _approved_sources(task, leases)
     can_infer = (task.turn_planned and not task.turn_cancelled and not task.turn_evidence_rejected
                  and not task.input_limited)
+    claim = (task.turn_claim_label if not task.turn_planned and not task.turn_evidence_rejected
+             and not task.turn_knowledge_requested and not task.input_limited and not task.turn_corrected
+             and server in ('jp', 'intl') and server == task.plan_server else None)
     inferred = False
     # Match each field to this question once, including gaps. This map
     # never contains source material and lasts only for this reply.
@@ -2909,7 +2943,7 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     def asked(item):
         key = id(item)
         if key not in requests:
-            requests[key] = _asked_for_fact(item, question, task.requirements)
+            requests[key] = _asked_for_fact(item, question, task.requirements, server=server)
         return requests[key]
 
     for i, row in knowledge:
@@ -2919,8 +2953,9 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                    if binding['entity_ref'] == ref
                    and (i, ref, binding['chunk_id']) in task.verified_knowledge}
             if not ids:
-                if (not can_infer or row.get('evidence') or row['entity_refs']
-                        or not asked(row)):
+                if row.get('evidence') or row['entity_refs']:
+                    continue
+                if not (claim and claim == row['label']) and not (can_infer and asked(row)):
                     continue
                 if task.turn_quote_only_label and (row['label'] != task.turn_quote_only_label or len(sources) != 1
                                                 or sources[0][0].server != server or server != task.plan_server):
@@ -3063,6 +3098,7 @@ class ResearchTask:
     turn_evidence_rejected: bool = False
     turn_corrected: bool = False
     turn_quote_only_label: str = ''
+    turn_claim_label: str = ''
     turn_knowledge_requested: bool = False
     source_messages: dict = field(default_factory=dict)
     updated: float = 0
@@ -3184,6 +3220,27 @@ class ResearchTask:
             else:
                 break
         return payload
+
+    def _claim_followup(self, question):
+        # Keep only a single previously verified subject, never its passage.
+        if not re.fullmatch(r'(?:那么?)?[这那](?:个|张)(?:牌|卡|券)?(?:怎么|怎样|如何)领取?[？?。！!]*', question.strip()):
+            return ''
+        if self.targets or self.input_limited or self.turn_evidence_rejected:
+            return ''
+        # Require either an explicit priority or exactly one requested field.
+        prior = _ASK_PREFIX.sub('', self.plan_question.rstrip('。？！?!'))
+        for i, row in enumerate(self.requirements):
+            label = row['label']
+            owner, field = _focus_parts(label)
+            if (not owner or field != '领取条件' or _QUESTION_LIST.search(owner)
+                    or row['entity_refs'] or row['fields'] or not row['knowledge']):
+                continue
+            if not (self.turn_first == (label,) or len(self.requirements) == 1
+                    and _focus_parts(prior) == (owner, field)):
+                continue
+            if any(index == i for index, _, _ in self.verified_knowledge):
+                return label
+        return ''
 
     def focus_question(self, question):
         """Apply explicit scope changes to this turn's private copy of the plan."""
@@ -3454,7 +3511,7 @@ class ResearchTask:
                         and self._asked_binding(question, field, ref, entity)):
                     label, bound = field, True
         if not entity and label.endswith('效果') and (
-                slot := _EFFECT_LABEL.fullmatch(_scoped_effect_label(label, question))):
+                slot := _EFFECT_LABEL.fullmatch(_scoped_effect_label(label, question, server))):
             query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())
             if (slot[1], '效果') in _effect_requests(query):
                 # A plan can repeat the user's generic term. Resolve actual
@@ -3481,7 +3538,8 @@ class ResearchTask:
                             and (index, b['entity_ref'], b['chunk_id']) in existing]
             if not bindings:
                 continue
-            if not item['entity_refs'] and _asked_for_fact(item, question, self.requirements, self.last_question) is False:
+            if (not item['entity_refs'] and _asked_for_fact(
+                    item, question, self.requirements, self.last_question, server=server) is False):
                 continue
             for binding in bindings:
                 cid = binding['chunk_id']
@@ -3683,6 +3741,7 @@ class TaskContexts:
             self.tasks.pop(old, None); self.paused.pop(old, None)
             self.topic_cutoffs.pop(old, None)
         task = deepcopy(previous) if previous else ResearchTask()
+        task.turn_claim_label = previous._claim_followup(question) if previous and not transition else ''
         task.turn_first = ()
         if previous and transition == 'resume':
             question = _RESUME_PREFIX.sub('', _transition_text(question))

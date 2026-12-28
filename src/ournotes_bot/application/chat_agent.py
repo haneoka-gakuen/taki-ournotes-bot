@@ -350,7 +350,7 @@ def _clarifying_subject(text, question):
     return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
 
 
-_FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
+_FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:分别)?(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
 _FACTOR_CHECK = re.compile(r'核实|查证|确认|真假|真的(?=[吗嘛么吧？?]|$)|属实|是否|对吗|正确吗|是不是')
 _QUOTE_GLOSS = re.compile(
     r'(?:引文|引用|原文)(?:里)?写的是?([^，,。！？!?；;\n]+)[，,](?:我)?还?没(?:有)?核实[。！!]?')
@@ -364,12 +364,21 @@ def _factor_request(question, preview, answer):
             or (re.search(r'得分|抽卡|出货|卡池|日服|国际服|谱面', material)
                 and re.search(r'倍率|概率|效率', material))):
         return False
+    if (preview and _MECHANIC_FACTOR.search(preview) and re.search(r'什么意思|写了什么', question)
+            and re.search(r'确实|肯定|属实', answer)):
+        return True
     if _FACTOR_CHECK.search(question) or (preview and _QUOTE_GLOSS.fullmatch(answer.strip())):
         return True
     if re.search(r'假设|给定|已知|如果', text) and re.search(r'相加|相乘|乘以|加上|减去|除以|[+×÷=]', text):
         return False
     for clause in re.split(r'[，,。；;！？!?\n]', text):
-        if _FACTOR_REQUEST.search(clause) and not re.search(r'假设|给定|已知|如果|改写|翻译|复述', clause):
+        if re.search(r'假设|给定|已知|如果|改写|翻译|复述', clause):
+            continue
+        if _FACTOR_REQUEST.search(clause):
+            return True
+        if (re.search(r'得分|抽卡|出货|卡池|日服|国际服|两服|谱面|技能|掉率', clause)
+                and re.search(r'(?:加成|掉率|倍率|概率|效率)'
+                              rf'(?:呢|(?:是|为|有)?{_MECHANIC_NUMBER}(?:%|％|点|倍)?[吗嘛么])?$', clause)):
             return True
     return False
 
@@ -429,7 +438,8 @@ def _unplanned_factor_missing(text, question, sources):
 
     asked = re.search(r'(?:^|[?？。；;，,！!])(?:请问)?(?:日服|国际服|两服)?(?:这个|这张卡)?'
                       r'([^?？。；;，,！!]{0,50}?(加成|倍率|概率|掉率|效率))'
-                      r'(?:是|有|为)?(?:多少|几倍|多高|多大)?[呢呀啊嘛]*($|[?？。；;，,！!])', compact(question))
+                      rf'(?:分别)?(?:是|有|为)?(?:多少|几倍|多高|多大|几成|{_MECHANIC_NUMBER}(?:%|点|倍)?[吗嘛么])?'
+                      r'[呢呀啊嘛]*($|[?？。；;，,！!])', compact(question))
     date = r'(?:\d{4}年)?\d{1,2}月\d{1,2}日'
     calendar = rf'(?:活动|开放|举办)?(?:时间|日期|期间)[:：]?{date}(?:至|到|[-~～]){date}。'
 
@@ -460,7 +470,7 @@ def _unplanned_factor_missing(text, question, sources):
                 suffix = re.match(r'(加成|倍率|概率|掉率|效率)', clause[item.end():])
                 if suffix:
                     subject += suffix[0]
-                if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|约|等于|[=≈])$', '', subject)):
+                if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|大约|约|等于|[=≈])$', '', subject)):
                     if not (asked and subject in ('', '你是说', '大约', '约', '大概')
                             and re.fullmatch(r'[呢呀啊吧嘛哦啦吗?？]*', clause[item.end():])):
                         continue
@@ -489,7 +499,15 @@ def _unplanned_factor_missing(text, question, sources):
         # Ignore only a standalone date-range header, never a correction or a qualifier.
         body = re.sub('^' + calendar, '', compact(source)).rstrip('。')
         region = _REGION_NAME.get(server)
-        if body != draft and (not region or region + body != draft) and not short_facts(body):
+        # Only the tool's own region may be redundant in its text. Keep
+        # limitations verbatim even when reporting a gap for the other region.
+        quoted = draft
+        if server in ('jp', 'intl'):
+            body = body.removeprefix(region)
+            if comparing:
+                other = '国际服' if server == 'jp' else '日服'
+                quoted = re.sub(rf'[，,。；;]{other}(?:暂时|还)?(?:没|没有|未)查到$', '', draft)
+        if body != quoted and (not region or region + body != quoted) and not short_facts(body):
             continue
         for subject, value in claims(body, 'source'):
             if region:
@@ -738,7 +756,29 @@ def _correction_task(tasks, request, delivery, valid_source, question, server, h
 
 
 _SHORT_SERVER = re.compile(
-    r'(?:那(?:么)?|再)?(?:改成|换成|换到|改查|换查|切到|切换到)?(?:日服|国际服)(?:呢|吧)?[？?。！!]*')
+    r'(?:(?:那(?:么)?|再)[，,]?)?(?:这(?:个|种|项|条)?(?:效果|机制|规则|技能)(?:在)?[，,]?)?'
+    r'(?:改成|换成|换到|改查|换查|切到|切换到)?(?:日服|国际服)(?:的?呢|吧)?[？?。！!]*')
+_RULE_DETAIL = re.compile(r'持续(?:时间|时长|多久|多长|几秒|多少)|触发条件|怎么触发|如何触发|兑换上限')
+_RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发条件(?:为|是)|(?:就能|就会|即可|可以|能|后|时)触发')
+_UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
+
+
+def _direct_rule_request(question):
+    # A model can skip retrieval for the fully spelled-out follow-up too.
+    return (re.search('日服|国际服', question) and _RULE_DETAIL.search(question)
+            and re.search(r'多少|多久|多长|几秒|什么|如何|怎么|呢|[?？]', question)
+            and not re.search('翻译|改写|复述|假设|如果|已知|活动|日程|开服|维护', question))
+
+
+def _carried_rule(task, question):
+    # A single unlinked lookup can be answered locally without confirming a
+    # saved task. Never substitute for new, rejected or entity-bound work.
+    if (not question or not task.goal or task.turn_planned or task.turn_evidence_rejected
+            or task.turn_knowledge_requested or len(task.requirements) != 1):
+        return False
+    item = task.requirements[0]
+    return (item['knowledge'] and not item['entity_refs'] and not item.get('evidence')
+            and item['label'].replace('的', '') in question.replace('的', ''))
 
 
 def _applicable_knowledge(work, question, proofs):
@@ -1416,7 +1456,7 @@ class ChatAgent:
                 or row.get('reply_to') or row.get('image_attachments')):
             return ''
         question = row['text'].removeprefix('/聊').strip()
-        subject = re.sub(r'^(?:日服|国际服)的?\s*', '', question)
+        subject = re.sub(r'^(?:请问[，,\s]*)?(?:日服|国际服)的?\s*', '', question)
         if not subject or re.search(r'日服|国际服|双服|两服', subject):
             return ''
         if topic_id not in work.memory_sources:
@@ -3785,21 +3825,25 @@ class ChatAgent:
                                               for key, _ in seen.values()))
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
-                    switch = _SHORT_SERVER.fullmatch(work.public_question.strip())
-                    quantity_question = work.public_question
-                    if switch and not work.chat_task.goal:
-                        quantity_question = (self._prior_quantity_question(work, previous_lookup, answer_server)
-                                             or work.public_question)
-                    # A bare switch can elicit the previous number even
-                    # when the model skips retrieval altogether.
-                    check_quantity = switch is not None or (
-                        (marker or work.chat_task.turn_evidence_rejected
-                         or any(sig[0] in ('knowledge_search', 'knowledge_read') for sig, _ in seen.values()))
-                        and (_MECHANIC_QUANTITY.search(quantity_question)
-                             or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question))
+                    switch = _SHORT_SERVER.fullmatch(re.sub(r'\s+', '', work.public_question))
+                    prior = self._prior_quantity_question(work, previous_lookup, answer_server) if switch else ''
+                    quantity_question = prior or work.public_question
+                    task = work.chat_task
+                    carried = _carried_rule(task, prior)
+                    lookup_attempted = any(sig[0] in ('knowledge_search', 'knowledge_read')
+                                           for sig, _ in seen.values())
+                    rule_claim = _RULE_CLAIM.search(text) and not text.rstrip().endswith(('?', '？'))
+                    check_quantity = (
+                        (switch and (saved_scope or lookup_attempted or rule_claim or _MECHANIC_FACTOR.search(text)
+                                     or re.search(r'(?:持续|兑换上限|倍率|加成)|\d+\s*(?:秒|分钟|次|抽)', text)))
+                        or _direct_rule_request(quantity_question)
+                        or (marker or task.turn_evidence_rejected or lookup_attempted)
+                        and (_MECHANIC_QUANTITY.search(quantity_question) or _RULE_DETAIL.search(quantity_question)
+                             or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question
+                             or '效果' in quantity_question and re.search(r'技能|、|和|与', quantity_question)))
                     if cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif (not work.chat_task.goal
+                    elif ((not task.goal or carried)
                           and (check_quantity or (work.proactive is None
                                and _factor_request(work.public_question, preview, text)))
                           and not _clarifying_subject(text, work.public_question)
@@ -3807,7 +3851,9 @@ class ChatAgent:
                                    and _quoted_factor_gloss(work.public_question, preview, text))
                           and ((check_quantity and not (has_local_answer or activity_result or site.source_notes
                                                         or web_citations or work.quote_turn_only)
-                                and (marker or _MECHANIC_VALUE.search(text)))
+                                and (marker or _MECHANIC_VALUE.search(text)
+                                     or rule_claim
+                                     or visible_knowledge and _UNKNOWN_RULE.fullmatch(text.strip())))
                                or _unplanned_factor_missing(text, work.public_question,
                                     _visible_factor_sources(messages, seen, work.public_question)))):
                         # Another attempted tool or an unrelated hit cannot
@@ -3815,6 +3861,8 @@ class ChatAgent:
                         # a matching, visible source without creating a task.
                         text, reply = unplanned_quantity_reply(
                             work.chat_task, visible_knowledge, quantity_question, answer_server)
+                        if carried:
+                            reply['reply_total'] = 1
                         if not reply['reply_confirmed']:
                             # Retain only the calendar the host supplied for this request.
                             for message in messages:

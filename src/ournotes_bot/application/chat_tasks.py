@@ -779,6 +779,7 @@ _REGIONAL_DATE = re.compile(
 # Bare event names have no mandatory suffix. Only a literal time field
 # can end such a name. Substrings of a longer name are not aliases.
 def _date_owner(text):
+    _, text = _scope_parts(text)
     due = _DATE_SLOT.search(text)
     if not due:
         return ''
@@ -793,17 +794,24 @@ def _date_owner(text):
 # It cannot establish a second event, or supply a replacement deadline.
 _AUX_DATE = re.compile(
     r'(?P<title>[\w《》「」“”]{0,36}?)(?:维护|检修|兑换|领取|领奖|报名|申请|购买|使用)'
-    r'(?:开始|结束|截止|开放|关闭)?(?:时间|日期|时刻)?\s*[为是:：]?\s*' + _DATE_VALUE + r'$')
+    r'(?:开始|结束|截止|开放|关闭)?(?:时间|日期|时刻|日)?\s*[为是:：]?\s*' + _DATE_VALUE + r'$')
 
 
 def _date_key(title):
     return _normalize_label(title).removesuffix('的')
 
 
+def _auxiliary_for(title, owner):
+    # Only a scheduling note may omit the event suffix. A named change
+    # still has to match the entire title of the deadline.
+    title, owner = _date_key(title), _date_key(owner)
+    return title in ('', '活动', '系统', owner, owner.removesuffix('活动'))
+
+
 def _auxiliary_date(text, owner=''):
     _, body = _scope_parts(text)
     match = _AUX_DATE.fullmatch(body)
-    return match and (not match['title'] or _date_key(match['title']) == _date_key(owner))
+    return match and _auxiliary_for(match['title'], owner)
 
 
 def _regional_date(change, section, current, withdrawn, server):
@@ -861,21 +869,24 @@ def _regional_date(change, section, current, withdrawn, server):
                 if owner and _date_key(owner) != _date_key(_date_owner(part)):
                     continue
                 aux = _AUX_DATE.fullmatch(_scope_parts(part)[1])
-                if aux and aux['title']:
-                    qualifiers.add(_date_key(aux['title']))
+                if aux:
+                    qualifiers.add(aux['title'])
                 due = _DATE_SLOT.search(part)
                 if due and due['name'][:2] in terms:
                     candidates.append((index, i, parts))
                 elif (not owner and not field and _WHEN.search(part) and not aux
                       and (_NOTICE_OWNER.match(part) or _schedule_name(part))):
                     return ''
-        # Two separate named notices do not establish a common antecedent.
-        owners = {_date_key(_date_owner(parts[i])) for _, i, parts in candidates
-                  if not _AUX_DATE.fullmatch(_scope_parts(parts[i])[1])}
-        if len(owners | qualifiers) <= 1:
-            for index, i, parts in candidates:
-                parts[i] = ''
-                current[index] = '，'.join(filter(None, parts)), section
+        # A generic scheduling note can leave several deadlines in doubt.
+        # A note naming a different event must not retire this one.
+        if not qualifiers and len({_date_key(_date_owner(parts[i])) for _, i, parts in candidates}) > 1:
+            return ''
+        for index, i, parts in candidates:
+            subject = _date_owner(parts[i])
+            if qualifiers and not any(_auxiliary_for(title, subject) for title in qualifiers):
+                continue
+            parts[i] = ''
+            current[index] = '，'.join(filter(None, parts)), section
     return ''
 
 
@@ -1616,6 +1627,17 @@ def _matches_owner(question, label, claim, context, section):
     document = _SUBJECT.match(query)
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
+    if slot := _EFFECT_LABEL.fullmatch(label):
+        query = re.sub(r'^只(?:说|要|问|查)', '', query)
+        # Loose character matching may join a short name and a field
+        # across a different edition's suffix.
+        prefix, found, _ = claim.partition(slot[2])
+        prefix = prefix.strip().removesuffix('的').rstrip()
+        if (slot[2] in ('伤害倍率', '触发概率', '持续时间', '触发条件') and found and prefix != slot[1]
+                and not _REGION.search(prefix) and not _BOTH.search(prefix)
+                and re.fullmatch(r'[\w-]{2,24}', prefix)
+                and (prefix.startswith(slot[1]) or prefix.endswith(slot[1]))):
+            return False
     field = label.rsplit('的', 1)[-1].strip()
     owner = _SUBJECT.match(claim)
     if not owner:
@@ -1718,8 +1740,13 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
     colors = set(_COLOR.findall(question))
     if colors:
         named = set(_COLOR.findall(excerpt) or _COLOR.findall(context) or _COLOR.findall(section))
-        if not named <= colors or automatic and not named:
+        if not named <= colors:
             return False
+        if automatic and not named:
+            # A color can itself name the subject ("红色加成为…").
+            owner, field = _focus_parts(label)
+            if owner not in colors or not field or not _normalize_label(excerpt).startswith(owner + field):
+                return False
     claim = _SHARED_PREFIX.sub('', _scope_parts(excerpt)[1])
     owners = '\n'.join(h for h in section.splitlines() if not _SCOPE_LINE.fullmatch(h))
     if owners and _NUMBERED.match(claim):
@@ -2203,7 +2230,84 @@ def _asked_schedule(name, query):
 _DIRECT_PROPERTY = re.compile(r'(?:奖励|报酬|奖品|步骤|' + _REQUEST_FIELD.pattern + r')$')
 
 
-def _asked_for_fact(row, question, requirements) -> bool | None:
+_EFFECT_FIELD = r'(伤害倍率|持续时间|触发概率|触发条件|倍率|概率|加成|效果)'
+_EFFECT_LABEL = re.compile(r'([\w-]{2,24}?)的?\s*' + _EFFECT_FIELD)
+
+
+def _effect_requests(query):
+    """Return a scope for each explicitly named skill, never a product of two lists."""
+    if '效果' not in query or _BOTH.search(query) or _REGION.search(query):
+        return []
+    query = re.sub(r'^(?:请)?(?:给我|帮我)?(?:对比|比较|介绍|讲讲|说说)?(?:一下)?', '', query)
+    query = _DIRECT_ASK.sub('', query)
+    query = re.sub(r'[,，]\s*具体数值$', '', query)
+    selected = re.search(r'[,，]\s*只(?:说|要|问|查)(倍率|概率|持续时间|加成)$', query)
+    if selected:
+        query = query[:selected.start()]
+    parts = [part.strip() for part in _NAMED_LIST.split(query)]
+    if not 2 <= len(parts) <= _MAX_OPEN_GAPS:
+        return []
+    # "A 的效果和 B 的持续时间" binds each property independently.
+    separate = [_EFFECT_LABEL.fullmatch(part) for part in parts]
+    if all(separate):
+        return [(m[1], m[2]) for m in separate] if not selected else []
+    # "A、B 这两种技能的效果" has a single shared predicate.
+    if any(separate[:-1]):
+        return []
+    last = re.fullmatch(r'([\w-]{2,24}?)(?:这[几两二三四五六\d][个种项类])?(?:技能)?'
+                        r'的?(?:都)?(?:是|有)?(?:什么)?效果', parts[-1])
+    if not last:
+        return []
+    names = [*parts[:-1], last[1]]
+    if any(not re.fullmatch(r'[\w-]{2,24}', name) or _PREDICATE.search(name) for name in names):
+        return []
+    return [(name, selected[1] if selected else '效果') for name in names]
+
+
+def _listed_effect(label, question, requirements, previous):
+    """Identify a list of owners followed by a shared request for effects."""
+    if len(requirements) < 2 or not (slot := _EFFECT_LABEL.fullmatch(label)):
+        return None
+    if not re.search(r'效果|数值|机制|持续|概率|倍率', question):
+        return None
+    query = question.rstrip('。?! ')
+    if previous and re.fullmatch(r'这几[个种项](?:技能|效果)(?:都)?(?:有)?(?:什么)?(?:效果)?(?:,具体数值)?', query):
+        query = _normalize_label(previous).rstrip('。?! ')
+    query = re.sub(r'^(?:请)?(?:给我|帮我|先)?(?:对比|比较|介绍|讲讲|说说)?(?:一下)?'
+                   r'(?:(?:不同类型|各类|不同种类)的?技能)?', '', query)
+    if requests := _effect_requests(query):
+        return any(slot[1] == owner and (field == '效果' or slot[2].endswith(field))
+                   for owner, field in requests)
+    names = {_normalize_label(row['label']) for row in requirements if row['knowledge']}
+    owners_by_length = sorted({m[1] for n in names if (m := _EFFECT_LABEL.fullmatch(n))}, key=len, reverse=True)
+    owners = set()
+    fields = []
+    for part in re.split(r'[,、和与及?]', query):
+        part = part.strip()
+        if owner := next((n for n in owners_by_length if part.startswith(n)), ''):
+            if fields:
+                # Independent clauses such as “A 的概率和 B 的倍率”.
+                return None
+            owners.add(owner)
+            part = part[len(owner):].strip()
+        if not part:
+            continue
+        field = re.sub(r'^(?:只(?:说|要|问|查))?的?(?:这[几两二三四五六七八九\d][个种项类])?(?:技能)?的?'
+                       r'(?:都|具体)?(?:是|有)?(?:什么)?', '', part)
+        field = re.sub(r'(?:都?(?:讲讲|说说)|呢|(?:分别|各)?是多少)$', '', field)
+        if field in ('能持续几秒', '持续几秒'):
+            field = '持续时间'
+        if field not in ('', '效果', '数值', '机制', '倍率', '概率', '持续时间', '触发条件', '伤害倍率',
+                         '触发概率', '加成'):
+            return None
+        fields.append(field)
+    specific = [f for f in fields if f not in ('', '效果', '数值', '机制')]
+    if not owners or not fields or len(owners) == 1 and len(specific) < 2:
+        return None
+    return slot[1] in owners and (not specific or any(slot[2].endswith(f) for f in specific))
+
+
+def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
     """True for a named request, False for a conflict, None for implicit scope.
 
     A verified link can resolve an implicit request, never a contradiction.
@@ -2277,6 +2381,12 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
                     and re.search(event['action'] + r'(?=$|[呢的]|[日时几]|是|到|在|何|哪)', item)
                     for item in parts)):
         return True
+    if row.get('evidence'):
+        shared = _listed_effect(name, query, requirements, previous)
+        if shared is not None:
+            # None still requires a verified link. A broad prompt alone
+            # cannot supply evidence or fill an unbound requirement.
+            return None if shared else False
     field = _REQUEST_FIELD.search(name)
     if field and len(name[:field.start()].rstrip('的 ')) >= 2:
         subject = name[:field.start()].rstrip('的 ')
@@ -2295,7 +2405,10 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
         owner = name[:slot.start()].rstrip('的 ')
         conflict = False
         for part in parts:
-            item = re.sub(r'(?:是|有|为)?(?:什么|哪些|多少|几点|几次|呢|吗)?$', '', part)
+            item = re.sub(r'(?:是|有|为)?(?:什么|哪些|多少|几点|几次)?[呢吗吧]?$', '', part)
+            claim = re.search(r'(?:怎么|怎样|如何)(?:领取?|拿到?|获得|获取)$', item)
+            if claim:
+                item = item[:claim.start()]
             wanted = _DIRECT_PROPERTY.search(item)
             # An overview of several mechanics can include different kinds
             # of numbers. Keep the link implicit. A specific property such
@@ -2306,6 +2419,15 @@ def _asked_for_fact(row, question, requirements) -> bool | None:
                 continue
             if wanted and wanted.start() >= 2 and wanted[0] not in name:
                 conflict = True
+            elif claim and owner and slot[0] == '领取条件':
+                # A new name can contain the old one. Compare whole subjects;
+                # a demonstrative alone does not name a different owner.
+                subject = re.sub(r'^(?:那么?(?![个张些种])|请问|想问|我想知道|换个话题|换个问题)+', '', item)
+                if owner in (item, subject):
+                    break
+                if (len(subject) >= 2 and not re.fullmatch(
+                        r'[这那](?:个|张|些|种)(?:牌|卡|券)?|现在|到底|具体', subject)):
+                    conflict = True
             elif owner and owner in part:
                 # Another clause can ask for this owner in natural language.
                 break
@@ -2431,48 +2553,116 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
     return text + '新问题没查到能确认的资料。'
 
 
-_PAIRED_RULE = re.compile(
-    r'(?P<subject>[\w -]{2,20}?)的?(?P<first>触发条件|持续时间)(?:和|与|及|、)'
-    r'(?P<second>触发条件|持续时间)(?:分别|各)?')
+_DIRECT_RULE_FIELD = re.compile(
+    r'(?:(?:每[日周月年次])?(?:领取|购买|兑换|叠加|使用)上限|伤害倍率|触发概率|触发条件|持续时间|持续时长|'
+    r'加成|倍率|概率|上限|下限|阈值|消耗|间隔|数量|价格|次数|时长)$')
+_DIRECT_ASK = re.compile(
+    r'(?:(?:分别|各自|各|都)?(?:是|有|为)?(?:多少|多高|多大|几倍|几点|几次|几抽|什么|呢))?[？?。！!\s]*$')
 
 
-def _paired_rule_reply(sources, question, server, pair):
-    """Quote both properties of one subject independently, without adding a plan."""
-    owner = pair['subject']
+def _direct_fields(label):
+    """Expand adjacent names or fields, never infer a requirement from the draft."""
+    items = [part.strip() for part in _NAMED_LIST.split(label)]
+    if (not 2 <= len(items) <= _MAX_OPEN_GAPS or _BOTH.search(label) or _REGION.search(label)
+            or any(not re.fullmatch(r'[\w -]{2,32}', item) or _QUESTION_LIST.search(item)
+                   or _ANAPHORA.match(item) for item in items)):
+        return []
+    # "A and B's bonus" has two owners of one field. In "A's bonus and
+    # duration" the field names instead share a single explicit owner.
+    fields = [_DIRECT_RULE_FIELD.search(item) for item in items]
+    if fields[-1] and not any(fields[:-1]):
+        last = items[-1][:fields[-1].start()].rstrip('的 ')
+        if len(last) < 2:
+            return []
+        # A value with its own predicate should never become a name.
+        if any(_PREDICATE.search(x) for x in items[:-1]):
+            return []
+        names = [name + fields[-1][0] for name in [*items[:-1], last]]
+        return [(name, name) for name in names]
+    names = []
+    owner = ''
+    for item, field in zip(items, fields):
+        if field:
+            prefix = item[:field.start()].rstrip('的 ')
+            if prefix:
+                owner = prefix
+            elif not owner:
+                return []
+            names.append((owner + field[0], item))
+        else:
+            owner = ''
+            names.append((item, item))
+    return names if len(set(name for name, _ in names)) == len(names) else []
+
+
+def _effect_reply(sources, question, server, requests):
+    # Extract possible field names only. Each complete quote must still pass
+    # the normal scope, withdrawal, owner and contradiction checks.
+    parts, missing = [], []
+    for owner, field in requests:
+        pattern = re.compile(re.escape(owner) + r'的?\s*' + _EFFECT_FIELD)
+        fields = dict.fromkeys(m[1] for _, chunk in sources for m in pattern.finditer(chunk.text)
+                               if field == '效果' or m[1].endswith(field))
+        found = False
+        for prop in fields:
+            hit = _resolve_claim(sources, owner + prop, None, question, None, server=server)
+            if hit:
+                parts = _append_excerpt(parts, hit[0].rstrip('。'))
+                found = True
+        if not found:
+            missing.append(owner + field)
+    return _direct_list_result(parts, missing, len(requests))
+
+
+def _direct_list_reply(sources, question, server, items):
     parts = []
     missing = []
-    for field in (pair['first'], pair['second']):
-        hit = _resolve_claim(sources, owner + field, None, question, None, server=server)
+    for label, display in items:
+        hit = _resolve_claim(sources, label, None, question, None, server=server)
         if hit:
             parts = _append_excerpt(parts, hit[0].rstrip('。'))
         else:
-            missing.append(field)
+            missing.append(display)
+    return _direct_list_result(parts, missing, len(items))
+
+
+def _direct_list_result(parts, missing, total):
     if not parts:
         return None
     text = '；'.join(parts) + '。'
     if missing:
-        text += missing[0] + '没查到能确认的资料。'
-    return text, dict(reply_confirmed=2 - len(missing), reply_source='local')
+        text += '、'.join(missing) + '没查到能确认的资料。'
+    return text, dict(reply_confirmed=total - len(missing), reply_source='local')
 
 
 def unplanned_quantity_reply(task, leases, question, server):
-    """Use the current source, without treating a simple lookup as a task."""
+    """Use only current evidence, without creating a task for a direct lookup."""
     if not task.input_limited and leases:
-        query = _ASK_PREFIX.sub('', _normalize_label(question))
+        query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())
+        query = re.sub(r'^(?:那(?:么)?|再)?(?:换成|改成|切到)?(?=日服|国际服)', '', query)
         query = _document_field(query)
-        label = re.sub(r'(?:是|有|为)?(?:多少|多高|多大|几倍|几点|几次|几抽|呢)?[？?。\s]*$', '', query)
-        if area := _REGION.match(label):
-            label = label[area.end():].strip().removeprefix('的')
-        pair = _PAIRED_RULE.fullmatch(label)
-        if (pair and pair['first'] != pair['second'] and not task.turn_evidence_rejected
-                and not (_REGION.search(pair['subject']) or _BOTH.search(pair['subject'])
-                         or _QUESTION_LIST.search(pair['subject']))):
-            result = _paired_rule_reply(_approved_sources(task, leases), question, server, pair)
-            if result:
-                return result
+        if area := _REGION.match(query):
+            query = query[area.end():].strip().removeprefix('的')
+        query = re.sub(r'^[\u3400-\u9fff]色资料[里中]', '', query).strip()
+        query = re.sub(r'^(?:我)?(?:只说|只要|只看|只问)', '', query).strip()
+        query = re.sub(r'(?:能|会|可)?持续(?:多少秒|几秒(?:钟)?|几分钟|多少分钟|多久|多长时间)(?=[?。!]*$)',
+                       '持续时间', query)
+        label = _DIRECT_ASK.sub('', query).strip()
+        sources = _approved_sources(task, leases)
+        if label and _QUESTION_LIST.search(label) and not task.turn_evidence_rejected:
+            if requests := _effect_requests(label):
+                result = _effect_reply(sources, question, server, requests)
+                if result:
+                    return result
+                return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
+            items = _direct_fields(label)
+            if items:
+                result = _direct_list_reply(sources, question, server, items)
+                if result:
+                    return result
         if label and not _QUESTION_LIST.search(label):
-            hit = _resolve_claim(_approved_sources(task, leases), label, None, question, None, server=server)
-            if hit and (not task.turn_evidence_rejected or label in _normalize_label(hit[0])
+            hit = _resolve_claim(sources, label, None, question, None, server=server)
+            if hit and (not task.turn_evidence_rejected or _normalize_label(label) in _normalize_label(hit[0])
                         and len(_focus_parts(label)[0]) >= 2):
                 return hit[0].rstrip('。') + '。', dict(reply_confirmed=1, reply_source='local')
     return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
@@ -2793,9 +2983,9 @@ class ResearchTask:
         pending = len(self.requirements) > 1 and self.coverage()['status'] != 'completed'
         if pending and re.fullmatch(r'(?:请)?(?:先)?(?:别|不要)取消(?:任务)?[。！!]?', question.strip()):
             return self.plan_question, True
-        order = re.fullmatch(r'((?:别|不要)取消(?:任务)?[，,。]?)?(?:请)?(先|优先|只)(?:告诉我|说说?|讲讲?|查查?|回答|看看?|核对)'
+        order = re.fullmatch(r'((?:别|不要)取消(?:任务)?[，,。]?)?(?:请|麻烦)?(先|优先|只)(?:告诉我|说说?|讲讲?|查查?|回答|看看?|核对)'
                              r'(?:一下)?([\w ]{2,32}?)(?:吧)?(?:[，,](?:(?P<veto>(?:别|不要)取消(?:任务)?)|'
-                             r'(?P<later>[\w ]{2,32}?)(?:等下|稍后|以后)(?:再说)?))?'
+                             r'(?P<later>[\w ]{2,32}?)(?:等一?下|稍后|以后)(?:再说)?))?'
                              r'[。！!？?]?', question.strip())
         if not order:
             if question.startswith('只查') and '，' in question:
@@ -2900,7 +3090,9 @@ class ResearchTask:
                 remaining = {_focus_parts(r['label']) for r in scoped if r not in matches}
                 others = {subject for subject, _ in remaining if subject} - selected
                 implicit = later == '另一张' and len(others) == len(selected) == 1 and '' not in selected
-                if not implicit and _normalize_label(later) not in others and _focus_parts(later) not in remaining:
+                deferred = _normalize_label(later)
+                if (not implicit and deferred not in others and deferred.removesuffix('的') not in others
+                        and _focus_parts(later) not in remaining):
                     return '', False
             if order[2] == '只' and not later:
                 self.requirements = matches
@@ -3069,7 +3261,7 @@ class ResearchTask:
                             and (index, b['entity_ref'], b['chunk_id']) in existing]
             if not bindings:
                 continue
-            if not item['entity_refs'] and _asked_for_fact(item, question, self.requirements) is False:
+            if not item['entity_refs'] and _asked_for_fact(item, question, self.requirements, self.last_question) is False:
                 continue
             for binding in bindings:
                 cid = binding['chunk_id']

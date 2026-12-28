@@ -92,6 +92,27 @@ def rewards(value):
             integer(reward.get(key))
 
 
+def _season_rewards(season, server):
+    # The arena endpoint already selects its master reward groups. Older
+    # projections can also contain other seasons' stickers at the same LP.
+    seen = set()
+    for row in season['seasonRewards']:
+        if row.get('resourceType') == 17:
+            path = row.get('image')
+            if not isinstance(path, str):
+                continue
+            match = re.fullmatch(
+                rf'/assets/{server}/Assets/AddressableResources/Image/Degree/Arena/Season/'
+                r'([0-9]{1,9})/degree_arena_([0-9]{1,9})_[0-9]+\.(?:png|webp)', urlsplit(path).path)
+            if not match or int(match[1]) != season['seasonId'] or int(match[2]) != season['seasonId']:
+                continue
+            key = (row['from'], row['to'], row['leagueId'], row['rankId'], path)
+            if key in seen:
+                continue
+            seen.add(key)
+        yield row
+
+
 def arena_document(value):
     for season in value['entries'].values():
         if not isinstance(season, dict):
@@ -397,6 +418,8 @@ class PublicQueries:
         value['images']={group:{key:artwork(path) for key,path in rows.items()}
                          for group,rows in images.items() if group in {'ranks','missions'} and isinstance(rows,dict)} if isinstance(images,dict) else {}
         for season in value['entries'].values():
+            if 'seasonRewards' in season:
+                season['seasonRewards'] = list(_season_rewards(season, server))
             for key in ('dailyRewards','seasonRewards','rankingRewards'):
                 for reward in season.get(key,[]):reward['image']=artwork(reward.get('image'))
             for league in season['leagues']:

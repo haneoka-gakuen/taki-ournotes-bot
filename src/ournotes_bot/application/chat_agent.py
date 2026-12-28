@@ -342,7 +342,7 @@ def _clarifying_subject(text, question):
     text = text.strip().rstrip('?？')
     if _MECHANIC_FACTOR.search(text):
         return False
-    subject = r'(?:哪一?(?:个|张|首|种|条)|什么)[\w ]{0,8}'
+    subject = r'(?:哪[一两几]?(?:个|张|首|种|条)|什么)[\w ]{0,8}'
     if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是|你想(?:改)?查|是)?'
                     rf'{subject}(?:[，, ]?还是{subject})?', text):
         return not _MECHANIC_VALUE.search(text)
@@ -353,7 +353,7 @@ def _clarifying_subject(text, question):
 _FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:分别)?(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
 # A direct question can quote an estimate instead of asking for a value.
 # Parse the field and number without requiring any particular linking words.
-_FACTOR_ESTIMATE = rf'[^?？。；;，,！!\d]{{0,8}}{_MECHANIC_NUMBER}(?:[%％点分倍])?[吗嘛么]?'
+_FACTOR_ESTIMATE = rf'[^?？。；;，,！!\d]{{0,8}}{_MECHANIC_NUMBER}(?:[%％点分倍])?(?:对|正确|是)?[吗嘛么吧]?'
 _FACTOR_AMOUNT_QUERY = re.compile(rf'(?:加成|掉率|倍率|概率|效率){_FACTOR_ESTIMATE}$')
 _FACTOR_SCOPE = r'(?:(?:日服|国际服)(?:[和与及、]?(?:日服|国际服))?|(?:[两各]个?|双)(?:区服|服务器|服))'
 _FACTOR_CHECK = re.compile(r'核实|查证|确认|真假|真的(?=[吗嘛么吧？?]|$)|属实|是否|对吗|正确吗|是不是')
@@ -444,7 +444,7 @@ def _visible_factor_sources(messages, seen, question, *, site_only=False):
                         yield row.get('server'), fields[key]
 
 
-def _unplanned_factor_missing(text, question, sources):
+def _unplanned_factor_missing(text, question, sources, *, rebuilding=False):
     """Match a short claim including its object and field, not a bare number."""
     from .chat_tasks import _direct_fields
 
@@ -520,6 +520,20 @@ def _unplanned_factor_missing(text, question, sources):
 
     required = set(claims(text, 'answer'))
     if not required:
+        # A bare verdict answers the estimate in the question. A comparison
+        # also asserts a fact without stating either amount. Only inspect a
+        # draft that could actually be sent, not one replaced by site excerpts.
+        if (rebuilding or not asked or re.search(r'翻译|改写|复述|假设|已知|如果|给定', asked[1])
+                or not _factor_request(question, '', text)):
+            return False
+        # Separate note counts and IDs can still be reported with a missing
+        # bonus. An additional unsupported clause must not inherit that pass.
+        for part in re.split(r'[，,。；;！？!?\n]', compact(text)):
+            if not part or re.fullmatch(r'[\w《》-]{0,40}(?:物量|编号|ID)(?:是|为|[:：])?\d+(?:个|键)?',
+                                       part, re.I):
+                continue
+            if not _UNKNOWN_RULE.fullmatch(re.sub(r'^.{0,24}?(?:加成|掉率|倍率|概率|效率)', '', part)):
+                return True
         return False
     draft = compact(re.sub(r'\[W\d+\]', '', text)).rstrip('。')
     try:
@@ -839,13 +853,13 @@ def _rule_claim_requires_evidence(text, question, switch, scoped):
     if text.rstrip().endswith(('?', '？')) and _clarifying_subject(text, question):
         return False
     if ((switch and (scoped or _SWITCH_ASSERTION.search(text))) or _direct_rule_request(question)
-            or ('效果' in question and requests_skill_values(question))):
+            or requests_skill_values(question)):
         return True
     # Without a bound question, do not infer a subject from another user.
     return bool(_RULE_CLAIM.search(text))
 
 
-def _site_duration_quote(messages, seen, question, text):
+def _site_duration_quote(messages, seen, question, text, *, followup):
     """Use one scoped sentence. A link, a different skill or an omitted condition is insufficient."""
     try:
         server = requested_server(question)
@@ -869,11 +883,16 @@ def _site_duration_quote(messages, seen, question, text):
     amount = r'(\d+(?:\.\d+)?(?:秒钟?|分钟))'
     duration = r'持续(?:时间)?(?:为|是)?' + amount
     # The quote, not the model's polarity or prose, is used in the reply.
-    draft = re.sub(r'^(?:不是,|是,?)', '', compact(text))
+    draft = re.sub(r'^(?:(?:不是|不对|对|是的|没错|正确),|(?:也|还)?是,?)', '', compact(text))
     answer = re.fullmatch(prefix + rf'(?:{label})?' + duration, draft) or re.fullmatch(amount, draft)
-    if not answer:
+    # An open lookup asks for the actual value. For a concrete estimate,
+    # keep requiring agreement between the checked value and a direct answer.
+    rebuild = followup or bool(re.search(r'多少|几(?:秒|分钟)|多久|多长', question))
+    if not answer and not (rebuild and (_SWITCH_ASSERTION.search(compact(text))
+                                       or _UNKNOWN_RULE.fullmatch(compact(text)))):
         return ''
     values = {}
+    names = set()
     for message in messages:
         call_id = message.get('tool_call_id')
         if message['role'] != 'tool' or call_id not in seen:
@@ -890,12 +909,22 @@ def _site_duration_quote(messages, seen, question, text):
                 continue
             fields = row.get('fields', {})
             for skill in fields.get('skills', ()):
-                if compact(skill.get('name') or '') != owner:
+                # In typed rows “技能” may be a category following the exact name.
+                title = skill.get('name') or ''
+                short = compact(title)
+                if not short or owner not in (short, short + '技能'):
                     continue
-                description = skill.get('description') or ''
-                matched = re.fullmatch(prefix + rf'(?:{label})?' + duration, compact(description))
-                if not matched:
+                names.add(short)
+                if len(names) > 1:
                     return ''
+                description = skill.get('description') or ''
+                named = rf'(?:(?:{re.escape(short)}|{re.escape(owner)})(?:的|:)?)'
+                matched = re.fullmatch(prefix + named + duration, compact(description))
+                if not matched:
+                    matched = re.fullmatch(prefix + duration, compact(description))
+                    if not matched:
+                        return ''
+                    description = title + '：' + description
                 values[matched[1]] = description
             if fields.get('text_truncated') or fields.get('body_truncated'):
                 continue
@@ -909,7 +938,10 @@ def _site_duration_quote(messages, seen, question, text):
                     values[matched[1]] = body
                 elif owner in body and '持续' in body:
                     return ''
-    return values[answer[1]] if values.keys() == {answer[1]} else ''
+    # A switched server may have a new value even if the model repeats the old one.
+    if len(values) == 1 and (rebuild or answer[1] in values):
+        return next(iter(values.values()))
+    return ''
 
 
 def _carried_rule(task, question):
@@ -1312,6 +1344,7 @@ class ChatAgent:
         self.tools=chat_tools()
         self.audit_failures=0
         self.knowledge_scopes={}
+        self.site_topics = {}
         self.tasks=TaskContexts()
         root=getattr(runtime.backend.settings,'story_dir',None)
         self.story=StoryService(root) if root else None
@@ -1585,17 +1618,24 @@ class ChatAgent:
     def _prior_quantity_question(self, work, previous_lookup, server, direct_scope):
         """Reuse a recent acknowledged question, never a number from the old answer."""
         saved = work.knowledge_context or direct_scope
-        if (not saved or server not in ('jp', 'intl') or work.proactive is not None or work.quote_turn_only
-                or not previous_lookup or previous_lookup[1] != saved[0]):
+        if (server not in ('jp', 'intl') or work.proactive is not None or work.quote_turn_only
+                or not previous_lookup):
             return ''
         # After several switches the original question may be outside the
         # model window. Keep only its ID and revalidate it like a correction.
-        topic_id = saved[4] if len(saved) > 4 and saved[4] else previous_lookup[0]
         self.context.sweep()
         group = self.context.scope(work.request)
+        if saved:
+            if previous_lookup[1] != saved[0]:
+                return ''
+            topic_id = saved[4] if len(saved) > 4 and saved[4] else previous_lookup[0]
+        else:
+            topic_id = self.site_topics.get((group, work.request.user_id, previous_lookup[1]))
+            if not topic_id:
+                return ''
         if not any(row.message_id == topic_id for row in self.context.scopes.get(group, ())):
             return ''
-        if not work.knowledge_context:
+        if saved and not work.knowledge_context:
             # A fresh search need not ask to inherit the old scope. Use the
             # acknowledged topic only, never the previous server's evidence.
             service = self.runtime.backend.knowledge
@@ -1813,8 +1853,10 @@ class ChatAgent:
         self.context.scopes.pop(key,None)
         self.context.revisions.pop(key,None)
         self.tasks.clear(scope)
-        for item in list(self.knowledge_scopes):
-            if item[0]==key:self.knowledge_scopes.pop(item,None)
+        for scopes in (self.knowledge_scopes, self.site_topics):
+            for item in list(scopes):
+                if item[0] == key:
+                    scopes.pop(item, None)
         self.images.forget_scope(json.dumps(scope,sort_keys=True,separators=(',',':')))
         self.proactive.clear(scope)
         backend=self.runtime.backend
@@ -3989,15 +4031,16 @@ class ChatAgent:
                     if switch:
                         direct_scope = saved_scope if visible_knowledge or site.source_notes else None
                         area = answer_server or requested_server(work.public_question)
-                        prior = self._prior_quantity_question(work, previous_lookup, area, direct_scope)
+                        bare = re.fullmatch(r'(?:日服|国际服)[。！!]*', work.public_question.strip())
+                        if not bare or visible_knowledge or site.source_notes or work.knowledge_context:
+                            prior = self._prior_quantity_question(work, previous_lookup, area, direct_scope)
                     quantity_question = prior or work.public_question
                     task = work.chat_task
                     carried = _carried_rule(task, prior)
                     lookup_attempted = any(sig[0] in ('knowledge_search', 'knowledge_read')
                                            for sig, _ in seen.values())
                     # A bare server name may be a choice in casual conversation.
-                    bound_switch = lookup_attempted or (saved_scope and not re.fullmatch(
-                        r'(?:日服|国际服)[。！!]*', work.public_question.strip()))
+                    bound_switch = lookup_attempted or (switch and (saved_scope or prior) and not bare)
                     rule_claim = _rule_claim_requires_evidence(
                         text, quantity_question, switch, bound_switch)
                     # A web citation points into a model summary. Rebuild game
@@ -4031,7 +4074,7 @@ class ChatAgent:
                     site_quote = ''
                     if (check_duration and site.source_notes and not (task.goal or cancelled or marker
                             or visible_knowledge or work.quote_turn_only or has_local_answer or activity_result)):
-                        site_quote = _site_duration_quote(messages, seen, quantity_question, text)
+                        site_quote = _site_duration_quote(messages, seen, quantity_question, text, followup=bool(prior))
                     if site_list and not site_quote:
                         # Rebuild mixed replies from site text alone. A contradictory
                         # draft without a web result still needs the usual check.
@@ -4039,12 +4082,13 @@ class ChatAgent:
                         values = tuple(_visible_factor_sources(messages, seen, quantity_question, site_only=True))
                         exact = any(body.strip().rstrip('。') == text.strip().rstrip('。') for _, body in values)
                         if (not exact and not web_citations
-                                and _unplanned_factor_missing(text, quantity_question, values)):
+                                and _unplanned_factor_missing(text, quantity_question, values, rebuilding=True)):
                             values = ()
                         text, reply = site_list_reply(task, values, quantity_question, answer_server)
                         if reply['reply_confirmed']:
                             site_quote = text
                     elif site_quote:
+                        task.turn_site_topic = work.knowledge_topic_id if prior else work.request.message_id
                         text = site_quote
                         reply = dict(reply_confirmed=1, reply_source='local')
                     elif cancelled:
@@ -4113,6 +4157,7 @@ class ChatAgent:
                         # No subsequent model rewrite may undo the source check.
                         if len(chat_text(text)) > work.text_limit:
                             text, status = CHAT_TOO_LONG, 'model_response_too_long'
+                            task.turn_site_topic = ''
                             reply.update(reply_confirmed=0, reply_source='unverified')
                         if work.proactive is not None:
                             revised = dict(participation='reply', text=text) if status == 'success' else dict(participation='skip')
@@ -5359,6 +5404,15 @@ class ChatAgent:
                             and self.knowledge_scopes.get(key) == work.knowledge_scope_at_start):
                         self.knowledge_scopes.pop(key,None)
                     return True
+                # Only an acknowledged original site quote can provide a topic.
+                # It grants no knowledge scope and carries no source or value.
+                topic = getattr(work.chat_task, 'turn_site_topic', '')
+                if (topic and audit_ok and event_ok and work.proactive is None
+                        and not work.quote_turn_only and not work.knowledge_scope_ambiguous
+                        and work.knowledge_scope is None and work.knowledge_context is None):
+                    self.site_topics[(*key, message_id)] = topic
+                    while len(self.site_topics) > 1024:
+                        self.site_topics.pop(next(iter(self.site_topics)))
                 previous=work.knowledge_context
                 # Do not resurrect a cleared candidate or overwrite a newer turn.
                 if previous is not None and self.knowledge_scopes.get(key)!=previous:return True

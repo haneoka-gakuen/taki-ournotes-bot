@@ -202,15 +202,33 @@ def _clock_value(label, clause, sentence, section):
 
 
 def _effect_notice_only(clause):
-    # A publication date alone does not describe a skill. Keep dated
-    # claims that also state an effect. Only treat “点” as a clock
-    # when there is an explicit schedule or announcement.
+    # A calendar date may describe when an effect was announced. Require
+    # a separate value or a predicate with its own object on either side
+    # of the date. A connector before the date cannot bind words after it.
     tail = clause.partition('效果')[2]
-    remaining, dates = _NOTICE_STAMP.subn('', tail)
-    remaining, actions = _NOTICE_ACTION.subn('', remaining)
-    if actions and not dates:
-        remaining, dates = re.subn(_HOUR + _ZONE, '', remaining)
-    return bool(dates) and not _NOTICE_PART.sub('', remaining)
+    parts = _NOTICE_STAMP.split(tail)
+    if len(parts) == 1 and _NOTICE_ACTION.search(tail):
+        parts = re.split(_HOUR + _ZONE, tail)
+    if len(parts) == 1:
+        return False
+    return not any(_EFFECT_VALUE.search(part) for part in parts)
+
+
+_CONTINUATION = re.compile(r'(?:且|并|期间|单次|每次|单日|每日)\s*')
+_BARE_CLAIM = r'(?:' + _CONTINUATION.pattern + r'){0,2}领取'
+
+
+def _claim_continuation(owner, prefix):
+    # A bare claim field can inherit only the nearest subject. Keep
+    # intervening restrictions in the quote. Never join pieces of a name.
+    for part in reversed(_normalize_label(prefix).rstrip(', ').split(',')):
+        part = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*', '', part.strip())
+        if part.startswith(owner):
+            tail = part[len(owner):].strip()
+            return not tail or bool(_PREDICATE.match(tail) or _REQUEST_FIELD.match(tail.removeprefix('的')))
+        if not _POST_LIMIT.match(part):
+            break
+    return False
 
 
 def _label_supported(label, sentence, clause, server, regions, section=''):
@@ -304,12 +322,15 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
         # object in a sibling clause must supply its own field and value.
         compact = re.sub('[的与及]', '', span)
         starts_with_field = len(clause) >= 2 and clause[:2] in compact[1:]
-        continuing = starts_with_field or clause.startswith(('期间', '单次', '每次', '单日', '每日', '且', '并'))
+        continuing = starts_with_field or _CONTINUATION.match(clause)
         field_here = span[-2:] in clause and continuing and not re.match(r'^(?:且|并)\w{2,16}的', clause)
         header = (sep and ',' not in subject and '日服' not in subject and '国际服' not in subject
                   and '日服' in sentence and '国际服' in sentence and span[-2:] in subject and span[:2] in clause)
         if header and _cjk_covered(span, sentence, heading=True):
             continue
+        if field_here and (requested := _CLAIM_OWNER.fullmatch(text)):
+            if not re.match(_BARE_CLAIM + requested[2], clause) or not _claim_continuation(requested[1], prefix):
+                return False
         # A bare duration can continue the adjacent rule, not another
         # subject's rule earlier in the sentence.
         if span.endswith(('触发条件', '持续时间')):
@@ -664,7 +685,7 @@ _DATE_VALUE = _WHEN.pattern + _ZONE
 _NOTICE_STAMP = re.compile(
     r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE)
 _NOTICE_ACTION = re.compile(r'公告|通知|维护|检修|日期|时间|时刻|公布|发布|调整|更新|变更|开放|生效|上线|开始|结束')
-_NOTICE_PART = re.compile(r'预计|计划|定于|将于|已经|正式|[为是在于的已将前后起至、,，:：()（）\s]')
+_EFFECT_VALUE = re.compile(r'\d+(?:\.\d+)?\s*(?:[%％倍点次层秒]|分钟|小时|回合)|(?:为|是|使|让|令)\s*\w{2,}')
 _PRIZE = r'[\w·]{1,24}?\s*\d+\s*(?:枚|张|个|次|份|点|颗|件)'
 _DEFER = r'(?:现已|已经|现|已)?(?:延期|延后|推迟|提前|延长)(?:至|到)'
 _AMENDMENT = re.compile(
@@ -839,31 +860,31 @@ def _auxiliary_for(title, owner):
     return _date_key(title) in ('', '活动', '系统', _date_key(owner))
 
 
-def _auxiliary_date(text, owner=''):
+def _auxiliary_date(text, owner='', *, calendar=False):
     _, body = _scope_parts(text)
     match = _AUX_DATE.fullmatch(body)
-    return match and _auxiliary_for(match['title'], owner)
+    return match and (calendar or _auxiliary_for(match['title'], owner))
+
+
+def _other_deadline(part, previous, region):
+    prior, last = _DATE_SLOT.search(part), _DATE_SLOT.search(previous)
+    return (prior and last and prior['name'][:2] == last['name'][:2]
+            and not (set(_REGION.findall(_BOTH.sub('', part))) - {region})
+            and not _AUX_DATE.fullmatch(_scope_parts(part)[1])
+            and (name := _date_owner(part)) and _date_key(name) != _date_key(_date_owner(previous)))
 
 
 def _conflicting_deadline(current, section, region, previous):
     # A maintenance note between two deadlines does not make the last
     # event the only possible owner of a region-only amendment.
-    last = _DATE_SLOT.search(previous)
-    if not last:
+    if not _DATE_SLOT.search(previous):
         return False
-    subject = _date_key(_date_owner(previous))
     for index in range(len(current) - 2, -1, -1):
         earlier, area = current[index]
         if area != section or not earlier:
             break
-        if set(_REGION.findall(_BOTH.sub('', earlier))) - {region}:
-            continue
-        for part in re.split(r'[,，]\s*', earlier):
-            prior = _DATE_SLOT.search(part)
-            if (prior and prior['name'][:2] == last['name'][:2]
-                    and not _AUX_DATE.fullmatch(_scope_parts(part)[1])
-                    and (name := _date_owner(part)) and _date_key(name) != subject):
-                return True
+        if any(_other_deadline(part, previous, region) for part in re.split(r'[,，]\s*', earlier)):
+            return True
     return False
 
 
@@ -876,14 +897,15 @@ def _regional_date(change, section, current, withdrawn, server):
         # A named start, release or other action has its own correction path.
         return change[0][:change.end('date')]
     # A shared heading qualifies the announcement, not its event name.
-    if _BOTH.match(previous):
+    shared = _BOTH.match(previous)
+    if shared:
         previous = _scope_parts(previous)[1]
     start = _NOTICE_OWNER.match(previous)
     due = start and _DATE_SLOT.match(previous, start.end())
     ambiguous = not owner and _conflicting_deadline(current, section, region, previous)
     if due and not ambiguous and all(_POST_LIMIT.match(part) for part in
                                      re.split(r'[,，]\s*', previous[due.end():])[1:]):
-        prior_region = None if _BOTH.match(previous) else _REGION.match(previous)
+        prior_region = None if shared else _REGION.match(previous)
         subject = _date_owner(previous)
         if ((not owner or _date_key(owner) == _date_key(subject))
                 and (not field or field[:2] == due['name'][:2])
@@ -895,8 +917,8 @@ def _regional_date(change, section, current, withdrawn, server):
             elif not other:
                 prefix = previous[due.start('name'):due.start('value')]
                 current[-1] = region + '：' + subject + prefix + change['date'] + previous[due.end():], section
-            elif _BOTH.match(previous):
-                current[-1] = _region_quote(previous, server), section
+            elif shared:
+                current[-1] = _region_quote(current[-1][0], server), section
             return ''
     if owner and field:
         return change[0][:change.end('date')]
@@ -940,7 +962,10 @@ def _regional_date(change, section, current, withdrawn, server):
         # Its title cannot select one event out of a shared calendar.
         subjects = {_date_owner(parts[i]) for _, i, parts in candidates}
         if qualifiers and not ambiguous:
-            if not any(_auxiliary_for(title, subject) for title in qualifiers for subject in subjects):
+            # A separate event's maintenance can distinguish a single
+            # unrelated deadline, but cannot resolve a calendar of several.
+            if len(subjects) == 1 and not any(_auxiliary_for(title, subject)
+                                              for title in qualifiers for subject in subjects):
                 return ''
         elif not ambiguous and len(subjects) > 1:
             return ''
@@ -1722,6 +1747,11 @@ def _matches_owner(question, label, claim, context, section):
         if (candidate and candidate[2] == requested_claim[2]
                 and _normalize_label(requested_claim[1]) != _normalize_label(candidate[1])):
             return False
+        if not candidate and (bare := re.search(r'[,，]\s*' + _BARE_CLAIM + requested_claim[2], source)):
+            # Compare the verified owner to the question, keeping the quote intact.
+            if not _claim_continuation(_normalize_label(requested_claim[1]), source[:bare.start()]):
+                return False
+            claim = effect_label
     # A shorter event name can occur verbatim in a different notice.
     # Match the complete owner even if the label has no possessive marker.
     if (label.endswith(('奖励', '截止', '截止时间', '截止日期')) and not _NAMED_ENTRY.search(query)
@@ -2032,6 +2062,48 @@ def _may_follow(match, second):
     return True
 
 
+def _ambiguous_calendar_regions(match, sources):
+    """Page boundaries cannot decide which event a bare correction refers to."""
+    excerpt, origin = match
+    owner = _date_owner(excerpt)
+    refs = getattr(origin, 'source_refs', ())
+    anchor = _PASSAGE_PART.fullmatch(origin.chunk_id)
+    if (not owner or not anchor or not getattr(origin, 'key', None)
+            or len(refs) != 1 or not refs[0].uri or not refs[0].locator):
+        return
+    field = _DATE_SLOT.search(excerpt)['name'][:2]
+    pages = {}
+    for _, page in sources:
+        part = _PASSAGE_PART.fullmatch(page.chunk_id)
+        if (part and part[1] == anchor[1] and getattr(page, 'key', None) == origin.key
+                and page.source_refs == refs and page.applicability == origin.applicability
+                and page.servers == origin.servers):
+            pages[int(part[2])] = page
+    # Only a contiguous series of literal deadlines and auxiliary dates
+    # can cast doubt on the match. Never join text to supply a new answer.
+    index = int(anchor[2])
+    while index - 1 in pages:
+        index -= 1
+    dates = set()
+    while index in pages:
+        page = pages[index]
+        index += 1
+        for line in _SENTENCE_BREAK.split(page.text.replace('\n', '。')):
+            line = line.strip()
+            if not line or _AUX_DATE.fullmatch(_scope_parts(line)[1]):
+                continue
+            if change := _REGIONAL_DATE.fullmatch(line):
+                if (not change['owner'] and (not change['field'] or change['field'][:2] == field)
+                        and (origin.chunk_id, _date_key(owner)) in dates
+                        and len({name for _, name in dates}) > 1):
+                    yield change['region']
+            elif ((due := _DATE_SLOT.search(line)) and due['name'][:2] == field
+                  and not _REGION.search(_BOTH.sub('', line)) and (name := _date_owner(line))):
+                dates.add((page.chunk_id, _date_key(name)))
+                continue
+            dates.clear()
+
+
 def _shared_deadline_notice(match, update, sources):
     """An anonymous date change can invalidate old deadlines, never certify a new one."""
     excerpt, original = match
@@ -2043,11 +2115,16 @@ def _shared_deadline_notice(match, update, sources):
     refs = original.source_refs
     if len(refs) != 1 or not refs[0].uri or not refs[0].locator or update.source_refs != refs:
         return False
+    calendar = False
     if original.doc_id == update.doc_id:
         # Require a fully visible gap in this section of the same revision.
         a, b = (_PASSAGE_PART.fullmatch(c.chunk_id) for c in (original, update))
         if not (a and b and a[1] == b[1] and original.key == update.key):
             return False
+        # As within a passage, a separate event's maintenance cannot
+        # identify which of several deadlines in the calendar changed.
+        calendar = any(_other_deadline(part.strip(), excerpt, change['region'])
+                       for part in re.split(r'[。！!；;，,\n]', original.text))
         start, end = int(a[2]), int(b[2])
         seen = set()
         for _, chunk in sources:
@@ -2059,7 +2136,7 @@ def _shared_deadline_notice(match, update, sources):
                     return False
                 for clause in re.split(r'[。！!；;，,\n]', chunk.text):
                     if _WHEN.search(clause) or _NOTICE_OWNER.search(clause):
-                        if not _auxiliary_date(clause.strip(), owner):
+                        if not _auxiliary_date(clause.strip(), owner, calendar=calendar):
                             return False
                 seen.add(int(part[2]))
         if not seen or len(seen) != end - start - 1:
@@ -2072,7 +2149,7 @@ def _shared_deadline_notice(match, update, sources):
                 or chunk.servers != original.servers):
             continue
         for index, sentence in enumerate(_SENTENCE_BREAK.split(chunk.text)):
-            if _auxiliary_date(sentence.strip(), owner):
+            if _auxiliary_date(sentence.strip(), owner, calendar=calendar):
                 continue
             for due in _DATE_SLOT.finditer(sentence.strip()):
                 candidates.add((chunk.chunk_id, index, due.start()))
@@ -2152,6 +2229,11 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if match_server not in ('jp', 'intl') or area[0] == ('日服' if match_server == 'jp' else '国际服'):
                 return None
             match = _region_quote(match[0], match_server), match[1]
+    if match and len(sources) > 1 and _DATE_SLOT.search(match[0]):
+        for region in _ambiguous_calendar_regions(match, sources):
+            if match_server not in ('jp', 'intl') or region == ('日服' if match_server == 'jp' else '国际服'):
+                return None
+            match = _region_quote(match[0], match_server), match[1]
     if match and withdrawals:
         # An approved correction can arrive in a *different* visible
         # passage, in either order. Local corrections were applied above.
@@ -2165,6 +2247,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 # exact name can cross headings, an anonymous note cannot.
                 if any(getattr(source, key, None) != getattr(match[1], key, None)
                        for key in ('applicability', 'servers')):
+                    continue
+                if not owner and getattr(source, 'source_refs', ()) != getattr(match[1], 'source_refs', ()):
                     continue
                 if not owner and not _may_follow(match, source) and not _shared_deadline_notice(match, source, sources):
                     continue
@@ -2765,13 +2849,19 @@ def _direct_fields(label):
         return [(name, name) for name in names]
     names = []
     owner = ''
+    prefixes = set()
     for item, field in zip(items, fields):
         if field:
             prefix = item[:field.start()].rstrip('的 ')
             if prefix:
                 owner = prefix
+                prefixes.add(owner)
             elif not owner:
                 return []
+            elif len(prefixes) > 1 and _CLAIM_CAP.fullmatch(item) and not _SUBJECT.match(names[-1][1]):
+                # Distinct compact measures do not name a shared owner
+                # for a separate claim cap. Require the field itself.
+                owner = ''
             names.append((owner + field[0], item))
         else:
             owner = ''
@@ -3099,6 +3189,7 @@ class ResearchTask:
     turn_corrected: bool = False
     turn_quote_only_label: str = ''
     turn_claim_label: str = ''
+    turn_site_topic: str = ''
     turn_knowledge_requested: bool = False
     source_messages: dict = field(default_factory=dict)
     updated: float = 0
@@ -3756,6 +3847,7 @@ class TaskContexts:
         task.turn_knowledge_requested = False
         task.turn_corrected = False
         task.turn_quote_only_label = ''
+        task.turn_site_topic = ''
         task.input_limited = False
         for item in task.requirements:
             item.pop('evidence', None)

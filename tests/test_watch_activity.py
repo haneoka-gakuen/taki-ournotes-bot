@@ -79,6 +79,61 @@ def arena_repository(frames, region='jp'):
 
 
 class RankingInsightsTests(TestCase):
+    def test_player_timeline_identity_cache_and_off_board_id(self):
+        from ournotes_bot.sources.haneoka.public_queries import PublicQueries, PublicQueryError
+        import time
+        rows = [[PERIOD.start, 8000, 110], [NOW-1440*MINUTE, 7560, 200], [NOW, 4100, 0]]
+        fetch = Mock(return_value=(200, json.dumps(dict(player=rows)).encode(), {}))
+        source = PublicQueries(fetch=fetch)
+        repo = arena_repository((frame(0, 100, 1, profile='11000000011'),))
+        repo.public_queries.arena_player_timeline = source.arena_player_timeline
+        for _ in range(2):
+            row, = resolve_command('/查激奏榜线 查岗 MyGO '+PLAYER, repo).watch.sections
+            self.assertEqual((row.visible, row.entry.rank, row.entry.position), (rows[1][0], 7560, None))
+            self.assertEqual(row.gains[-1][1], 90)
+        fetch.assert_called_once()
+        self.assertTrue(fetch.call_args.args[0].endswith('/jp/arena/seasons/2/leagues/1/timeline?profileId='+PLAYER))
+        for bad in (dict(profileId=PLAYER, player=rows), dict(player=rows[::-1]), dict(player=[[NOW, True, 42]])):
+            fetch.return_value = 200, json.dumps(bad).encode(), {}
+            with self.assertRaises(PublicQueryError):
+                source.arena_player_timeline('jp', 2, 1, '11000000012', deadline=time.monotonic()+2)
+
+    def test_daily_player_outside_first_thirty_pages(self):
+        repo = arena_repository((frame(0, 150, 3001),))
+        repo.arena_history.player_frames.return_value = (Frame(NOW, {}, True),)
+        source = repo.public_queries
+        page = source.board.return_value
+        data = dict(json.loads(page.body), start=3001, end=3100)
+        source.board.return_value = replace(page, body=json.dumps(data).encode())
+        source.arena_player_timeline = Mock(return_value=(
+            (PERIOD.start - 1, 1, 4), (PERIOD.start, 5688, 120),
+            (NOW - 1440*MINUTE, 4100, 160), (NOW - MINUTE, 3002, 190),
+            (NOW, 3001, 150), (NOW + MINUTE, 20, 500)))
+        answer = resolve_command('/查激奏榜线 查岗 MyGO T3001 赛季=2', repo).watch
+        row, = answer.sections
+        self.assertEqual(source.arena_player_timeline.call_args.args, ('jp', 2, 1, PLAYER))
+        self.assertEqual((row.best, row.prior), (3001, 4100))
+        self.assertEqual([v for _, v in row.gains], [40, -10])
+        self.assertIn('累计净增 +30 AP', answer.text)
+        self.assertFalse(row.records or row.measurement.metrics)
+        self.assertEqual(len(row.points), 3)
+
+    def test_archive_never_counts_as_fine_interval(self):
+        repo = arena_repository((frame(-5, 191, 1), frame(0, 200, 1)))
+        api = repo.public_queries
+        api.arena_player_timeline = Mock(return_value=((PERIOD.start, 999, 99), (NOW-6*MINUTE, 9, 90)))
+        command = '/查激奏榜线 查岗 MyGO T1'
+        row, = resolve_command(command, repo).watch.sections
+        self.assertEqual([c.delta for c in row.records], [9])
+        self.assertIsNone(row.gains[-1][1])
+        self.assertEqual(len(row.measurement.blocks), 2)
+        resolve_command(command+' 记录', repo)
+        api.arena_player_timeline.assert_called_once()
+        api.arena_player_timeline.return_value = ((PERIOD.start, 999, 99), (NOW, 1, 222))
+        fallback, = resolve_command(command, repo).watch.sections
+        self.assertEqual(len(fallback.measurement.blocks), 1)
+        self.assertEqual(row.records, fallback.records)
+
     def test_filtered_records_count_after_condition_with_local_day(self):
         frames = tuple(frame(k, v, 1) for k, v in
                        ((-20, 300), (-15, 240), (-10, 260), (-5, 220), (0, 270)))

@@ -18,7 +18,7 @@ from ..domain.ranking_insights import Block, clock, compare_periods, number
 from ..domain.player_watch import Frame
 from ..domain.regions import REGIONS
 from ..domain.watch_activity import MINUTE, Measurement, duel, speed_table
-from ..domain.watch_records import Board, Period, PlayerHistory, Standing, WatchAnswer, placement, summarize
+from ..domain.watch_records import Board, Period, PlayerHistory, Standing, WatchAnswer, placement, summarize, with_arena_days
 from .entity_lexicon import BANDS
 from .event_cutoff_query import SourceError, event_ranking_format
 from .public_queries import _arena_season
@@ -56,7 +56,10 @@ def _disputed(saved, latest, profile):
         return True
     a, b = saved.rows.get(profile), latest.rows.get(profile)
     if not a or not b:
-        return bool(saved.complete and b or latest.complete and a)
+        # A complete first page only rules out positions on that page.
+        def on_first_page(entry):
+            return entry is not None and (entry.position if entry.position is not None else entry.rank or 101) <= 100
+        return saved.complete and on_first_page(b) or latest.complete and on_first_page(a)
     return (a.score != b.score or a.source_zero != b.source_zero
             or None not in (a.position, b.position) and a.position != b.position
             or None not in (a.rank, b.rank) and a.rank != b.rank)
@@ -437,6 +440,7 @@ class _Reader:
                 raise PublicQueryError('not_found', '未能在指定名次确认玩家 ID。')
             return self.history(answer, players, origins)
         sections = []
+        daily_deadline = min(self.deadline, time.monotonic() + 3) if r.arena and r.mode == 'main' else None
         for board, target, frame in latest:
             key = _identity(frame, r)
             series = self.series(data, target, key, frame)
@@ -456,6 +460,16 @@ class _Reader:
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
                                       hours=r.hours, rest_minutes=r.rest_minutes,
                                       score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
+            if daily_deadline and key and not anonymous and self.active() and time.monotonic() < daily_deadline:
+                archive = getattr(self.repository.public_queries, 'arena_player_timeline', None)
+                if archive:
+                    try:
+                        days = archive(r.region, period.identity, target, key, deadline=daily_deadline)
+                    except PublicQueryError as exc:
+                        if exc.status == 'rate_limited':
+                            daily_deadline = None
+                        days = ()
+                    sections[-1] = with_arena_days(sections[-1], series, period, r.region, days)
             if anonymous:
                 sections[-1] = replace(sections[-1], profile='—')
             if r.mode == 'records' and r.filters.label:

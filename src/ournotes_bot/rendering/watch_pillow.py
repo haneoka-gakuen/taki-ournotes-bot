@@ -20,7 +20,7 @@ def _personal_height(row):
     n = row['recent']
     if n is None:
         return h + sum(96*len(t)+18 for t in row['tables']) + (312 if row['plot'] else 0)
-    table = 76 + 89*n
+    table = 0 if not n and not row['metrics'] and row.get('insights') else 76 + 89*n
     if _single_observation(row):
         return h + table
     return h + (max(388, table) if n and n == len(row['records']) else 388 + table)
@@ -367,7 +367,8 @@ def _draw(c, sheet, dual):
             if not beside:
                 y += 388
         if not n:
-            c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
+            if row['metrics'] or not row.get('insights'):
+                c.text(40, y+38, 'AP 变化　暂无', 44, MUTED)
             return
         for j in range(0, len(records), n):
             x = 885 if j or beside else 40

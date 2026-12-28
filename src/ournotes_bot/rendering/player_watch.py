@@ -52,6 +52,9 @@ def paginate(answer, *, limit=MAX_IMAGE_EDGE - 1400):
                     yield replace(answer, histories=(replace(players[0], periods=part),))
             else:
                 yield replace(answer, histories=players)
+    elif answer.arena and answer.mode == 'main' and any(s.daily_history for s in answer.sections):
+        for rows in _chunks(answer.sections, lambda _: 3800, limit):
+            yield replace(answer, sections=rows)
     elif answer.mode == 'periods':
         for row in answer.sections:
             yield replace(answer, sections=(row,))

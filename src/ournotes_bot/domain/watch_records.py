@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from .player_watch import Entry, Frame
 from .ranking_changes import prior_movement
+from .ranking_insights import Block, clock, number, signed
 from .regions import REGIONS
 from .watch_activity import RECENT_LIMIT, REST_MINUTES, Measurement, activity, confirmed_pairs, rates, rest, samples
 
@@ -75,6 +76,7 @@ class Standing:
     deck_changed: bool = False
     measurement: Measurement = Measurement()
     rank_breaks: tuple[int, ...] = ()
+    daily_history: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -157,7 +159,7 @@ class WatchAnswer:
                 lines.extend('  '.join(cells) for cells in (data.columns, *data.rows))
             for block in data.blocks:
                 lines.extend(block.lines())
-            if self.arena and self.mode == 'main':
+            if self.arena and self.mode == 'main' and (data.metrics or not row.daily_history):
                 lines.append('观测时间  AP 变化  AP  名次' if row.records else 'AP 变化  暂无')
             for change in row.records:
                 time = datetime.fromtimestamp(change.stamp / 1000, region.tz).strftime('%m/%d %H:%M')
@@ -206,6 +208,81 @@ def _deck_change(before, after):
         if any(old[key] != new[key] for key in ids):
             changes.append((old, new))
     return tuple(changes)
+
+
+def with_arena_days(row, frames, period, region, archive):
+    """Add daily observations only to the display. Never feed them to interval statistics."""
+    if not archive or not row.profile or (frames and frames[-1].unreliable):
+        return row
+    end = min(period.end, row.observed) if row.entry and not row.state else period.end
+    offset = int(REGIONS[region].tz.utcoffset(None).total_seconds() * 1000)
+
+    def day(at):
+        return (at + offset) // _DAY
+
+    remote = {at: (rank, ap) for at, rank, ap in archive if period.start <= at <= end and ap > 0}
+    local = {}
+    for frame in frames:
+        item = frame.rows.get(row.profile)
+        if frame.unreliable or (item and (item.source_zero or item.score <= 0 or not item.rank)):
+            remote.pop(frame.stamp, None)
+        elif item:
+            pair = item.rank, item.score
+            if frame.stamp in remote and remote[frame.stamp] != pair:
+                return row
+            local[frame.stamp] = pair
+        elif frame.complete and frame.stamp in remote and remote[frame.stamp][0] <= 100:
+            remote.pop(frame.stamp, None)
+    if not remote or (row.entry and not row.state and not any(day(t) < day(end) for t in remote)):
+        return row
+    # An exact ID can have archived results even when the live search misses.
+    # Keep the archive timestamp and never invent a response position or a deck.
+    if not row.entry or row.state:
+        end = max(remote)
+        if row.visible and end <= row.visible:
+            return row
+        rank, ap = remote[end]
+        entry = Entry(None, rank, ap, row.entry.name if row.entry else '')
+        row = Standing(row.board, row.profile, end, entry, visible=end, best=rank)
+    elif row.visible not in local:
+        return row
+    daily = {}
+    ordered = sorted((remote | local).items())
+    for at, (rank, ap) in ordered:
+        daily[day(at)] = at, rank, ap
+    today = day(end)
+    if len(daily) < 2 or today not in daily:
+        return row
+    start, (_, initial) = ordered[0]
+    total = daily[today][2] - initial
+    gains, lines = [], []
+    first_day = min(daily)
+    for d in range(max(first_day, today - 30), today + 1):
+        item = daily.get(d)
+        before = daily.get(d - 1)
+        delta = item[2] - before[2] if item and before else None
+        if d > first_day:
+            gains.append((item[0] if item else d * _DAY - offset, delta))
+        if item and d > today - 7:
+            at, rank, ap = item
+            lines.append((clock(at, region), rank_text(rank), number(ap), signed(delta)))
+    title = f'每日末次观测 · {clock(start, region, "%m/%d")} 起累计净增 {signed(total)} AP'
+    block = Block(title, ('观测时间', '名次', 'AP', '当日净增'), tuple(reversed(lines)))
+    data = row.measurement
+    if not any(confirmed_pairs(samples(frames, row.profile, period))) and all(
+            value == '暂无' for _, value in data.metrics[1:]):
+        data = Measurement()
+    data = replace(data, blocks=(*data.blocks, block))
+    ranks = {at: rank for at, rank, _ in daily.values()}
+    ranks.update((at, rank) for at, rank in row.points if rank is not None and at in local)
+    points = _trend(sorted(ranks.items()), offset, end)
+    breaks = tuple(b for (a, _), (b, _) in zip(points, points[1:])
+                   if day(b) - day(a) > 1 or day(b) == day(a) and b in row.rank_breaks)
+    prior = daily.get(today - 1)
+    return replace(row, daily_history=True, points=points, gains=tuple(gains), measurement=data, rank_breaks=breaks,
+                   best=min(rank for _, (rank, _) in ordered),
+                   prior=prior[1] if prior else None, prior_stamp=prior[0] if prior else row.prior_stamp,
+                   marker='' if prior else row.marker)
 
 
 def _trend(points, offset, end):

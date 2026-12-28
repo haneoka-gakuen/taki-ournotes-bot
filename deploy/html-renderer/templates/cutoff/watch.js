@@ -197,7 +197,7 @@ async function renderWatch(main) {
         const chart=trend?graph(row,split||!n):''
         const first=n?recentTable(row.records.slice(0,n)):'<div class="w-empty">AP 变化　暂无</div>'
         if(split||!n)content+='<div class="w-detail w-wide">'+chart+'</div>'
-        content+='<div class="w-detail w-recent'+(!split&&(!trend||!n)?' w-wide':'')+'">'+
+        if(n||row.metrics.length||!row.insights)content+='<div class="w-detail w-recent'+(!split&&(!trend||!n)?' w-wide':'')+'">'+
           (split?first+recentTable(row.records.slice(n)):(n?chart:'')+first)+'</div>'
         return '<section>'+content+'</section>'
       }

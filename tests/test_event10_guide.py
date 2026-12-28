@@ -1,10 +1,11 @@
 """Event10 bonus completeness and all-attribute challenge regressions."""
 import unittest
 from copy import deepcopy
+import tempfile
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
-from ournotes_bot.domain.activity_guide import full_bonus_targets, bonus_levels, guide_tracks, event_special_rewards
+from ournotes_bot.domain.activity_guide import full_bonus_targets, bonus_levels, guide_tracks, event_special_rewards, event_special_rewards_pending
 from ournotes_bot.rendering.activity_infographic import _bonus_rows
 
 
@@ -28,6 +29,29 @@ def effect_set():
                    else [1000, 1200, 1400, 1600, 1800])
             for role, kinds in ((2, (0, 2)), (3, (1, 2)))
             for kind in kinds for target in ('band', 'attribute') for ident in range(1, 6)]
+
+
+
+def regional_reward_event():
+    def row(table, raw, resource_type, reward_id, resource_id):
+        return {'sourceTable': table, 'sourceId': raw['_id'], 'rewardId': reward_id,
+                'raw': raw, 'resourceRaw': {'_id': reward_id, '_resourceType': resource_type,
+                            '_resourceId': resource_id, '_resourceCount': 1},
+                'resourceType': resource_type, 'resourceId': resource_id, 'resourceCount': 1,
+                'reward': {'kind': 'Item' if resource_type == 1 else 'Degree',
+                           'resourceType': resource_type, 'resourceId': resource_id,
+                           'count': 1, 'name': ['fixture'], 'image': ''}}
+    rewards = []
+    for i in range(1, 9):
+        raw = {'_id': i, '_eventId': 10, '_eventPoint': i*30, '_rewardIds': [100+i]}
+        reward = row('MasterEventGlobalAchievementReward', raw, 1, 100+i, 1)
+        reward['regionalEventPoints'] = {'tw': i*30, 'en': i*20, 'kr': i*10}
+        rewards.append(reward)
+    for i in range(4):
+        raw = {'_id': 20+i, '_eventId': 10, '_rankStart': i*10+1, '_rankEnd': (i+1)*10,
+               '_rewardIds': [300+i]}
+        rewards.append(row('MasterEventRankingReward', raw, 17, 300+i, 901+i))
+    return {'id': '10', 'eventType': 1, 'title': ['fixture'], 'rewards': rewards}
 
 
 class Event10BonusTests(unittest.TestCase):
@@ -157,6 +181,107 @@ class Event10BonusTests(unittest.TestCase):
         with self.assertRaises(ChartDataError):
             _check_pinned_engine_conditions(payload)
 
+    def test_regional_global_thresholds_never_fall_back_to_tw(self):
+        event = regional_reward_event()
+        for region, step in (('tw', 30), ('en', 20), ('kr', 10)):
+            with self.subTest(region=region):
+                values, ranking = event_special_rewards(event, region=region)
+                self.assertEqual([points for points, _ in values], [i*step for i in range(1, 9)])
+                self.assertEqual(len(ranking), 4)
+                self.assertFalse(event_special_rewards_pending(event, region=region))
+                missing = deepcopy(event)
+                missing['rewards'].pop(0)
+                self.assertTrue(event_special_rewards_pending(missing, region=region))
+                missing = deepcopy(event)
+                missing['rewards'].pop()
+                self.assertTrue(event_special_rewards_pending(missing, region=region))
+        missing = deepcopy(event)
+        del missing['rewards'][0]['regionalEventPoints']['en']
+        self.assertEqual(event_special_rewards(missing, region='en')[0], ())
+        self.assertTrue(event_special_rewards_pending(missing, region='en'))
+        self.assertFalse(event_special_rewards_pending(missing, region='tw'))
+        self.assertFalse(event_special_rewards_pending(missing, region='kr'))
+        wrong_anchor = deepcopy(event)
+        wrong_anchor['rewards'][0]['regionalEventPoints']['tw'] += 1
+        for region in ('tw','en','kr'):
+            self.assertTrue(event_special_rewards_pending(wrong_anchor, region=region))
+            self.assertEqual(event_special_rewards(wrong_anchor, region=region)[0], ())
+        old_projection = deepcopy(event)
+        for reward in old_projection['rewards']:
+            reward.pop('regionalEventPoints', None)
+        self.assertFalse(event_special_rewards_pending(old_projection, region='tw'))
+        for region in ('en','kr'):
+            self.assertTrue(event_special_rewards_pending(old_projection, region=region))
+            self.assertEqual(event_special_rewards(old_projection, region=region)[0], ())
+        self.assertFalse(event_special_rewards_pending({'id':'9','eventType':1,'rewards':[]}, region='en'))
+        # Real authored zero is not absent. A future event containing
+        # explicit global rows must not silently become ready on a missing mapping.
+        zero = deepcopy(event)
+        zero['rewards'][0]['raw']['_eventPoint'] = 0
+        zero['rewards'][0]['regionalEventPoints'] = {'tw': 0, 'en': 0, 'kr': 0}
+        for region in ('tw','en','kr'):
+            self.assertEqual(event_special_rewards(zero, region=region)[0][0][0], 0)
+            self.assertFalse(event_special_rewards_pending(zero, region=region))
+        future = deepcopy(missing)
+        future['id'] = '9'
+        for row in future['rewards']:
+            row['raw']['_eventId'] = 9
+        self.assertTrue(event_special_rewards_pending(future, region='en'))
+        self.assertFalse(event_special_rewards_pending(future, region='tw'))
+
+
+    def test_shared_intl_capture_has_independent_region_readiness(self):
+        from ournotes_bot.application.activity_infographic import ActivityInfographic
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
+        event = regional_reward_event()
+        del event['rewards'][0]['regionalEventPoints']['en']
+        identity = {'server':'intl','releaseId':'r-'+'1'*20}
+        start, end = 1_798_000_000_000, 1_799_000_000_000
+        source = Mock()
+        source.capture.return_value = InfographicData(event, None, (), None, identity, {})
+        live = Mock(foreground_active=False)
+        live.event.side_effect = lambda region, _deadline: SimpleNamespace(
+            event_id='10', title='fixture', server=region, start_ms=start, end_ms=end,
+            songs=(), metadata_version=identity['releaseId'])
+        render = Mock(return_value=b'\xff\xd8test\xff\xd9')
+        with tempfile.TemporaryDirectory() as directory:
+            worker = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                source=source, render=render, clock=lambda:start/1000+90)
+            captures = {}
+            with patch('ournotes_bot.application.activity_infographic.event_opening_unconfirmed', return_value=False), \
+                 patch('ournotes_bot.application.activity_infographic.event_display_period',
+                       side_effect=lambda raw, *_args: raw):
+                result = {region: worker.refresh(server=region, captures=captures)['code']
+                          for region in ('tw','en','kr')}
+        self.assertEqual(result, {'tw':'ready', 'en':'preview', 'kr':'ready'})
+        source.capture.assert_called_once()
+
+    def test_contextual_engine_capability_is_exact_selected_pin(self):
+        from pathlib import Path
+        from ournotes_bot.sources.haneoka import activity_infographic as source
+        from ournotes_bot.sources.errors import ChartDataError
+        future = 'a'*64
+        legacy = source.PREVIOUS_ENGINE_SHA256
+        payload = {'master': {'skillReference': {
+            'conditions': [{'id': 1, 'conditionType': 4013, 'isPositive': True}],
+            'conditionSets': [{'group': 2, 'conditionIds': [1]}]},
+            'skills': {'live': {'3': {'effects': [{'conditionGroup': 2}]}}},
+            'members': {'4': {'liveSkillId': 3}}}, 'members': [{'cardId': 4}]}
+        with self.assertRaises(ChartDataError):
+            source._check_pinned_engine_conditions(payload, future)
+        with patch.object(source, 'CONTEXTUAL_ORDINARY_ENGINE_SHA256', frozenset({future})):
+            source._check_pinned_engine_conditions(payload, future)
+            with self.assertRaises(ChartDataError):
+                source._check_pinned_engine_conditions(payload, legacy)
+            with patch.object(source, 'ENGINE_SHA256', future), \
+                 patch.object(source, '_engine_file', return_value=Path(legacy+'.wasm')) as select, \
+                 patch.object(source.shutil, 'which', return_value='node'), \
+                 patch.object(source.subprocess, 'Popen') as process:
+                with self.assertRaises(ChartDataError):
+                    source.run_engine(payload, Path('.'))
+                select.assert_called_once()
+                process.assert_not_called()
+
     def test_rank_sticker_rail_compacts_only_when_art_missing(self):
         from PIL import Image
         from ournotes_bot.rendering.guide_rewards import special_rewards
@@ -169,7 +294,7 @@ class Event10BonusTests(unittest.TestCase):
                                  'kind': 'Degree', 'name': ['test'], 'image': 'sticker.png'}}
         for available in (False, True):
             data = SimpleNamespace(event={'id': '10', 'rewards': [reward_row]}, image=lambda x: x)
-            canvas = Mock(y=0, data=data)
+            canvas = Mock(y=0, data=data, region=SimpleNamespace(code='jp'))
             canvas.load.return_value = Image.new('RGBA',(160,160),'white') if available else None
             with patch('ournotes_bot.rendering.guide_rewards.fit'):
                 special_rewards(canvas)

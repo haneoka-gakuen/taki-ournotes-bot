@@ -310,9 +310,15 @@ def guide_achievements(event):
 
 
 
-def event_special_rewards(event):
-    """Validated optional 1.4 event-wide thresholds and PT ranking reward rows."""
+def event_special_rewards(event, *, region=None):
+    """Validated global thresholds and PT rank rewards for one game region.
+
+    Haneoka's intl projection uses TW/HK/MO as its raw master baseline.
+    Its verified regionalEventPoints mapping carries the other game regions;
+    absence or invalid provenance must never substitute the raw TW value.
+    """
     global_rows, rank_rows = {}, {}
+    regional_complete = True
     for row in event['rewards']:
         table = row['sourceTable']
         if table not in ('MasterEventGlobalAchievementReward', 'MasterEventRankingReward'):
@@ -334,8 +340,21 @@ def event_special_rewards(event):
         # point threshold. Retain exact integer values above the old int32 limit.
         if table == 'MasterEventGlobalAchievementReward':
             threshold = raw['_eventPoint']
-            if type(threshold) is not int or not 0 < threshold < 2**63:
+            if type(threshold) is not int or not 0 <= threshold < 2**63:
                 raise ValueError('invalid global event point target')
+            regional = row.get('regionalEventPoints')
+            if region in ('en', 'kr'):
+                if (not isinstance(regional, dict) or type(regional.get('tw')) is not int
+                        or regional['tw'] != threshold
+                        or type(regional.get(region)) is not int or not 0 <= regional[region] < 2**63):
+                    regional_complete = False
+                    continue
+                threshold = regional[region]
+            elif region == 'tw' and regional is not None and (
+                    not isinstance(regional, dict) or ('tw' in regional and
+                    (type(regional['tw']) is not int or regional['tw'] != threshold))):
+                regional_complete = False
+                continue
             key = threshold, reward_id
             if key in global_rows:
                 raise ValueError('duplicate global event point reward')
@@ -348,8 +367,36 @@ def event_special_rewards(event):
             if key in rank_rows:
                 raise ValueError('duplicate event point rank reward')
             rank_rows[key] = (first, last, item)
-    return (tuple(global_rows[k] for k in sorted(global_rows)),
+    return (tuple(global_rows[k] for k in sorted(global_rows)) if regional_complete else (),
             tuple(rank_rows[k] for k in sorted(rank_rows)))
+
+
+def event_special_rewards_pending(event, *, region=None):
+    # Published New Year challenge event 10 has eight global thresholds and
+    # four event PT rank tiers in all four live game regions. No other event
+    # inherits these expectations merely because it is a challenge event.
+    # The capture contract validates a dictionary before rendering. Keep
+    # legacy/optional callers without that projection from inventing a special
+    # reward mechanism on ordinary activities.
+    if not isinstance(event, dict):
+        return False
+    new_year = event.get('id') == '10' and event.get('eventType') == 1
+    try:
+        if not new_year and not any(row.get('sourceTable') in (
+                'MasterEventGlobalAchievementReward', 'MasterEventRankingReward')
+                for row in event.get('rewards', ())):
+            return False
+        raw_global, rank_rows = event_special_rewards(event)
+        global_rows = (event_special_rewards(event, region=region)[0]
+                       if region in ('tw', 'en', 'kr') else raw_global)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return True
+    # Future events with explicitly present global rows also require the
+    # selected region's complete mapping, without an event10-sized assumption.
+    if len(global_rows) != len(raw_global):
+        return True
+    return new_year and (len(global_rows) != 8 or len({points for points, _ in global_rows}) != 8
+                         or len(rank_rows) != 4 or len({(first, last) for first, last, _ in rank_rows}) != 4)
 
 
 @dataclass(frozen=True)

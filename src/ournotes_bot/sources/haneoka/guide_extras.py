@@ -6,7 +6,7 @@ import logging
 import re
 
 from ...domain.activity_infographic import exact_id, source_date, source_name
-from ...domain.activity_guide import event_special_rewards
+from ...domain.activity_guide import event_special_rewards, event_special_rewards_pending
 from ...domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..errors import ChartDataError
 from .catalog_assets import asset_url
@@ -111,12 +111,12 @@ def guide_extras(data, resource, check_cancelled):
     server = identity['server']
     pending = False
     try:
-        global_rewards, rank_rewards = event_special_rewards(event) if 'rewards' in event else ((), ())
-        # JP New Year event 10 has a published global mission and four PT
-        # rank sticker tiers. Its first public catalog omitted the new table;
-        # missing rows do not mean there are no rewards.
-        if identity['server'] == 'jp' and event['id'] == '10':
-            pending = (len(global_rewards) != 8 or len(rank_rewards) != 4)
+        if 'rewards' in event:
+            event_special_rewards(event)
+        # Both resource catalogs must supply the special table; do not
+        # interpret a missing table as zero rewards. Regional selection is
+        # evaluated by the individual renderer/worker, not this shared capture.
+        pending = event_special_rewards_pending(event)
     except _DATA_ERRORS as exc:
         pending = True
         logger.warning('Activity special reward projection pending type=%s', type(exc).__name__)

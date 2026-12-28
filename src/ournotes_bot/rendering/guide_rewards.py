@@ -147,7 +147,7 @@ def rewards(c):
 
 def special_rewards(c):
     try:
-        global_rows, rank_rows = event_special_rewards(c.data.event)
+        global_rows, rank_rows = event_special_rewards(c.data.event, region=c.region.code)
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         logger.warning('Activity special rewards pending type=%s', type(exc).__name__)
         return

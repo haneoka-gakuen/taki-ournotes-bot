@@ -40,6 +40,9 @@ ENGINE_PATH = '/_astro/team-engine.C7al9AkY.wasm'
 ENGINE_SHA256 = '8b4e442f534b61f930f79c36ebf0b68ae03fedb71db9d332fb491f9cb03fba38'
 PREVIOUS_ENGINE_SHA256 = '423e0c7b6bf45731c16b162218ad8725bb4ad3d335311296dc23b2c43531cefa'
 ENGINE_LIMIT = 16_000_000
+# Add an exact SHA only after the corresponding published native build has
+# independently passed contextual ordinary live/support proof acceptance.
+CONTEXTUAL_ORDINARY_ENGINE_SHA256 = frozenset()
 
 
 def check_cancelled():
@@ -153,14 +156,15 @@ def _engine_file(directory, fetch):
 
 
 
-def _check_pinned_engine_conditions(input_data):
+def _check_pinned_engine_conditions(input_data, engine_sha256=None):
     try:
-        _check_condition_references(input_data)
+        _check_condition_references(input_data,
+                                    contextual=engine_sha256 in CONTEXTUAL_ORDINARY_ENGINE_SHA256)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ChartDataError('activity scoring condition references pending') from exc
 
 
-def _check_condition_references(input_data):
+def _check_condition_references(input_data, *, contextual):
     # Both currently vetted WASM hashes predate candidate-roster contextual
     # conditions in ordinary live and support skills. An old engine may accept
     # these records without accounting for the condition in its proof.
@@ -195,7 +199,7 @@ def _check_condition_references(input_data):
                     for condition_id in sets[group]:
                         condition = conditions[condition_id]
                         kind = condition['conditionType']
-                        if (kind == 4013 or
+                        if not contextual and (kind == 4013 or
                                 (kind in (3000, 3001) and
                                  (family != 'leader' or condition.get('isPositive') is not True))):
                             raise ChartDataError('activity scoring engine condition support pending')
@@ -213,7 +217,9 @@ def _check_condition_references(input_data):
 
 
 def run_engine(input_data, directory, fetch=public_get):
-    _check_pinned_engine_conditions(input_data)
+    if not CONTEXTUAL_ORDINARY_ENGINE_SHA256.intersection((ENGINE_SHA256, PREVIOUS_ENGINE_SHA256)):
+        # Both currently selectable pins are legacy; fail before downloading.
+        _check_pinned_engine_conditions(input_data, ENGINE_SHA256)
     node = os.environ.get('OURNOTES_INFOGRAPHIC_NODE')
     release = Path(os.environ.get('OURNOTES_RELEASE_SOURCE', '')).parent.name
     if not node and os.name != 'nt' and re.fullmatch('[a-f0-9]{40}', release):
@@ -224,6 +230,9 @@ def run_engine(input_data, directory, fetch=public_get):
     if not node:
         raise ChartDataError('Node is required for activity scoring')
     binary = _engine_file(directory, fetch)
+    # _engine_file verifies bytes against the digest named in this path. A
+    # future supported current pin must not grant capability to its fallback.
+    _check_pinned_engine_conditions(input_data, binary.stem)
     script = Path(__file__).with_name('activity_infographic_engine.cjs')
     deadline = time.monotonic() + 180
     environment = {'SystemRoot': os.environ['SystemRoot']} if os.name == 'nt' and 'SystemRoot' in os.environ else {}

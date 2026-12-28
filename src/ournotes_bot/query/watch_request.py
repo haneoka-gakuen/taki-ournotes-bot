@@ -204,7 +204,8 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
         if periods and (window.minutes or window.whole or window.stop is not None or final and window.day):
             raise ValueError('历届对比可选第几天或最终成绩。')
     elif mode in ('main', 'records'):
-        text = re.sub(r'(?<!\S)-d\s*(?=\d{1,4}[./月年-])', '', text)
+        text = re.sub(r'(?<!\S)-d\s*(\d{1,2})-(\d{1,2})(?!\S)', r'\1/\2', text)
+        text = re.sub(r'(?<!\S)-d\s*(?=\d{1,4}[./月年-]|今天|昨天|前天)', '', text)
         text, filters = _records(text)
         if filters != RecordFilter():
             mode = 'records'
@@ -242,7 +243,6 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
         if len(values) == 1 and re.fullmatch(r'\d{6}(?:\d{2})?', values[0]):
             reserved = (int(values[0]),)
     anchor_dates = None
-    before_dates = before
     if mode == 'history' and re.search(r'(?<![0-9])[1-9][0-9]{9,19}(?![0-9])', rest):
         # A public ID already identifies the player. All periods filter the history.
         ranges = tuple(sorted(set(anchors + ranges)))
@@ -266,7 +266,8 @@ def parse_watch(arguments, *, arena=False, default='jp', now=None, action='查�
         if choice.mode == 'range':
             raise ValueError('历届对比请指定档位，例如 单档 T10 历史。')
         positions = (choice.target,) if choice.target else (choice.positions or KEY_POSITIONS)
-    if anchor_dates and (mode == 'records' or mode == 'main' and re.search(r'\d月\d{1,2}日', before_dates)):
+    # Exact days filter observations. A month still selects periods by their opening date.
+    if anchor_dates and mode in ('main', 'records') and all(lo == hi for lo, hi in anchor_dates.ranges):
         mode = 'records'
         filters = RecordFilter(filters.count, filters.day, filters.low, filters.high, anchor_dates)
         anchor_dates = None

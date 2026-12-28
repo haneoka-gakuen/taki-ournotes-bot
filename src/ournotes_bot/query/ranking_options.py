@@ -104,6 +104,11 @@ def secondary(arguments, arena):
                 return None
             if len(ids) > 1 or ids and ids[0][0] != ids[0][1] or '"' in rest or '活动=' in rest:
                 return None
+            # Radius and calendar components are not extra ranking positions.
+            if re.search(r'附近|±|榜单', rest):
+                return None
+            rest = re.sub(r'(?<!\S)(?:19|20|21)\d{2}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?|\d{2}(?:\d{2})?)(?!\S)', ' ', rest)
+            rest = re.sub(r'(?<!\S)\d{1,2}\.\d{1,2}(?!\S)', ' ', rest)
             marked = re.search(r'单档|多档|走势', rest)
             ranks = re.sub(r'(?<=\d)(?=[tT]\d)|(?<=\d)[,、](?=[tT]?\d)', ' ', rest)
             multiple = len(tuple(RANK_PART.finditer(ranks))) > 1
@@ -116,7 +121,7 @@ def secondary(arguments, arena):
                     except PublicQueryError:
                         pass
                     else:
-                        if old.band and old.view == 'lines' and len(old.positions) == 1:
+                        if old.view in ('near', 'board') or old.band and old.view == 'lines' and len(old.positions) == 1:
                             return None
                 return '档线走势', text
     return None

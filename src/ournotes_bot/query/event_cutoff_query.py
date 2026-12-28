@@ -9,6 +9,7 @@ import re
 import json
 import unicodedata
 import logging
+import time
 from contextlib import nullcontext
 from datetime import datetime
 from dataclasses import dataclass, replace
@@ -653,6 +654,20 @@ def _archive_catalog_record(event, records):
     return record
 
 
+def with_current_event(events, source, region, deadline):
+    """A live edition may not yet have a single archived leaderboard."""
+    fetch = getattr(source, 'event', None)
+    if fetch:
+        try:
+            current = fetch(region, deadline)
+        except SourceError:
+            return events
+        if (current and current.server == region and not current.stale
+                and all(e.event_id != current.event_id for e in events)):
+            return (*events, current)
+    return events
+
+
 def _matching_events(request, repository, events, records, deadline):
     """Constrain the verified archive by its start day, never by overlap with an event."""
     region = REGIONS[request.server]
@@ -661,6 +676,8 @@ def _matching_events(request, repository, events, records, deadline):
     if reader is not None:
         events = (*events, *(e for e in reader.events(request.server, deadline)
                              if e.event_id not in known))
+    if request.relative and request.relative.offset:
+        events = with_current_event(events, repository.event_cutoffs, request.server, deadline)
     matches = []
     for event in events:
         if event.server != request.server or not period_matches(request.periods, event.event_id):
@@ -682,7 +699,7 @@ def _matching_events(request, repository, events, records, deadline):
         matches.append((start or 0, event))
     matches.sort(key=lambda pair: (pair[0], int(pair[1].event_id)), reverse=True)
     if request.relative:
-        now = int(datetime.now(region.tz).timestamp()*1000)
+        now = int(getattr(repository.event_cutoffs, "clock", time.time)()*1000)
         matches = request.relative.select([(start, e) for start, e in matches if start and start <= now])
     return tuple(e for _, e in matches)
 

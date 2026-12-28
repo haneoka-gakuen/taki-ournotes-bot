@@ -48,11 +48,11 @@ def _event_scores(reader, data, positions):
     return scores
 
 
-def _scores(reader, data, period, band):
+def _scores(reader, data, period, band, archives=None):
     r = reader.request
     if r.arena:
         scores = cutoff_series(reader.repository, r.region, data, band, r.positions, reader.deadline,
-                               archived=period.end <= reader.repository.public_queries.clock()*1000)
+                               archives=archives, archived=period.end <= reader.repository.public_queries.clock()*1000)
     else:
         scores = _event_scores(reader, data, r.positions)
     if r.mode == 'periods' and r.window.day:
@@ -91,19 +91,33 @@ def historical_report(reader, answer, items):
     for period, data, boards in selected:
         if not reader.active() or limited:
             break
+        batch = None
+        if r.arena and len(boards) > 1:
+            method = 'arena_populations' if r.mode == 'population' else 'arena_timelines'
+            fetch_many = getattr(reader.repository.public_queries, method, None)
+            if fetch_many:
+                batch = fetch_many(r.region, period.identity, [b for _, b in boards], deadline=reader.deadline)
+                limited = any(isinstance(v, PublicQueryError) and v.status == 'rate_limited' for v in batch.values())
         for board, band in boards:
             if not reader.active():
                 break
             try:
                 if r.mode == 'population':
                     fetch = getattr(reader.repository.public_queries, 'arena_population', None)
-                    sample = fetch(r.region, period.identity, band, deadline=reader.deadline) if fetch else None
+                    if batch is not None:
+                        sample = batch.get((period.identity, band))
+                        if isinstance(sample, PublicQueryError):
+                            continue
+                    else:
+                        sample = fetch(r.region, period.identity, band, deadline=reader.deadline) if fetch else None
                     now = int(reader.repository.public_queries.clock()*1000)
                     if not sample or not period.start <= sample[0] <= min(now, period.end):
                         continue
                     populations[board].append((period.identity, *sample))
                 else:
-                    scores = _scores(reader, data, period, band)
+                    if limited and not isinstance(batch.get((period.identity, band)), dict):
+                        continue
+                    scores = _scores(reader, data, period, band, batch)
                     if last_stamp(scores) is None:
                         continue
                     archive[board].append((period, scores))
@@ -135,6 +149,8 @@ def historical_report(reader, answer, items):
         raise PublicQueryError('no_history', '选定的参照期没有可比较的榜线观测。')
     title = '参赛人数' if populations else '历届对比'
     label = '最终观测' if r.final else f'第{r.window.day}天' if r.window.day else ''
+    if len(selected) > 1:
+        label = '　'.join(filter(None, (f'参照{"赛季" if r.arena else "活动"} #{anchor.identity}', label)))
     return replace(answer, mode='periods', title=title, filter_label=label, period=anchor, sections=tuple(sections))
 
 

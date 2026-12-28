@@ -1814,6 +1814,19 @@ class PublicQueryContractTests(unittest.TestCase):
         self.assertNotIn('grouped', sheets[-1].model)
         self.assertEqual(sheets[-1].width, 1680)
 
+    def test_long_arena_lists_split_by_league_without_dropping_players(self):
+        from ournotes_bot.query.public_queries import execute_arena
+        from ournotes_bot.rendering.info_layout import render_info
+        for query, count in (('1-100', 100), ('T50 附近 25', 51)):
+            repo, calls = self._arena_source([1797512074848, 0])
+            answer = execute_arena(query, repo, command='查激奏榜线', now=1797512075)
+            sheets = []
+            before = len(calls)
+            pages = render_info(answer, capture=lambda sheet: sheets.append(sheet) or b'image')
+            self.assertEqual((len(pages), len(sheets), len(calls)), (5, 5, before))
+            self.assertEqual([s.model['band'] for s in sheets], [1, 2, 3, 4, 5])
+            self.assertTrue(all(len(s.model['boards'][0]['rows']) == count for s in sheets))
+
     def test_arena_ordered_band_subset_never_requests_unselected_leagues(self):
         from ournotes_bot.query.public_queries import execute_arena
         from ournotes_bot.rendering.cutoff_html import arena_roster_sheet

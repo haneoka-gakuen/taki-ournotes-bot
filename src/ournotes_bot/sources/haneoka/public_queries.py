@@ -414,7 +414,14 @@ class PublicQueries:
 
         return self.read(path, ttl=120, project=project, deadline=_reply_limit(deadline))
 
-    def arena_population(self, region, season, band, *, deadline):
+    def arena_populations(self, region, season, bands, *, deadline):
+        def read_band(band, limited, end):
+            return self.arena_population(region, season, band, deadline=end, limited=limited)
+
+        items = (((season, band), band) for band in bands)
+        return self._arena_batch(items, read_band, 'arena-population', deadline, history_region=region)
+
+    def arena_population(self, region, season, band, *, deadline, limited=None):
         """Convert Haneoka's cumulative threshold counts into disjoint bins for this league."""
         region = region_value(region)
         if any(type(v) is not int or v < 1 for v in (season, band)):
@@ -451,7 +458,7 @@ class PublicQueries:
                 higher = count
             return at, total, tuple(bins) if seen else ()
 
-        return self.read(path, ttl=1800, project=project, deadline=deadline)
+        return self.read(path, ttl=1800, project=project, deadline=deadline, limited=limited)
 
     def arena_cutoffs(self, region, season, band, *, deadline=None):
         """Project all declared milestones from the same cached response as the legacy four."""

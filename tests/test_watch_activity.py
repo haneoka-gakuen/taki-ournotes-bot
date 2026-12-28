@@ -142,6 +142,15 @@ class RankingInsightsTests(TestCase):
         self.assertEqual(len(fallback.measurement.blocks), 1)
         self.assertEqual(row.records, fallback.records)
 
+    def test_stale_first_page_does_not_hide_verified_daily_profile_outside_top_100(self):
+        repo = arena_repository((frame(0, 150, 1, profile='11000000011'),))
+        source = repo.public_queries
+        source.board.return_value = replace(source.board.return_value, freshness='stale')
+        source.arena_player_timeline = Mock(return_value=((PERIOD.start, 5600, 120), (NOW, 3500, 150)))
+        row, = resolve_command('/查激奏榜线 查岗 MyGO '+PLAYER+' 赛季=2', repo).watch.sections
+        self.assertEqual((row.entry.rank, row.entry.score, row.profile), (3500, 150, PLAYER))
+        self.assertFalse(row.records or row.measurement.metrics)
+
     def test_filtered_records_count_after_condition_with_local_day(self):
         frames = tuple(frame(k, v, 1) for k, v in
                        ((-20, 300), (-15, 240), (-10, 260), (-5, 220), (0, 270)))
@@ -307,6 +316,44 @@ class RankingOptionsTests(TestCase):
             self.assertEqual((r.view, r.band, r.target, r.duration_ms), ('race', 1, 3, 3600000))
             self.assertEqual(secondary(key+' 狗 -a', True), ('前十竞速', '狗 -a'))
 
+    def test_calendar_filters_and_nearby_radius_do_not_become_extra_ranks(self):
+        from ournotes_bot.query.ranking_options import secondary
+        for arena, prefix in ((True, 'MyGO '), (False, '总榜 ')):
+            for arg in ('2026-12 1-20', '2026-12 T10', '12.24 1-20', '12.24 T10', 'T10 附近 5', '附近 5 T10', 'T10 ± 5'):
+                with self.subTest(arg=arg, arena=arena):
+                    self.assertIsNone(secondary(prefix + arg, arena))
+
+    def test_daily_record_aliases_and_month_anchor_have_distinct_meanings(self):
+        for day in ('-d 12/24', '-d 12-24', '12月24日', '12.24', '2026-12-24', '今天', '昨天'):
+            request = parse_watch('MyGO T10 ' + day, arena=True, now=NOW/1000)
+            self.assertEqual(request.mode, 'records')
+            self.assertIsNone(request.anchor_dates)
+            self.assertEqual(request.filters.dates.ranges[0][0].day, 23 if day == '昨天' else 24)
+        month = parse_watch('MyGO T10 11月 记录', arena=True, now=NOW/1000)
+        self.assertTrue(month.anchor_dates)
+        self.assertIsNone(month.filters.dates)
+        change = parse_watch('MyGO T10 12-24', arena=True, now=NOW/1000)
+        self.assertEqual((change.filters.low, change.filters.high), (12, 24))
+
+    def test_activity_locks_the_chosen_player_before_filtering_by_time(self):
+        repo = arena_repository((frame(-1445, 150, 12), frame(-1440, 180, 12), frame(0, 200, 1)))
+        result = resolve_command('/查激奏榜线 稼动 MyGO T1 第2天', repo).watch
+        row, = result.sections
+        self.assertEqual((row.profile, row.entry.rank, row.entry.score), (PLAYER, 12, 180))
+        repo = arena_repository(tuple(frame(i, 30, 1) for i in range(-60, 1, 5)))
+        result = resolve_command('/查激奏榜线 查睡眠 MyGO T1 25分 -l 60 最近2次', repo).watch
+        self.assertEqual(result.sections[0].profile, PLAYER)
+        model = build_watch(result, catalogs=({}, {}), assets={}, load=None, thumbnails={}).model
+        self.assertEqual(model['sections'][0]['metrics'][0], ('AP 持平超过 25 分钟', '1 段'))
+        self.assertIn('最近 2 次', model['filter'])
+
+    def test_last_change_does_not_cross_a_missing_frame_or_compare_with_self(self):
+        from ournotes_bot.domain.ranking_tables import player_tables
+        frames = (frame(-15, 12), frame(-10, 24), frame(-5, None), frame(0, 24))
+        blocks = player_tables(frames, {10: PLAYER}, 'jp', include_all=False, intervals=False,
+                               reference=PLAYER, race=True)
+        self.assertEqual(blocks[1].rows[0][1:], ('—', '—', '1', '—'))
+
     def test_player_target_abbreviations_do_not_create_a_pair_from_two_cutoffs(self):
         from ournotes_bot.query.ranking_options import secondary
         for text in ('狗 T1vsT2', 'MyGO 对比 T1 T2', '双人竞速 MyGO T1 T2', 'MyGO t1 VS t2'):
@@ -448,6 +495,17 @@ class RankingOptionsTests(TestCase):
             self.assertEqual([p.identity for p, *_ in _select_periods(req, items)], ids)
         r = parse_watch('MyGO 60min -a 上季', arena=True, action='分速表')
         self.assertEqual((r.anchor_selection.offset, r.duration, r.include_all), (1, 60, True))
+
+    def test_previous_event_counts_live_edition_before_the_first_archive_snapshot(self):
+        from ournotes_bot.query.event_cutoff_query import _matching_events, parse_cutoff
+        repo = repository((frame(-5, 200), frame(0, 230)))
+        source = repo.event_cutoffs
+        source.clock = lambda: NOW / 1000
+        older = tuple(replace(source.event(), event_id=str(i), start_ms=PERIOD.start-(7-i)*7*86400000,
+                              end_ms=PERIOD.end-(7-i)*7*86400000) for i in (5, 6))
+        source.player_observations.events = lambda *a: older
+        chosen, = _matching_events(parse_cutoff('查榜线 总榜 上期'), repo, older, {}, source.deadline())
+        self.assertEqual(chosen.event_id, '6')
 
     def test_population_never_sums_leagues_or_compares_an_unrelated_tier(self):
         from ournotes_bot.domain.ranking_history import population_blocks

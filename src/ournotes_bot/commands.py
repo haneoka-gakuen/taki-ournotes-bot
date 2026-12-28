@@ -380,7 +380,7 @@ def split_joined_info_head(head: str) -> tuple[str, str] | None:
 
 _JOINED_RANKING = re.compile(
     r'^(查激奏榜线|查榜线|查榜線|榜线|榜線)(?=\S)'
-    r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|单档|多档|走势|档线走势|赛季|[sS]\d|上上?期|上上?季|历史|'
+    r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|(?:单档|多档|走势|档线走势|赛季|[sS]\d+|上上?期|上上?季|历史)(?=$|[tT\d=])|'
     r'(?:上|本|这|下|今|去|昨|明|前|后)(?:个)?[年天月日周季]|[qQ][1-4]|'
     + '|'.join(sorted(REGION_ALIASES, key=len, reverse=True)) + r')', re.I)
 
@@ -612,6 +612,9 @@ def resolve_command(content: str, repository: SongRepository, *,
         if head == "查激奏榜线" or ALIASES.get(head) == "event_cutoff":
             from .query.ranking_options import secondary
             comparison = secondary(arguments, head == "查激奏榜线")
+            if (comparison and comparison[0] == '档线走势' and head != "查激奏榜线"
+                    and getattr(getattr(repository, 'event_cutoffs', None), 'player_observations', None) is None):
+                comparison = None
         else:
             comparison = None
         if comparison or subcommand and is_watch_command(head, subcommand[0]):

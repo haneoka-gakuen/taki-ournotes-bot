@@ -228,12 +228,14 @@ def with_arena_days(row, frames, period, region, archive, *, stale_page=None):
     if frames and frames[-1].unreliable:
         # A stale page can identify a daily endpoint only if the archive itself
         # contains that exact result. A locally disputed copy never qualifies.
-        if (frames[-1] is not stale_page or not row.entry or row.visible != end
-                or remote.get(end) != (row.entry.rank, row.entry.score)):
+        if frames[-1] is not stale_page:
+            return row
+        if row.profile in stale_page.rows and (
+                not row.entry or row.visible != end or remote.get(end) != (row.entry.rank, row.entry.score)):
             return row
     local = {}
     for frame in frames:
-        if frame is stale_page and frame.stamp == end:
+        if frame is stale_page:
             continue
         item = frame.rows.get(row.profile)
         if frame.unreliable or (item and (item.source_zero or item.score <= 0 or not item.rank)):

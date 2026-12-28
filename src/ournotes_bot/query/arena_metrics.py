@@ -43,6 +43,8 @@ def cutoff_series(repository, region, season, band, positions, deadline, *, page
     reader = extended or getattr(source, 'arena_timeline', None)
     if archives is not None:
         supplied = archives.get((sid, band))
+        if isinstance(supplied, PublicQueryError) and supplied.status == 'rate_limited' and pages is None:
+            raise supplied
         if isinstance(supplied, dict):
             archive = supplied
     elif reader and set(positions).intersection(ARENA_CUTOFF_RANKS):
@@ -57,6 +59,9 @@ def cutoff_series(repository, region, season, band, positions, deadline, *, page
         any(v is not None and season['startAt'] <= t <= through for t, v in archive.get(p, {}).items())
         for p in positions
     )
+    if pages is None and archives and any(isinstance(v, PublicQueryError) and v.status == 'rate_limited'
+                                         for v in archives.values()):
+        pages = {}
     if pages is None and not local_only:
         pages = {}
         for first in sorted({(p-1)//100*100+1 for p in positions}):
@@ -103,7 +108,8 @@ def _fixed(reader, answer, data, period, boards, pages, explicit):
             break
         try:
             scores = cutoff_series(reader.repository, r.region, data, band, KEY_POSITIONS, reader.deadline,
-                                   pages=pages or None, archives=archives)
+                                   pages=pages or None, archives=archives,
+                                   archived=period.end <= reader.repository.public_queries.clock()*1000)
         except PublicQueryError as exc:
             if exc.status == 'rate_limited':
                 break
@@ -156,7 +162,8 @@ def speed_report(reader, answer, data, period, boards):
     explicit = None
     if r.window.dated:
         explicit = bounds(r, period, int(reader.repository.public_queries.clock()*1000))
-    pages = {} if explicit and not fixed else arena_pages(
+    archived = fixed and period.end <= reader.repository.public_queries.clock()*1000
+    pages = {} if archived or explicit and not fixed else arena_pages(
         reader.repository, r.region, data, tuple(b for _, b in boards), 1, reader.deadline)
     if fixed:
         return _fixed(reader, answer, data, period, boards, pages, explicit)

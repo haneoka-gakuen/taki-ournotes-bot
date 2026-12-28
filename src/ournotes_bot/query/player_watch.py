@@ -20,7 +20,7 @@ from ..domain.watch_activity import MINUTE, Measurement, duel
 from ..domain.watch_records import Board, Period, PlayerHistory, Standing, WatchAnswer, placement, summarize, with_arena_days
 from .arena_metrics import bounds, reference_key, speed_report
 from .entity_lexicon import BANDS
-from .event_cutoff_query import SourceError, event_ranking_format
+from .event_cutoff_query import SourceError, event_ranking_format, with_current_event
 from .public_queries import _arena_season
 from .ranking_periods import enrich_event, period_matches
 from .ranking_reports import historical_report, trend_report
@@ -113,8 +113,10 @@ class _Reader:
                 self.archive = tuple(d for d in self.catalog['entries'].values() if d['startAt'] <= now)
             else:
                 now = int(getattr(self.source, 'clock', time.time)()*1000)
-                self.archive = tuple(d for d in self.observations.events(r.region, self.deadline)
-                                     if d.server == r.region and (not d.start_ms or d.start_ms <= now))
+                events = self.observations.events(r.region, self.deadline)
+                if r.anchor_selection.offset or r.selection.offset:
+                    events = with_current_event(events, self.source, r.region, self.deadline)
+                self.archive = tuple(d for d in events if d.server == r.region and (not d.start_ms or d.start_ms <= now))
         return self.archive
 
     def anchor(self):
@@ -425,11 +427,11 @@ class _Reader:
             return speed_report(self, answer, data, period, boards)
         if r.mode in ('activity', 'rest'):
             label = r.window.label(1440 if r.mode == 'activity' else None)
-            if r.mode == 'rest':
-                label = f'AP 持平超过 {r.rest_minutes} 分钟' + ('' if label == '整季' else '　' + label)
-            if r.recent:
-                label += f'　最近 {r.recent} 次'
-            answer = replace(answer, filter_label='　'.join(filter(None, (answer.filter_label, label))))
+            # The last rest label is the threshold heading shared by both renderers.
+            filters = (answer.filter_label, '' if r.mode == 'rest' and label == '整季' else label,
+                       f'最近 {r.recent} 次' if r.recent else '',
+                       f'AP 持平超过 {r.rest_minutes} 分钟' if r.mode == 'rest' else '')
+            answer = replace(answer, filter_label='　'.join(filter(None, filters)))
         self.preload(data, boards, anchor=True)
         latest = [(board, target, self.latest(data, target, anchor=True, profile=r.profile))
                   for board, target in boards]
@@ -467,14 +469,14 @@ class _Reader:
                 at = series[-1].stamp if series else int(self.repository.public_queries.clock()*1000)
                 start, end = bounds(r, period, at, default=None if r.mode == 'rest' else 1440)
                 series = tuple(f for f in series if start <= f.stamp <= end)
-                if r.position and r.position <= 100:
+                # A time filter narrows observations of the chosen player. It must
+                # not switch to the person occupying that rank on another day.
+                if not key and r.position and r.position <= 100:
                     public, selected = arena_race_frames(self.repository, r.region, data, target,
                                                           period.end-period.start, self.deadline,
                                                           positions=(r.position,), bounds=(start, end))
                     if public and r.position in selected:
                         series, key, anonymous = public, selected[r.position], True
-                    else:
-                        key = _identity(series[-1] if series else None, r)
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
                                       hours=None if r.window.dated else r.hours, rest_minutes=r.rest_minutes,
                                       score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))

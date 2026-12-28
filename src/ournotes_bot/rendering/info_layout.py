@@ -418,8 +418,16 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
             from .cutoff_html import arena_roster_sheet
             from .ranking_layout import render_sheet
             render = capture or render_sheet
-            sheet = arena_roster_sheet(rosters, art if capture else load, load_profile)
-            return (InfoPage(info_text(rosters), render(sheet)),)
+            first = rosters[0].arena.standings
+            # Keep the wide overview intact. Split long lists at league boundaries
+            # before either renderer has to allocate an oversized canvas.
+            per_page = len(rosters) if first.view == 'overview' else max(1, 40 // max(1, len(first.rows)))
+            pages = []
+            for start in range(0, len(rosters), per_page):
+                group = rosters[start:start+per_page]
+                sheet = arena_roster_sheet(group, art if capture else load, load_profile)
+                pages.append(InfoPage(info_text(group), render(sheet)))
+            return tuple(pages)
         if capture:
             view = answer.views[0]
             if view.arena.standings is None:

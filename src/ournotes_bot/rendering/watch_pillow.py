@@ -52,7 +52,7 @@ def _base_height(row, full):
 
 
 def _term_height(period, dual):
-    if not dual and not period['banner']:
+    if not dual and not period['banner'] and not period.get('boosters'):
         return max(146, 40 + len(period['rows'])*78)
     if period['outside']:
         return 195 if dual else 122

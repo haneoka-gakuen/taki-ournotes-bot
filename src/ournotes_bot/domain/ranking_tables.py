@@ -143,27 +143,32 @@ def player_tables(frames, selected, region, *, include_all, intervals, race=Fals
         for key, row in zip(keys, summary):
             current = frames[-1].rows.get(key)
             other = reference or (selected.get(current.position-1) if current and current.position else None)
+            if other == key:
+                other = None
             first, last = (_score(f, key) for f in (frames[0], frames[-1]))
             p, q = (_score(f, other) for f in (frames[0], frames[-1]))
             diff = last-q if None not in (last, q) else None
             chase = diff-(first-p) if None not in (diff, first, p) else None
             changes, path = [], []
-            previous = None
+            previous = last_change = None
             links = 0
             for f in frames:
                 value = _score(f, key)
                 if value is None:
-                    previous = None
+                    previous = last_change = None
                     continue
                 connect = previous and not previous.truncated and 0 < f.stamp-previous.stamp <= MAX_PAIR
                 if connect:
                     links += 1
                     if value != path[-1][1]:
                         changes.append(f.stamp)
+                        last_change = f.stamp
+                else:
+                    last_change = None
                 path.append((f.stamp, value, not connect))
                 previous = f
             data.append((row[0], signed(diff), signed(chase), str(len(changes)) if links else '—',
-                         elapsed_time(end-changes[-1]) if changes else '—'))
+                         elapsed_time(end-last_change) if last_change is not None else '—'))
             paths.append(tuple(path))
         blocks.append(Block(label, ('位置', '分差', '追分', '变分次数', '距上次变分'), tuple(data)))
         if detail:

@@ -46,9 +46,10 @@ def personal_history(periods, arena):
             if row.entry and not row.state and not row.entry.source_zero:
                 boards[key][1][index] = row.entry
     result = []
-    for title, entries in boards.values():
+    for key, (title, entries) in boards.items():
         ranks = [e.rank for e in entries.values() if e.rank]
-        if not ranks:
+        # A one-off challenge song already has its full result in the event card.
+        if not ranks or not arena and key and len(entries) == 1:
             continue
         summary = (str(len(ranks)), 'T'+str(min(ranks)), str(sum(r <= 10 for r in ranks)),
                    str(sum(r <= 100 for r in ranks)))

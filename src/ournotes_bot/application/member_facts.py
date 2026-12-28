@@ -100,6 +100,9 @@ def relates(k, c, b, j, i, gacha, asset, locale, identity):
     events = []
     gachas = []
     for z, e in sorted(j['events'].items(), key=lambda kv: int(kv[0])):
+        # Preview effects can expose targets without the raw bonus values.
+        if e.get('__contentPreview') is True:
+            continue
         rows = [a['raw'] for a in e['effects'] if a['raw']['_resourceTypeConstraint'] == 2]
         if not any((r['_memberCardId'] == ident for r in rows)):
             continue

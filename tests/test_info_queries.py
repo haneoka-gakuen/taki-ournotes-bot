@@ -2592,19 +2592,43 @@ class PublicQueryContractTests(unittest.TestCase):
             source.arena('jp')
         self.assertEqual(failure.exception.status, 'invalid_source')
 
-    def test_arena_null_song_rules_reject_at_source(self):
+    def test_arena_song_missions_optional_but_validated_when_present(self):
+        from ournotes_bot.query.public_queries import rule_text
         from ournotes_bot.sources.haneoka.public_queries import arena_document
         from ournotes_bot.domain.public_queries import PublicQueryError
         song = {'musicId': 1, 'musicTitle': 'fixture', 'musicType': 1, 'arenaMissions': [1, 2, 3], 'arenaPublishedAt': 0}
         league = {'id': 1, 'bandId': 1, 'name': 'fixture', 'rules': [], 'ranks': [], 'songs': [song]}
         document = {'entries': {'1': {'seasonId': 1, 'title': 'fixture', 'startAt': 1, 'endAt': 2, 'leagues': [league]}}}
         arena_document(document)
-        for field in ('musicType', 'arenaMissions', 'arenaPublishedAt'):
+        for field in ('musicType', 'arenaPublishedAt'):
             original = song[field]
             song[field] = None
             with self.subTest(field=field), self.assertRaises(PublicQueryError):
                 arena_document(document)
             song[field] = original
+
+        rule = {'missions': [0, 3, 0]}
+        for missions in ([], [1, 2], [1, 2, 3, 4], '123', [1, None, 3]):
+            song['arenaMissions'] = missions
+            with self.subTest(missions=missions), self.assertRaises(PublicQueryError):
+                arena_document(document)
+        song['arenaMissions'] = None
+        for missing in (False, True):
+            if missing:
+                del song['arenaMissions']
+            arena_document(document)
+            self.assertIn('未确认/JUST/未确认', rule_text(rule, song))
+            self.assertEqual('arenaMissions' in song, not missing)
+        song['arenaPublishedAt'] = 'bad'
+        with self.assertRaises(PublicQueryError):
+            arena_document(document)
+        song.update(arenaMissions=None, arenaPublishedAt=None)
+        league['songs'].append(dict(song, musicId=2, arenaMissions=[1, 2, 3], arenaPublishedAt=0))
+        arena_document(document)
+        self.assertIn('COMBO/JUST/JUST', rule_text(rule, league['songs'][1]))
+        del song['arenaMissions'], song['arenaPublishedAt']
+        arena_document(document)
+        self.assertIn('原曲任务/JUST/原曲任务', rule_text(rule))
 
     def test_local_grammar_requires_whole_question(self):
         from ournotes_bot.natural_query.on_query import public_information_command

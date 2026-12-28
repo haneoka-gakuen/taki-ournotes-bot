@@ -4,6 +4,8 @@
 # Pos: Rendering / Core; source names and descriptions keep their own translations.
 # Effects: None.
 LABELS = {
+ 'Fes限定':('Fes Limited', 'フェス限定'),
+ '任务奖励':('Mission Reward', 'ミッション報酬'),
  '得分奖励':('Score rewards', 'スコア報酬'),
  '曲长':('Duration', '曲の長さ'),
  '实装时间':('Released', '実装日'),
@@ -105,6 +107,17 @@ LABELS = {
  '每次增幅':('Per gain', '増加量'),
  '累计上限':('Limit', '上限'),
  '乐队增幅':('Band bonus', 'バンド加算'),
+ '其他曲':('Other songs', '他の楽曲'),
+ '指定曲':('Band songs', '対象楽曲'),
+ '指定团':('Band member', '対象メンバー'),
+ '次':('×', '回'),
+ '每名队友':('Per ally', '1人ごと'),
+ '叠加上限':('Cap', '上限'),
+ '同色加成':('Type bonus', '同タイプ'),
+ '混团':('Mixed', '混成'),
+ '纯团':('One band', '統一'),
+ '持续时间':('Duration', '効果時間'),
+ '全程':('Full', '常時'),
  '队':('L', '隊'),
  '演':('A', '演'),
  '支':('S', '支'),

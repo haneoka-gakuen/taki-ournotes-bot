@@ -168,7 +168,8 @@ Taki 的代码托管在 [Haneoka 的 GitHub 组织](https://github.com/haneoka-g
 | 活动奖励 | 活动、活动卡、活动奖励、活动报酬、活卡、event |
 | 通行证 | 通行证、通行证卡、pass |
 | 赠送 | 赠送、赠送卡、赠卡、赠品、配布、gift |
-| DreamFes（预留） | 梦限、梦祭、梦祭限定、梦幻Fes、Fes限定、DreamFes、DreamFestival、DFes、DF、Fes |
+| 任务奖励 | 任务、任务卡、任务奖励、任务赠送、mission |
+| DreamFes | 梦限、梦祭、梦祭限定、梦幻Fes、Fes限定、DreamFes、DreamFestival、DFes、DF、Fes |
 | 联动（预留） | 联动、联动卡、联动限定、合作卡、联名合作、collab、campaign |
 | 分类未确认 | 未知、未分类、分类未确认、unknown |
 

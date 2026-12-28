@@ -20,16 +20,17 @@ from .number_filter import parse_bounds
 _SCOPES = {"演出": "live", "live": "live", "队长": "leader", "leader": "leader",
            "激奏": "gekisou", "击奏": "gekisou", "gekisou": "gekisou"}
 _MISSIONS = {"just": "JUST", "combo": "COMBO", "luck": "LUCK", "j": "JUST", "c": "COMBO", "l": "LUCK"}
-_LIVE = {"perfect加分": "P", "perfect": "P", "血量加分": "血", "life加分": "血",
+_LIVE = {"纯团加分": "纯团", "纯团分": "纯团", "纯团": "纯团", "perfect加分": "P", "perfect": "P",
+         "血量加分": "血", "life加分": "血",
          "条件p": "条件P", "纯p": "纯P", "p卡": "P", "血卡": "血", "分卡": "分",
          "p": "P", "血": "血", "分": "分"}
 _STATS = {"pfm": "Pfm", "表演": "Pfm", "tec": "Tec", "技巧": "Tec", "vis": "Vis",
           "形象": "Vis", "视觉": "Vis", "表现": "Vis", "all": "All", "全能力": "All", "全": "All"}
 _STAT = re.compile("|".join(_STATS))
-_MEMBER_EFFECTS = {"JUST": ("纯", "血", "叠", "减伤"), "COMBO": ("纯", "血", "连", "减伤"),
+_MEMBER_EFFECTS = {"JUST": ("纯", "纯团", "血", "叠", "减伤"), "COMBO": ("纯", "血", "连", "减伤"),
                    "LUCK": ("纯", "点数", "概率", "减伤")}
 _SUPPORT_ALIASES = {"技能延长": "延长", "延时": "延长", "转good": "转G", "转perfect": "转P",
-                    "转just": "转J", **{key.casefold(): key for key in SUPPORT_EFFECTS if key != "免伤"}}
+                    "转just": "转J", **{key.casefold(): key for key in SUPPORT_EFFECTS}}
 _BIG = {2: 70, 3: 100, 4: 130, 20: 115}
 
 
@@ -51,7 +52,7 @@ def _leader(text, explicit):
         lookup = {"同团": band_id, "同色": attribute_id, "异色": attribute_id,
                   "同技": _LIVE.get, "同激": _MISSIONS.get}
         value = lookup[kind](name)
-        if value is None or value in ("纯P", "条件P"):
+        if value is None or value in ("纯P", "条件P", "纯团"):
             return None
         return SkillTerm("target", "leader", kind, value=value)
     if text in ("双能", "双能力", "单能", "单能力", "纯单项"):
@@ -114,7 +115,7 @@ def _mission(text):
 def _activation(text):
     if text == "减伤":
         return SkillTerm("effect", "gekisou", "减伤")
-    head = re.fullmatch(r"(纯|血|叠|连|减伤|点数|概率)?(.+)", text)
+    head = re.fullmatch(r"(纯团|纯|血|叠|连|减伤|点数|概率)?(.+)", text)
     if not head:
         return None
     effect = head[1] or ""
@@ -137,6 +138,8 @@ def _activation(text):
 
 
 def _support(text, scope):
+    if text == "团曲":
+        return SkillTerm("target", scope, "歌曲")
     axis = "base" if text.startswith("基础") else "max"
     raw = text[2:] if text.startswith(("基础", "最高")) else text
     mission, raw = _mission(raw)
@@ -215,7 +218,7 @@ def looks_like_skill(value: str) -> bool:
         return True
     if re.search(r"\d(?:%|秒|次|pt)|(?:基础|最高|血量|life|减伤|延时|回血)\d", word):
         return True
-    return bool(re.fullmatch(r"(?:纯|血|叠|连|减伤|点数|概率)?(?:j|c|l|just|combo|luck)[+\d.%]*", word))
+    return bool(re.fullmatch(r"(?:纯团|纯|血|叠|连|减伤|点数|概率)?(?:j|c|l|just|combo|luck)[+\d.%]*", word))
 
 
 _NUMBERS = {"base", "max", "chance", "life"}
@@ -295,7 +298,10 @@ def _matches(fact: SkillFact, term: SkillTerm, rarity: int) -> bool | None:
     else:
         if term.mission and term.mission != fact.mission:
             return False
-        if term.effect == "P":
+        if term.effect == "纯团" and term.scope == "live":
+            if fact.effect != "分" or not fact.band_id:
+                return False
+        elif term.effect == "P":
             if fact.effect not in ("纯P", "条件P"):
                 return False
         elif term.effect and term.effect != fact.effect:

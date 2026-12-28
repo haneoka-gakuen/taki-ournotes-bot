@@ -1,5 +1,5 @@
 # L3
-# Input: 目录转换时已核对的满级效果。数值均为显示单位。
+# Input: 目录转换时已核对的指定等级效果。数值均为显示单位。
 # Output: 与 skill_evidence、skill_icons 顺序一致的不可变技能资料。
 # Pos: Domain / card selection and rendering.
 # Effects: None.
@@ -28,6 +28,14 @@ class SkillFact:
     stats: tuple[str, ...] = ()
     targets: tuple[tuple[str, int | str], ...] = ()
     band_id: int | None = None
+    duration: float | None = None  # Seconds, zero for the whole Gekisou segment.
+    teammate_limit: int | None = None
+    increments: tuple[float, float] | None = None
+    perfect_counts: tuple[int, int] | None = None
+
+    @property
+    def song_bonus(self) -> bool:
+        return self.band_id is not None and self.targets == (("歌曲", self.band_id),)
 
 
 def skill_facts(card) -> tuple[SkillFact | None, ...]:
@@ -85,8 +93,13 @@ def live_fact(ident: int, bands: list | None, life: int | None = None) -> SkillF
         return None
     family = bands[0].get("condition")
     effect = {("", 1): "分", ("perfect", 1): "纯P", ("perfect", 2): "条件P",
-              ("life", 2): "血"}.get((family, len(bands)))
+              ("life", 2): "血", ("band", 2): "分"}.get((family, len(bands)))
     if not effect or any(row.get("condition") != family or type(row.get("value")) is not int for row in bands):
         return None
+    band = None
+    if family == "band":
+        band = bands[0].get("band_id")
+        if type(band) is not int or band <= 0 or bands[1].get("band_id") != band:
+            return None
     return SkillFact("liveSkill", ident, effect, bands[0]["value"] / 100,
-                     max(row["value"] for row in bands) / 100, life=life)
+                     max(row["value"] for row in bands) / 100, life=life, band_id=band)

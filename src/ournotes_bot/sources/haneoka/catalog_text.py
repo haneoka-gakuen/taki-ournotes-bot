@@ -118,7 +118,13 @@ def effect_context(skill, refs, locale, level=5):
                   "limitCount": "effectLimitCount", "EffectExecuteLimitCount": "executeLimitCount"}
         item = {name: row[key] for name, key in fields.items() if key in row}
         item.update(con=group(row.get("conditionGroup")), tCon=group(row.get("triggerConditionGroup")))
-        item["cCon"] = condition(refs["cumulativeConditions"][row["cumulativeConditionId"]]["raw"]) if row.get("cumulativeConditionId") else {}
+        item["cCon"] = {}
+        if row.get("cumulativeConditionId"):
+            cumulative = refs["cumulativeConditions"][row["cumulativeConditionId"]]["raw"]
+            item["cCon"] = condition(cumulative)
+            count = cumulative.get("_maxCumulativeCount")
+            if type(count) is int and count > 0:
+                item["cCon"]["maxCount"] = count
         result.append(item)
     return {"effects": result}
 
@@ -147,9 +153,17 @@ def expression(value, context, depth=0):
         if type(number) not in (int, float) or not math.isfinite(number):
             raise ValueError("invalid format value")
         return f"{number:.{fmt[2]}f}"
-    divide = re.fullmatch(r"(.+)/(100|1000)", value)
+    divide = re.fullmatch(r"(.+)/\s*(100|1000)", value)
     if divide:
         return expression(divide[1], context, depth + 1) / int(divide[2])
+    # A leader's cumulative bonus uses its own effect's cap only.
+    product = re.fullmatch(r"(effects\[\d{1,2}\])\.value\s*\*\s*\1\.cCon\.maxCount", value)
+    if product:
+        rate = expression(product[1] + ".value", context, depth + 1)
+        count = expression(product[1] + ".cCon.maxCount", context, depth + 1)
+        if type(rate) not in (int, float) or type(count) is not int or count <= 0:
+            raise ValueError("invalid cumulative bonus")
+        return rate * count
     # The JP PERFECT streak skill publishes its normal gain plus a temporary bonus.
     addition = re.fullmatch(r"\((effects\[\d{1,2}\]\.value)\s*\+\s*(effects\[\d{1,2}\]\.value)\)", value)
     if addition:
@@ -157,7 +171,7 @@ def expression(value, context, depth=0):
         if type(left) not in (int, float) or type(right) not in (int, float):
             raise ValueError("invalid score sum")
         return left + right
-    if not re.fullmatch(r"effects\[\d{1,2}\](?:\.(?:value|time|maxValue|limitCount|EffectExecuteLimitCount|con|tCon|cCon|values|targets|name)|\[\d{1,2}\])+", value):
+    if not re.fullmatch(r"effects\[\d{1,2}\](?:\.(?:value|time|maxValue|maxCount|limitCount|EffectExecuteLimitCount|con|tCon|cCon|values|targets|name)|\[\d{1,2}\])+", value):
         raise ValueError("unknown skill parameter")
     current = context
     for name, index in re.findall(r"([A-Za-z]+)|\[(\d+)\]", value):

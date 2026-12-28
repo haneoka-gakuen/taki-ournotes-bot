@@ -59,7 +59,7 @@ class CardCatalogTests(unittest.TestCase):
         return [c.id for c in answer.cards]
 
     def test_acquisition_standalone_explicit_and_legacy_dimensions(self):
-        kinds = ("limited", "birthday", "dreamfes", "campaign", "unknown", "gift", "pass", "permanent", "event")
+        kinds = ("limited", "birthday", "dreamfes", "campaign", "unknown", "gift", "pass", "permanent", "event", "mission")
 
         def cards(base):
             return [replace(base, id=i, rarity=20 if i == 8 else base.rarity,
@@ -72,7 +72,9 @@ class CardCatalogTests(unittest.TestCase):
                 ("期間限定", {1, 2, 3}), ("期限", {1}), ("LIMITED", {1}), ("分類=bD", {2}),
                 ("獲取方式=通行證,贈送", {6, 7}), ("分类=DF,联名合作", {3, 4}),
                 ("活動報酬", {9}), ("分類未確認", {5}), ("perm 类型=红色", {8}),
-                ("获取分类=不限", set(range(1, 10))),
+                ("Fes", {3}), ("梦限", {3}), ("任务", {10}), ("任务卡", {10}), ("任務獎勵", {10}),
+                ("分类=mission", {10}), ("分类=任务赠送,活动", {9, 10}),
+                ("获取分类=不限", set(range(1, 11))),
             ):
                 with self.subTest(head=head, text=text):
                     answer = resolve_command(f"{head} {text}", self.repo).catalog

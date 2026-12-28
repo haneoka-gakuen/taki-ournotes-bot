@@ -1,5 +1,5 @@
 # L3
-# Input: summarize 的 Skill.kind 及中文／回退描述文本；entries 的卡牌技能与分类信息。
+# Input: summarize 的 Skill.kind 及中文／回退描述文本；entries 的卡牌技能、分类信息和已核对的同槽摘要。
 # Output: summarize 返回摘要元组；entries 返回展示条目列表，区分摘要未确认、详情未获取和不适用。
 # Pos: Rendering / Card 的 SNAP 文本摘要投影，供 support_visuals 使用；见 L2-2-Card.md。
 # Effects/Dependencies: 纯函数，严格匹配已核实文本模板；不读取结构化效果值计算、不调用模型或猜未知数值。
@@ -56,9 +56,17 @@ def summarize(skill):
 
 def entries(card):
     result = []
+    copies = card.catalog.get("compact_skills") or ()
     for kind, label in (("supportSkill", "演出"), ("gekisouSupportSkill", "激奏")):
-        skills = [s for s in card.skills if s.kind == kind]
-        result.extend((label, *summarize(skill)) for skill in skills)
+        skills = [(i, s) for i, s in enumerate(card.skills) if s.kind == kind]
+        for i, skill in skills:
+            primary, note = summarize(skill)
+            # A JP-only skill may already have verified copy from the captured catalog.
+            if primary == "摘要未确认" and len(copies) == len(card.skills):
+                copy = (copies[i] or {}).get("list_copy")
+                if copy:
+                    primary, note = copy, ""
+            result.append((label, primary, note))
         if not skills:
             na = kind == "gekisouSupportSkill" and card.catalog.get("categories", {}).get("gekisou") == ["not_applicable"]
             result.append((label, "不适用" if na else "详情未获取", ""))

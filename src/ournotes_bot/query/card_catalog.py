@@ -78,6 +78,7 @@ _ACQUISITION_ALIASES = {
         "limited": "limited lim 期限 普通限定",
         "birthday": "birthday 生日限定 生日 生日卡 生限 bd",
         "event": "event 活动 活動 活动卡 活動卡 活动奖励 活動獎勵 活动报酬 活動報酬 活卡",
+        "mission": "mission 任务 任務 任务卡 任務卡 任务奖励 任務獎勵 任务赠送 任務贈送",
         "pass": "pass 通行证 通行證 通行证卡 通行證卡",
         "gift": "gift 赠送 贈送 赠送卡 贈送卡 赠卡 贈卡 赠品 贈品 配布",
         "dreamfes": "dreamfes dreamfestival dfes df fes fes限定 梦限 夢限 梦祭 夢祭 梦祭限定 夢祭限定 梦幻fes 夢幻fes",

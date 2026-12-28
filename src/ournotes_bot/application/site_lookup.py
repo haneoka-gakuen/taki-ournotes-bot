@@ -27,7 +27,7 @@ _LIVE_CATEGORY_LABELS = {
 }
 _ACQUISITION_LABELS = {
     'permanent': '常驻 普池', 'limited': '限定 期间限定', 'birthday': '生日 生日限定',
-    'event': '活动 活动奖励', 'pass': '通行证', 'gift': '赠送 配布',
+    'event': '活动 活动奖励', 'mission': '任务 任务奖励 任务赠送', 'pass': '通行证', 'gift': '赠送 配布',
     'dreamfes': 'fes 梦祭 限定', 'campaign': '联动 合作',
 }
 _GACHA_CATEGORY_LABELS = {

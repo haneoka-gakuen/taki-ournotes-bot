@@ -1,6 +1,7 @@
 """Member details in the five reviewed band themes, from one captured catalog."""
 
 from io import BytesIO
+import re
 
 from PIL import Image
 
@@ -11,11 +12,13 @@ from ..sources.haneoka.catalog_assets import asset_url
 from ..sources.haneoka.catalog_records import skill_record
 from ..sources.haneoka.catalog_text import references
 from ..rendering.html_sheet import HtmlSheet
+from ..rendering.labels import label
 from .member_facts import attr, attributes, day, emblem, growth, relates
 from ..rendering.member_html import condense, make
 
 _RARITY = {2: "R", 3: "SR", 4: "SSR", 20: "BD"}
-_CATEGORY = {"limited": "限定", "permanent": "常驻", "birthday": "生日限定", "event": "活动奖励"}
+_CATEGORY = {"limited": "限定", "permanent": "常驻", "birthday": "生日限定", "event": "活动奖励",
+             "dreamfes": "Fes限定", "mission": "任务奖励"}
 _ROLES = (("leader", "队长"), ("live", "演出"), ("gekisou", "激奏"))
 
 
@@ -27,6 +30,9 @@ def _skill(kind, role, raw, peer, refs, locale, band, asset):
         description = localized_text(value, "description", locale)
         if not complete or not description:
             raise ValueError("incomplete member skill text")
+        # Separate the cumulative cap for the existing one-value-per-line level tracks.
+        if kind == "leader" and any(".cCon.maxCount" in template for template in raw["description"]):
+            description = re.sub(r"(?<!\n)(?=[(（](?:最大|最高|上限|Max\.?))", "\n", description)
         texts.append(description)
     entry = {
         "kind": kind, "skillId": raw["id"], "role": role, "band": band,
@@ -77,7 +83,7 @@ def _member(card, snapshot, locale, asset):
         relations = relates(key, row, band, document, intl, document.get("gacha-details", {}), asset, locale,
                             snapshot["identities"][server])
     debut = max("2026-09-24", day(row["releasedAt"][0]).date().isoformat())
-    category = _CATEGORY[row["type"]]
+    category = label(_CATEGORY[row["type"]], locale)
     if band == 5 and row["type"] == "permanent" and debut == "2026-09-24":
         category = "初始常驻"
     model = {

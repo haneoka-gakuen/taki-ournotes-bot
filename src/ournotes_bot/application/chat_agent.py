@@ -49,7 +49,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
                          read_entity_fields, task_transition, cancelled_knowledge_reply, grounded_knowledge_reply,
-                         unplanned_quantity_reply, REPLY_EVIDENCE_NOTE)
+                         requests_skill_values, unplanned_quantity_reply, REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -351,6 +351,11 @@ def _clarifying_subject(text, question):
 
 
 _FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:分别)?(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
+# A direct question can quote an estimate instead of asking for a value.
+# Parse the field and number without requiring any particular linking words.
+_FACTOR_ESTIMATE = rf'[^?？。；;，,！!\d]{{0,8}}{_MECHANIC_NUMBER}(?:[%％点分倍])?[吗嘛么]?'
+_FACTOR_AMOUNT_QUERY = re.compile(rf'(?:加成|掉率|倍率|概率|效率){_FACTOR_ESTIMATE}$')
+_FACTOR_SCOPE = r'(?:(?:日服|国际服)(?:[和与及、]?(?:日服|国际服))?|(?:[两各]个?|双)(?:区服|服务器|服))'
 _FACTOR_CHECK = re.compile(r'核实|查证|确认|真假|真的(?=[吗嘛么吧？?]|$)|属实|是否|对吗|正确吗|是不是')
 _QUOTE_GLOSS = re.compile(
     r'(?:引文|引用|原文)(?:里)?写的是?([^，,。！？!?；;\n]+)[，,](?:我)?还?没(?:有)?核实[。！!]?')
@@ -376,9 +381,11 @@ def _factor_request(question, preview, answer):
             continue
         if _FACTOR_REQUEST.search(clause):
             return True
-        if (re.search(r'得分|抽卡|出货|卡池|日服|国际服|两服|谱面|技能|掉率', clause)
-                and re.search(r'(?:加成|掉率|倍率|概率|效率)'
-                              rf'(?:呢|(?:是|为|有)?{_MECHANIC_NUMBER}(?:%|％|点|倍)?[吗嘛么])?$', clause)):
+        estimate = _FACTOR_AMOUNT_QUERY.search(clause)
+        if estimate and estimate.start() == 0:
+            return True
+        if (estimate or _FACTOR_FIELD.search(clause.removesuffix('呢'))) and re.search(
+                rf'得分|抽卡|出货|卡池|谱面|技能|掉率|{_FACTOR_SCOPE}', clause):
             return True
     return False
 
@@ -436,9 +443,9 @@ def _unplanned_factor_missing(text, question, sources):
     def compact(value):
         return re.sub(r'[\s的]', '', value).replace('％', '%')
 
-    asked = re.search(r'(?:^|[?？。；;，,！!])(?:请问)?(?:日服|国际服|两服)?(?:这个|这张卡)?'
+    asked = re.search(rf'(?:^|[?？。；;，,！!])(?:请问)?{_FACTOR_SCOPE}?(?:这个|这张卡)?'
                       r'([^?？。；;，,！!]{0,50}?(加成|倍率|概率|掉率|效率))'
-                      rf'(?:分别)?(?:是|有|为)?(?:多少|几倍|多高|多大|几成|{_MECHANIC_NUMBER}(?:%|点|倍)?[吗嘛么])?'
+                      rf'(?:分别)?(?:是|有|为)?(?:多少|几倍|多高|多大|几成|{_FACTOR_ESTIMATE})?'
                       r'[呢呀啊嘛]*($|[?？。；;，,！!])', compact(question))
     date = r'(?:\d{4}年)?\d{1,2}月\d{1,2}日'
     calendar = rf'(?:活动|开放|举办)?(?:时间|日期|期间)[:：]?{date}(?:至|到|[-~～]){date}。'
@@ -471,8 +478,16 @@ def _unplanned_factor_missing(text, question, sources):
                 if suffix:
                     subject += suffix[0]
                 if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|大约|约|等于|[=≈])$', '', subject)):
-                    if not (asked and subject in ('', '你是说', '大约', '约', '大概')
-                            and re.fullmatch(r'[呢呀啊吧嘛哦啦吗?？]*', clause[item.end():])):
+                    if not asked or origin != 'answer':
+                        continue
+                    # A point value remains a claim with modifiers on either
+                    # side. A different unit, note count or song ID does not.
+                    tail = clause[item.end():]
+                    points = item[0].endswith(('点', '分')) and not tail.startswith('钟')
+                    if not points and (re.search(r'物量|编号|ID', subject, re.I)
+                                       or (tail.endswith(('?', '？')) and asked[2] not in subject
+                                           and re.fullmatch(r'你(?:指|问|说)是.+', subject))
+                                       or not re.fullmatch(r'(?:左右|上下)?[呢呀啊吧嘛哦啦吗?？]*', tail)):
                         continue
                 if asked:
                     owner = asked[1].removesuffix(asked[2])
@@ -506,7 +521,7 @@ def _unplanned_factor_missing(text, question, sources):
             body = body.removeprefix(region)
             if comparing:
                 other = '国际服' if server == 'jp' else '日服'
-                quoted = re.sub(rf'[，,。；;]{other}(?:暂时|还)?(?:没|没有|未)查到$', '', draft)
+                quoted = re.sub(rf'[，,。；;]{other}(?:暂时|还)?(?:没|没有|未)查到(?:能确认资料)?$', '', draft)
         if body != quoted and (not region or region + body != quoted) and not short_facts(body):
             continue
         for subject, value in claims(body, 'source'):
@@ -756,18 +771,29 @@ def _correction_task(tasks, request, delivery, valid_source, question, server, h
 
 
 _SHORT_SERVER = re.compile(
-    r'(?:(?:那(?:么)?|再)[，,]?)?(?:这(?:个|种|项|条)?(?:效果|机制|规则|技能)(?:在)?[，,]?)?'
+    r'(?!(?:日服|国际服)吧[。！!]*$)(?:(?:那(?:么)?|再)[，,]?)?(?:这(?:个|种|项|条)?(?:效果|机制|规则|技能)(?:在)?[，,]?)?'
     r'(?:改成|换成|换到|改查|换查|切到|切换到)?(?:日服|国际服)(?:的?呢|吧)?[？?。！!]*')
-_RULE_DETAIL = re.compile(r'持续(?:时间|时长|多久|多长|几秒|多少)|触发条件|怎么触发|如何触发|兑换上限')
-_RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发条件(?:为|是)|(?:就能|就会|即可|可以|能|后|时)触发')
+_RULE_DETAIL = re.compile(r'持续(?:时间|时长|多久|多长|几(?:秒|分钟)|多少)|触发条件|怎么触发|如何触发|兑换上限')
+_RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
 _UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
 
 
 def _direct_rule_request(question):
     # A model can skip retrieval for the fully spelled-out follow-up too.
     return (re.search('日服|国际服', question) and _RULE_DETAIL.search(question)
-            and re.search(r'多少|多久|多长|几秒|什么|如何|怎么|呢|[?？]', question)
+            and re.search(r'多少|多久|多长|几(?:秒|分钟)|什么|如何|怎么|呢|[?？]', question)
             and not re.search('翻译|改写|复述|假设|如果|已知|活动|日程|开服|维护', question))
+
+
+def _rule_claim_requires_evidence(text, question, switch, scoped):
+    # A rule lookup is determined by the request. Its answer can assert
+    # equivalence to the previous server without ever repeating a number.
+    if text.rstrip().endswith(('?', '？')):
+        return False
+    if switch and scoped or _direct_rule_request(question):
+        return True
+    # Without a bound question, do not infer a subject from another user.
+    return bool(_RULE_CLAIM.search(text))
 
 
 def _carried_rule(task, question):
@@ -3832,11 +3858,12 @@ class ChatAgent:
                     carried = _carried_rule(task, prior)
                     lookup_attempted = any(sig[0] in ('knowledge_search', 'knowledge_read')
                                            for sig, _ in seen.values())
-                    rule_claim = _RULE_CLAIM.search(text) and not text.rstrip().endswith(('?', '？'))
+                    rule_claim = _rule_claim_requires_evidence(
+                        text, quantity_question, switch, saved_scope or lookup_attempted)
                     check_quantity = (
                         (switch and (saved_scope or lookup_attempted or rule_claim or _MECHANIC_FACTOR.search(text)
                                      or re.search(r'(?:持续|兑换上限|倍率|加成)|\d+\s*(?:秒|分钟|次|抽)', text)))
-                        or _direct_rule_request(quantity_question)
+                        or _direct_rule_request(quantity_question) or requests_skill_values(quantity_question)
                         or (marker or task.turn_evidence_rejected or lookup_attempted)
                         and (_MECHANIC_QUANTITY.search(quantity_question) or _RULE_DETAIL.search(quantity_question)
                              or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question

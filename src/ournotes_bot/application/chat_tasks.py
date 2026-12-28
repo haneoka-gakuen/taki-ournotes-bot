@@ -798,14 +798,14 @@ _AUX_DATE = re.compile(
 
 
 def _date_key(title):
-    return _normalize_label(title).removesuffix('的')
+    # An event notice and its correction can differ by the generic suffix.
+    # Keep standalone “活动” distinct from a missing subject.
+    name = _normalize_label(title).removesuffix('的')
+    return name.removesuffix('活动') or name
 
 
 def _auxiliary_for(title, owner):
-    # Only a scheduling note may omit the event suffix. A named change
-    # still has to match the entire title of the deadline.
-    title, owner = _date_key(title), _date_key(owner)
-    return title in ('', '活动', '系统', owner, owner.removesuffix('活动'))
+    return _date_key(title) in ('', '活动', '系统', _date_key(owner))
 
 
 def _auxiliary_date(text, owner=''):
@@ -824,7 +824,19 @@ def _regional_date(change, section, current, withdrawn, server):
         return change[0][:change.end('date')]
     start = _NOTICE_OWNER.match(previous)
     due = start and _DATE_SLOT.match(previous, start.end())
-    if due and all(_POST_LIMIT.match(part) for part in re.split(r'[,，]\s*', previous[due.end():])[1:]):
+    # Two adjacent deadlines in the same calendar do not make the last
+    # one the owner of a region-only change.
+    ambiguous = False
+    if due and not owner and len(current) > 1:
+        earlier, area = current[-2]
+        prior = _DATE_SLOT.search(earlier)
+        name = _date_owner(earlier)
+        ambiguous = (area == section and prior is not None and prior['name'][:2] == due['name'][:2]
+                     and not (set(_REGION.findall(_BOTH.sub('', earlier))) - {region})
+                     and not _AUX_DATE.fullmatch(_scope_parts(earlier)[1])
+                     and bool(name) and _date_key(name) != _date_key(_date_owner(previous)))
+    if due and not ambiguous and all(_POST_LIMIT.match(part) for part in
+                                     re.split(r'[,，]\s*', previous[due.end():])[1:]):
         prior_region = None if _BOTH.match(previous) else _REGION.match(previous)
         subject = _date_owner(previous)
         if ((not owner or _date_key(owner) == _date_key(subject))
@@ -871,20 +883,22 @@ def _regional_date(change, section, current, withdrawn, server):
                 aux = _AUX_DATE.fullmatch(_scope_parts(part)[1])
                 if aux:
                     qualifiers.add(aux['title'])
+                    continue
                 due = _DATE_SLOT.search(part)
                 if due and due['name'][:2] in terms:
                     candidates.append((index, i, parts))
-                elif (not owner and not field and _WHEN.search(part) and not aux
+                elif (not owner and not field and _WHEN.search(part)
                       and (_NOTICE_OWNER.match(part) or _schedule_name(part))):
                     return ''
-        # A generic scheduling note can leave several deadlines in doubt.
-        # A note naming a different event must not retire this one.
-        if not qualifiers and len({_date_key(_date_owner(parts[i])) for _, i, parts in candidates}) > 1:
+        # An intervening schedule can make a bare correction ambiguous.
+        # Its title cannot select one event out of a shared calendar.
+        subjects = {_date_owner(parts[i]) for _, i, parts in candidates}
+        if qualifiers:
+            if not any(_auxiliary_for(title, subject) for title in qualifiers for subject in subjects):
+                return ''
+        elif not ambiguous and len(subjects) > 1:
             return ''
         for index, i, parts in candidates:
-            subject = _date_owner(parts[i])
-            if qualifiers and not any(_auxiliary_for(title, subject) for title in qualifiers):
-                continue
             parts[i] = ''
             current[index] = '，'.join(filter(None, parts)), section
     return ''
@@ -1629,14 +1643,13 @@ def _matches_owner(question, label, claim, context, section):
         query = query[document.end():]
     if slot := _EFFECT_LABEL.fullmatch(label):
         query = re.sub(r'^只(?:说|要|问|查)', '', query)
-        # Loose character matching may join a short name and a field
-        # across a different edition's suffix.
-        prefix, found, _ = claim.partition(slot[2])
-        prefix = prefix.strip().removesuffix('的').rstrip()
-        if (slot[2] in ('伤害倍率', '触发概率', '持续时间', '触发条件') and found and prefix != slot[1]
-                and not _REGION.search(prefix) and not _BOTH.search(prefix)
-                and re.fullmatch(r'[\w-]{2,24}', prefix)
-                and (prefix.startswith(slot[1]) or prefix.endswith(slot[1]))):
+        # Match the complete source name before accepting a shorthand
+        # property. "触发概率" may support "概率", a different skill cannot.
+        named = _EFFECT_HEAD.match(claim)
+        target = _normalize_label(slot[1])
+        if (named and named[2].endswith(slot[2]) and not _REGION.search(named[1])
+                and not _BOTH.search(named[1]) and target in _normalize_label(named[1])
+                and _normalize_label(named[1]) != target):
             return False
     field = label.rsplit('的', 1)[-1].strip()
     owner = _SUBJECT.match(claim)
@@ -2227,11 +2240,14 @@ def _asked_schedule(name, query):
     return False
 
 
+_HOW_TO_CLAIM = re.compile(r'(?:怎么|怎样|如何)(?:领取?|拿到?|获得|获取)$')
 _DIRECT_PROPERTY = re.compile(r'(?:奖励|报酬|奖品|步骤|' + _REQUEST_FIELD.pattern + r')$')
 
 
 _EFFECT_FIELD = r'(伤害倍率|持续时间|触发概率|触发条件|倍率|概率|加成|效果)'
 _EFFECT_LABEL = re.compile(r'([\w-]{2,24}?)的?\s*' + _EFFECT_FIELD)
+_EFFECT_SEPARATOR = r'\s*(?:的|[:：])?\s*'
+_EFFECT_HEAD = re.compile(r'([\w-]{2,32}?)' + _EFFECT_SEPARATOR + _EFFECT_FIELD)
 
 
 def _effect_requests(query):
@@ -2390,6 +2406,12 @@ def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
     field = _REQUEST_FIELD.search(name)
     if field and len(name[:field.start()].rstrip('的 ')) >= 2:
         subject = name[:field.start()].rstrip('的 ')
+        # A sibling limit does not invalidate an exact, independently
+        # requested claim. Keep requiring a verified link for that clause.
+        if (field[0] == '领取条件' and row.get('evidence')
+                and any(part.startswith(subject) and _HOW_TO_CLAIM.fullmatch(part[len(subject):])
+                        for part in parts)):
+            return None
         for part in parts:
             if field[0] in part:
                 return False
@@ -2406,7 +2428,7 @@ def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
         conflict = False
         for part in parts:
             item = re.sub(r'(?:是|有|为)?(?:什么|哪些|多少|几点|几次)?[呢吗吧]?$', '', part)
-            claim = re.search(r'(?:怎么|怎样|如何)(?:领取?|拿到?|获得|获取)$', item)
+            claim = _HOW_TO_CLAIM.search(item)
             if claim:
                 item = item[:claim.start()]
             wanted = _DIRECT_PROPERTY.search(item)
@@ -2419,7 +2441,11 @@ def _asked_for_fact(row, question, requirements, previous='') -> bool | None:
                 continue
             if wanted and wanted.start() >= 2 and wanted[0] not in name:
                 conflict = True
-            elif claim and owner and slot[0] == '领取条件':
+            elif claim and slot[0].endswith(('上限', '下限')):
+                # A limit is not a way to obtain an item, even for the
+                # same subject. A separate explicit limit is handled above.
+                conflict = True
+            elif claim and owner:
                 # A new name can contain the old one. Compare whole subjects;
                 # a demonstrative alone does not name a different owner.
                 subject = re.sub(r'^(?:那么?(?![个张些种])|请问|想问|我想知道|换个话题|换个问题)+', '', item)
@@ -2595,12 +2621,25 @@ def _direct_fields(label):
     return names if len(set(name for name, _ in names)) == len(names) else []
 
 
+def requests_skill_values(question):
+    """An explicit multi-field rule question needs evidence even if search was skipped."""
+    if not _NAMED_LIST.search(question) or re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
+        return False
+    query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())
+    if _effect_requests(query):
+        return bool(re.search(r'技能|数值|多少|倍率|概率|持续时间|加成', query))
+    if not re.search(r'多少|几倍|几次|几点|多高|多大|数值', query):
+        return False
+    items = _direct_fields(_DIRECT_ASK.sub('', query))
+    return bool(items) and all(_EFFECT_LABEL.fullmatch(label) for label, _ in items)
+
+
 def _effect_reply(sources, question, server, requests):
     # Extract possible field names only. Each complete quote must still pass
     # the normal scope, withdrawal, owner and contradiction checks.
     parts, missing = [], []
     for owner, field in requests:
-        pattern = re.compile(re.escape(owner) + r'的?\s*' + _EFFECT_FIELD)
+        pattern = re.compile(re.escape(owner) + _EFFECT_SEPARATOR + _EFFECT_FIELD)
         fields = dict.fromkeys(m[1] for _, chunk in sources for m in pattern.finditer(chunk.text)
                                if field == '效果' or m[1].endswith(field))
         found = False
@@ -3038,7 +3077,7 @@ class ResearchTask:
                 continue
             name = '(?:' + '|'.join(map(re.escape, sorted(names))) + ')'
             group = name + '(?:(?:' + _NAMED_LIST.pattern + ')' + name + ')+'
-            query = re.sub(r'(^|[,，;；、])(' + group + ')的?' + prop + r'(?=$|[,，;；、。？！?!])',
+            query = re.sub(r'(^|[,，;；、])(' + group + ')的?' + prop + r'(?=$|[,，;；、。？！?!]|' + _JOIN + ')',
                            lambda m: m[1] + '、'.join(n + '的' + prop for n in _NAMED_LIST.split(m[2])), query)
         asked = {_focus_parts(term) for term in _asked_items(query.rstrip('。？！?!'))}
 

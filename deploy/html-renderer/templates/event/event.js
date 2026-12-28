@@ -91,10 +91,11 @@ function rewards(items){
  return '<section class="spoils"><h2>活动奖励</h2><div class="prizes">'+boxes.join('')+'</div></section>'
 }
 function playlistTrack(t){
- const moved=t.event&&t.regular&&t.event!==t.regular
+ const moved=(t.event||t.allAttribute)&&t.regular&&t.event!==t.regular
  const palette={'1':'红色','2':'蓝色','3':'绿色','4':'黄色','5':'紫色'}
  const token=src=>orb(src,palette[src.match(/type(\d+)\.png/)?.[1]]||'属性')
- const a=(moved?token(t.regular)+'<i>→</i>':'')+(t.event?token(t.event):'')
+ const event=t.allAttribute?(t.event?orb(t.event,'全属性'):'<span class="orb all-attribute" aria-label="全属性">全</span>'):(t.event?token(t.event):'')
+ const a=(moved?token(t.regular)+'<i>→</i>':'')+event
  const info='<div class="tune"><strong lang="ja">'+t.title+'</strong>'+idTag(t.id)+'</div>'
  const levels=difficultyStrip(t.levels, 'playlist')
  return '<div class="track short">'+photo(t.cover,t.title,'cover')+'<div class="song">'+info+'<div class="types">'+a+'</div></div>'+levels+'</div>'

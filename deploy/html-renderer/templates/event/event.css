@@ -344,6 +344,8 @@ main:not(.list){container:detail / inline-size}
 .playlist .short .types i{font-size:20px}
 .playlist .grades{display:flex;gap:8px}
 .playlist .grades div{font:650 28px/48px Roboto,Noto,sans-serif;width:52px;text-align:center}
+.playlist .grades div[aria-label*="."]{font-size:21px}
+.playlist .types .all-attribute{display:grid;place-items:center;border-radius:50%;background:#303451;color:#f9f9ff;font-size:18px}
 
 .playlist .grades .ez { --start:#69d5e2; --end:#6290ce; --rim:#a4e6ff }
 .playlist .grades .nm { --start:#6ed089; --end:#62b2ce; --rim:#c8efe3 }
@@ -370,6 +372,7 @@ main:not(.list){container:detail / inline-size}
  .playlist .short .types .orb{width:26px;height:26px}
  .playlist .grades{gap:5px}
  .playlist .grades div{width:44px;font-size:23px;line-height:41px;border-radius:13px 1px}
+ .playlist .grades div[aria-label*="."]{font-size:18px}
 }
 @container tracks (max-width:506px){
  .playlist .short{grid-template-columns:76px minmax(0,1fr);column-gap:15px;row-gap:9px}
@@ -387,6 +390,7 @@ main:not(.list){container:detail / inline-size}
  .playlist .short .types{gap:3px}
  .playlist .short .grades [aria-label$=" 未知"]{font-size:14px}
  .playlist .grades div{width:39px;font-size:20px;line-height:36px}
+ .playlist .grades div[aria-label*="."]{font-size:16px}
 }
 .linked-pools{padding-top:21px;container:recruitment / inline-size}
 .linked-pools h2{font-size:31px;font-weight:655;line-height:42px;margin-bottom:2px;letter-spacing:.025em}

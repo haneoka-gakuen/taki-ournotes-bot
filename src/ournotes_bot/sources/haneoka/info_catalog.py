@@ -12,7 +12,7 @@ import logging
 import re
 
 from ...domain.info_catalog import (ACTIVITY_ATTRIBUTES, CHALLENGE_EVENT, TRIAL_EVENT, ActivityCalendar, ActivityFact, ActivityInfo, CardRef,
-                                    CharacterInfo, GachaInfo, InfoCatalog, TrialSong, activity_ranking_modes)
+                                    CharacterInfo, GachaInfo, InfoCatalog, TrialSong, activity_ranking_modes, event_song_attribute, track_level)
 from .catalog_assets import asset_url, attribute_url, event_banner_path
 from .catalog_text import LANGUAGES, localized, original, translated
 from .activity_details import project_details
@@ -102,7 +102,7 @@ def _card_refs(rows):
 
 def _levels(song):
     names = ('EASY', 'NORMAL', 'HARD', 'EXPERT')
-    levels = {}
+    levels, display = {}, {}
     for row in song.get('difficulty') or ():
         if not isinstance(row, dict):
             continue
@@ -111,8 +111,11 @@ def _levels(song):
         if (type(index) is int and 0 <= index < len(names)
                 and row.get('difficultyName', names[index]) == names[index].lower()
                 and type(value) is int and 0 < value < 100):
+            display[index] = track_level(row.get('displayLevel', value))
             levels[index] = value if index not in levels else None
-    return tuple((names[i], value) for i, value in sorted(levels.items()) if value is not None)
+    scoring = tuple((names[i], value) for i, value in sorted(levels.items()) if value is not None)
+    visible = tuple((names[i], display[i]) for i in sorted(levels) if levels[i] is not None)
+    return scoring, visible
 
 
 def _event_songs(document, event, start, release):
@@ -136,11 +139,12 @@ def _event_songs(document, event, start, release):
         if not matches:
             continue
         ident = _identity(key, song, 'musicId')
-        attributes = {color(link.get('musicType')) for link in matches}
+        attributes = {event_song_attribute(link.get('musicType'), event.get('eventType')) for link in matches}
         title = _text(song, {}, 'musicTitle', False)['zh'] or f'歌曲 ID {ident}'
+        scoring, visible = _levels(song)
         result.append(TrialSong(ident, title, _image(song.get('jacketUrl'), release),
                                 attributes.pop() if len(attributes) == 1 else None,
-                                color(song.get('musicType')), _time(song.get('publishedAt')), _levels(song)))
+                                color(song.get('musicType')), _time(song.get('publishedAt')), scoring, visible))
     return tuple(sorted(result, key=lambda song: (song.id != event.get('musicId'), song.id)))
 
 

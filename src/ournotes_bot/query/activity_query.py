@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from ..data import normalize, regional_catalog
 from ..domain.attributes import ATTRIBUTE_ALIASES, attribute_id
-from ..domain.info_catalog import ACTIVITY_ATTRIBUTES, CHALLENGE_EVENT, TRIAL_EVENT
+from ..domain.info_catalog import ACTIVITY_ATTRIBUTES, event_song_attribute, track_level, CHALLENGE_EVENT, TRIAL_EVENT
 from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGIONS
 from .entity_lexicon import band_name_variants, character_name_variants, information_alias_entries, information_alias_targets
 from .contracts.info import ActivitySheet, CalendarTime, InfoAnswer, InfoRow, InfoSchedule, InfoView
@@ -232,11 +232,14 @@ def _track_row(song, record, server, live=None):
     trial = record.event_type_id == TRIAL_EVENT
     label = '试炼曲' if trial else '挑战歌曲'
     body = list(live.body) if live else [f'歌曲 ID {song.id}']
-    body.append(('试炼' if trial else '活动') + ' · ' + ACTIVITY_ATTRIBUTES.get(song.attribute, '属性未确认'))
-    if song.regular_attribute and song.regular_attribute != song.attribute:
+    attribute = event_song_attribute(song.attribute, record.event_type_id)
+    body.append(('试炼' if trial else '活动') + ' · ' + ('全属性' if attribute == 99 else
+                                                      ACTIVITY_ATTRIBUTES.get(attribute, '属性未确认')))
+    if song.regular_attribute in ACTIVITY_ATTRIBUTES and song.regular_attribute != attribute:
         body.append('常规 · ' + ACTIVITY_ATTRIBUTES[song.regular_attribute])
-    if song.levels:
-        body.append(' · '.join(f'{name} {level:g}' for name, level in song.levels))
+    levels = [(name, level) for name, level in song.visible_levels if track_level(level) is not None]
+    if levels:
+        body.append(' · '.join(f'{name} {level:g}' for name, level in levels))
     if song.published_at and record.start_at is not None and song.published_at > record.start_at:
         opened = display_time(round(song.published_at * 1000), server)[:-3]
         body.append(f'常规开放 {opened}（{zone_label(server)}）')

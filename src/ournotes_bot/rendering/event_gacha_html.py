@@ -4,13 +4,14 @@ from decimal import Decimal
 from hashlib import sha256
 import re
 
-from ..domain.info_catalog import TRIAL_EVENT
+from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT, event_song_attribute, track_level
 from ..query.contracts.info import InfoView
 from .activity_sheet import curves, facts, last_bonus, mode, shared_targets, status, times, zone
 from .event_gacha_layout import CATEGORY, TYPES, dates, stamp
 from .gacha_sheet import guaranteed_lineup, percent, recruitment_zone
 from .haneoka_theme import ATTRIBUTE_MARK, RARITY
-from .html_sheet import HtmlSheet
+from .html_sheet import HtmlSheet, register_artwork
+from .night_assets import icon
 
 _LANES = {2: "member", 3: "support"}
 _KINDS = {1: "Item", 2: "MemberCard", 3: "SupportCard", 17: "Degree"}
@@ -110,12 +111,12 @@ def _bonus_tables(record, src):
     return ([common] if common else []) + special
 
 
-def _track(song, src):
-    levels = dict(song.levels)
+def _track(song, src, event_type, all_attribute):
+    levels = dict(song.visible_levels)
+    attribute = event_song_attribute(song.attribute, event_type)
     return dict(id=song.id, title=song.title, cover=src(song.image_url), regular=_attribute(song.regular_attribute),
-                event=_attribute(song.attribute),
-                levels=[n if type(n) is int and 0 < n < 100 else None
-                        for n in (levels.get(k) for k in ("EASY", "NORMAL", "HARD", "EXPERT"))])
+                event=all_attribute if attribute == 99 else _attribute(attribute), allAttribute=attribute == 99,
+                levels=[track_level(levels.get(k)) for k in ("EASY", "NORMAL", "HARD", "EXPERT")])
 
 
 def event_boosters(groups, src):
@@ -124,7 +125,7 @@ def event_boosters(groups, src):
             for (color, rate), targets in groups]
 
 
-def _event(view, row, record, src, locale):
+def _event(view, row, record, src, locale, all_attribute=''):
     sheet, schedule = view.activity_sheet, row.schedule
     start, end = times(schedule)
     base = dict(id=record.id if record else schedule.identity.split()[-1],
@@ -135,7 +136,8 @@ def _event(view, row, record, src, locale):
     if view.layout == "list":
         boosters = event_boosters(shared_targets(record), src)
         return dict(base, banner=src(record.image_url), boosters=boosters, cards=_event_cards(record, src))
-    tracks = [_track(song, src) for song in record.trial_songs or record.challenge_songs] if record else []
+    tracks = [_track(song, src, record.event_type_id, all_attribute)
+              for song in record.trial_songs or record.challenge_songs] if record else []
     tracks.extend(dict(id=r.song_id, title=r.title, cover=src(r.image_url), regular="", event="", levels=[])
                   for r in view.rows if r.kind == "song")
     links = []
@@ -311,7 +313,18 @@ def build_event_gacha(view: InfoView, art, locale="zh") -> HtmlSheet | None:
                 pools.append(header)
             model.update(heading=sheet.heading, entries=pools)
     elif view.activity_sheet:
-        model["detail"] = _event(view, view.rows[0], sheet.records[0] if sheet.records else None, src, locale)
+        record = sheet.records[0] if sheet.records else None
+        all_attribute = ''
+        if record and record.event_type_id == CHALLENGE_EVENT and any(
+            song.attribute == 99 for song in record.challenge_songs
+        ):
+            # The renderer only permits paths under its own template or /live.
+            # Reuse the verified song asset, not an invented or duplicated icon.
+            mark = icon('song/assets/attr99.png', (68, 68))
+            if mark is not None:
+                with mark:
+                    all_attribute = register_artwork(assets, mark, source='event all attribute')
+        model["detail"] = _event(view, view.rows[0], record, src, locale, all_attribute)
     else:
         model["detail"] = _pool(view, src, locale, offset)
     wide = directory or bool(view.activity_sheet)

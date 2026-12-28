@@ -117,6 +117,11 @@ def _pool(record, detail, documents, image):
     if prizes and rates:
         size = GachaPoolSize(len(prizes), sum(card.resource_type == 2 for card in prizes),
                              all(p.rarity == 4 for p in prizes.values()))
+    limited_member_ticket = False
+    if record.category == 'ticket':
+        all_member_ids = [str(card.id) for card in prizes if card.resource_type == 2]
+        limited_member_ticket = bool(all_member_ids) and all(
+            documents['cards'].get(key, {}).get('type') == 'limited' for key in all_member_ids)
     if prizes:
         prizes = {card: value for card, value in prizes.items()
                   if str(card.id) in documents.get('cards' if card.resource_type == 2 else 'support-cards', {})}
@@ -132,7 +137,8 @@ def _pool(record, detail, documents, image):
                    ticket_title=language(detail.get('ticketName', [])), ticket_image=image(detail.get('ticketImage')),
                    rates=rates, items=items, slot_rule=warning,
                    ticket_from_event=bool(ticket and 'イベント報酬' in language(detail['appeal'], 'ja')),
-                   pickup_cards=tuple(sorted(pickups)), available_relations=relations)
+                   pickup_cards=tuple(sorted(pickups)), available_relations=relations,
+                   limited_member_ticket=limited_member_ticket)
 
 
 def _offers(shops, currency_type, parse_time, image):

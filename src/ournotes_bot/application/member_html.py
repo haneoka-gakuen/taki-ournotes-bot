@@ -1,5 +1,6 @@
 """Member details in the five reviewed band themes, from one captured catalog."""
 
+import logging
 from io import BytesIO
 
 from PIL import Image
@@ -14,6 +15,7 @@ from ..rendering.html_sheet import HtmlSheet
 from .member_facts import attr, attributes, day, emblem, growth, relates
 from ..rendering.member_html import condense, make
 
+logger = logging.getLogger(__name__)
 _RARITY = {2: "R", 3: "SR", 4: "SSR", 20: "BD"}
 _CATEGORY = {"limited": "限定", "permanent": "常驻", "birthday": "生日限定", "event": "活动奖励"}
 _ROLES = (("leader", "队长"), ("live", "演出"), ("gekisou", "激奏"))
@@ -44,7 +46,8 @@ def _skill(kind, role, raw, peer, refs, locale, band, asset):
     return entry
 
 
-def _member(card, snapshot, locale, asset):
+def _member(card, catalog, locale, asset):
+    snapshot = catalog.source_snapshot
     server = card.catalog.get("server", "jp")
     document, intl = snapshot["documents"][server], snapshot["documents"]["intl"]
     key = str(card.id)
@@ -74,8 +77,7 @@ def _member(card, snapshot, locale, asset):
     relations = {"events": [], "gachas": []}
     local = server == CURRENT_REGION.get().catalog
     if local:
-        relations = relates(key, row, band, document, intl, document.get("gacha-details", {}), asset, locale,
-                            snapshot["identities"][server])
+        relations = relates(card, band, catalog, asset, locale)
     debut = max("2026-09-24", day(row["releasedAt"][0]).date().isoformat())
     category = _CATEGORY[row["type"]]
     if band == 5 and row["type"] == "permanent" and debut == "2026-09-24":
@@ -113,8 +115,9 @@ def _read_asset(load, url, name):
         return target.getvalue()
 
 
-def build_member_detail(card, snapshot, locale="zh", *, load, notice=""):
+def build_member_detail(card, catalog, locale="zh", *, load, notice=""):
     """Return one complete detail sheet, or None if the captured input is unavailable."""
+    snapshot = catalog.source_snapshot
     if not isinstance(card, Card) or not snapshot or card.catalog.get("source") != "haneoka":
         return None
     assets = {}
@@ -135,10 +138,11 @@ def build_member_detail(card, snapshot, locale="zh", *, load, notice=""):
             assets["/live/" + name] = _read_asset(load, url, name)
             return name
 
-        data = _member(card, snapshot, locale, asset)
+        data = _member(card, catalog, locale, asset)
         band = data["bandId"]
         sheet = make(data, itemized=band == 5, compact_bonuses=band == 5)
-    except (KeyError, ValueError, IndexError, TypeError, OSError):
+    except (KeyError, ValueError, IndexError, TypeError, OSError) as exc:
+        logger.warning("Member detail unavailable card=%s error=%s", card.id, type(exc).__name__)
         return None
     sheet.update(
         language={"ja": "ja", "en": "en"}.get(locale, "zh-CN"), notice=notice,

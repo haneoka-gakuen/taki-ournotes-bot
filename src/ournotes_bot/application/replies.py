@@ -1079,7 +1079,7 @@ def complete_detail_reply(result,repository,locale,candidate):
             sheet = build_support_detail(card, _art_bytes, locale, activities=catalog.activities)
         else:
             from .member_html import build_member_detail
-            sheet = build_member_detail(card, catalog.source_snapshot, locale, load=_art_bytes)
+            sheet = build_member_detail(card, catalog, locale, load=_art_bytes)
         image = _capture(sheet, candidate=candidate, locale=locale, catalog=result.catalog) if sheet else None
         return PreparedReply(text, image, context=candidate)
     parts = render(card, locale, load=visual_asset)

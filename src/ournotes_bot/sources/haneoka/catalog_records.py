@@ -452,10 +452,13 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
             relations=[]
             for relation_resource,label in (('events','相关活动'),('gacha','相关卡池')):
                 for rid,entry in document.get(relation_resource,{}).items():
-                    linked = (any(e.get('raw',{}).get('_supportCardId' if support else '_memberCardId')==card_id
-                                  for e in entry.get('effects',[])) if relation_resource=='events' else
-                              any(e.get('resourceId')==card_id and e.get('resourceType')==(3 if support else 2)
-                                  and e.get('pickup') is True for e in entry.get('featured',[])))
+                    if relation_resource == 'events':
+                        target = '_supportCardId' if support else '_memberCardId'
+                        linked = any((effect.get('raw') or {}).get(target) == card_id
+                                     for effect in entry.get('effects') or ())
+                    else:
+                        linked = any(item.get('resourceId') == card_id and item.get('resourceType') == (3 if support else 2)
+                                     and item.get('pickup') is True for item in entry.get('featured') or ())
                     if linked:
                         peer_entry=other.get(relation_resource,{}).get(rid,{})
                         title_names=field(entry,peer_entry,'title',original(entry.get('title'))==original(peer_entry.get('title')))

@@ -1,11 +1,13 @@
 """Member detail contracts with synthetic art and facts; no live services."""
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
 from PIL import Image, ImageDraw
 
 from ournotes_bot.data import Card, Skill, SupportCard
+from ournotes_bot.domain.info_catalog import CardRef, GachaInfo, GachaPrize
 from ournotes_bot.rendering.card_visuals import detail
 from ournotes_bot.rendering.member_detail_visuals import render, _time
 from ournotes_bot.rendering.member_list_visuals import _frame
@@ -21,7 +23,7 @@ class MemberDetailVisualTests(unittest.TestCase):
                          catalog={"stats_level1": [10, 20, 30], "detail_stale": True})
 
     def test_member_detail_skips_preview_events_before_reading_bonus_values(self):
-        from ournotes_bot.application.member_facts import relates
+        from ournotes_bot.application.member_facts import _event, relates
 
         # An upcoming public event can expose target-only effects, even for
         # cards unrelated to the requested member.
@@ -32,10 +34,14 @@ class MemberDetailVisualTests(unittest.TestCase):
         event = {'title': ['公开活动'], 'eventType': 1, 'startAt': [1000000], 'endAt': [2000000],
                  'effects': [{'raw': raw}], 'rewards': []}
         card = {'type': 'permanent', 'cardType': 1, 'characterId': 1}
-        doc = {'events': {'1': event, '10': preview}, 'gacha': {}}
+        doc = {'events': {'1': event, '10': preview}, 'cards': {'1': card}}
+        snapshot = {'documents': {'jp': doc, 'intl': {'events': {}}}, 'identities': {'jp': {'server': 'jp'}}}
+        catalog = SimpleNamespace(source_snapshot=snapshot, gachas=())
 
         def details(key):
-            return relates(key, card, 1, doc, {'events': {}}, {}, lambda name, _: name, 'zh', {'server': 'jp'})
+            links = [{'kind': '相关活动', 'id': k} for k in ('10', '1')] if key == '1' else []
+            member = replace(self.card, id=int(key), catalog={'server': 'jp', 'relations': links})
+            return relates(member, 1, catalog, lambda name, _: name, 'zh')
 
         with patch('ournotes_bot.application.member_facts.event_banner_path', return_value='banner') as banner:
             self.assertEqual(details('2')['events'], [])
@@ -47,7 +53,34 @@ class MemberDetailVisualTests(unittest.TestCase):
             self.assertEqual([row['id'] for row in details('1')['events']], [1, 10])
             doc['events']['10'] = {'effects': [{'targets': {}}]}
             with self.assertRaises(KeyError):
-                details('1')
+                _event('10', 1, 1, doc, {}, 'zh', {'server': 'jp'})
+            with self.assertLogs('ournotes_bot.application.member_facts', 'WARNING') as log:
+                self.assertEqual([row['id'] for row in details('1')['events']], [1])
+            self.assertIn('card=1 event=10 error=KeyError', log.output[0])
+
+    def test_member_detail_only_loads_related_banners_and_keeps_other_pools(self):
+        from ournotes_bot.application.member_facts import relates
+
+        ref = CardRef(2, 60)
+        reward = GachaPrize(ref, 4, None)
+        pool = GachaInfo(1, '精选', {}, featured_cards=(ref,))
+        ticket = GachaInfo(3, '限定券', {}, prizes=(reward,), limited_member_ticket=True)
+        pools = (ticket, replace(pool, id=2), pool, replace(ticket, id=4, limited_member_ticket=False))
+        doc = {'gacha': {str(k): {'title': [str(k)], 'image': str(k)} for k in (1, 2, 3)}}
+        snapshot = {'documents': {'jp': doc, 'intl': {'gacha': {}}}, 'identities': {'jp': {'server': 'jp'}}}
+        catalog = SimpleNamespace(source_snapshot=snapshot, gachas=pools)
+        member = replace(self.card, catalog={'server': 'jp', 'acquisition': 'limited', 'relations': []})
+
+        def asset(name, path):
+            if path == '2':
+                raise OSError('unavailable')
+            return name
+
+        with self.assertLogs('ournotes_bot.application.member_facts', 'WARNING') as log:
+            result = relates(member, 1, catalog, asset, 'zh')
+        self.assertEqual([r['id'] for r in result['gachas']], [1, 3])
+        self.assertEqual(len(log.output), 1)
+        self.assertIn('card=60 gacha=2 error=OSError', log.output[0])
 
     def test_full_art_corners_survive_containment_and_frame(self):
         art = Image.new("RGBA", (400, 800), "red")

@@ -12291,6 +12291,48 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     self.assertIn(body.rstrip('。'), text)
                     self.assertIn('Haneoka / 国际服', text)
 
+    async def test_calendar_table_keeps_the_deadline_with_its_own_event(self):
+        title = '# 双服共用\n'
+        header = '|活动|截止日期|\n|---|---|\n'
+        first = '|清月祭|4月10日|\n'
+        second = '|白雪祭|4月11日|\n'
+        update = '日服改为4月12日，国际服不变。'
+        cases = (
+            (header + first, 'jp', '4月10日'),
+            (header + first, 'intl', '4月10日'),
+            (header + first + second + update, 'jp', ''),
+            (header + second + first + update, 'intl', '4月10日'),
+            ('|截止日期|活动|\n|---|---|\n|4月11日|白雪祭|\n|4月10日|清月祭|', 'jp', '4月10日'),
+            (header + '|清月祭|4月10日（日服改为4月12日，国际服不变）|\n' + second, 'jp', '4月12日'),
+            (header + first + '|清月祭|4月13日|', 'intl', ''),
+            (header + first + '|清月祭|4月15日（仅限队长）|', 'jp', ''),
+            (header + first + '|白雪祭|4月11日（仅限队长）|\n' + update, 'jp', ''),
+            (header + first + '清月祭活动截止日期已撤销。', 'jp', ''),
+            (header + '|清月祭|4月10日，仅限会员|', 'jp', ''),
+            (header + '|清月祭||\n' + second, 'jp', ''),
+        )
+        for seq, (body, server, expected) in enumerate(cases, 1):
+            with self.subTest(body=body, server=server):
+                self.current_user = 'reader' + str(seq)
+                self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
+                    ('calendar', '清月祭', title + body, ('jp', 'intl'))])
+                self.client.request.side_effect = [
+                    self.result(calls=(self.call('knowledge_read', server=server, document_id='calendar'),)),
+                    self.result('日服4月12日，国际服4月10日。')]
+                area = '日服' if server == 'jp' else '国际服'
+                plan, _ = await self.prepare_native('/聊 ' + area + '清月祭活动截止日期是多少？', seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                text = plan['parts'][0]['text']
+                self.assertNotIn('白雪祭', text)
+                if expected:
+                    self.assertIn('清月祭', text)
+                    self.assertIn(expected, text)
+                    self.assertEqual(text.count('4月'), 1)
+                else:
+                    self.assertNotIn('4月', text)
+                    self.assertIn('没查到', text)
+
     async def test_new_unbound_task_reads_site_duration_without_crediting_a_web_summary(self):
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.data import Skill

@@ -1148,6 +1148,39 @@ def _apply_group_limits(statements, server):
     yield from group
 
 
+def _deadline_rows(text, uncertain=None):
+    """Keep a rendered activity and its deadline in the same physical table row."""
+    if '活动：' not in text and '活动:' not in text:
+        return text
+
+    def statement(line):
+        cells = re.split('[；;]', line.strip())
+        events = [cell[3:] for cell in cells if cell.startswith(('活动：', '活动:'))]
+        dates = [cell for cell in cells if re.match(r'(?:截止|结束)(?:日期|时间)[:：]', cell)]
+        if not events or not dates:
+            return line
+        name, field = events[0], dates[0][:4]
+        if len(cells) == 2 and re.fullmatch(r'[\w《》]{2,24}', name) and not (_REGION.search(name) or _BOTH.search(name)):
+            subject = name.removesuffix('活动') + '活动' + field
+            due = re.fullmatch('(' + _DATE_VALUE + r')(?:[（(](.+)[）)])?', dates[0][5:])
+            if due and not due[2]:
+                return subject + '为' + due[1]
+            # An inline exception names this row. A separate, ownerless
+            # correction must still pass the ordinary calendar checks.
+            change = due and _REGIONAL_DATE.fullmatch(due[2])
+            if (change and not change['owner'] and not change['field']
+                    and change['same'] and change['region'] != change['same']):
+                return (subject + '为' + due[1] + '。' + change['region'] + subject
+                        + change[0][change.end('region'):])
+        # Unsupported conditions can cast doubt on a second statement
+        # for the same event, never supply a value from a different row.
+        if uncertain is not None:
+            uncertain.update((_date_key(event), date[:2]) for event in events for date in dates)
+        return line
+
+    return '\n'.join(statement(line) for line in text.split('\n'))
+
+
 def _scoped_sentences(body, label):
     """Carry section scope through subordinate headings and blank lines."""
     ranking = False
@@ -2126,7 +2159,7 @@ def _calendar_amendments(match, sources):
         # split_document repeats the heading chain at the start of
         # each passage. Section identity was already checked above.
         body = re.sub(r'^(?:#{1,4} [^\n]*\n)+', '', page.text)
-        lines = _SENTENCE_BREAK.split(body.replace('\n', '。'))
+        lines = _SENTENCE_BREAK.split(_deadline_rows(body).replace('\n', '。'))
         # Apply the same calendar boundaries when collecting owners across pages.
         for line in (part for text in lines for part in _parallel_values(text.strip())):
             if not line or (_BOTH.match(line) and _SCOPE_LINE.fullmatch(line)):
@@ -2173,7 +2206,7 @@ def _shared_deadline_notice(match, update, sources):
         # As within a passage, a separate event's maintenance cannot
         # identify which of several deadlines in the calendar changed.
         calendar = any(_other_deadline(part.strip(), excerpt, change['region'])
-                       for part in re.split(r'[。！!；;，,\n]', original.text))
+                       for part in re.split(r'[。！!；;，,\n]', _deadline_rows(original.text)))
         start, end = int(a[2]), int(b[2])
         seen = set()
         for _, chunk in sources:
@@ -2216,6 +2249,7 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
     content = None
     previous = prior_section = ''
     withdrawals = []
+    uncertain_dates = set()
     titles = _QUOTED_WORK.findall(question) + _NAMED_ENTRY.findall(question)
     paired = not entity and _BOTH.search(question) and _paired_scope_for_field(question, label)
     for scope, chunk in sources:
@@ -2227,7 +2261,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
         if not _server_matches(effective, label, entity):
             continue
         withdrawn = set()
-        for excerpt, sentence, section in _reply_excerpts(chunk.text, label, entity, effective,
+        body = _deadline_rows(chunk.text, uncertain_dates)
+        for excerpt, sentence, section in _reply_excerpts(body, label, entity, effective,
                                                           withdrawn=withdrawn, question=question):
             # A correction need not repeat the work's title. Only positive
             # evidence must independently identify the requested document.
@@ -2278,6 +2313,18 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if match_server not in ('jp', 'intl') or area[0] == ('日服' if match_server == 'jp' else '国际服'):
                 return None
             match = _region_quote(match[0], match_server), match[1]
+    if match and uncertain_dates and (deadline := _DATE_SLOT.search(match[0])):
+        key = _date_key(_date_owner(match[0])), deadline['name'][:2]
+        if key in uncertain_dates:
+            return None
+        # An unparsed row must not make another event appear to be
+        # the sole target of an anonymous regional correction.
+        for _, page in sources:
+            for line in _SENTENCE_BREAK.split(page.text.replace('\n', '。')):
+                change = _REGIONAL_DATE.fullmatch(line.strip())
+                if (change and not change['owner'] and (not change['field'] or change['field'][:2] == key[1])
+                        and match_server != ('jp' if change['region'] == '国际服' else 'intl')):
+                    return None
     unrelated = set()
     if match and len(sources) > 1 and _DATE_SLOT.search(match[0]):
         for region, separate in _calendar_amendments(match, sources):

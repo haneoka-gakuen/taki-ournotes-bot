@@ -7,7 +7,7 @@ import time
 
 from ..config import runtime_data_dir
 from ..domain.activity_infographic import source_name
-from ..domain.activity_guide import Window
+from ..domain.activity_guide import Window, event_special_rewards_pending
 from ..domain.regions import REGIONS
 from ..domain.query_policy import public_query_access
 from ..rendering.activity_infographic import render_infographic
@@ -141,6 +141,9 @@ class ActivityInfographic:
             self.openings.pop(server, None)
             if changed and wait_for_notice and not needs_confirmation:
                 store.observe(period)
+            # Regional global PT values may differ despite a shared intl
+            # capture. Never promote another region's thresholds to ready.
+            preview = preview or event_special_rewards_pending(data.event, region=server)
             if preview and store.ready(period):
                 return {'code': 'incomplete', 'event_id': period.event_id}
             missing_art = getattr(getattr(data, 'extras', None), 'pending', False) is True

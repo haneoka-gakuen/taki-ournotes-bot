@@ -217,7 +217,7 @@ def _effect_notice_only(clause):
         return True
     parts = [part for item in _NOTICE_STAMP.split(compact) for part in _EFFECT_CLOCK.split(item)]
     if len(parts) == 1 and _NOTICE_ACTION.search(tail):
-        parts = re.split(_HOUR + _ZONE, tail)
+        parts = re.split(_HOUR + _ZONE + _CLOCK_END, compact, flags=re.I)
     if len(parts) == 1 and not _PUBLICATION.search(tail):
         return False
     # Treat a publication label as a whole. A qualifier before a label
@@ -490,6 +490,11 @@ _DAY = r'(?:\d{4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\
 _SENTENCE_BREAK = re.compile(
     r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
     r'|[,，]\s*(?=' + _GROUP_LIMIT.pattern + ')'
+    # Separate a date change from a calendar list, keeping both the
+    # paired region name and an accompanying 国际服不变 on the same side.
+    r'|(?<!日服)(?<!国际服)、\s*(?=(?:(?:双服|两服)(?:共用|通用)?\s*[:：]\s*)?'
+    r'(?:[\w《》]{2,36}?)?(?:日服|国际服)\s*[:：]?\s*'
+    r'[\w《》]{0,36}?' + _REPLACEMENT + r'\s*' + _DAY + ')'
     r'|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
     + _CORRECTION.pattern + '|' + _POST_LIMIT.pattern +
     r'|[^，,。;；!！\n]{0,40}?(?:' + _VOID_HEADING.pattern + '|' + _DENIAL.pattern + '|' + _SUSPENDED.pattern +
@@ -715,10 +720,13 @@ def _parallel_values(sentence, question=None, changed=''):
 
 _ZONE = r'(?:\s*[(（](?:北京|日本|当地|东京|服务器|本地)时间[)）])?'
 _DATE_VALUE = _WHEN.pattern + _ZONE
+# Consume both ends of a clock interval. The second endpoint must not
+# survive the split as an independent amount in points.
+_CLOCK_END = r'(?:[至到~～〜–—-](?:' + _CLOCK.pattern + r')?' + _HOUR + _ZONE + r')?'
 _NOTICE_STAMP = re.compile(
-    r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE)
+    r'(?:(?:' + _DAY + r'|\d{4}[-./]\d{1,2}[-./]\d{1,2})(?:\s*' + _HOUR + r')?|\d{1,2}:[0-5]\d)' + _ZONE + _CLOCK_END, re.I)
 _EFFECT_CLOCK = re.compile(
-    r'(?:^|[(为是于:]|每天|每日|' + _CLOCK.pattern + r')' + _HOUR + _ZONE, re.I)
+    r'(?:^|[(为是于:]|每天|每日|' + _CLOCK.pattern + r')' + _HOUR + _ZONE + _CLOCK_END, re.I)
 _NOTICE_ACTION = re.compile(r'公告|通知|维护|检修|日期|时间|时刻|公布|发布|调整|更新|变更|开放|生效|上线|开始|结束')
 _PUBLICATION = re.compile(r'公告|通知|通告|公示|公布|发布|公开|维护|检修|说明|日期|(?:更新|上线|实装)时间')
 _EFFECT_VALUE = re.compile(r'\d+(?:\.\d+)?\s*(?:[%％倍点次层秒]|分钟|小时|回合)|(?:为|是|使|让|令)\s*\w{2,}')
@@ -859,9 +867,11 @@ def _notice_update(current, section, sentence, claim, server):
 # A date exception may refer to the preceding deadline without repeating
 # its owner. A trailing "other region unchanged" is not another correction.
 _REGIONAL_DATE = re.compile(
+    r'(?:(?:双服|两服)(?:共用|通用)?\s*[:：]\s*)?'
     r'(?P<region>日服|国际服)\s*[:：]?\s*(?P<owner>' + _NOTICE_OWNER.pattern + r'|[\w《》]{2,36}?)??'
     r'(?P<field>(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r')\s*'
-    r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])(?:[,，、]\s*(?P<same>日服|国际服)不变)?$')
+    r'(?P<date>' + _DATE_VALUE + r'|\d{1,2}\s*月\s*\d{1,2}\s*[日号])'
+    r'(?P<restriction>[（(][^()（）\n]{1,40}[）)])?(?:[,，、]\s*(?P<same>日服|国际服)不变)?$')
 
 
 # Bare event names have no mandatory suffix. Only a literal time field
@@ -948,15 +958,16 @@ def _regional_date(change, section, current, withdrawn, server):
                 and (not prior_region or prior_region[0] == region)):
             # Only a local, unambiguous deadline can supply an omitted name.
             # Preserve both the original date field and the new time zone.
-            if not other and (region == change['same'] or not re.fullmatch(_DATE_VALUE, change['date'])):
+            if not other and (region == change['same'] or change['restriction']
+                              or not re.fullmatch(_DATE_VALUE, change['date'])):
                 current.pop()
             elif not other:
                 prefix = previous[due.start('name'):due.start('value')]
                 current[-1] = region + '：' + subject + prefix + change['date'] + previous[due.end():], section
-            elif shared:
+            elif not prior_region:
                 current[-1] = _region_quote(current[-1][0], server), section
             return ''
-    if owner and field:
+    if owner and field and not change['restriction']:
         return change[0][:change.end('date')]
     # Unanchored corrections cannot certify a new date. They can invalidate
     # an old deadline, including one from a different visible passage.
@@ -1183,11 +1194,12 @@ def _apply_group_limits(statements, server):
 
 def _deadline_rows(text, uncertain=None):
     """Keep a rendered activity and its deadline in the same physical table row."""
-    if '活动：' not in text and '活动:' not in text:
+    if not re.search(r'活动[^\S\n]*[:：]', text):
         return text
 
     def statement(line):
-        cells = [cell.strip() for cell in re.split('[；;]', line)]
+        cells = [re.sub(r'^(活动|(?:截止|结束)(?:日期|时间))\s+([:：])', r'\1\2', cell.strip())
+                 for cell in re.split('[；;]', line)]
         events = [cell[3:].strip() for cell in cells if cell.startswith(('活动：', '活动:'))]
         dates = [cell for cell in cells if re.match(r'(?:截止|结束)(?:日期|时间)[:：]', cell)]
         if not events or not dates:
@@ -1765,12 +1777,13 @@ _QUESTION_LIST = re.compile(
     r'[,，/;；]|还有|另外|顺便|同时|然后|或者|跟|'
     r'再(?=问|查)|(?:还|也)(?:想|请|要)(?=知道|看|查|问)|' + _NAMED_LIST.pattern)
 _ASK_PREFIX = re.compile(
-    r'^(?:请问|想问(?:一下)?|问一下|请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
+    r'^(?:请问|想问(?:一下)?|问一下|问(?=[\w -]{2,32}(?:' + _JOIN + r')[\w -]{2,32})|'
+    r'请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
     r'知道|看看?|是不是有|是否有|分别(?=问|查|核|确认))+')
 
 
 def _asked_items(phrase):
-    for raw in _QUESTION_LIST.split(phrase):
+    for raw in _QUESTION_LIST.split(_ASK_PREFIX.sub('', phrase.strip())):
         item = _ASK_PREFIX.sub('', raw.strip())
         if item:
             yield item
@@ -1870,18 +1883,20 @@ def _matches_owner(question, label, claim, context, section):
     if document and document[1].endswith(('资料', '资料里', '资料中')):
         query = query[document.end():]
     query = re.sub(r'^(?:我)?只(?:说|要|问|查|看)', '', query)
-    # In a shared list the final predicate belongs to each named item.
-    # Derive the same names as a direct lookup, regardless of the label's 的.
-    if effect_label.endswith('兑换上限') and _NAMED_LIST.search(query):
+    # Compare complete names for a single item and for a shared predicate.
+    # An infix or suffix can distinguish two items even with the same label words.
+    if effect_label.endswith('兑换上限'):
         target = effect_label.removesuffix('兑换上限').removesuffix('的')
-        fields = _direct_fields(_DIRECT_ASK.sub('', _EXCHANGE_REGION.sub('', query)))
-        names = {key.removesuffix('兑换上限') for key, _ in fields if key.endswith('兑换上限')}
-        if target and len(names) > 1:
-            # Match the complete subject, not a substring of another item.
+        asked = _DIRECT_ASK.sub('', _EXCHANGE_REGION.sub('', query))
+        fields = _direct_fields(asked) or [(asked, asked)]
+        names = {key.removesuffix('兑换上限').removesuffix('的') for key, _ in fields if key.endswith('兑换上限')}
+        if target and (target in names or len(names) > 1):
             clause = _EXCHANGE_REGION.sub('', _exclusive_clause(claim))
             prefix, present, _ = clause.partition('兑换上限')
             if present and prefix:
-                return target in names and target in _NAMED_LIST.split(prefix.removesuffix('的'))
+                return target in names and any(
+                    name.endswith(target) and _measure_lead_in(name.removesuffix(target))
+                    for name in _NAMED_LIST.split(prefix.removesuffix('的').strip()))
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
@@ -2405,8 +2420,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 return None
             # A local exception on the opposite server is not grounds
             # to keep describing the surviving value as shared.
-            if other and (_BOTH.search(_scope_parts(match[0])[0]) or _BOTH.match(match[0])
-                          or _INLINE_BOTH.search(match[0])):
+            if other and (item[0] in ('截止', '结束') or _BOTH.search(_scope_parts(match[0])[0])
+                          or _BOTH.match(match[0]) or _INLINE_BOTH.search(match[0])):
                 if match_server not in ('jp', 'intl'):
                     return None
                 match = _region_quote(match[0], match_server), match[1]
@@ -2625,7 +2640,7 @@ def _effect_requests(query):
     # Remove a single shared region only for parsing the names. Validation
     # still receives the original question with its region intact.
     if len(_REGION.findall(query)) == 1:
-        query = re.sub(r'^(?:日服|国际服)[:： ]*的?|在\s*(?:日服|国际服)\s*(?:中|里)?'
+        query = re.sub(r'^(?:在\s*)?(?:日服|国际服)\s*(?:[:：,，]\s*)?的?|在\s*(?:日服|国际服)\s*(?:中|里)?'
                        r'(?=的?(?:分别|都)?(?:是|有)?(?:什么|哪些)?效果)', '', query, count=1)
     if _REGION.search(query):
         return []
@@ -2793,6 +2808,8 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
     effect_name = _scoped_effect_label(name, query, server)
     if '效果' in query and (slot := _EFFECT_LABEL.fullmatch(effect_name)):
         effects = _effect_requests(_ASK_PREFIX.sub('', query))
+        if slot[2] == '效果' and row.get('evidence') and effects:
+            return None if any(owner == slot[1] for owner, _ in effects) else False
         if (slot[1], slot[2]) in effects and slot[2] != '效果':
             return True
         if (slot[1], '效果') in effects and any(field != '效果' for _, field in effects):
@@ -3106,6 +3123,8 @@ def _effect_fields(sources, owner, field):
 
 
 def _effect_reply(sources, question, server, requests):
+    if server and not _server_matches(server, question, None):
+        return None
     # Extract possible field names only. Each complete quote must still pass
     # the normal scope, withdrawal, owner and contradiction checks.
     parts, missing = [], []
@@ -3192,7 +3211,7 @@ def _quantity_from_sources(task, sources, question, server):
         query = re.sub(r'(?:是否有|有没有|有(?=领取上限吗))领取上限吗?[?。!]*$', '领取上限', query)
         label = _DIRECT_ASK.sub('', query).strip()
         if label and _QUESTION_LIST.search(label) and not task.turn_evidence_rejected:
-            if requests := _effect_requests(label):
+            if requests := _effect_requests(area[0] + label if area else label):
                 result = _effect_reply(sources, question, server, requests)
                 if result:
                     return result
@@ -3816,10 +3835,12 @@ class ResearchTask:
         if not entity and label.endswith('效果') and (
                 slot := _EFFECT_LABEL.fullmatch(_scoped_effect_label(label, question, server))):
             query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())
-            if (slot[1], '效果') in _effect_requests(query):
-                # A plan can repeat the user's generic term. Resolve actual
-                # properties only in the original, still-visible evidence.
-                for prop in _effect_fields(sources, slot[1], '效果'):
+            if effects := _effect_requests(query):
+                # A generic plan cannot override the user's selected field.
+                fields = {field for owner, field in effects if owner == slot[1]}
+                if len(fields) != 1 or (server and not _server_matches(server, question, None)):
+                    return None
+                for prop in _effect_fields(sources, slot[1], fields.pop()):
                     hit = _resolve_claim(sources, slot[1] + prop, None, question, ids, server=server)
                     if hit:
                         return hit

@@ -347,6 +347,9 @@ def _clarifying_subject(text, question):
     if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是|你想(?:改)?[查问]|是)?'
                     rf'{subject}(?:[，, ]?还是{subject})?', text):
         return not _MECHANIC_VALUE.search(text)
+    if re.fullmatch(r'你(?:是)?想(?:改)?[查问](?:的是)?(?:国际服|日服)的?'
+                    r'(?:持续时间|冷却时间|触发条件|上限|倍率|加成)[，, ]?还是(?:别的|其他)(?:内容|方面)?', text):
+        return True
     echo = re.fullmatch(r'(?:请确认一下[，, ]*)?你(?:说|问|指)的是(.{1,60}?)吗', text)
     return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
 
@@ -441,7 +444,9 @@ def _visible_factor_sources(messages, seen, question, *, site_only=False):
                     description = skill.get('description')
                     if not description:
                         continue
-                    if site_only and fields.get('skills_complete'):
+                    if site_only:
+                        if fields.get('skills_complete') is not True:
+                            continue
                         # A bare field belongs to the name in this same structured row.
                         # Never attach that name to a sentence naming another owner.
                         from .chat_tasks import _EFFECT_FIELD
@@ -828,15 +833,15 @@ def _correction_task(tasks, request, delivery, valid_source, question, server, h
 
 _SHORT_SERVER = re.compile(
     r'(?!(?:日服|国际服)吧[。！!]*$)(?:(?:那(?:么)?|再)[，,]?)?(?:这(?:个|种|项|条)?(?:效果|机制|规则|技能)(?:在)?[，,]?)?'
-    r'(?:改成|换成|换到|改查|换查|切到|切换到)?(?:日服|国际服)(?:的?呢|吧)?[？?。！!]*')
+    r'(?:(?:改|换|切换?|转)(?:回|成|到|查))?(?:日服|国际服)(?:的?呢|吧)?[？?。！!]*')
 _RULE_DETAIL = re.compile(
     rf'持续(?:时间|时长|多久|多长|几(?:秒|分钟)|多少|\s*(?:为|是)?\s*{_MECHANIC_NUMBER}\s*(?:秒|分钟))'
     r'|触发条件|怎么触发|如何触发|兑换上限')
 _SWITCH_ASSERTION = re.compile(
     rf'(?:(?:也|还|仍|依然)是(?:[这那]样|如此|[的吧呢啊呀]?(?=\s*(?:[。！!，,；;]|$)))|一样|同样|相同|一致|不变|没变|照旧'
-    rf'|不同|有区别|差不多|差不了多少|同上)'
+    rf'|不同|(?:有|没有?|无)(?:任何)?(?:区别|差异|变化|差别)|差不多|差不了多少|同上|同步|(?:仍|还|依然)是原(?:来|先))'
     rf'|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])|\d+\s*(?:个|件|张|点)'
-    rf'|(?:大概|大约|约|估计|应该|接近|可能)(?:是|为|有)?\s*{_MECHANIC_NUMBER}'
+    rf'|(?:大概|大约|约|估计|应该|接近|可能|(?:盲)?猜(?:测)?)(?:是|为|有)?\s*{_MECHANIC_NUMBER}'
     rf'|(?:(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}|\d+(?:[.,]\d+)*)\s*(?:左右)?[吧呢啊呀]?(?=\s*(?:[.。！!，,；;（(\n]|$))')
 _RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
 _UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
@@ -862,6 +867,13 @@ def _web_rule_request(question, text, site_available):
             or '效果' in question and re.search(r'触发概率|伤害倍率', text))
 
 
+def _switch_conversation(text):
+    # A first-person play count isn't the answer to a rule lookup. Match
+    # the entire sentence so an attached value still requires a source.
+    return re.fullmatch(r'(?:日服|国际服)?[，, ]?我(?:也|还)?(?:在)?(?:日服|国际服)?'
+                        rf'(?:玩|打|试)过\s*{_MECHANIC_NUMBER}\s*(?:次|局|把)[。！!]*', text.strip())
+
+
 def _rule_claim_requires_evidence(text, question, switch, scoped):
     # A rule lookup is determined by the request. Its answer can assert
     # equivalence to the previous server without ever repeating a number.
@@ -874,18 +886,27 @@ def _rule_claim_requires_evidence(text, question, switch, scoped):
     return bool(_RULE_CLAIM.search(text))
 
 
+def _compact_duration(value):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
+
+
 def _duration_consistent(fields, skill, amount):
     """A single unqualified duration must also hold across the visible skill levels."""
     seconds = float(re.match(r'\d+(?:\.\d+)?', amount)[0]) * (60 if amount.endswith('分钟') else 1)
+    owner = _compact_duration(skill['name'])
     for entry in fields.get('skill_levels', ()):
-        if entry.get('name') != skill.get('name'):
+        if _compact_duration(entry.get('name') or '') != owner:
             continue
         for description in entry.get('levels', {}).values():
             # Levels can describe independent quantities such as activation probability.
-            if not description or not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅限|只(?:有|在)|非队长', description):
+            description = _compact_duration(description or '')
+            if not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅限|只(?:有|在)|非队长', description):
+                if (re.search(r'翻倍|加倍|倍增|变为|失效|无效', description)
+                        and not re.search(r'概率|伤害|倍率|分数|得分|加成|冷却', description)):
+                    return False
                 continue
-            if not re.fullmatch(r'(?:' + re.escape(skill['name']) + r'(?:技能)?[:：的]?)?持续(?:时间)?(?:为|是)?'
-                                + re.escape(amount) + r'[。！!]*', re.sub(r'\s+', '', description)):
+            if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
+                                + re.escape(amount), description):
                 return False
     for entry in fields.get('skill_mechanics', ()):
         if entry.get('kind') != skill.get('kind'):
@@ -908,8 +929,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     if server not in ('jp', 'intl'):
         return None
 
-    def compact(value):
-        return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
+    compact = _compact_duration
 
     area = _REGION_NAME[server]
     query = duration_question(compact(question).removeprefix('请问'))
@@ -972,20 +992,24 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                 if not _duration_consistent(fields, skill, matched[1]):
                     return ''
                 values[matched[1]] = description
-            for key in ('body', 'text'):
+            for key in ('body', 'text', 'description'):
                 body = fields.get(key)
                 if isinstance(body, str):
                     notices.append((body, fields.get(key + '_truncated')))
     # A typed skill may provide a shorter, exact name for a conflicting
     # notice, regardless of which source the model read first.
     subjects = '|'.join(re.escape(name) for name in sorted(names | {owner}, key=len, reverse=True))
-    related = re.compile(r'(?:^|[。！!，,；;:、])' + prefix + r'(?:' + subjects
-                         + r')(?:的|:)?(?:持续|非|只|仅|在|若|当|需|限|减半|翻倍|缩短|延长|不|触发|有效)')
+    # Look for complete names before removing line breaks. The issuer,
+    # a heading or a condition can precede the name, in either read order.
+    related = re.compile(r'(?:^|[。!，,；;:、\n【】()「」\[\]《》]|(?:队长|生效|触发)时|条件下|日服|国际服)'
+                         r'(?:' + subjects + r')(?=的|[:(【\[]|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|'
+                         r'缩短|延长|不|触发|有效|失效|无效)')
     for body, truncated in notices:
         value = compact(body)
+        separated = '\n'.join(compact(line) for line in body.splitlines())
         if not truncated and (found := re.fullmatch(prefix + label + duration, value)):
             values[found[1]] = body
-        elif related.search(value) or owner in value and '持续' in value:
+        elif related.search(separated) or owner in value and '持续' in value:
             found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
             if truncated or not found or found[1] not in values:
                 return ''
@@ -4077,6 +4101,8 @@ class ChatAgent:
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
                     switch = _SHORT_SERVER.fullmatch(re.sub(r'\s+', '', work.public_question))
+                    if switch and _switch_conversation(text):
+                        switch = None
                     prior = ''
                     if switch:
                         direct_scope = saved_scope if visible_knowledge or site.source_notes else None
@@ -4097,12 +4123,17 @@ class ChatAgent:
                     # values from this turn's original passages, including partial hits.
                     web_rule = (getattr(work, 'web_rounds_used', 0)
                                 and _web_rule_request(quantity_question, text, bool(site.source_notes)))
+                    quantity_field = requests_quantity_field(quantity_question)
+                    # A web summary or an unrelated site hit is no better
+                    # evidence for an explicit mechanic than an empty search.
+                    explicit_field = quantity_field and re.search(
+                        r'冷却|持续时间|持续时长|消耗|间隔|兑换上限|领取上限|叠加上限', quantity_question)
                     check_quantity = (
                         (switch and (bound_switch or rule_claim or _MECHANIC_FACTOR.search(text)
                                      or re.search(r'(?:持续|兑换上限|倍率|加成)|\d+\s*(?:秒|分钟|次|抽)', text)))
                         or web_rule or _direct_rule_request(quantity_question) or requests_skill_values(quantity_question)
-                        or (requests_quantity_field(quantity_question)
-                            and (lookup_attempted or _ON_TITLE.search(quantity_question)
+                        or (quantity_field
+                            and (explicit_field or lookup_attempted or _ON_TITLE.search(quantity_question)
                                  or _ON_MECHANICS.search(quantity_question)
                                  or re.search(r'日服|国际服|技能|道具|冷却|得分加成|领取上限|兑换上限|叠加上限', quantity_question)))
                         or (marker or task.turn_evidence_rejected or lookup_attempted)
@@ -4128,7 +4159,7 @@ class ChatAgent:
                     site_list = ((direct or site_plan) and not cancelled and not marker and not visible_knowledge
                                  and not (has_local_answer or activity_result or work.quote_turn_only)
                                  and (web_rule or (site.source_notes or web_citations)
-                                      and requests_skill_values(quantity_question))
+                                      and (explicit_field or requests_skill_values(quantity_question)))
                                  and not _clarifying_subject(text, work.public_question))
                     site_quote = None
                     if (check_duration and site.source_notes and (direct or site_plan)
@@ -4168,7 +4199,7 @@ class ChatAgent:
                           and not (work.quote_turn_only and work.missing_anchor and not marker
                                    and _quoted_factor_gloss(work.public_question, preview, text))
                           and ((check_quantity and not (has_local_answer or activity_result or work.quote_turn_only)
-                                and (field_only or not (site.source_notes or web_citations)
+                                and (field_only or explicit_field or not (site.source_notes or web_citations)
                                      or (visible_knowledge and (web_rule or requests_skill_values(quantity_question)))
                                      or check_duration)
                                 and (field_only or marker or _MECHANIC_VALUE.search(text)

@@ -11295,6 +11295,23 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn('17秒', reply)
                         self.assertNotIn('29%', reply)
 
+    async def test_explicit_game_measure_cannot_use_an_unverified_draft_before_lookup(self):
+        for seq, (question, draft, expected) in enumerate((
+            ('请说明红色资料里的角色技能冷却、道具冷却。', '角色技能冷却为5秒。', '没查到能确认的资料'),
+            ('道具冷却是几秒？', '道具冷却为5秒。', '没查到能确认的资料'),
+            ('请复述：道具冷却为5秒。', '道具冷却为5秒。', '道具冷却为5秒'),
+            ('道具冷却是几秒？', '你指的是哪个道具？', '你指的是哪个道具'),
+            ('有你陪着就有加成吧？', '开心多了99点。', '开心多了99点'),
+            ('这场会议的时长？', '这场会议有3分钟。', '这场会议有3分钟'),
+        ), 1):
+            with self.subTest(question=question):
+                self.client.request.return_value = self.result(draft)
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。？'), expected)
+
     async def test_unplanned_quantity_lookup_verifies_the_named_measure(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('pair', '红色资料', '红色资料，角色技能冷却未公布，该道具冷却为5秒。', ('jp',))])
@@ -11316,6 +11333,21 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     source = '角色技能冷却未公布，' + prefix + '道具冷却为5秒。'
                     text, _, _ = self._known_reply(question, ['道具冷却'], [source], link=0)
                     self.assertEqual('5秒' in text, expected, text)
+
+    def test_exclusive_subject_owns_its_limit_after_an_introductory_list(self):
+        question = '请说明红色资料里的金券兑换上限、银券兑换上限。'
+        for marker in ('只有', '仅有', '仅'):
+            for name in ('金券', '银券', '铜银券'):
+                with self.subTest(marker=marker, name=name):
+                    source = f'红色资料，金券和银券中{marker}{name}兑换上限为3次。'
+                    reply, count, complete = self._known_reply(
+                        question, ['金券兑换上限', '银券兑换上限'], [source], link=0)
+                    confirmed = name in ('金券', '银券')
+                    self.assertEqual((count, complete), (int(confirmed),) * 2, reply)
+                    self.assertEqual('3次' in reply, confirmed, reply)
+                    if confirmed:
+                        self.assertIn(name + '兑换上限为3次', reply)
+                        self.assertIn(('金券' if name == '银券' else '银券') + '兑换上限没查到', reply)
 
     def test_a_demonstrative_preserves_an_independently_named_field(self):
         question = '请说明红色资料里的角色技能冷却、道具冷却。'

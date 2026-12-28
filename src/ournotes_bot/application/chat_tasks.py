@@ -89,11 +89,15 @@ def _shared_value(clause):
     return _SHARED.search(clause, prefix.end() if prefix else 0)
 
 
+def _exclusive_clause(clause):
+    # Names in the introductory list cannot qualify the exclusive subject.
+    return re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
+
+
 def _field_clauses(sentence, label):
     measured = label.endswith(_MEASURES)
     for clause in re.split(r'[,/且]+' if measured else r'[,/]+', sentence):
-        # Qualifiers before an exclusive subject do not share its value.
-        clause = re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
+        clause = _exclusive_clause(clause)
         marker = _shared_value(clause)
         if marker and not re.search(r'\d\s*[%倍]', clause[:marker.start()]):
             # A shared predicate must supply a value for every subject.
@@ -1829,7 +1833,8 @@ def _matches_owner(question, label, claim, context, section):
             return False
     if len(field) < 2 or field not in query:
         return True
-    prefix, present, _ = claim.partition(field)
+    # Resolve the owner in the same clause used to verify the value.
+    prefix, present, _ = _exclusive_clause(claim).partition(field)
     source = owner[1] if owner else prefix.removesuffix('的') if present else ''
     if _REGION.fullmatch(source):
         source = ''

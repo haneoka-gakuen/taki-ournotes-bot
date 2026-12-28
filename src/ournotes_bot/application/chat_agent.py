@@ -4070,7 +4070,10 @@ class ChatAgent:
                         (switch and (bound_switch or rule_claim or _MECHANIC_FACTOR.search(text)
                                      or re.search(r'(?:持续|兑换上限|倍率|加成)|\d+\s*(?:秒|分钟|次|抽)', text)))
                         or web_rule or _direct_rule_request(quantity_question) or requests_skill_values(quantity_question)
-                        or lookup_attempted and requests_quantity_field(quantity_question)
+                        or (requests_quantity_field(quantity_question)
+                            and (lookup_attempted or _ON_TITLE.search(quantity_question)
+                                 or _ON_MECHANICS.search(quantity_question)
+                                 or re.search(r'日服|国际服|技能|道具|冷却|得分加成|领取上限|兑换上限|叠加上限', quantity_question)))
                         or (marker or task.turn_evidence_rejected or lookup_attempted)
                         and (_MECHANIC_QUANTITY.search(quantity_question) or _RULE_DETAIL.search(quantity_question)
                              or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question

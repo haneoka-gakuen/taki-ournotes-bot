@@ -5,6 +5,7 @@
 # Effects: Logs invalid pool or exchange data. The catalog owner handles transport and persistence.
 from collections import Counter
 from dataclasses import replace
+from math import fsum, isclose
 import logging
 
 from ...domain.info_catalog import CardRef, GachaDraw, GachaOffer, GachaPoolSize, GachaPrize, GachaRate, GachaItem
@@ -23,6 +24,13 @@ def _key(prize):
             prize.get('rate'), prize.get('pickup'), prize.get('count'))
 
 
+def _complete_mass(values, expected):
+    """A known, complete probability mass; tolerate only numeric rounding, never renormalize."""
+    values = tuple(values)
+    return bool(values) and all(type(v) in (int, float) and 0 <= v <= 1 for v in values) and isclose(
+        fsum(values), expected, rel_tol=1e-8, abs_tol=1e-9)
+
+
 def compact_pool(row):
     groups = row.get('rates') or []
     if groups and Counter(map(_key, row['rewards'])) != Counter(
@@ -32,9 +40,8 @@ def compact_pool(row):
     total_weight = sum(integer(group['weight']) for group in groups)
     if groups and total_weight <= 0:
         raise ValueError('invalid gacha total weight')
-    show = row.get('showPrizeRatio', True)
-    if type(show) is not bool:
-        raise ValueError('invalid prize ratio visibility')
+    # A missing/non-boolean publication flag is not permission to show odds.
+    show = row.get('showPrizeRatio') is True and bool(groups)
     for group in groups:
         kind = KINDS[group['resourceType']]
         rarity = integer(group['rarity'])
@@ -42,8 +49,10 @@ def compact_pool(row):
                                       for p in group['prizes']):
             raise ValueError('wrong gacha rate group')
         weight = integer(group['weight'])
-        if group.get('rate') != weight / total_weight:
-            raise ValueError('invalid gacha group weight')
+        expected = weight / total_weight
+        if show and (not _complete_mass((group.get('rate'),), expected)
+                     or not _complete_mass((prize.get('rate') for prize in group['prizes']), expected)):
+            show = False
         rates.append([kind, rarity, len(group['prizes']), weight])
     ticket = row.get('ticketItem') or {}
     return {
@@ -95,9 +104,8 @@ def _pool(record, detail, documents, image):
     if ticket is not None:
         ticket = integer(ticket, 1)
     prizes, pickups, known = {}, set(record.pickup_cards), True
-    show = detail.get('showPrizeRatio', True)
-    if type(show) is not bool:
-        raise ValueError('invalid prize ratio visibility')
+    # Older compact caches did not persist the game's publication flag.
+    show = detail.get('showPrizeRatio') is True
     items, expected_item_rates = [], Counter()
     for item in detail.get('items', ()):
         # Old schema-2 cache rows contain only the original Item resource.
@@ -110,6 +118,7 @@ def _pool(record, detail, documents, image):
                                rate if show else None, localized(name), kind))
     items = tuple(items)
     counts = Counter()
+    mass = {}
     item_rates = Counter()
     for kind, identity, rarity, rate, up in detail['rewards']:
         kind = integer(kind, 1)
@@ -118,6 +127,7 @@ def _pool(record, detail, documents, image):
             if rarity not in (0, None):
                 raise ValueError('unexpected non-card prize rarity')
             counts[kind, 0] += 1
+            mass.setdefault((kind, 0), []).append(rate)
             item_rates[kind, integer(identity, 1), rate] += 1
             continue
         if kind not in (2, 3):
@@ -125,7 +135,9 @@ def _pool(record, detail, documents, image):
         card = CardRef(kind, integer(identity, 1))
         if card in prizes:
             raise ValueError('duplicate gacha reward')
-        counts[kind, integer(rarity, 1)] += 1
+        key = kind, integer(rarity, 1)
+        counts[key] += 1
+        mass.setdefault(key, []).append(rate)
         prizes[card] = GachaPrize(card, rarity, rate if show else None)
         if up is True:
             pickups.add(card)
@@ -134,6 +146,12 @@ def _pool(record, detail, documents, image):
     if item_rates != expected_item_rates:
         raise ValueError('incomplete item prizes')
     rates = _rates(detail, counts)
+    # Independently check cached rows; older or partial data cannot certify odds.
+    show = show and bool(rates) and all(_complete_mass(mass.get((r.resource_type, r.rarity), ()),
+                                                  r.weight / r.total_weight) for r in rates)
+    if not show:
+        items = tuple(replace(item, rate=None) for item in items)
+        prizes = {card: replace(prize, rate=None) for card, prize in prizes.items()}
     if not pickups.issubset(prizes):
         raise ValueError('gacha pickup missing from rewards')
     draws = tuple(GachaDraw(integer(d['drawCount'], 1), language(d['currency']), integer(d['price']),

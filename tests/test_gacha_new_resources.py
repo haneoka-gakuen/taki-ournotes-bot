@@ -134,6 +134,103 @@ class GachaNewResourcesTests(TestCase):
         compact=compact_pool(base)
         self.assertEqual([r[3] for r in compact['rates']],[600,600,8800])
 
+    def _assert_no_visible_odds(self, record):
+        self.assertFalse(record.show_prize_ratio)
+        self.assertTrue(all(p.rate is None for p in (*record.items, *record.prizes)))
+        answer = execute_gacha('8001', Repository(catalog(gachas=(record,))), now=NOW)
+        self.assertNotIn('%', answer.text)
+        data = html_pool(answer.views[0], lambda p: p or '', 'zh', 9)
+        self.assertTrue(all(p['prob'] == '' for p in data['items'] + data['groups']))
+        c = Mock()
+        c.title.return_value = 0
+        items(c, 0, record)
+        self.assertFalse(any('%' in str(x) for x in (*c.title.call_args_list, *c.text.call_args_list)))
+
+    def test_old_hidden_cache_and_unconfirmed_live_flag_fail_closed(self):
+        from ournotes_bot.sources.haneoka.gacha_details import _pool
+        fixture = pool_fixture(False)
+        wanted = [dict(p, rate=r) for p, r in zip(fixture['rewards'][1:], (.6, .4), strict=True)]
+        fixture['rewards'] = wanted
+        fixture['rates'] = [{'resourceType': 'Item', 'rarity': 0, 'weight': 10000, 'rate': 1, 'prizes': wanted}]
+        original = GachaInfo(8001, 'fixture pool', {}, category='stars', start_at=NOW-100, end_at=NOW+100)
+        legacy = compact_pool(fixture)
+        legacy.pop('showPrizeRatio')
+        legacy.pop('totalWeight')
+        legacy['items'] = [row[1:] for row in legacy['items']]
+        identity = {'server': 'jp', 'releaseId': 'fixture'}
+        record = with_gacha_details([original], {'gacha-details': {'identity': identity, 'pools': {'8001': legacy}}},
+                                    identity, lambda t: t[0] or None, lambda p: p or '')[0]
+        self.assertEqual(len(record.items), 2)
+        self._assert_no_visible_odds(record)
+        for flag in (None, 'true', 1):
+            fixture['showPrizeRatio'] = flag
+            compact = compact_pool(fixture)
+            self.assertFalse(compact['showPrizeRatio'])
+            compact['showPrizeRatio'] = flag
+            self._assert_no_visible_odds(_pool(original, compact, {}, lambda p: p or ''))
+        fixture.pop('showPrizeRatio')
+        self._assert_no_visible_odds(_pool(original, compact_pool(fixture), {}, lambda p: p or ''))
+
+    def test_partial_group_mass_disables_odds_at_producer_and_cache_boundaries(self):
+        from ournotes_bot.sources.haneoka.gacha_details import _pool
+        fixture = pool_fixture(True)
+        # Both copies of a visible group agree structurally but 40% is missing.
+        only = dict(fixture['rewards'][1], rate=.6)
+        fixture['rewards'] = [only]
+        fixture['rates'] = [{'resourceType': 'Item', 'rarity': 0, 'weight': 10000, 'rate': 1, 'prizes': [only]}]
+        compact = compact_pool(fixture)
+        self.assertFalse(compact['showPrizeRatio'])
+        original = GachaInfo(8001, 'fixture pool', {}, category='stars', start_at=NOW-100, end_at=NOW+100)
+        record = _pool(original, compact, {}, lambda p: p or '')
+        self.assertEqual(len(record.items), 1)
+        self._assert_no_visible_odds(record)
+        compact['showPrizeRatio'] = True  # old/tampered cache cannot certify itself
+        self._assert_no_visible_odds(_pool(original, compact, {}, lambda p: p or ''))
+        fixture['rates'][0]['rate'] = .6  # whole source lot missing, other identities still known
+        compact = compact_pool(fixture)
+        self.assertEqual(len(compact['items']), 1)
+        self.assertFalse(compact['showPrizeRatio'])
+
+    def test_complete_visible_probability_contract_survives_four_regions_and_float_rounding(self):
+        from ournotes_bot.sources.haneoka.gacha_details import _pool
+        from ournotes_bot.domain.regions import CURRENT_REGION, REGIONS
+        fixture = pool_fixture(True)
+        groups = []
+        for kind, name, rank, weight, rates in (
+            (2, 'MemberCard', 4, 600, (.005, .05500000000000001)),
+            (3, 'SupportCard', 4, 600, (.01, .05)),
+            (2, 'MemberCard', 3, 850, (.085,)),
+            (2, 'MemberCard', 2, 3550, (.355,)),
+            (3, 'SupportCard', 3, 1700, (.17,)),
+            (3, 'SupportCard', 2, 2700, (.27,)),
+        ):
+            prizes = [{'resourceType': kind, 'resourceId': rank*10+i, 'rarity': rank, 'name': ['fixture'],
+                       'count': 1, 'rate': rate, 'pickup': rank == 4 and i == 1}
+                      for i, rate in enumerate(rates, 1)]
+            groups.append({'resourceType': name, 'rarity': rank, 'weight': weight, 'rate': weight/10000,
+                           'prizes': prizes})
+        fixture['rates'] = groups
+        fixture['rewards'] = [p for g in groups for p in g['prizes']]
+        documents = {key: {str(p['resourceId']): {} for p in fixture['rewards'] if p['resourceType'] == kind}
+                     for kind, key in ((2, 'cards'), (3, 'support-cards'))}
+        compact = compact_pool(fixture)
+        self.assertTrue(compact['showPrizeRatio'])
+        original = GachaInfo(8001, 'fixture pool', {}, category='stars', start_at=NOW-100, end_at=NOW+100)
+        record = _pool(original, compact, documents, lambda p: p or '')
+        self.assertTrue(record.show_prize_ratio)
+        self.assertEqual({(p.card.resource_type, p.card.id): p.rate for p in record.prizes}[(2, 41)], .005)
+        self.assertEqual({(p.card.resource_type, p.card.id): p.rate for p in record.prizes}[(3, 41)], .01)
+        self.assertEqual({r.resource_type: r.weight/r.total_weight for r in record.rates if r.rarity == 4}, {2: .06, 3: .06})
+        cards = tuple(card(p['resourceId'], support=p['resourceType'] == 3) for p in fixture['rewards'])
+        for region in REGIONS.values():
+            token = CURRENT_REGION.set(region)
+            try:
+                answer = execute_gacha('8001', Repository(catalog(gachas=(record,), cards=cards)), now=NOW)
+                data = html_pool(answer.views[0], lambda p: p or '', 'zh', 9)
+                self.assertEqual({r['prob'] for r in data['groups'] if r['rarity'] == 4}, {'6%'})
+            finally:
+                CURRENT_REGION.reset(token)
+
     def test_background_thumbnail_narrow_asset_family(self):
         prefix='/assets/jp/Assets/AddressableResources/thumbnail/Event/'
         release='r-'+'1'*20

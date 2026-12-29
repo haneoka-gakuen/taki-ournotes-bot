@@ -172,7 +172,12 @@ main.broad.watch.w-history {padding:0}
 .watch.w-dual .w-term {display:flex; flex-direction:column; align-items:stretch; padding:24px; gap:18px; background:#1c1b33}
 .watch.w-dual .w-term:nth-child(4n+3),.watch.w-dual .w-term:nth-child(4n+4) {background:#252643}
 .watch.w-dual .w-term:last-child:nth-child(odd) {grid-column:1/-1; display:grid}
+.watch.w-dual .w-term:last-child:nth-child(odd):has(.w-boost) {grid-template-columns:repeat(2,minmax(0,1fr))}
 .watch.w-dual .w-event {display:flex; flex-wrap:nowrap; align-items:center; gap:20px}
+.watch.w-dual .w-event:has(.w-boost) {display:grid; grid-template-columns:auto minmax(0,1fr); row-gap:8px}
+.watch.w-dual .w-boost {grid-row:2; grid-column:1/-1; width:auto}
+.watch.w-dual .w-boost .boost {justify-content:center; column-gap:16px}
+.watch.w-dual .w-boost .logos {max-width:308px}
 .watch.w-dual .w-event-name {display:grid; margin-top:0; gap:7px}
 .watch.w-dual .w-event-name strong,.watch.w-dual .w-track {font-size:30px}
 .watch.w-dual .w-event-name>div {font-size:27px}

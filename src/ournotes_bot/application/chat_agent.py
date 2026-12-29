@@ -897,6 +897,17 @@ def _compact_duration(value):
     return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
 
 
+# A level can be ignored only if every subject is an independent stat.
+# An unqualified change to the effect may also change its duration.
+_SKILL_STAT = r'(?:(?:触发|发动)?概率|伤害倍率|伤害|倍率|分数|得分|加成|冷却|(?:得分|伤害|分数)加成)'
+_STAT_CHANGE = re.compile(
+    r'(?:(?:第?\d+级|Lv\.?\d+)[:：]?)?(?:队长时|触发时|发动时)?'
+    r'(?:(?:发动|触发)\d+(?:\.\d+)?%|' + _SKILL_STAT +
+    r'(?:(?:和|与|及|、)' + _SKILL_STAT + r')*'
+    r'(?:翻倍|加倍|倍增|失效|无效|不变|'
+    r'(?:[为是:]|(?:提高|提升|增加|降低|减少|调整|改|变)[到至为]?)?[+\-]?\d+(?:\.\d+)?(?:%|倍|点|分)?))', re.I)
+
+
 def _duration_consistent(fields, skill, amount):
     """A single unqualified duration must also hold across the visible skill levels."""
     seconds = float(re.match(r'\d+(?:\.\d+)?', amount)[0]) * (60 if amount.endswith('分钟') else 1)
@@ -905,17 +916,8 @@ def _duration_consistent(fields, skill, amount):
         if _compact_duration(entry.get('name') or '') != owner:
             continue
         for description in entry.get('levels', {}).values():
-            # Levels can describe independent quantities such as activation probability.
-            raw = description or ''
-            description = _compact_duration(raw)
-            if not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅|只(?:有|在|限|对|能)|限定|非队长|方可|才(?:能|生效)', description):
-                # An unrelated metric exempts only its own modifier, not the whole clause.
-                metric = r'(?:概率|伤害|倍率|分数|得分|加成|冷却)'
-                for change in re.finditer(r'翻倍|加倍|倍增|变为|失效|无效', description):
-                    subject = description[:change.start()]
-                    if (not re.search(metric + r'$', subject)
-                            or re.search(r'效果(?:和|与|及|、)' + metric + r'$', subject)):
-                        return False
+            description = _compact_duration(description or '')
+            if not description or _STAT_CHANGE.fullmatch(description):
                 continue
             if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
                                 + re.escape(amount), description):
@@ -1025,20 +1027,25 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     # Look for complete names before removing line breaks. The issuer,
     # a heading or a condition can precede the name, in either read order.
     boundary = r'[^\w·-]'
-    # A change predicate or a time field can follow the exact name
-    # without punctuation. Keep longer names outside this boundary.
-    revision = (r'(?:说明|时间)?(?:现已|已经|已|将|现)?(?:调整|变更|更正|修改|修正|更新|改|变)(?:为|至|成|后)'
-                r'|(?:说明|时间)(?=[:：]|持续|为|是|\d|$)')
-    related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到'
-                         r'|关于|有关|针对|修正|更正|调整|变更|修改|修复)'
-                         r'(?:' + subjects + r')(?:技能)?(?=$|' + boundary + '|' + revision +
+    # An explicit time amount also identifies a revision with an unfamiliar verb.
+    # Keep the subject boundary on both sides, including version suffixes.
+    cue = (r'(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到|关于|有关|针对'
+           r'|修正|更正|调整|变更|修改|修复|更新|[本此这]次|现行|实际|同时|另外|将|把')
+    revision = (r'(?:说明|时间)?(?:现已|已经|已|将|现)?(?:(?:调整|变更|更正|修改|修正|更新|改|变)[为至到成后]|'
+                r'(?:[\u3400-\u9fff]{0,3}[为至到成是])?'
+                r'(?=\d+(?:\.\d+)?(?:秒钟?|分钟)))|(?:说明|时间)(?=[:：]|持续|为|是|\d|$)')
+    related = re.compile(r'(?:^|' + boundary + '|' + cue + r')(?:' + subjects + r')(?:技能)?'
+                         r'(?![\u3400-\u9fff]{0,8}版)(?=$|' + boundary + '|' + revision +
                          r'|的|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|加倍|队长|缩短|延长|不|触发|有效|失效|无效)')
     for body, truncated in notices:
         value = compact(body)
         separated = '\n'.join(compact(line) for line in body.splitlines())
         if not truncated and (found := re.fullmatch(prefix + label + duration, value)):
             values[found[1]] = body
-        elif related.search(separated):
+        elif match := related.search(separated):
+            if (not truncated and match.start() == 0
+                    and _STAT_CHANGE.fullmatch(separated[match.end():].lstrip(':的'))):
+                continue
             found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
             if truncated or not found or found[1] not in values:
                 return ''

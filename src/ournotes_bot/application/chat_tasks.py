@@ -1901,6 +1901,30 @@ def _requested_measure_owners(query, field):
                 yield key.removesuffix(field).rstrip('的 ')
 
 
+def _bonus_owner(question, label, claim):
+    """A modifier identifies the measure, not the object it belongs to."""
+    asked = _direct_measure_label(_ASK_PREFIX.sub('', _normalize_label(question)))
+    request = re.fullmatch(r'(?:日服|国际服)?(?:([\u3400-\u9fff]色)资料[里中]?的?)?\s*([a-z0-9]+)?\s*加成', asked)
+    if not request:
+        return None
+    prefix, present, _ = _exclusive_clause(_normalize_label(claim)).partition('加成')
+    modifier = re.search(r'([a-z0-9]+)\s*的?\s*$', prefix)
+    if not present or not modifier:
+        return None
+    # Compare normalized keys only. Preserve the source's spelling in the reply.
+    metric = modifier[1]
+    if request[2] and request[2] != metric:
+        return False
+    planned = _normalize_label(label).removesuffix('加成').strip()
+    if planned and planned != metric:
+        return False
+    owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ')
+    if not owner or _measure_lead_in(owner):
+        return bool(request[2] or planned)
+    return (bool(request[1]) and owner in (request[1] + '演出', request[1] + '资料')
+            and metric in ('just', 'combo', 'luck'))
+
+
 def _matches_owner(question, label, claim, context, section):
     """Bind this field to its own subject, including a shared subject in a list."""
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
@@ -1974,6 +1998,11 @@ def _matches_owner(question, label, claim, context, section):
                     return any(name and owner.endswith(name) and _measure_lead_in(owner.removesuffix(name))
                                for name in ([target] if target else names)
                                for owner in _NAMED_LIST.split(prefix.removesuffix('的').strip()))
+    # Check the complete owner before reducing a skill to its effect label.
+    if effect_label.endswith('加成') and re.search(r'[A-Za-z]', claim):
+        bonus = _bonus_owner(question, effect_label, claim)
+        if bonus is not None:
+            return bonus
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
@@ -1998,14 +2027,6 @@ def _matches_owner(question, label, claim, context, section):
         if not region or not earlier or earlier[-1] == region[0]:
             # A statement shared by both servers still has its own subject.
             owner = _SUBJECT.match(_SHARED_PREFIX.sub('', _scope_parts(context)[1]))
-    if (owner and re.fullmatch(r'[\u3400-\u9fff]色演出', owner[1])
-            and re.fullmatch(r'(?:JUST|COMBO|LUCK)\s*加成', field, re.I)):
-        # A performance in the named document must match both color and modifier.
-        asked = _direct_measure_label(_ASK_PREFIX.sub('', question))
-        if (re.fullmatch(r'(?:日服|国际服)?' + owner[1][:2] + r'资料[里中]?的?\s*'
-                         + re.escape(field), asked, re.I)
-                and claim[owner.end():].lstrip().startswith(field)):
-            return True
     if owner and owner[1] not in question:
         hint = owner.string[owner.end():].strip()[:2]
         if hint and '的' in question and hint in question:
@@ -2077,13 +2098,6 @@ def _matches_owner(question, label, claim, context, section):
             # Keep the explicit subject when the task label omitted it.
             subject = lead.removesuffix('的').strip()
             document = subject.endswith('资料') and subject in question
-            # A named bonus is part of a request for the same document's
-            # bonuses. An unrelated item or a different modifier is not.
-            if field == '加成' and (bonus := re.fullmatch(
-                    r'([\u3400-\u9fff]色)(?:演出|资料)(?:的)?\s*(JUST|COMBO|LUCK)', subject, re.I)):
-                asked = _direct_measure_label(_ASK_PREFIX.sub('', question))
-                document = re.fullmatch(r'(?:日服|国际服)?' + bonus[1] + r'资料[里中]?的?\s*'
-                                        + r'(?:' + bonus[2] + r'\s*)?加成', asked, re.I)
             bare = edge.start() == 0 and not document and not any(
                 part.strip().startswith(subject + field) for part in _NAMED_LIST.split(query))
             if (bare or named or len(parts) > 1) and not _measure_lead_in(lead):

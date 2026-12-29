@@ -9357,6 +9357,13 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('inline', '合成二', '红色资料的加成为12%。', ('jp',)),
             ('plain', '合成三', '红色资料加成为12%。', ('jp',)),
             ('modifier', '合成红', '红色演出的 JUST 加成为 12%。', ('jp',)),
+            ('compact', '红色资料', '红色演出的 just加成为 12%。', ('jp',)),
+            ('different', '红色资料', '其他演出的 JUST 加成为 12%。', ('jp',)),
+            ('role', '红色资料', '红色角色的 combo 加成为 12%。', ('jp',)),
+            ('short', '红色资料', '甲的 LUCK 加成为 12%。', ('jp',)),
+            ('titled', '红色资料', 'JUST 加成为 12%。', ('jp',)),
+            ('wrong-title', '蓝色资料', '红色演出的 JUST 加成为 12%。', ('jp',)),
+            ('wrong-section', '红色资料', '# 蓝色资料\nJUST 加成为 12%。', ('jp',)),
             ('mismatch', '合成蓝', '蓝色演出的 JUST 加成为 12%。', ('jp',)),
             ('foreign', '其他项', '红色演出的乙加成为12%。', ('jp',)),
             ('wrong', '合成四', '蓝色资料加成为12%。', ('jp',)),
@@ -9380,6 +9387,15 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         for seq, (doc, field, result) in enumerate([
                 ('modifier', '加成', '红色演出的 JUST 加成为 12%'),
                 ('modifier', 'JUST 加成', '红色演出的 JUST 加成为 12%'),
+                ('modifier', 'just加成', '红色演出的 JUST 加成为 12%'),
+                ('compact', 'JUST 加成', '红色演出的 just加成为 12%'),
+                ('compact', '加成', '红色演出的 just加成为 12%'),
+                ('different', 'just 加成', missing),
+                ('role', 'COMBO 加成', missing),
+                ('short', 'luck加成', missing),
+                ('titled', 'just加成', 'JUST 加成为 12%'),
+                ('wrong-title', 'just加成', missing),
+                ('wrong-section', 'just加成', missing),
                 ('modifier', 'COMBO 加成', missing),
                 ('foreign', '加成', missing),
                 ('mismatch', 'JUST 加成', missing)], 10):
@@ -9392,6 +9408,23 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.event(plan, 'ack')['recorded'])
                 self.now += .05
                 self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务。' + result)
+
+    def test_bonus_spelling_does_not_override_the_requested_owner(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        for modifier in ('JUST', 'COMBO', 'LUCK'):
+            question = f'红色资料里的 {modifier.lower()}加成是多少？'
+            for owner in ('红色演出', '红色角色', '甲', '其他演出'):
+                source = f'红色资料，{owner}的 {modifier} 加成为 12%。'
+                expected = int(owner == '红色演出')
+                with self.subTest(owner=owner, modifier=modifier):
+                    text, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+                    self.assertEqual(info['reply_confirmed'], expected, text)
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(
+                            question, [modifier + ' 加成'], [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+                        self.assertEqual('12%' in text, bool(expected), text)
 
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
@@ -12759,6 +12792,17 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         base = dict(skills=[dict(kind='fixture', name='焰环', description='持续14秒。')], skills_complete=True)
         for body, level, accept in (
+                ('将焰环改为20秒', '', False), ('国际服将焰环改为20秒', '', False),
+                ('本次焰环时间改为20秒', '', False), ('把焰环时间改为20秒', '', False),
+                ('更新焰环时间为20秒', '', False), ('焰环时间改到20秒', '', False),
+                ('焰环现为20秒', '', False), ('此次焰环时间重设至20秒', '', False),
+                ('焰环时间强化版改为20秒', '', True), ('焰环持续时间强化版持续10秒', '', True),
+                ('焰环的伤害倍率2.4倍', '', True), ('焰环伤害倍率2.4倍', '', True), ('焰环触发概率为30%', '', True),
+                ('', '效果与伤害倍率翻倍', False), ('', '效果和触发概率翻倍', False),
+                ('', '效果和得分加成翻倍', False), ('', '效果改为两倍', False),
+                ('', '概率与效果改为2倍', False), ('', '效果重置', False), ('', '效果终止', False),
+                ('', '第2级发动20%', True), ('焰环改为仅队长生效', '', False),
+                ('', '队长时伤害倍率翻倍', True), ('', '触发概率为30%', True),
                 ('焰环\n非队长时减半', '', False), ('焰环\n持续20秒', '', False),
                 ('【焰环】非队长时减半', '', False), ('焰环队长时翻倍', '', False),
                 ('关于焰环\n持续20秒', '', False), ('修正焰环\n持续20秒', '', False),

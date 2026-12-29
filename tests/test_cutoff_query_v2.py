@@ -472,6 +472,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertFalse(song['rows'])
         self.assertTrue(song['insights'])
         self.assertIsNone(song['observed'])
+        self.assertTrue(model.get('hasInsights'))
         with patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False), \
              patch('ournotes_bot.rendering.event_cutoff_visuals.load_artwork', return_value={}):
             reply = prepare_reply('/查榜线 ' + query, self.repo, None)

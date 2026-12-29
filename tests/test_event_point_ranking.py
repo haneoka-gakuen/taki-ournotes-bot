@@ -531,6 +531,8 @@ class CombinedPointsTests(unittest.TestCase):
                 self.assertEqual(len(answer.point_board.lines[0].samples), 2)
 
     def test_pt_single_keeps_newer_page_when_older_transfer_fails_only(self):
+        import time
+
         self.point_history({})
         self.missing.add(1)
         calls = []
@@ -540,23 +542,82 @@ class CombinedPointsTests(unittest.TestCase):
                 return self.fetch(url, limit, timeout)
             calls.append(url)
             if 'before=' in url:
+                if failure == 'timeout':
+                    time.sleep(timeout)
+                    raise TimeoutError()
                 return failure, b'{}', {}
             samples = [dict(atMs=NOW-offset, score=score) for offset, score in ((30000, 2000), (60000, 0))]
             return 200, json.dumps(dict(samples=samples, nextBefore=NOW-60000)).encode(), {}
 
         self.repo.public_queries.fetch = fetch
-        for failure in (503, 200):
+        for failure in (503, 200, 'timeout'):
             with self.subTest(failure=failure):
                 calls.clear()
+                self.source.deadline = lambda: time.monotonic() + .8
                 self.repo.public_queries.cache.clear()
                 answer = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff
                 self.assertEqual(len(calls), 2)
-                if failure == 503:
+                if failure != 200:
                     self.assertEqual(answer.status, 'partial')
                     self.assertEqual(answer.point_board.lines[0].samples, ((NOW-60000, 0), (NOW-30000, 2000)))
                 else:
                     self.assertEqual(answer.status, 'data_unavailable')
 
+    def test_pt_empty_experiment_samples_do_not_suppress_public_history(self):
+        self.point_history({1: [(-60000, 18000), (-120000, 15000)]})
+        self.repo.point_experiment = SimpleNamespace(history=lambda *_: {1: ({NOW-30000: None}, {})})
+        answer = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff
+        self.assertEqual(answer.point_board.lines[0].score, 19999)
+        samples = dict(answer.point_board.lines[0].samples)
+        self.assertEqual(samples.get(NOW-60000), 18000)
+        self.assertEqual(samples.get(NOW-120000), 15000)
+
+    def test_pt_fourth_window_still_gets_a_turn_after_three_stalled_transfers(self):
+        import time
+
+        def fetch(url, limit, timeout):
+            if '/points/ranking?' in url and 'start=9901' not in url:
+                time.sleep(timeout)
+                raise TimeoutError()
+            return self.fetch(url, limit, timeout)
+
+        self.source.deadline = lambda: time.monotonic() + 1.2
+        self.repo.public_queries.fetch = fetch
+        answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        self.assertEqual(answer.point_board.lines[-1].score, 10000)
+
+    def test_expired_pt_history_cache_cannot_starve_other_ranks(self):
+        import time
+        from threading import Lock
+        from ournotes_bot.query.ranking_positions import PT_POSITIONS
+
+        self.point_history({p: [(-90000, 100), (-120000, 0)] for p in PT_POSITIONS})
+        client = self.repo.public_queries
+        self.now -= 61000
+        for p in PT_POSITIONS:
+            list(client.event_point_timeline(self.current, p, self.source.deadline()))
+        self.now = NOW
+        serve = client.fetch
+        blocked, lock = set(), Lock()
+
+        def fetch(url, limit, timeout):
+            if '/points/ranking?' in url:
+                return 503, b'{}', {}
+            with lock:
+                stall = len(blocked) < 2
+                if stall:
+                    blocked.add(int(url.partition('rank=')[2]))
+            if stall:
+                time.sleep(timeout)
+                raise TimeoutError()
+            return serve(url, limit, timeout)
+
+        self.source.deadline = lambda: time.monotonic() + 1.2
+        client.fetch = fetch
+        answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        self.assertEqual({l.position for l in answer.point_board.lines if l.samples}, set(PT_POSITIONS) - blocked)
     def test_pt_rate_limit_stops_queued_pages_and_optional_history(self):
         def limited(url, limit, timeout):
             self.calls.append(url)

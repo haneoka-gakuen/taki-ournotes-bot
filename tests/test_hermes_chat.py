@@ -18,6 +18,121 @@ TOKEN = 'x' * 32
 
 
 class CompactStandbyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_reports_initializer_close_failure_between_freeze_and_drain(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        owner = HermesChat(None, None, compact=True)
+        close = AsyncMock(side_effect=RuntimeError('synthetic relay failure'))
+
+        async def finish_late():
+            owner.freeze_pilot()
+            return SimpleNamespace(close=close)
+
+        owner.dialogue.prepare = finish_late
+        owner.dialogue.start()
+        await asyncio.wait(tuple(owner.dialogue.initializing))
+        await asyncio.sleep(0)
+        with self.assertRaises(OSError) as raised:
+            await owner.stop_pilot()
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        close.assert_awaited_once()
+        self.assertTrue(owner.cleanup_failed)
+        self.assertFalse(owner.dialogue.initializing)
+
+    async def test_stop_drains_unready_worker_even_when_start_finishes_late(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+
+        with TemporaryDirectory() as folder:
+            owner = HermesChat(Path(sys.executable), Path(folder), compact=True)
+            opened, spawned = asyncio.Event(), asyncio.Event()
+            closing, reaped = asyncio.Event(), asyncio.Event()
+
+            async def wait():
+                closing.set()
+                await reaped.wait()
+
+            process = SimpleNamespace(returncode=None, kill=Mock(), stdin=Mock(), wait=AsyncMock(side_effect=wait))
+
+            async def start(worker, boot):
+                opened.set()
+                await spawned.wait()
+                worker.process = process
+
+            with patch.object(StandbyWorker, 'start', start):
+                owner.dialogue.start()
+                pending, = owner.dialogue.initializing
+                await asyncio.wait_for(opened.wait(), 3)
+                stop = asyncio.create_task(owner.stop_pilot())
+                try:
+                    await asyncio.sleep(0)
+                    self.assertFalse(stop.done())
+                    spawned.set()
+                    await asyncio.wait_for(closing.wait(), 3)
+                    self.assertFalse(stop.done())
+                    self.assertFalse(owner.dialogue.ready)
+                finally:
+                    spawned.set()
+                    reaped.set()
+                    # Let a regressed implementation exit the readiness loop.
+                    for path in Path(folder).glob('run-*'):
+                        (path / 'ready').touch()
+                    try:
+                        await stop
+                    finally:
+                        owner.close()
+                self.assertFalse(pending.cancelled())
+                self.assertFalse(owner.dialogue.initializing)
+                process.kill.assert_called_once()
+                process.wait.assert_awaited_once()
+                self.assertFalse(list(Path(folder).glob('run-*')))
+
+    async def test_active_close_failure_blocks_refill_and_preserves_provider_usage(self):
+        from time import monotonic
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        from ournotes_bot.application.hermes_chat import StepWorker
+        from ournotes_bot.domain.model_calls import AttemptResult, Usage
+
+        for pilot in (True, False):
+            with self.subTest(pilot=pilot), TemporaryDirectory() as folder:
+                owner = HermesChat(Path(sys.executable), Path(folder), compact=True)
+                work = SimpleNamespace(delivery='turn', hermes_pilot=pilot, ended=asyncio.Event(),
+                                       proactive=None, continuation=False, hermes_provider_started=False)
+                usage = Usage(10, 0, 2, None, 12, 'known')
+                dispatch = AsyncMock(return_value=AttemptResult('ok', usage, text='old answer'))
+
+                async def wait(run, deadline):
+                    run.provider = asyncio.create_task(dispatch())
+
+                close = AsyncMock(side_effect=OSError('synthetic close failure'))
+                owner.dialogue.prepare = AsyncMock()
+                if pilot:
+                    owner.dialogue.enabled = True
+                    owner.dialogue.ready.append(SimpleNamespace(alive=True, write=AsyncMock(), wait=wait, close=close))
+                try:
+                    with patch.object(StepWorker,'start',AsyncMock()), patch.object(StepWorker,'close',close), \
+                            patch.object(StepWorker,'wait',AsyncMock(side_effect=wait)):
+                        result = await owner.request(work, SimpleNamespace(model='fixture'), {},
+                                                     monotonic()+5, Mock(), dispatch)
+                    await asyncio.sleep(0)
+                    self.assertEqual((result.error_code, result.usage, result.text),
+                                     ('chat_hermes_cleanup_failed', usage, None))
+                    self.assertFalse(owner.available)
+                    self.assertFalse(owner.active)
+                    self.assertEqual(owner.dialogue.running, 0)
+                    owner.dialogue.prepare.assert_not_awaited()
+                    dispatch.assert_awaited_once()
+                    close.assert_awaited_once()
+                    with self.assertRaisesRegex(ProtocolError, 'chat_hermes_cleanup_failed'):
+                        await owner.await_cleanup()
+                finally:
+                    await owner.stop_pilot()
+                    owner.close()
+
     async def test_failed_stop_drains_siblings_and_other_lane_before_return(self):
         from types import SimpleNamespace
 
@@ -270,11 +385,16 @@ class HermesRouteTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.select(True))[0], 200)
         await asyncio.gather(*owner.dialogue.initializing, *owner.proactive.initializing)
         self.assertEqual(len(owner.dialogue.ready), 1)
-        with patch('ournotes_bot.application.hermes_chat.rmtree', side_effect=OSError):
-            status, response = await self.select(False)
-        self.assertEqual(status, 503)
-        self.assertEqual(response['error'], 'chat_hermes_cleanup_failed')
         current = await self.group_settings()
+        change = dict(operation_id=uuid4().hex, guard=current['guard'],
+                      settings={**current['settings'], 'hermes_enabled': False})
+        with patch('ournotes_bot.application.hermes_chat.rmtree', side_effect=OSError):
+            response = await self.console.post('/v1/admin/chat/groups/g1/settings', json=change)
+        for result in (response, await self.console.post('/v1/admin/chat/groups/g1/settings', json=change)):
+            self.assertEqual(result.status, 503)
+            self.assertEqual((await result.json())['error'], 'chat_hermes_cleanup_failed')
+        current = await self.group_settings()
+        self.assertEqual(current['guard']['revision'], change['operation_id'])
         self.assertFalse(current['settings']['hermes_enabled'])
         self.assertFalse(current['hermes_available'])
         self.assertFalse(self.backend.chat_switches)

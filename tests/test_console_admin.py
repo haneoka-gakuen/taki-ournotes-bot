@@ -324,6 +324,86 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.backend.submit(payload))['status'], 'failed')
         self.backend.gate.prepare.assert_not_called()
 
+    async def test_quiesce_during_route_cleanup_drains_idle_workers_and_reports_failure(self):
+        from ournotes_bot.application.model_runtime import ModelRuntime
+
+        runtime = self.backend.model_runtime = ModelRuntime(self.backend, self.root/'usage.sqlite3')
+        pilot = runtime.hermes
+        pilot.pilot_group = 'g1'
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        def save(group, value, *, route_changed):
+            pilot.freeze_pilot()
+            route_changed()
+            return {'settings': {'hermes_enabled': False}}
+
+        async def active_cleanup(*, scope):
+            waiting.set()
+            await resume.wait()
+
+        async def discard_idle():
+            pilot.cleanup_failed = True
+
+        idle = SimpleNamespace(close=AsyncMock(side_effect=discard_idle))
+        pilot.proactive.ready.append(idle)
+        with patch.object(runtime.admin, 'save_chat_settings', side_effect=save), \
+             patch.object(pilot, 'await_cleanup', side_effect=active_cleanup):
+            change = asyncio.create_task(self.backend.change_chat_settings('g1', {}, 'epoch'))
+            try:
+                await asyncio.wait_for(waiting.wait(), 3)
+                await asyncio.wait_for(self.backend.quiesce_business(), 3)
+            finally:
+                resume.set()
+            with self.assertRaises(ProtocolError) as caught:
+                await asyncio.wait_for(change, 3)
+        self.assertEqual((caught.exception.code, caught.exception.status), ('chat_hermes_cleanup_failed', 503))
+        idle.close.assert_awaited_once_with()
+        self.assertFalse(pilot.proactive.ready)
+        self.assertFalse(self.backend.chat_switches)
+
+    async def test_close_waits_for_standby_drain_before_releasing_owner(self):
+        from ournotes_bot.application.model_runtime import ModelRuntime
+
+        runtime = self.backend.model_runtime = ModelRuntime(self.backend, self.root/'usage.sqlite3')
+        pilot = runtime.hermes
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def discard_idle():
+            entered.set()
+            await release.wait()
+
+        pilot.dialogue.ready.append(SimpleNamespace(close=discard_idle))
+        pilot.owner = Mock()
+        owner = pilot.owner
+        change = asyncio.create_task(runtime.refresh_hermes_pilot())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            closing = asyncio.create_task(self.backend.close())
+            completed, _ = await asyncio.wait({closing}, timeout=0.1)
+            self.assertFalse(completed)
+            owner.close.assert_not_called()
+        finally:
+            release.set()
+            await asyncio.wait_for(change, 3)
+        await asyncio.wait_for(closing, 3)
+        owner.close.assert_called_once_with()
+
+    async def test_standby_failure_during_stop_remains_a_service_error(self):
+        from ournotes_bot.application.model_runtime import ModelRuntime
+
+        runtime = self.backend.model_runtime = ModelRuntime(self.backend, self.root/'usage.sqlite3')
+        runtime.request_stop()
+        idle = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError('injected')))
+        runtime.hermes.dialogue.ready.append(idle)
+        with self.assertRaises(ProtocolError) as caught:
+            await runtime.refresh_hermes_pilot()
+        self.assertEqual((caught.exception.code, caught.exception.status), ('chat_hermes_cleanup_failed', 503))
+        failure = caught.exception.__cause__
+        self.assertIsInstance(failure, OSError)
+        self.assertIsInstance(failure.__cause__, RuntimeError)
+        self.assertEqual(str(failure.__cause__), 'injected')
+        self.assertTrue(runtime.hermes.cleanup_failed)
+
     async def test_model_capture_storage_failure_is_owned_without_retrying_business(self):
         from types import MethodType
         from ournotes_bot.application.model_runtime import ModelRuntime

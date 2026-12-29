@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
+import test_console_policies as fixtures
 from ournotes_bot.application import replies
 from ournotes_bot.application.backend import Backend, create_app
 from ournotes_bot.application.backend_protocol import CAPABILITY, PROTOCOL, ProtocolError, digest
@@ -20,6 +21,126 @@ from ournotes_bot.config import Settings
 from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE, ExecutionPolicy
 from ournotes_bot.domain.regions import REGIONS
 from ournotes_bot.query.continuation import QueryContext
+
+
+class RouteOrderTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
+    Helpers = fixtures.ChatServiceIntegrationTests.Helpers
+    request = fixtures.ChatServiceIntegrationTests.request
+    observation = fixtures.ChatServiceIntegrationTests.observation
+
+    async def asyncSetUp(self):
+        await fixtures.ChatServiceIntegrationTests.asyncSetUp(self)
+        # Hold the same boundary as change_chat_settings, without a worker.
+        self.backend.chat_switches['g1'] = asyncio.Event()
+        self.addCleanup(self.resume)
+
+    def resume(self):
+        event = self.backend.chat_switches.pop('g1', None)
+        if event is not None:
+            event.set()
+
+    async def test_waiting_chat_orders_only_later_requests_for_the_same_context(self):
+        backend = self.backend
+        prior = self.request('prior', 1)
+        original = await backend.submit(prior)
+        chat = dict(self.request('chat', 10), body='/聊 继续')
+        later = dict(self.request('direct', 11), body='/帮助')
+        first = asyncio.create_task(backend.submit(chat))
+        second = asyncio.create_task(backend.submit(later))
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(first.done())
+            self.assertFalse(second.done())
+            self.assertIsNone(backend.ledger.request(chat['request_id']))
+            self.assertIsNone(backend.ledger.request(later['request_id']))
+            replay = await asyncio.wait_for(backend.submit(prior), 2)
+            self.assertEqual(replay['delivery_id'], original['delivery_id'])
+            self.current_user = 'u2'
+            other = dict(self.request('other', 11), body='继续')
+            result = await asyncio.wait_for(backend.submit(other), 2)
+            self.assertFalse(backend.works[result['delivery_id']].chat)
+            self.current_user = 'u1'
+            group = dict(chat, conversation_id='g2', ingress_seq=11,
+                         request_id=digest(['fixture', 'app', 'qq', 'group', 'g2', 'u1', 'chat']))
+            await asyncio.wait_for(backend.submit(group), 2)
+        finally:
+            self.resume()
+            await asyncio.gather(first, second, return_exceptions=True)
+        self.assertTrue(backend.works[first.result()['delivery_id']].chat)
+        self.assertFalse(backend.works[second.result()['delivery_id']].chat)
+        with self.assertRaisesRegex(ProtocolError, 'stale_admission'):
+            await backend.submit(self.request('late', 9))
+
+    async def test_cancel_head_releases_direct_query_and_wait_does_not_refresh_expiry(self):
+        backend = self.backend
+        chat = dict(self.request('chat', 1), body='/聊 你好')
+        first = asyncio.create_task(backend.submit(chat))
+        second = asyncio.create_task(backend.submit(self.request('direct', 2)))
+        await asyncio.sleep(0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        await asyncio.wait_for(second, 2)
+        self.assertIsNone(backend.ledger.request(chat['request_id']))
+        expiring = dict(self.request('aged', 3), body='/聊 你好')
+        waiting = asyncio.create_task(backend.submit(expiring))
+        await asyncio.sleep(0)
+        self.now += 300
+        self.resume()
+        with self.assertRaisesRegex(ProtocolError, 'message_expired'):
+            await waiting
+        self.assertIsNone(backend.ledger.request(expiring['request_id']))
+
+    async def test_replayed_candidate_waits_and_selects_once(self):
+        await self.check_candidates(replace_message=False)
+
+    async def test_superseded_candidate_never_writes_a_service_run(self):
+        await self.check_candidates(replace_message=True)
+
+    async def check_candidates(self, *, replace_message):
+        from aiohttp.test_utils import make_mocked_request
+        import json
+
+        raw = dict(self.observation('排练时先练哪一段？'), trigger='proactive', proactive_id='a'*32)
+        raw['request_id'] = digest(['fixture', 'app', 'qq', 'group', 'g1', 'u1',
+                                    raw['message_id'], raw['proactive_id']])
+        self.tick += 1.6
+        app = create_app(self.backend, 'x'*32)
+        app.freeze()
+
+        async def post():
+            stream = Mock()
+            stream.readany = AsyncMock(side_effect=[json.dumps(raw).encode(), b''])
+            req = make_mocked_request('POST', '/v1/chat/candidates', app=app, payload=stream,
+                                      loop=asyncio.get_running_loop(), headers={
+                                          'Authorization': 'Bearer '+'x'*32, 'X-Taki-Instance': 'fixture',
+                                          'X-Taki-Epoch': 'e1', 'Content-Type': 'application/json'})
+            response = await app._handle(req)
+            self.assertEqual(response.status, 200)
+            return json.loads(response.body)
+
+        proactive = self.agent.proactive
+        with patch.object(proactive, 'candidate', wraps=proactive.candidate) as choose, \
+             patch.object(self.agent.store, 'service_run', wraps=self.agent.store.service_run) as record:
+            posts = [asyncio.create_task(post()) for _ in range(2)]
+            try:
+                await asyncio.sleep(0)
+                choose.assert_not_called()
+                if replace_message:
+                    self.now += .1
+                    self.observation('换个问题', seq=2)
+            finally:
+                self.resume()
+                first, again = await asyncio.gather(*posts)
+            self.assertEqual(first['candidate'], not replace_message)
+            self.assertEqual(again['candidate'], not replace_message)
+            if replace_message:
+                self.assertIsNone(self.backend.ledger.request(raw['request_id']))
+                record.assert_not_called()
+            else:
+                choose.assert_called_once()
+                record.assert_called_once()
+                self.assertEqual(first['plan']['delivery_id'], again['plan']['delivery_id'])
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):

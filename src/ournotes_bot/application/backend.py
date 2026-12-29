@@ -12,6 +12,7 @@ import sqlite3
 import time
 import uuid
 import hashlib
+from weakref import WeakValueDictionary
 from contextlib import asynccontextmanager, nullcontext
 from copy import copy
 from functools import partial
@@ -213,6 +214,7 @@ class Backend:
         self.closing = False
         self.admission = asyncio.Lock()
         self.chat_switches = {}
+        self.admission_order = WeakValueDictionary()
         self.runtime_tasks = None
         self.knowledge = None
         self.model_runtime = None
@@ -409,19 +411,41 @@ class Backend:
                 self.finish(work, 'aborted', reason='policy_changed')
         self.conversations.revoke_catalog(scope)
 
+    def chat_request(self, request, proactive):
+        if getattr(self.settings, 'chat_engine', 'legacy') != 'agent' or not self.model_runtime:
+            return False
+        if proactive:
+            return True
+        body = replies.command_text(request.body) if self.query_runtime is None else request.body
+        return bool((self.model_runtime.is_chat(request.body) or not request.body.strip() and request.attachments)
+                    and parse_operation(body) is None)
+
     @asynccontextmanager
     async def request_admission(self, request, proactive):
-        while True:
-            async with self.admission:
-                pending = self.chat_switches.get(request.conversation_id)
-                if (pending is None or request.kind != 'group' or request.platform != 'qq'
-                        or self.ledger.request(request.request_id) is not None
-                        or not (proactive is not None or self.model_runtime.is_chat(request.body)
-                                or not request.body.strip() and request.attachments)):
-                    yield
-                    return
-            # Other groups, direct queries and replay lookups remain available.
-            await pending.wait()
+        async with self.admission:
+            switching = request.conversation_id in self.chat_switches
+            if (request.platform != 'qq' or request.kind != 'group'
+                    or not (switching or self.admission_order)):
+                yield
+                return
+            key = request.gateway_epoch, request.context_id
+            if (key not in self.admission_order and not switching
+                    or self.ledger.request(request.request_id) is not None):
+                yield
+                return
+            # FIFO only for this ledger high-water key. A later direct query
+            # must not overtake a chat awaiting cleanup. Owners and waiters
+            # keep the lock alive, including across cancellation of the head.
+            order = self.admission_order.setdefault(key, asyncio.Lock())
+        async with order:
+            while True:
+                async with self.admission:
+                    pending = self.chat_switches.get(request.conversation_id)
+                    if (pending is None or self.ledger.request(request.request_id) is not None
+                            or not self.chat_request(request, proactive)):
+                        yield
+                        return
+                await pending.wait()
 
     async def change_chat_settings(self, group_id, value, epoch):
         while pending := self.chat_switches.get(group_id):
@@ -446,19 +470,21 @@ class Backend:
                     finally:
                         if group_id == runtime.hermes.pilot_group:
                             await runtime.refresh_hermes_pilot()
+                    runtime.admin.confirm_chat_route(value['operation_id'])
 
                 try:
                     await drain_task(asyncio.create_task(finish_change()))
                 finally:
                     self.chat_switches.pop(group_id).set()
 
-    async def submit(self, payload, *, proactive=None):
+    async def submit(self, payload, *, proactive=None, select_candidate=None):
         require(not self.recovery_revoked, 'recovery_session_revoked', 503)
         started = time.perf_counter()
         request = Request.parse(payload, self.instance_id, self.app_id, self.clock(), reference_profiles=self.reference_profiles)
         require(request.trigger!='observation','request_trigger')
-        require((request.trigger=='proactive')==(proactive is not None),'proactive_admission')
-        async with self.request_admission(request, proactive):
+        is_proactive = proactive is not None or select_candidate is not None
+        require((request.trigger=='proactive')==is_proactive,'proactive_admission')
+        async with self.request_admission(request, is_proactive):
             require(not self.recovery_revoked, 'recovery_session_revoked', 503)
             self.expire()
             existing = self.ledger.request(request.request_id)
@@ -478,9 +504,14 @@ class Backend:
             personal = self.query_runtime is None
             command_body = replies.command_text(request.body) if personal else request.body
             commands = split_commands(command_body)
-            chat=bool(getattr(self.settings,'chat_engine','legacy')=='agent' and self.model_runtime and (self.model_runtime.is_chat(request.body)
-                      or not request.body.strip() and request.attachments or proactive is not None)
-                      and (proactive is not None or parse_operation(command_body) is None))
+            if select_candidate is not None:
+                # Selection consumes a ticket. Wait for the current route, then
+                # select once, after replay and freshness checks, without yielding.
+                require(self.ledger.active(request.gateway_epoch), 'proactive_admission', 409)
+                proactive = select_candidate(request)
+                if proactive is None:
+                    return None
+            chat = self.chat_request(request, is_proactive)
             lines=request.body.strip().splitlines()
             explicit_lines=[replies.explicit_chat(line,allow_leading_mentions=personal) for line in lines]
             mixed_modes=any(explicit_lines) and any(not explicit and
@@ -509,6 +540,7 @@ class Backend:
                 work.proactive,work.service_policy,work.model_snapshot,work.service_request_id=proactive
                 controller = self.model_runtime.agent.proactive.controller
                 remaining = work.proactive.expires_at - controller.clock()
+                require(remaining > 0 and controller.valid(work.proactive), 'proactive_admission', 409)
                 work.content_deadline = min(work.content_deadline, time.monotonic() + remaining)
                 work.continuation=work.proactive.continuation
                 if work.continuation:self.model_runtime.capture(work)
@@ -1437,13 +1469,9 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
             backend.observe_catalog_policy(parsed)
         if agent is None or getattr(backend.settings,'chat_engine','legacy')!='agent':return json({'protocol':PROTOCOL,'candidate':False})
         try:
-            existing=backend.ledger.request(parsed.request_id)
-            candidate=agent.proactive.candidate(parsed) if existing is None else None
-            if existing is not None:
-                require(existing['digest']==parsed.content_digest,'request_conflict',409)
-                return json({'protocol':PROTOCOL,'candidate':True,'plan':backend.snapshot(existing,parsed.gateway_epoch)})
-            if candidate is None:return json({'protocol':PROTOCOL,'candidate':False})
-            return json({'protocol':PROTOCOL,'candidate':True,'plan':await backend.submit(value,proactive=candidate)})
+            plan = await backend.submit(value, select_candidate=agent.proactive.candidate)
+            if plan is None:return json({'protocol':PROTOCOL,'candidate':False})
+            return json({'protocol':PROTOCOL,'candidate':True,'plan':plan})
         except ModelError:return json({'protocol':PROTOCOL,'candidate':False})
         except (sqlite3.Error,OSError,ValueError):raise ProtocolError('chat_service_unavailable',503) from None
     library = None
@@ -1489,7 +1517,9 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
             require(backend.ledger.active(request.headers.get('X-Taki-Epoch')),'ops_gateway_epoch',409)
             value=await read_json(request.clone(client_max_size=131072))
             return json(await backend.change_chat_settings(gid, value, request.headers.get('X-Taki-Epoch')))
-        except ModelError as exc:raise ProtocolError(str(exc),409) from None
+        except ModelError as exc:
+            status = 503 if str(exc) in ('chat_hermes_cleanup_failed', 'model_admin_unavailable') else 409
+            raise ProtocolError(str(exc), status) from None
         except (OSError,sqlite3.Error):raise ProtocolError('model_admin_unavailable',503) from None
     async def chat_memory(request):
         if request.method=='GET' and (backend.model_runtime is None or backend.model_runtime.agent is None):

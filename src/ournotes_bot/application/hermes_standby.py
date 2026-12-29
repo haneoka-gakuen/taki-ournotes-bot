@@ -19,9 +19,14 @@ async def drain_standby(*operations):
             raise result
 
 
+async def _close(worker):
+    await worker.close()
+
+
 class StandbyLane:
-    def __init__(self, prepare, capacity, *, compact=False):
+    def __init__(self, prepare, capacity, *, compact=False, close_worker=_close):
         self.prepare = prepare
+        self.close_worker = close_worker
         self.capacity = capacity
         self.compact = compact
         self.enabled = False
@@ -41,7 +46,13 @@ class StandbyLane:
         while self.enabled and len(self.ready)+len(self.initializing)<target:
             task = asyncio.create_task(self.prewarm())
             self.initializing.add(task)
-            task.add_done_callback(self.initializing.discard)
+            task.add_done_callback(self._prepared)
+
+    def _prepared(self, task):
+        # Freeze can precede stop by the duration of an active request. A
+        # failed cleanup in that window still belongs to the pending drain.
+        if task.cancelled() or task.exception() is None:
+            self.initializing.discard(task)
 
     async def prewarm(self):
         if not self.enabled:  # Refill queued before the switch, not yet started.
@@ -57,7 +68,7 @@ class StandbyLane:
                 self.ready.append(worker)
                 self.changed.notify_all()
                 return
-        await worker.close()
+        await self.close_worker(worker)
 
     async def wait_for_refill(self, ended, deadline):
         """On the single recheck, join only an existing compact prewarm.
@@ -93,7 +104,7 @@ class StandbyLane:
                             self.running += 1
                             self.refill()
                             return worker
-                        await worker.close()
+                        await self.close_worker(worker)
                         continue
                     self.refill()
                     if not wait:
@@ -112,7 +123,7 @@ class StandbyLane:
 
     async def release(self, worker):
         try:
-            await worker.close()
+            await self.close_worker(worker)
         finally:
             async with self.changed:
                 self.running -= 1
@@ -124,4 +135,8 @@ class StandbyLane:
             self.enabled = False
             ready, self.ready = self.ready, []
             self.changed.notify_all()
-        await drain_standby(*(worker.close() for worker in ready), *self.initializing)
+        pending = tuple(self.initializing)
+        try:
+            await drain_standby(*(self.close_worker(worker) for worker in ready), *pending)
+        finally:
+            self.initializing.difference_update(task for task in pending if task.done())

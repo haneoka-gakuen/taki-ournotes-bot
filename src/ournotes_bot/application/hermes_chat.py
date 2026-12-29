@@ -192,8 +192,8 @@ class HermesChat:
     def __init__(self, python, scratch, pilot_group='', *, compact=False):
         self.python, self.scratch = python, scratch
         self.pilot_group = pilot_group
-        self.dialogue = StandbyLane(self.prewarm, 2, compact=compact)
-        self.proactive = StandbyLane(self.prewarm, 1, compact=compact)
+        self.dialogue = StandbyLane(self.prewarm, 2, compact=compact, close_worker=self._close_worker)
+        self.proactive = StandbyLane(self.prewarm, 1, compact=compact, close_worker=self._close_worker)
         self.active = {}
         self.owner = None
         self.cleanup_failed = False
@@ -253,7 +253,21 @@ class HermesChat:
             rmtree(directory)
         except OSError:
             self.cleanup_failed = True
+            self.freeze_pilot()
             logger.error('Hermes scratch cleanup failed')
+
+    async def _close_worker(self, worker):
+        # Freeze before release() can refill and before request() signals
+        # cleanup. Preserve the dispatched provider's settlement path.
+        try:
+            await worker.close()
+        except Exception as exc:
+            self.cleanup_failed = True
+            self.freeze_pilot()
+            logger.error('Hermes worker cleanup failed')
+            if isinstance(exc, OSError):
+                raise
+            raise OSError('Hermes worker cleanup failed') from exc
 
     async def prewarm(self):
         worker = StandbyWorker(self)
@@ -261,6 +275,10 @@ class HermesChat:
             await worker.start({'standby': True})
             deadline = monotonic()+30
             while not (worker.directory / 'ready').is_file():
+                if not (self.dialogue.enabled or self.proactive.enabled):
+                    # The lane owns this initializer through close. Never
+                    # cancel spawn or publish a stopped worker as ready.
+                    return worker
                 if not worker.alive:
                     raise OSError('Hermes standby exited')
                 if monotonic()>=deadline:
@@ -268,7 +286,7 @@ class HermesChat:
                 await asyncio.sleep(.025)
             return worker
         except BaseException:
-            await worker.close()
+            await self._close_worker(worker)
             raise
 
     async def await_cleanup(self, *, scope=None):
@@ -318,6 +336,7 @@ class HermesChat:
             validate()
             if run.error:
                 raise run.error
+            require(not self.cleanup_failed, 'chat_hermes_cleanup_failed', 503)
             raise failure or ProtocolError('chat_hermes_unavailable', 503)
         result = await asyncio.shield(run.provider)
         text = result.text if result.status == 'ok' and not result.tool_calls else None
@@ -373,4 +392,4 @@ class HermesChat:
             await worker.start(dict(text_context(body), model=profile.model))
             return await worker.wait(run, deadline)
         finally:
-            await worker.close()
+            await self._close_worker(worker)

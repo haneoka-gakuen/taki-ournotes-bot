@@ -177,7 +177,12 @@ class ModelAdmin:
                     self.db.execute('INSERT INTO chat_hermes_routes VALUES(?)',(group_id,))
                 elif previous_route and not route:
                     self.db.execute('DELETE FROM chat_hermes_routes WHERE group_id=?',(group_id,))
-                self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
+                # A committed setting does not prove that the old route drained.
+                # Until completion even replay after a restart must fail closed.
+                result = {'code':'saved'}
+                if route != previous_route and route_changed is not None:
+                    result['cleanup_pending'] = True
+                self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode(result),value['operation_id']))
             if route!=previous_route:
                 if route_changed is not None:
                     route_changed()
@@ -195,6 +200,12 @@ class ModelAdmin:
             self.finish(value['operation_id'],'failed' if isinstance(exc,ModelError) else 'unknown',{'code':str(exc) if isinstance(exc,ModelError) else 'model_save_unconfirmed'})
             raise
         return self.chat_settings(group_id)
+
+    def confirm_chat_route(self, operation):
+        require(self.db is not None, 'model_admin_unavailable')
+        with self.db:
+            self.db.execute("UPDATE actions SET result=? WHERE id=? AND action='chat_settings' AND state='succeeded'",
+                            (encode({'code':'saved'}), operation))
 
     def guard(self, fingerprint):
         return {'backend_epoch':self.backend.runtime,'fingerprint':fingerprint}
@@ -436,6 +447,8 @@ class ModelAdmin:
             require(row['digest']==digest and row['action']==action,'model_operation_conflict')
             if action not in ('probe','probe_proactive'):
                 require(row['state']=='succeeded',json.loads(row['result'] or '{}').get('code','model_save_unconfirmed'))
+            if action == 'chat_settings':
+                require(not json.loads(row['result'] or '{}').get('cleanup_pending'), 'chat_hermes_cleanup_failed')
             return False
         require(self.db.execute("SELECT count(*) FROM actions WHERE state='intent'").fetchone()[0]<1,'model_admin_busy')
         with self.db:

@@ -6,7 +6,7 @@
 from collections import OrderedDict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import re
@@ -183,6 +183,12 @@ def _reply_limit(deadline, *, required=False):
     return min(deadline, content - reserve)
 
 
+@dataclass(frozen=True)
+class _TimelineTurn:
+    admitted: Event
+    timeout: float | None
+
+
 class _ReadStopped(PublicQueryError):
     """This caller lost its turn. The source did not report a failure."""
 
@@ -237,13 +243,19 @@ class PublicQueries:
 
         limit = _reply_limit(deadline, required=True)
         remaining = max(0, limit - time.monotonic())
-        # Keep a turn for queued pages even on short requests. On longer requests,
-        # reserve the time beyond the history budget, capped at two seconds.
-        reserve = min(_PT_HISTORY_RESERVE, max(remaining / 10, remaining - _PT_HISTORY_BUDGET))
+        # A short query can still fit a fast queued page. Give it up to 300 ms
+        # without spending more than a quarter of the remaining window.
+        fast_page = min(.3, remaining / 4)
+        reserve = min(_PT_HISTORY_RESERVE, max(fast_page, remaining - _PT_HISTORY_BUDGET))
 
+        paths = {p: timeline_path(event, p) for p in positions}
         with self.lock:
-            cached = [p for p in positions if self._cached(timeline_path(event, p)) is not None]
-        queued = [p for p in positions if p not in cached]
+            cached = [p for p in positions if self._cached(paths[p]) is not None]
+        order = cached + [p for p in positions if p not in cached]
+        # Preserve order only until admission. A later 429 must not cancel an
+        # earlier rank still waking up, but both transfers can run concurrently.
+        admitted = {p: Event() for p in order}
+        previous = dict(zip(order[1:], admitted.values()))
         pages_done = Event()
         pending = set(starts)
         grace = time.monotonic() + min(_CLOSE_RESERVE, remaining / 8)
@@ -276,12 +288,24 @@ class PublicQueries:
                     now = time.monotonic()
                     history_end = min(history_end, now + _PT_HISTORY_BUDGET)
                     history_timeout = max(0, history_end - now)
-                    if len(queued) > _PT_HISTORY_CONCURRENCY:
+                    # A hit at dispatch can expire while the current pages load.
+                    if sum(self._cached(path) is None for path in paths.values()) > _PT_HISTORY_CONCURRENCY:
                         history_timeout -= min(_PT_HISTORY_RESERVE, history_timeout / 4)
                 stop = min(history_end, end)
-            return timeline_page(self, event, position, stop, limited=limited, transfer_timeout=history_timeout)
+            turn = _TimelineTurn(admitted[position], history_timeout)
+            try:
+                if position in previous:
+                    previous[position].wait(_remaining(stop))
+                return timeline_page(self, event, position, stop, limited=limited, turn=turn)
+            except PublicQueryError as exc:
+                if exc.status == 'rate_limited':
+                    limited.set()
+                raise
+            finally:
+                # Cache hits, cooldowns and aborted reads do not reach the downloader.
+                turn.admitted.set()
 
-        jobs = [(first, None) for first in starts] + [(None, p) for p in cached + queued]
+        jobs = [(first, None) for first in starts] + [(None, p) for p in order]
         results = self._ranking_batch(((job, job) for job in jobs), read, 'pt-overview', limit)
         return ({first: results[first, None] for first in starts}, {p: results[None, p] for p in positions})
 
@@ -341,7 +365,7 @@ class PublicQueries:
         return None
 
     def read(self, path, *, ttl=_CACHE_TTL, project=None, deadline=None, limited=None, background=False,
-             cache_key=None, transfer_timeout=None):
+             cache_key=None, turn=None):
         deadline = time.monotonic()+_TIMEOUT if deadline is None else deadline
         key = path if cache_key is None else cache_key
         while True:
@@ -359,7 +383,9 @@ class PublicQueries:
                 else:
                     owner = False
             if owner:
-                return self._transfer(path, project, deadline, limited, background, key, future, transfer_timeout)
+                return self._transfer(path, project, deadline, limited, background, key, future, turn)
+            if turn is not None:
+                turn.admitted.set()  # Joining an existing request consumes no new slot.
             while not future.done():
                 wait((future,), timeout=min(.1, _remaining(deadline)))
             _remaining(deadline)
@@ -372,7 +398,7 @@ class PublicQueries:
         _remaining(deadline)
         return result
 
-    def _download(self, path, project, deadline, limited, background, transfer_timeout=None):
+    def _download(self, path, project, deadline, limited, background, turn=None):
         pt_history = '/points/timeline?' in path
         self._acquire(deadline, limited, background, pt_history)
         try:
@@ -380,8 +406,10 @@ class PublicQueries:
                 raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
             with self.lock:
                 self._check_cooldown(path)
-            if transfer_timeout is not None:
-                deadline = min(deadline, time.monotonic() + transfer_timeout)
+            if turn is not None:
+                turn.admitted.set()
+                if turn.timeout is not None:
+                    deadline = min(deadline, time.monotonic() + turn.timeout)
             return self._fetch_checked(path, project, deadline)
         except PublicQueryError as exc:
             if limited is not None and exc.status == 'rate_limited':
@@ -394,9 +422,9 @@ class PublicQueries:
                 self.network.release()
                 self._capacity.notify_all()
 
-    def _transfer(self, path, project, deadline, limited, background, key, future, transfer_timeout):
+    def _transfer(self, path, project, deadline, limited, background, key, future, turn):
         try:
-            cached, result = self._download(path, project, deadline, limited, background, transfer_timeout)
+            cached, result = self._download(path, project, deadline, limited, background, turn)
             with self.lock:
                 _time_left(deadline)
                 if self.pending.get(key) is future:

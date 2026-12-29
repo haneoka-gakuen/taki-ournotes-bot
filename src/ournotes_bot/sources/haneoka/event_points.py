@@ -153,11 +153,11 @@ def timeline_path(event, position):
     return _path(event, "v2") + f"/timeline?rank={position}"
 
 
-def timeline_page(client, event, position, deadline, *, before=None, limited=None, transfer_timeout=None):
+def timeline_page(client, event, position, deadline, *, before=None, limited=None, turn=None):
     path = timeline_path(event, position)
     url = path + (f"&before={before}" if before else "")
     return client.read(url, deadline=deadline, background=True, limited=limited,
-                       transfer_timeout=transfer_timeout, project=partial(_timeline, event, position, before))
+                       turn=turn, project=partial(_timeline, event, position, before))
 
 
 def timeline(client, event, position, deadline, *, pages=4, limited=None, before=None):

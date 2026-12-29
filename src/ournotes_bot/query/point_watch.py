@@ -66,7 +66,13 @@ def _fixed(reader, event, answer):
         raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
     if not last:
         raise PublicQueryError('no_history', '暂无该时段的 PT 观测。')
-    start, end = bounds(r, answer.period, last)
+    try:
+        start, end = bounds(r, answer.period, last)
+    except PublicQueryError as exc:
+        if not limited or exc.status != 'invalid_arguments':
+            raise
+        bounds(r, answer.period, int(reader.repository.public_queries.clock()*1000))
+        raise PublicQueryError('rate_limited', '来源限流，请稍后重试。') from exc
     blocks = []
     ranks = list(scores)
     for i in range(0, len(ranks), 4):
@@ -122,26 +128,32 @@ def _history(reader, answer, profile):
     values, rows, counts = [], [], []
     client = reader.repository.public_queries
     for period, event in selected:
-        if profile:
-            item = client.event_point_player(event, profile, reader.deadline)
-            frame = Frame(item.observed_ms, {profile: _entry(item)}, False) if item and item.value is not None else None
-            rows.append((period, (placement(BOARD, frame, profile),)))
-        elif r.mode == 'population':
-            page = client.event_point_page(event, 1, reader.deadline)
-            if page and page[0].maximum:
-                counts.append((f'第{period.identity}期', f'{page[0].maximum:,}', page[0].observed_ms))
-        else:
-            scores, limited = _scores(reader, event, r.positions)
-            if r.window.day:
-                start, end = bounds(r, period, period.end)
-                scores = {p: {t: v for t, v in s.items() if start <= t <= end} for p, s in scores.items()}
-            if last_stamp(scores):
-                values.append((period, scores))
-            if limited:
-                if not values:
-                    raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
-                answer = replace(answer, status='partial')
-                break
+        limited = False
+        try:
+            if profile:
+                item = client.event_point_player(event, profile, reader.deadline)
+                frame = Frame(item.observed_ms, {profile: _entry(item)}, False) if item and item.value is not None else None
+                rows.append((period, (placement(BOARD, frame, profile),)))
+            elif r.mode == 'population':
+                page = client.event_point_page(event, 1, reader.deadline)
+                if page and page[0].maximum:
+                    counts.append((f'第{period.identity}期', f'{page[0].maximum:,}', page[0].observed_ms))
+            else:
+                scores, limited = _scores(reader, event, r.positions)
+                if r.window.day:
+                    start, end = bounds(r, period, period.end)
+                    scores = {p: {t: v for t, v in s.items() if start <= t <= end} for p, s in scores.items()}
+                if last_stamp(scores):
+                    values.append((period, scores))
+        except PublicQueryError as exc:
+            if exc.status != 'rate_limited':
+                raise
+            limited = True
+        if limited:
+            if not (counts or values or any(s[0].entry for _, s in rows)):
+                raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
+            answer = replace(answer, status='partial')
+            break
     if rows and (entry := next((s[0].entry for _, s in rows if s[0].entry), None)):
         blocks = tuple(_blocks(personal_history(rows, False)))
         return replace(answer, histories=(PlayerHistory(profile, entry, tuple(rows), blocks=blocks),))

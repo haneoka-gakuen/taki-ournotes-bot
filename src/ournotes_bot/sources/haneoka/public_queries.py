@@ -228,14 +228,14 @@ class PublicQueries:
         return self._ranking_batch(((first, first) for first in starts), read_page,
                                    'pt-page', _reply_limit(deadline, required=True))
 
-    def event_point_timelines(self, event, positions, deadline):
+    def event_point_timelines(self, event, positions, deadline, *, rate_limited=False):
         from .event_points import timeline
 
         def read_history(position, limited, end):
             return tuple(timeline(self, event, position, end, pages=1, limited=limited))
 
         return self._ranking_batch(((p, p) for p in positions), read_history, 'pt-history', _reply_limit(deadline),
-                                   workers=_PT_HISTORY_CONCURRENCY)
+                                   workers=_PT_HISTORY_CONCURRENCY, rate_limited=rate_limited)
 
     def event_point_player(self, event, profile, deadline):
         from .event_points import player

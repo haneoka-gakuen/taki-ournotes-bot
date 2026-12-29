@@ -17,13 +17,21 @@ from .song_art import LINE, NIGHT, SOFT, TEXT, attribute, band_mark, fit, mark, 
 logger = logging.getLogger(__name__)
 
 
+def _song_lines(title, width, size):
+    # Keep a cover version together in both the chart list and team rows.
+    name, sep, version = title.rpartition('(')
+    if name and sep and version.endswith('ver.)') and len(lines(title, 367, 36)) > 1:
+        title = name.rstrip() + '\n(' + version
+    return lines(title, width, size)
+
+
 def _track_rows(c, tracks):
     if not tracks:
         return
     c.section('试炼曲' if c.data.event['eventType'] == TRIAL_EVENT else '挑战曲')
     for track in tracks:
         song = c.data.master['songs'][str(track.id)]
-        rows = lines(track.title, 367, 36)
+        rows = _song_lines(track.title, 367, 36)
         h = max(120, len(rows)*46+62)
         c.reserve(h)
         cy = c.y+h//2
@@ -222,7 +230,7 @@ def _teams(c, tracks):
         c.y += 333
         for score in team.songs:
             song = songs[score.song_id]
-            titles = lines(song.title, 454, 34)
+            titles = _song_lines(song.title, 454, 34)
             h = 152+44*(len(titles)-1)
             c.reserve(h)
             c.box((LEFT, c.y, RIGHT, c.y+h-1), PANEL, 0)

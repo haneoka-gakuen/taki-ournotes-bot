@@ -512,18 +512,85 @@ class Event10BonusTests(unittest.TestCase):
                 self.assertFalse(store.current_layout(period, revision=revision))
                 self.assertEqual(store.image(period), image)
 
+    def test_account_caps_follow_the_release_and_each_instrument(self):
+        from ournotes_bot.sources.haneoka.activity_infographic import _max_account
+        from ournotes_bot.sources.errors import ChartDataError
+        master = {
+            'progression': {'characterRanks': [{'rank': 42}, {'rank': 1}]},
+            'runtimeRules': {'tables': {'vipRankBonuses': {'rows': [
+                {'vipBonusType': 7, 'vipRank': 18}, {'vipBonusType': 1, 'vipRank': 25}]}}},
+            'bandItems': {'1': {'bandItemId': 1, 'levels': [{'level': 16}, {'level': 2}]},
+                          '3': {'bandItemId': 3, 'levels': [{'level': 24}]}},
+        }
+        roster = [{'id': 31}, {'id': 32}]
+        self.assertEqual(_max_account(master, roster), {
+            'characterRanks': {'31': 42, '32': 42}, 'characterTotalRank': 84,
+            'bandItems': {'1': 16, '3': 24}, 'vipRank': 18,
+            'musicMemory': {}, 'characterMemory': {}})
+        master['bandItems']['3']['levels'] = []
+        with self.assertRaises(ChartDataError):
+            _max_account(master, roster)
+
+    def test_multiple_pass_variants_keep_the_ranking_rail(self):
+        from ournotes_bot.sources.haneoka.guide_extras import _stickers
+        from ournotes_bot.domain.info_catalog import CHALLENGE_EVENT
+        data = SimpleNamespace(identity={'server': 'jp', 'releaseId': 'r-'+'a'*20},
+                               event={'id': '10', 'eventType': CHALLENGE_EVENT,
+                                      'title': ['春'], 'startAt': [1700000000000]})
+        prefix = '/assets/jp/Assets/AddressableResources/Image/Degree/Event/01_00010/degree_event_'
+        entries = {str(n): {'degreeType': 4, 'stickerId': n, 'releasedAt': data.event['startAt'],
+                            'image': prefix+str(n)+'.png', 'name': ['春/総合ランキング TOP10' if n == 1 else '春'],
+                            'description': ['' if n == 1 else 'プレミアムミッションパス']}
+                   for n in range(1, 5)}
+        self.assertEqual(_stickers(entries, data, False), ('', {(0, 10): prefix+'1.png'}, ()))
+        self.assertEqual(_stickers({'2': entries['2']}, data, False)[0], prefix+'2.png')
+
+    def test_event_header_prefers_original_and_skips_preview_cards(self):
+        from ournotes_bot.rendering.guide_canvas import InfographicCanvas, _NEW_YEAR
+        from ournotes_bot.domain.info_catalog import CHALLENGE_EVENT
+        from PIL import Image
+
+        card = {'image': '/SupportCard/99/snap_thumbnail.png'}
+        data = SimpleNamespace(image=lambda path: path, master={'snapshots': {'99': card}})
+        event = {'id': '10', 'title': [_NEW_YEAR], 'eventType': CHALLENGE_EVENT, 'image': 'banner'}
+        load = Mock(return_value=None)
+        canvas = InfographicCanvas(data, load, None)
+        self.addCleanup(canvas.image.close)
+        canvas._portrait(dict(event, backgroundImage='official'), 486)
+        load.assert_called_once_with('official', (1440, 1080))
+        load.reset_mock()
+        card['__contentPreview'] = True
+        canvas._portrait(event, 486)
+        load.assert_not_called()
+        self.assertEqual(canvas.artwork[-1][0], 'banner')
+        card.pop('__contentPreview')
+        canvas.artwork.clear()
+        load.return_value = Image.new('RGB', (1920, 1080))
+        canvas._portrait(event, 486)
+        load.assert_called_once_with('/SupportCard/99/snap_full.png', (1920, 1080))
+        self.assertFalse(canvas.artwork)
+
+    def test_cover_version_wraps_as_a_unit(self):
+        from ournotes_bot.rendering.activity_infographic import _song_lines
+        for width, size in ((367, 36), (454, 34)):
+            self.assertEqual(_song_lines('黒のバースデイ(MyGO!!!!! ver.)', width, size),
+                             ('黒のバースデイ', '(MyGO!!!!! ver.)'))
+            self.assertEqual(_song_lines('unravel', width, size), ('unravel',))
+
     def test_contextual_engine_capability_is_exact_selected_pin(self):
         from pathlib import Path
         from ournotes_bot.sources.haneoka import activity_infographic as source
         from ournotes_bot.sources.errors import ChartDataError
         future = 'a'*64
-        legacy = source.PREVIOUS_ENGINE_SHA256
+        legacy = '8b4e442f534b61f930f79c36ebf0b68ae03fedb71db9d332fb491f9cb03fba38'
         payload = {'master': {'skillReference': {
             'conditions': [{'id': 1, 'conditionType': 4013, 'isPositive': True}],
             'conditionSets': [{'group': 2, 'conditionIds': [1]}]},
             'skills': {'live': {'3': {'effects': [{'conditionGroup': 2}]}}},
             'members': {'4': {'liveSkillId': 3}}}, 'members': [{'cardId': 4}]}
-        self.assertEqual(source.CONTEXTUAL_ORDINARY_ENGINE_SHA256, {source.ENGINE_SHA256})
+        self.assertEqual(source.CONTEXTUAL_ORDINARY_ENGINE_SHA256,
+                         {source.ENGINE_SHA256, source.PREVIOUS_ENGINE_SHA256})
+        source._check_pinned_engine_conditions(payload, source.PREVIOUS_ENGINE_SHA256)
         source._check_pinned_engine_conditions(payload, source.ENGINE_SHA256)
         for unsupported in (legacy, future, None):
             with self.subTest(unsupported=unsupported), self.assertRaises(ChartDataError):

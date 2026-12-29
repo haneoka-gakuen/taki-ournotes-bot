@@ -67,7 +67,7 @@ def _stickers(entries, data, reviewed):
     title = source_name(event['title'])
     prefix = (f"/assets/{identity['server']}/Assets/AddressableResources/Image/Degree/Event/"
               f"01_{int(event['id']):05d}/degree_event_")
-    ranks, stickers, premium = {}, {}, ''
+    ranks, stickers, passes = {}, {}, []
     terms = {20000217: '试炼 Lv.10', 20000218: 'EX 3', 20000219: 'EX 5', 20000220: '三曲总分 4,500 万'}
     if not title or not isinstance(entries, dict) or len(entries) > 20_000:
         raise ValueError('invalid activity sticker catalog')
@@ -81,9 +81,7 @@ def _stickers(entries, data, reviewed):
             raise ValueError('inconsistent activity sticker ID')
         asset_url(path, identity['releaseId'])
         if 'プレミアムミッションパス' in source_name(row.get('description')):
-            if premium:
-                raise ValueError('duplicate premium sticker')
-            premium = path
+            passes.append(path)
         elif event['eventType'] == TRIAL_EVENT and path.startswith(prefix + 'try_'):
             label = terms.get(ident) if reviewed else None
             if not label:
@@ -110,6 +108,8 @@ def _stickers(entries, data, reviewed):
             ranks[slot] = path
     if len(stickers) > 40 or len(ranks) > 120:
         raise ValueError('activity sticker count limit')
+    # The single pass slot cannot represent multiple band variants.
+    premium = passes[0] if len(passes) == 1 else ''
     return premium, ranks, tuple(stickers[k] for k in sorted(stickers))
 
 

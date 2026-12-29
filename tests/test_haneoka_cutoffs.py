@@ -73,6 +73,18 @@ class HaneokaCutoffTests(unittest.TestCase):
         self.assertEqual(missed.error_code, "budget")
         self.assertEqual(self.board()[1].score(1), 100)
 
+    def test_song_timeout_on_a_short_deadline_does_not_suppress_a_full_request(self):
+        event = self.source.event("kr", self.source.deadline())
+
+        def timeout(url, remaining):
+            self.fixture.now += remaining
+            raise SourceError("timeout")
+
+        with patch.object(self.source, 'transport', timeout):
+            missed = self.source.board(event, event.songs[0], self.fixture.now + .2)
+        self.assertEqual(missed.error_code, "timeout")
+        self.assertEqual(self.board(region="kr")[1].score(1), 100)
+
     def test_song_refresh_when_snapshot_expires_inside_cache_ttl(self):
         self.fixture.fetched -= 590_000
         self.assertEqual(self.board()[1].score(1), 100)

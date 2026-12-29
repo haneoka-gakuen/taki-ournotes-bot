@@ -360,6 +360,45 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertEqual((line.score, line.observed, line.forecast), (None, None, None))
             self.assertEqual(len(line.samples), 2)
 
+    def test_one_historical_point_without_current_pt_does_not_send_a_blank_chart(self):
+        self.missing.add(9901)
+        self.repo.public_queries.event_point_timeline = Mock(return_value=((NOW-1000, 103),))
+        answer = resolve_command('/查榜线 PT 单档 T10000', self.repo).cutoff
+        self.assertIsNone(answer.point_board)
+        self.assertEqual(answer.status, 'data_unavailable')
+
+    def test_waiter_can_retry_after_the_first_pt_read_spends_its_own_deadline(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        from threading import Event
+        from unittest.mock import patch
+        from ournotes_bot.domain.public_queries import PublicQueryError
+
+        client = self.repo.public_queries
+        clock = [10.0]
+        started, waiting = Event(), Event()
+
+        def fetch(url, limit, timeout):
+            if not started.is_set():
+                started.set()
+                self.assertTrue(waiting.wait(2))
+                clock[0] += 1
+                raise TimeoutError()
+            return self.fetch(url, limit, timeout)
+
+        def joined(*args, **kwargs):
+            waiting.set()
+            return wait(*args, **kwargs)
+
+        client.fetch = fetch
+        with patch('ournotes_bot.sources.haneoka.public_queries.wait', joined), \
+                patch('time.monotonic', lambda: clock[0]), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(client.event_point_page, self.current, 1, 11)
+            self.assertTrue(started.wait(2))
+            page = client.event_point_page(self.current, 1, 22)
+            with self.assertRaises(PublicQueryError):
+                first.result()
+        self.assertEqual(page[0].value, 19999)
+
     def test_missing_pt_window_preserves_song_and_does_not_issue_predictions(self):
         self.missing.add(4901)
         answer = resolve_command('/查榜线', self.repo).cutoff

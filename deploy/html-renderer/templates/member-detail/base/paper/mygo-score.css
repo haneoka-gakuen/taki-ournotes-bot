@@ -9,7 +9,7 @@
   font-weight: 500 900;
 }
 main[data-band-id="1"] :is(.lyric-page, .relation-page),
-main[data-band-id="1"] :is(.lyric-page, .relation-page) :is(h1,h2,h3,.jp,.level,.levels-label,.relation-id,.bonus-table,.traits) {
+main[data-band-id="1"] :is(.lyric-page, .relation-page) :is(h1,h2,h3,.jp,.level,.levels-label,.relation-id,.bonus-table,.traits,.skill-id) {
   font-family: "MyGO Lyric Notebook", "Roboto Variable", "Noto Sans SC Variable", sans-serif;
   font-synthesis: none;
 }

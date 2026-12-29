@@ -237,7 +237,9 @@ class PublicQueries:
 
         limit = _reply_limit(deadline, required=True)
         remaining = max(0, limit - time.monotonic())
-        reserve = min(_PT_HISTORY_RESERVE, remaining / 6)
+        # Keep a turn for queued pages even on short requests. On longer requests,
+        # reserve the time beyond the history budget, capped at two seconds.
+        reserve = min(_PT_HISTORY_RESERVE, max(remaining / 10, remaining - _PT_HISTORY_BUDGET))
 
         with self.lock:
             cached = [p for p in positions if self._cached(timeline_path(event, p)) is not None]

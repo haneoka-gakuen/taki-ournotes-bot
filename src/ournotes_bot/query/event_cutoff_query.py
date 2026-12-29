@@ -642,8 +642,11 @@ class CutoffAnswer:
                          (f' {board.player_name(rank)}' if board.player_name(rank) else '')
                          for rank in self.ranks)
             return '\n'.join(lines)
+        event_notes = event.notes
+        if event.source == 'haneoka' and not self.historical:
+            event_notes = (ACTIVITY_STALE_NOTE,) if event.stale else ()
         if not self.boards and self.total is not None:
-            return "\n".join((self.total_text, *self.missing, *event.notes))
+            return "\n".join((self.total_text, *self.missing, *event_notes))
         lines = [f"{REGIONS[event.server].label}　{event.title}　{event_status(event)}", f"活动 {event.event_id}　{zone_label(event.server)}",
                  f"开始：{display_time(event.start_ms, event.server)}", f"结束：{display_time(event.end_ms, event.server)}", self.rank_label]
         if self.display_ranks and self.display_ranks != self.request.ranks:
@@ -677,9 +680,6 @@ class CutoffAnswer:
                          + ('（分数/数字ID/用户名；缺失为未获取）' if any(self.has_players(b) for b in table_boards) else '（分数）'))
             lines.extend(f'T{rank}：' + '｜'.join(f'{self.score_label(board, rank)}/{self.id_label(board, rank)}/{self.table_name(board, rank)}' if self.has_players(board) else self.score_label(board, rank)
                                                 for board in table_boards) for rank in self.ranks)
-        event_notes = event.notes
-        if event.source == 'haneoka' and not self.historical:
-            event_notes = (ACTIVITY_STALE_NOTE,) if event.stale else ()
         lines.extend(["", *self.ranking_notes, *self.missing, *event_notes, f"{self.source_label}　挑战歌曲 Top 100　按响应位置，非确认终榜。"])
         return "\n".join(lines)
 
@@ -1396,7 +1396,8 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         for board in boards:
             if reader is not None and all(board.score(r) is not None for r in ranks):
                 continue
-            if historical and (board.error_code == 'history_unavailable' or board.song.challenge_id not in saved_song_ids):
+            if historical and (board.source == 'haneoka_archive' or board.error_code == 'history_unavailable'
+                               or board.song.challenge_id not in saved_song_ids):
                 view = HistoryView()
             else:
                 try:

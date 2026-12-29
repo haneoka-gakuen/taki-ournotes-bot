@@ -320,6 +320,30 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertLessEqual(len(self.calls), 3)
         self.assertTrue(all('/points/ranking' in url for url in self.calls))
 
+    def test_expired_pt_windows_keep_history_without_reviving_current_scores(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        self.now += 920_000
+
+        def expired(url, limit, timeout):
+            if '/points/timeline' in url:
+                rank = int(parse_qs(urlsplit(url).query)['rank'][0])
+                samples = [dict(atMs=NOW+t, score=10000-rank) for t in (1000, 0)]
+                return 200, json.dumps(dict(samples=samples, nextBefore=None)).encode(), {}
+            status, body, headers = self.fetch(url, limit, timeout)
+            page = dict(json.loads(body), observedAtMs=NOW, fetchedAtMs=NOW)
+            return status, json.dumps(page).encode(), headers
+
+        self.repo.public_queries.fetch = expired
+        answer = resolve_command('/查榜线', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        self.assertTrue(answer.boards)
+        self.assertIsNotNone(answer.point_board)
+        self.assertEqual(len(answer.point_board.lines), 8)
+        for line in answer.point_board.lines:
+            self.assertEqual((line.score, line.observed, line.forecast), (None, None, None))
+            self.assertEqual(len(line.samples), 2)
+
     def test_missing_pt_window_preserves_song_and_does_not_issue_predictions(self):
         self.missing.add(4901)
         answer = resolve_command('/查榜线', self.repo).cutoff

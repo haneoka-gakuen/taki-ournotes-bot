@@ -239,7 +239,7 @@ class PublicQueries:
 
     def event_point_overview(self, event, starts, positions, deadline, *, single):
         """Prioritize current windows and let free workers fetch their timelines."""
-        from .event_points import page, timeline_page, timeline_path
+        from .event_points import page, timeline_page, timeline_path, timeline_snapshot
 
         limit = _reply_limit(deadline, required=True)
         remaining = max(0, limit - time.monotonic())
@@ -249,23 +249,38 @@ class PublicQueries:
         reserve = min(_PT_HISTORY_RESERVE, max(fast_page, remaining - _PT_HISTORY_BUDGET))
 
         paths = {p: timeline_path(event, p) for p in positions}
-        with self.lock:
-            cached = [p for p in positions if self._cached(paths[p]) is not None]
-        order = cached + [p for p in positions if p not in cached]
-        # Preserve order only until admission. A later 429 must not cancel an
-        # earlier rank still waking up, but both transfers can run concurrently.
-        admitted = {p: Event() for p in order}
-        previous = dict(zip(order[1:], admitted.values()))
+        order, cached, previous = [], {}, {}
+        admitted = {p: Event() for p in positions}
         pages_done = Event()
         pending = set(starts)
         grace = time.monotonic() + min(_CLOSE_RESERVE, remaining / 8)
         history_end = _reply_limit(deadline)
         history_timeout = None
 
-        def read(job, limited, end):
+        def plan_history():
             nonlocal history_end, history_timeout
-            first, position = job
-            if position is None:
+            # Capture hits only when the first timeline worker is ready. An entry
+            # that expired during page reads must keep its original network order.
+            for p, path in paths.items():
+                snapshot = self._cached(path)
+                if snapshot is not None:
+                    cached[p] = snapshot
+                    self.cache.move_to_end(path)
+            queued = [p for p in positions if p not in cached]
+            order.extend(cached)
+            order.extend(queued)
+            # Only the start is ordered. Once admitted, transfers run concurrently.
+            previous.update({p: admitted[prior] for prior, p in zip(queued, queued[1:])})
+            if not single:
+                now = time.monotonic()
+                history_end = min(history_end, now + _PT_HISTORY_BUDGET)
+                history_timeout = max(0, history_end - now)
+                if len(queued) > _PT_HISTORY_CONCURRENCY:
+                    history_timeout -= min(_PT_HISTORY_RESERVE, history_timeout / 4)
+
+        def read(job, limited, end):
+            first, slot = job
+            if slot is None:
                 with self.lock:
                     crowded = len(starts) >= _CONCURRENCY and first != starts[0] and len(pending) > 1
                 if crowded:
@@ -284,14 +299,13 @@ class PublicQueries:
                             pages_done.set()
             pages_done.wait(max(0, grace - time.monotonic()))
             with self.lock:
-                if not single and history_timeout is None:
-                    now = time.monotonic()
-                    history_end = min(history_end, now + _PT_HISTORY_BUDGET)
-                    history_timeout = max(0, history_end - now)
-                    # A hit at dispatch can expire while the current pages load.
-                    if sum(self._cached(path) is None for path in paths.values()) > _PT_HISTORY_CONCURRENCY:
-                        history_timeout -= min(_PT_HISTORY_RESERVE, history_timeout / 4)
-                stop = min(history_end, end)
+                if not order:
+                    plan_history()
+                position = order[slot]
+            stop = min(history_end, end)
+            if position in cached:
+                _remaining(stop)
+                return timeline_snapshot(event, position, cached[position])
             turn = _TimelineTurn(admitted[position], history_timeout)
             try:
                 if position in previous:
@@ -305,9 +319,10 @@ class PublicQueries:
                 # Cache hits, cooldowns and aborted reads do not reach the downloader.
                 turn.admitted.set()
 
-        jobs = [(first, None) for first in starts] + [(None, p) for p in order]
+        jobs = [(first, None) for first in starts] + [(None, i) for i in range(len(positions))]
         results = self._ranking_batch(((job, job) for job in jobs), read, 'pt-overview', limit)
-        return ({first: results[first, None] for first in starts}, {p: results[None, p] for p in positions})
+        return ({first: results[first, None] for first in starts},
+                {p: results[None, i] for i, p in enumerate(order or positions)})
 
     def event_point_timelines(self, event, positions, deadline, *, rate_limited=False):
         from .event_points import timeline

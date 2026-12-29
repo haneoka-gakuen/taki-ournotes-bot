@@ -4,6 +4,7 @@ from functools import partial
 import re
 
 from ...domain.public_queries import PublicQueryError
+from ..json_validation import decode_json
 from ..moenotes_events import player_identity
 from .identity import GAME_REGIONS
 from .public_queries import observed_snapshot
@@ -146,6 +147,10 @@ def _timeline(event, position, before, snapshot, data):
     cursor = data["nextBefore"]
     _require(cursor is None or rows and type(cursor) is int and cursor == previous)
     return result, cursor
+
+
+def timeline_snapshot(event, position, snapshot):
+    return _timeline(event, position, None, snapshot, decode_json(snapshot.body))
 
 
 def timeline_path(event, position):

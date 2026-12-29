@@ -291,6 +291,22 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertIsNone(resolve_command('/查榜线 歌榜', self.repo).cutoff.point_board)
         self.assertFalse(self.calls)
 
+    def test_single_pt_rank_reuses_connections_until_history_is_complete(self):
+        from ournotes_bot.sources.haneoka import transport
+
+        scopes = []
+
+        def capture(url, limit, timeout):
+            scopes.append(getattr(transport._connections, 'scope', None))
+            return self.fetch(url, limit, timeout)
+
+        self.repo.public_queries.fetch = capture
+        resolve_command('/查榜线 PT 单档 T10000', self.repo)
+        self.assertEqual(len(scopes), 2)
+        self.assertIsNotNone(scopes[0])
+        self.assertIs(scopes[0], scopes[1])
+        self.assertIsNone(getattr(transport._connections, 'scope', None))
+
     def test_slow_first_pt_page_does_not_block_independent_windows(self):
         from threading import Event
 

@@ -402,7 +402,8 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
                 raise SourceError("identity_changed")
             return payload, self._time_headers(payload)
         try:
-            entry = self._cached(key, 60, 600, load, deadline, ranking_profiles=lambda: pages)
+            entry = self._cached(key, 60, 600, load, deadline, ranking_profiles=lambda: pages,
+                                 live_board=song.collect_status != "archived")
             if not matches():
                 raise SourceError("identity_changed")
         except SourceError as exc:

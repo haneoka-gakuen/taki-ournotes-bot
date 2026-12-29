@@ -1211,6 +1211,11 @@ def _read_pt(request, repository, event, deadline):
     return CutoffAnswer(request, event, point_board=board, status='partial' if partial else 'success')
 
 
+def _log_song_history_error(event, song, exc):
+    logging.getLogger(__name__).warning("Song history unavailable region=%s challenge=%s reason=%s",
+                                      event.server, song.challenge_id, exc.code)
+
+
 def _song_history(store, event, board, ranks):
     if not store:
         return HistoryView(warning="历史记录未配置；当前值仍可查询。")
@@ -1295,7 +1300,15 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
                             return saved
                     return BoardSnapshot(song, source=event.source, status='未采集或无法核对该曲的历史')
 
-                boards = tuple(latest(song) for song in songs)
+                saved_boards = []
+                for song in songs:
+                    try:
+                        saved_boards.append(latest(song))
+                    except SourceError as exc:
+                        _log_song_history_error(event, song, exc)
+                        saved_boards.append(BoardSnapshot(song, source=event.source, status='本曲历史暂不可用',
+                                                          error_code='history_unavailable'))
+                boards = tuple(saved_boards)
             else:
                 boards = source.boards(event, songs, deadline)
             if (len(boards) != len(songs)
@@ -1360,15 +1373,13 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         for board in boards:
             if reader is not None and all(board.score(r) is not None for r in ranks):
                 continue
-            if historical and board.song.challenge_id not in saved_song_ids:
+            if historical and (board.error_code == 'history_unavailable' or board.song.challenge_id not in saved_song_ids):
                 view = HistoryView()
             else:
                 try:
                     view = _song_history(source.history, event, board, history_ranks)
                 except SourceError as exc:
-                    logging.getLogger(__name__).warning(
-                        "Song history unavailable region=%s challenge=%s reason=%s",
-                        event.server, board.song.challenge_id, exc.code)
+                    _log_song_history_error(event, board.song, exc)
                     view = HistoryView()
             views.append((board.song.challenge_id, view))
         histories = tuple(views)

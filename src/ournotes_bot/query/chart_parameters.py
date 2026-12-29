@@ -128,7 +128,7 @@ def parse_chart_parameters(text: str, repository=None, locale="zh", *, followup=
         else:
             words.append(word)
     if len(ids) > 1:
-        raise ValueError(tr(locale, "chart_one_song"))
+        raise ValueError(tr(locale, "chart_multiple_ids"))
     if ids and words:
         raise ValueError(tr(locale, "chart_unknown", value=" ".join(words)))
     bands = ()

@@ -448,6 +448,55 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'], 'success')
         case.client.request.assert_awaited_once()
 
+    async def test_expired_chat_notice_releases_body_and_only_records_late_receipt(self):
+        for clock in ('both', 'content', 'store'):
+            with self.subTest(expired=clock):
+                await self.check_expired_chat_notice(clock)
+
+    async def check_expired_chat_notice(self, expired):
+        from datetime import datetime, timezone
+        from ournotes_bot.application.backend_protocol import ProtocolError
+
+        case = await self.fixture(fixtures.ChatResearchTaskTests)
+        case.catalog()
+        stamp = datetime.fromtimestamp(time.time() - 86400 + 60, timezone.utc).isoformat()
+        notice = dict(id=71, title='合成公告', startAt=100, endAt=200, updatedAt=None)
+        call = case.call('site_search', resource='notices', server='jp', query='合成公告', notice_view='index')
+        text = '合成公告待投递正文'
+        case.client.request.side_effect = [case.result(calls=(call,)), case.result(text)]
+        with patch('ournotes_bot.application.site_lookup.Notices') as notices:
+            notices.return_value.read.return_value = dict(
+                source='Haneoka', server='jp', language='ja', observed_at=stamp, rows=[notice])
+            plan, attempts = await case.prepare_native('/聊 去站内搜索日服合成公告，告诉我标题')
+        self.assertEqual(len(attempts), 2)
+        self.assertIn(text, plan['parts'][0]['text'])
+        self.assertEqual(case.event(plan, 'intent')['permission'], 'granted')
+        work = case.backend.works[plan['delivery_id']]
+        store = case.backend.model_runtime.agent.store
+        cutoff = work.content_deadline
+        self.assertTrue(0 < cutoff - time.monotonic() <= 60)
+        with patch('ournotes_bot.application.backend.time', wraps=time) as clock:
+            clock.monotonic.return_value = cutoff - 0.01
+            self.assertTrue(case.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+            if expired != 'store':
+                clock.monotonic.return_value = cutoff
+            if expired != 'content':
+                case.now = store.final_candidate(work.delivery, '0')['expires']
+            with patch.object(store, 'clock', return_value=case.now):
+                case.backend.maintain()
+                final = case.backend.lookup(plan['request_id'], 'e1')
+                self.assertFalse(final['send_allowed'])
+                self.assertNotIn(text, str(final))
+                self.assertFalse(work.prepared)
+                self.assertIsNone(store.final_candidate(work.delivery, '0'))
+                with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+                    case.event(plan, 'intent')
+                self.assertFalse(case.event(plan, 'ack')['duplicate'])
+                self.assertTrue(case.event(plan, 'ack')['duplicate'])
+                self.assertFalse(any(row['role'] == 'assistant' for row in store.recent(work.request.scope)))
+        self.assertEqual(case.backend.ledger.parts(work.delivery)[0]['receipt'], 'success')
+        self.assertEqual(case.client.request.await_count, 2)
+
     async def test_replaying_same_chat_after_uncertain_ack_and_restart_has_no_send_right(self):
         from contextlib import closing
         from ournotes_bot.application.backend import Backend
@@ -520,6 +569,153 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(usage.db.iterdump()), before)
         self.assertEqual(list(case.agent.store.proactive_replies(scope)), receipts)
         self.assertEqual(case.backend.ledger.parts(first['delivery_id'])[0]['receipt'],'success')
+
+    async def test_restored_scope_also_clears_live_query_snapshots(self):
+        from ournotes_bot.domain.chat_memory import scope_key
+        for ids in (None, ['q1']):
+            with self.subTest(ids=ids):
+                case = await self.fixture()
+                plan = await case.Helpers.prepare(case, case.request('q1', 1))
+                scope = case.backend.works[plan['delivery_id']].request.scope
+                case.event(plan, 'intent')
+                case.event(plan, 'ack')
+                self.assertTrue(case.backend.conversations.snapshots)
+                case.backend.model_runtime.agent.forget(json.loads(scope_key(scope)), ids)
+                self.assertFalse(case.backend.conversations.snapshots)
+
+    async def test_target_delete_keeps_unrelated_preference_and_unconfirmed_public_query(self):
+        from ournotes_bot.application import replies
+        from ournotes_bot.domain.chat_memory import scope_key
+
+        case = await self.fixture()
+        backend = case.backend
+        runtime = backend.model_runtime
+        case.current_user = 'other'
+        first, attempts = await case.prepare_native('/聊 合成待删除发言')
+        case.event(first, 'intent')
+        case.event(first, 'ack')
+        scope = fixtures.Request_scope()
+        self.assertTrue(runtime.agent.store.recent(scope))
+        before = list(runtime.usage.db.iterdump())
+        self.assertGreater(float(runtime.usage.get(attempts[0])['cost']), 0)
+
+        # Use the actual command parser and synthetic catalog. Stub only rendering.
+        case.current_user = 'u1'
+        del backend.gate.prepare
+        query = dict(case.request('query', 2), body='/查曲 100001')
+        preference = dict(case.request('pref', 3), body='/主服务器 台服')
+        def render(text, result, repository, locale, candidate):
+            return replies.PreparedReply(text, context=candidate)
+        with patch.object(replies, 'render_prepared', side_effect=render):
+            plan = await case.Helpers.prepare(case, query)
+        work = backend.works[plan['delivery_id']]
+        self.assertIsInstance(work.prepared[0].context, replies.QueryContext)
+        snapshot = backend.conversations.snapshots[work.delivery]
+        confirmation = await case.Helpers.prepare(case, preference)
+        self.assertEqual(backend.ledger.personal_region(work.request.context_id), 'tw')
+        self.assertIn('港澳台服', confirmation['parts'][0]['text'])
+        self.assertIn(first['delivery_id'], backend.conversations.snapshots)
+
+        runtime.agent.forget(json.loads(scope_key(scope)), ['native1'])
+        self.assertFalse(runtime.agent.store.recent(scope))
+        self.assertFalse(backend.conversations.anchors or backend.conversations.recent)
+        self.assertEqual(list(backend.conversations.snapshots), [work.delivery])
+        self.assertIs(backend.conversations.snapshots[work.delivery], snapshot)
+        for raw, pending in ((preference, confirmation), (query, plan)):
+            self.assertEqual(await backend.submit(raw), pending)
+            self.assertEqual(case.event(pending, 'intent')['permission'], 'granted')
+            self.assertEqual(case.event(pending, 'intent')['permission'], 'existing')
+            self.assertEqual(case.event(pending, 'ack')['status'], 'finished')
+            self.assertTrue(case.event(pending, 'ack')['duplicate'])
+            self.assertFalse((await backend.submit(raw))['send_allowed'])
+        self.assertEqual([a.snapshot_id for a in backend.conversations.anchors.values()], [work.delivery])
+        self.assertEqual(backend.ledger.parts(first['delivery_id'])[0]['receipt'], 'success')
+        self.assertEqual(list(runtime.usage.db.iterdump()), before)
+        case.client.request.assert_awaited_once()
+
+    async def test_target_delete_before_preparation_and_whole_group_clear(self):
+        case = await self.fixture()
+        backend = case.backend
+        agent = backend.model_runtime.agent
+        scope = fixtures.Request_scope()
+        keep = [case.request('query', 1), dict(case.request('pref', 2), body='/主服务器 韩服')]
+        own = dict(case.request('own', 3), body='/主服务器 重置')
+        for raw in [*keep, own]:
+            self.assertEqual((await backend.submit(raw))['status'], 'preparing')
+        with self.assertRaisesRegex(ValueError, 'chat_memory_limit'):
+            agent.forget(scope, [])
+        result = agent.forget(scope, ['another', 'own', 'another'])
+        self.assertEqual(result['message_ids'], ['another', 'own'])
+        self.assertEqual((await backend.submit(own))['status'], 'aborted')
+        plans = [await case.Helpers.prepare(case, raw) for raw in keep]
+        self.assertTrue(all(p['send_allowed'] for p in plans))
+        agent.forget(scope)
+        for plan in plans:
+            with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+                case.event(plan, 'intent')
+        self.assertFalse(backend.conversations.snapshots)
+        case.client.request.assert_not_awaited()
+
+    async def test_target_delete_rejects_quote_metadata_and_derived_queries(self):
+        case = await self.fixture()
+        backend = case.backend
+        del backend.gate.prepare
+        source = await case.Helpers.prepare(case, dict(case.request('source', 1), body='/查曲 999999'))
+        case.event(source, 'intent')
+        case.event(source, 'ack')
+        ref = dict(message_id='accepted-'+source['request_id'][:8], adapter_profile_version='fixture')
+        with self.assertRaisesRegex(ProtocolError, 'reference_shape'):
+            await backend.submit(dict(case.request('bad', 2), reference=ref))
+        attachment = dict(id='img', url='https://example.invalid/test', content_type='image/png')
+        # The protocol permits a preview or hint without a resolved reference.
+        cases = (
+            dict(body='/主服务器 日服', quoted_text='合成预览'),
+            dict(body='/查曲 999999', quote_hint='unknown'),
+            dict(body='/主服务器 日服', quote_hint='image', quoted_attachments=[attachment]),
+            dict(body='/查曲 999999', attachments=[attachment]),
+            dict(body='/查曲 999999', trigger='quoted_reply', reference=ref),
+        )
+        plans = []
+        for seq, fields in enumerate(cases, 3):
+            plan = await case.Helpers.prepare(case, dict(case.request('q'+str(seq), seq), **fields))
+            self.assertTrue(plan['send_allowed'])
+            work = backend.works[plan['delivery_id']]
+            self.assertFalse(work.chat or work.memory_sources)
+            if fields.get('trigger'):
+                self.assertIsNotNone(work.anchor)
+            plans.append(plan)
+        # Both resolve the same topic. The next page waits for the quote's ACK.
+        queued = await backend.submit(dict(case.request('page', 9), body='/问 下一页', trigger='ask'))
+        self.assertIsNotNone(backend.works[queued['delivery_id']].anchor)
+        backend.model_runtime.agent.forget(fixtures.Request_scope(), ['another'])
+        self.assertEqual(backend.lookup(queued['request_id'], 'e1')['status'], 'aborted')
+        for plan in plans:
+            with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+                case.event(plan, 'intent')
+        self.assertFalse(backend.conversations.snapshots)
+        self.assertFalse(backend.conversations.anchors or backend.conversations.recent)
+        case.client.request.assert_not_awaited()
+
+    async def test_target_delete_does_not_reissue_revoked_or_inflight_delivery(self):
+        case = await self.fixture()
+        backend = case.backend
+        del backend.gate.prepare
+        plans = [await case.Helpers.prepare(case, dict(case.request(mid, seq), body='/查曲 999999'))
+                 for seq, mid in enumerate(('revoked', 'flying', 'own'), 1)]
+        revoked, flying, _ = plans
+        work = backend.works[revoked['delivery_id']]
+        backend.contexts.discard(work.key)
+        self.assertFalse(backend.lookup(revoked['request_id'], 'e1')['send_allowed'])
+        self.assertEqual(case.event(flying, 'intent')['permission'], 'granted')
+        backend.model_runtime.agent.forget(fixtures.Request_scope(), ['own'])
+        self.assertFalse(backend.contexts.active(work.lease))
+        for plan in plans:
+            with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+                case.event(plan, 'intent')
+        self.assertEqual(backend.ledger.parts(flying['delivery_id'])[0]['status'], 'uncertain')
+        self.assertFalse(case.event(flying, 'ack')['duplicate'])
+        self.assertTrue(case.event(flying, 'ack')['duplicate'])
+        self.assertFalse(backend.conversations.snapshots or backend.conversations.anchors)
 
     async def test_default_and_overridden_fallback_file_are_read_by_runtime(self):
         from dataclasses import asdict

@@ -9,9 +9,12 @@ from functools import partial
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 
+from ..commands import split_commands
+from ..domain.chat_memory import SCOPE_FIELDS
 from ..domain.model_calls import ModelError, Usage, ProviderAction, require
 from ..domain.knowledge import KnowledgeError
 from ..domain.query_policy import public_query_access
@@ -224,6 +227,103 @@ class ModelRuntime:
         self.agent=(ChatAgent(self,self.usage.path.with_name('chat-v1.sqlite3'))
                     if getattr(backend.settings,'chat_engine','legacy')=='agent' else None)
         if self.agent:self.agent.recovery.recover()
+
+    def _independent_pending_command(self, work):
+        """Prove a fresh direct admission, before the first delivery attempt."""
+        request = work.request
+        backend = self.backend
+        # A protocol command can carry a preview or a quote hint without a reference.
+        if (request.kind != 'group' or request.trigger != 'command' or request.catalog_grant is not None
+                or request.reference is not None or request.quoted_text or request.quote_hint
+                or request.quoted_attachments or request.attachments):
+            return False
+        if (not work.active or work.chat or work.proactive is not None or work.mixed_modes or work.continuation
+                or work.operation is not None or work.anchor is not None or work.lineage is not None
+                or work.missing_anchor or work.quote_turn_only or work.unavailable_quote_image
+                or work.memory_sources or work.image_sources or work.addressed_context_sources
+                or work.addressed_background or work.participating_history or work.chat_additions
+                or work.model_snapshot is not None or work.model_error or work.model_attempts or work.hint):
+            return False
+        if (work.key.user != request.request_id or not backend.contexts.active(work.lease)
+                or work.lease.key != work.key or backend.contexts.get(work.key) is not None):
+            return False
+
+        # Backend.submit resolves preferences at admission. Limit other exceptions
+        # to single regional commands that bypass ModelRuntime.prepare/previous.
+        preference = work.preference_reply
+        if preference is not None:
+            if preference.business_status != 'success':
+                return False
+        else:
+            commands = split_commands(replies.command_text(request.body))
+            if (work.query_region is None or len(commands) != 1 or replies.is_ai_request(commands[0])
+                    or not replies.regional_command(commands[0])):
+                return False
+
+        # Check the original message against all tombstones, including this deletion.
+        if not self.agent.store.source_valid(request.scope, request.message_id, request.timestamp_ms):
+            return False
+        snapshot = backend.conversations.snapshots.get(work.delivery)
+        if not work.prepared:
+            return snapshot is None
+        for part in work.prepared:
+            if part.processing_route != 'direct' or part.parse_origin != 'direct' or part.evidence:
+                return False
+            context = part.context
+            if isinstance(context, ReadOnlyContext):
+                if context != ReadOnlyContext(part.text):
+                    return False
+            elif not isinstance(context, (replies.QueryContext, replies.DeliveryCursor)) or context.origin != 'direct':
+                return False
+        parts = backend.ledger.parts(work.delivery)
+        if len(parts) != len(work.prepared) or any(p['status'] != 'pending' or p['attempt'] for p in parts):
+            return False
+        row = backend.ledger.by_delivery(work.delivery)
+        if not row or not backend.live(row, request.gateway_epoch):
+            return False
+        if preference is not None:
+            return snapshot is None
+        return (snapshot is not None and not snapshot.chat and snapshot.key == work.key
+                and snapshot.lineage == work.lease.generation
+                and snapshot.scope == backend.conversations.scope(request)
+                and snapshot.expires > backend.conversations.clock())
+
+    def forget_chat_memory(self,scope,ids=None):
+        # Keep the exact scope validated by the store private to the host.
+        if isinstance(scope,dict):scope=dict.copy(scope)
+        store=self.agent.store
+        result=store.clear_scope(scope) if ids is None else store.delete_messages(scope,ids)
+        # Persisted scope keys are sorted. Live contexts use protocol field order.
+        scope={key:scope[key] for key in SCOPE_FIELDS}
+        self.agent._forget_context(scope.copy())
+        works = [work for work in self.backend.works.values() if work.request.scope == scope]
+        keep = set()
+        if ids is not None and result.get('message_ids'):
+            for work in works:
+                try:
+                    if self._independent_pending_command(work):
+                        keep.add(work.delivery)
+                except (sqlite3.Error, OSError, ValueError):
+                    # An unreadable source or receipt cannot establish independence.
+                    continue
+
+        # clear_scope also discards the lease of each snapshot it removes.
+        # Set aside only unsent pages. Keep the same objects, order and deadlines,
+        # never rebuild a lease or retain a confirmed anchor or prior topic.
+        conversations = self.backend.conversations
+        snapshots = conversations.snapshots
+        order = tuple(snapshots) if keep else ()
+        pending = {key: snapshots.pop(key) for key in keep if key in snapshots}
+        conversations.clear_scope(tuple(scope.values()))
+        if pending:
+            snapshots.update(pending)
+            for key in order:
+                if key in snapshots:
+                    snapshots.move_to_end(key)
+        for work in works:
+            if work.delivery not in keep:
+                self.backend.finish(work,'aborted',reason='chat_memory_deleted')
+        return result
 
     def dedicated_proactive(self):
         # Latch the selected route: removing/revoking its files must never select a dearer model.

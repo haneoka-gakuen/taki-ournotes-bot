@@ -1562,6 +1562,115 @@ def validate_chat_call(call,registry):
     return tool,args
 
 
+def _assistant_tool_batch(result, seen, output_ids):
+    """Validate replays and prepare one transcript message without dispatching tools."""
+    calls = []
+    batch_seen = {}
+    for call in result.tool_calls:
+        signature = (call.name, call.arguments)
+        require(call.id not in seen or seen[call.id][0] == signature, 'tool_call_conflict')
+        require(call.id not in batch_seen or batch_seen[call.id] == signature, 'tool_call_conflict')
+        if call.id not in seen and call.id not in batch_seen:
+            batch_seen[call.id] = signature
+            calls.append(call)
+
+    # Encrypted provider items belong only to this transcript, never to ChatStore.
+    items = result.output_items or (result.tool_calls[0].response_items if len(result.tool_calls) == 1 else ())
+    if items:
+        output_ids = dict(output_ids)
+        fresh = []
+        for item in items:
+            item_id = item.get('id')
+            if item_id and item_id in output_ids:
+                require(output_ids[item_id] == item, 'model_protocol_error')
+                continue
+            if item_id:
+                output_ids[item_id] = item
+            if item.get('type') != 'function_call' or item.get('call_id') not in seen:
+                fresh.append(item)
+        items = tuple(fresh)
+    message = {
+        'role': 'assistant', 'content': None, 'response_items': items, 'reasoning_content': result.reasoning_content,
+        'tool_calls': [{'id': call.id, 'type': 'function', 'function': {'name': call.name, 'arguments': call.arguments}}
+                       for call in calls],
+    }
+    return calls, message, output_ids
+
+
+_PARALLEL_READS = frozenset((
+    'calculate', 'knowledge_search', 'knowledge_read', 'site_search', 'site_read',
+    'story_search', 'story_read', 'read_entity_fields', 'song_analysis', 'activity_schedule', 'web_search',
+))
+
+
+@dataclass(frozen=True)
+class _ReadGroups:
+    independent: tuple[int, ...]
+    site: tuple[int, ...]
+    web: tuple[int, ...]
+    story: tuple[int, ...]
+    knowledge: tuple[int, ...]
+
+    async def dispatch(self, calls, leases, options, *, execute, check, stopped):
+        """Run admitted reads, retaining per-call lease additions for ordered delivery."""
+        results = {}
+        # A handle is usable only after the model saw its result. Fact windows
+        # are shared, so repeated fact reads stay in their original serial group.
+        story_handles = options['story_handles']
+        issued_handles = dict(story_handles)
+
+        async def run_one(index):
+            check(leases)
+            kwargs = options
+            if calls[index].name in ('story_read','story_search'):
+                kwargs = dict(options, story_handles=dict(issued_handles))
+            output, current = await execute(index, leases, kwargs)
+            check(current)
+            if kwargs is not options:
+                story_handles.update((key,value) for key,value in kwargs['story_handles'].items()
+                                     if key not in issued_handles)
+            results[index] = (output, tuple(item for item in current if item not in leases))
+
+        async def run_serial(indices):
+            for index in indices:
+                await run_one(index)
+
+        coros = [run_one(index) for index in self.independent]
+        for indices in (self.site, self.web, self.story, self.knowledge):
+            if indices:
+                coros.append(run_serial(indices))
+        await run_reads(coros, stopped)
+        return results
+
+
+def _parallel_read_groups(slots, registry, *, proactive_evidence, story_fact):
+    """Group only admitted reads. A disabled or stateful call keeps the entire batch sequential."""
+    if proactive_evidence or len(slots) < 2:
+        return None
+    independent, site, web, story, knowledge = [], [], [], [], []
+    count = 0
+    for index, (kind, call) in enumerate(slots):
+        if kind != 'run':
+            continue
+        name = call.name
+        if name not in _PARALLEL_READS or name not in registry:
+            return None
+        count += 1
+        if name in ('site_search', 'site_read'):
+            site.append(index)
+        elif name == 'web_search':
+            web.append(index)
+        elif name in ('knowledge_search', 'knowledge_read'):
+            knowledge.append(index)
+        elif story_fact and name == 'story_read':
+            story.append(index)
+        else:
+            independent.append(index)
+    if count < 2:
+        return None
+    return _ReadGroups(tuple(independent), tuple(site), tuple(web), tuple(story), tuple(knowledge))
+
+
 def chat_tools():
     tools={name:tool for name,tool in TOOLS.items()
            if tool.kind not in ('social','conversation','clarification','gap','visible')}
@@ -2129,7 +2238,9 @@ class ChatAgent:
         return messages
 
     def forget(self,scope,ids=None):
-        result=self.store.clear_scope(scope) if ids is None else self.store.delete_messages(scope,ids)
+        return self.runtime.forget_chat_memory(scope,ids)
+
+    def _forget_context(self,scope):
         key=tuple(scope.values())
         self.context.scopes.pop(key,None)
         self.context.revisions.pop(key,None)
@@ -2140,11 +2251,6 @@ class ChatAgent:
                     scopes.pop(item, None)
         self.images.forget_scope(json.dumps(scope,sort_keys=True,separators=(',',':')))
         self.proactive.clear(scope)
-        backend=self.runtime.backend
-        backend.conversations.clear_scope(key)
-        for work in list(backend.works.values()):
-            if work.request.scope==scope:backend.finish(work,'aborted',reason='chat_memory_deleted')
-        return result
 
     def discard_revoked_tasks(self,scope,removed):
         # An ACK may revoke an answer after its task was committed. The store
@@ -4636,31 +4742,8 @@ class ChatAgent:
                     except ModelError as exc:
                         if str(exc)!='quota_exceeded': raise
                         force_final=True
-                # One assistant response per round. Full encrypted/reasoning items
-                # live only in this transcript and never enter ChatStore.
-                calls=[]
-                batch_seen={}
-                for call in result.tool_calls:
-                    signature=(call.name,call.arguments)
-                    require(call.id not in seen or seen[call.id][0]==signature,'tool_call_conflict')
-                    require(call.id not in batch_seen or batch_seen[call.id]==signature,'tool_call_conflict')
-                    if call.id not in seen and call.id not in batch_seen:
-                        batch_seen[call.id]=signature
-                        calls.append(call)
-                items=result.output_items or (result.tool_calls[0].response_items if len(result.tool_calls)==1 else ())
-                if items:
-                    fresh=[]
-                    for item in items:
-                        item_id=item.get('id')
-                        if item_id and item_id in output_ids:
-                            require(output_ids[item_id]==item,'model_protocol_error')
-                            continue
-                        if item_id: output_ids[item_id]=item
-                        if item.get('type')!='function_call' or item.get('call_id') not in seen:
-                            fresh.append(item)
-                    items=tuple(fresh)
-                messages.append({'role':'assistant','content':None,'response_items':items,'reasoning_content':result.reasoning_content,
-                    'tool_calls':[{'id':call.id,'type':'function','function':{'name':call.name,'arguments':call.arguments}} for call in calls]})
+                calls, assistant, output_ids = _assistant_tool_batch(result, seen, output_ids)
+                messages.append(assistant)
                 had_web_citations=bool(web_citations)
                 had_knowledge=mixed_rules or bool(work.knowledge_scope_leases)
                 # Pre-allocate tool budget slots in call order. Run independent read-only
@@ -4694,16 +4777,9 @@ class ChatAgent:
                     else:
                         operations+=1
                         batch_slots.append(('run', call))
-                run_indices = [idx for idx, (kind, _) in enumerate(batch_slots) if kind == 'run']
-                parallel_safe_names = frozenset((
-                    'calculate','knowledge_search','knowledge_read','site_search','site_read',
-                    'story_search','story_read','read_entity_fields','song_analysis','activity_schedule',
-                    'web_search',
-                ))
-                can_parallel = (len(run_indices) > 1 and not proactive_evidence
-                                and all(batch_slots[idx][1].name in parallel_safe_names
-                                        and batch_slots[idx][1].name in active_registry
-                                        for idx in run_indices))
+                reads = _parallel_read_groups(batch_slots, active_registry,
+                                              proactive_evidence=proactive_evidence, story_fact=story_fact)
+
                 def _exec_kwargs():
                     return dict(
                         registry=active_registry, web=web, user=user, group=group,
@@ -4731,40 +4807,10 @@ class ChatAgent:
                     trace.ended = time.monotonic()
                     return response
 
-                if can_parallel:
-                    site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
-                    web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
-                    ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('knowledge_search','knowledge_read')]
-                    story_reads = [idx for idx in run_indices if story_fact and batch_slots[idx][1].name == 'story_read']
-                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices) | set(story_reads)
-                    parallel_indices = [idx for idx in run_indices if idx not in serial_sets]
-                    base_leases = leases
-                    common_exec_kwargs = _exec_kwargs()
-                    # A handle is usable only after the model saw its result.
-                    # Fact windows are shared, so check repeated reads in order.
-                    issued_handles = dict(story_handles)
-
-                    async def _run_one(idx):
-                        runtime.check(work,deadline,base_leases)
-                        kwargs = common_exec_kwargs
-                        if calls[idx].name in ('story_read','story_search'):
-                            kwargs = dict(kwargs,story_handles=dict(issued_handles))
-                        out, new_l = await _execute_traced(idx, base_leases, kwargs)
-                        runtime.check(work,deadline,new_l)
-                        if kwargs is not common_exec_kwargs:
-                            story_handles.update((k,v) for k,v in kwargs['story_handles'].items() if k not in issued_handles)
-                        executed_results[idx] = (out, tuple(item for item in new_l if item not in base_leases))
-
-                    async def _run_serial(indices):
-                        for idx in indices:
-                            await _run_one(idx)
-
-                    coros = [_run_one(idx) for idx in parallel_indices]
-                    if site_indices: coros.append(_run_serial(site_indices))
-                    if web_indices: coros.append(_run_serial(web_indices))
-                    if story_reads: coros.append(_run_serial(story_reads))
-                    if ks_indices: coros.append(_run_serial(ks_indices))
-                    await run_reads(coros, work.ended)
+                if reads is not None:
+                    executed_results = await reads.dispatch(
+                        calls, leases, _exec_kwargs(), execute=_execute_traced,
+                        check=partial(runtime.check, work, deadline), stopped=work.ended)
                 last_binding_coverage = None
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]

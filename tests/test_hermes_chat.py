@@ -18,6 +18,28 @@ TOKEN = 'x' * 32
 
 
 class CompactStandbyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_reports_failed_cleanup_after_interrupted_start(self):
+        from contextlib import closing
+        from unittest.mock import AsyncMock, patch
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+
+        with TemporaryDirectory() as folder, closing(HermesChat(Path(sys.executable), Path(folder), compact=True)) as owner:
+            async def interrupted_start(worker, payload):
+                owner.freeze_pilot()
+                await worker.spawn(None)
+
+            close = AsyncMock(side_effect=RuntimeError('synthetic relay failure'))
+            with patch.object(StandbyWorker, 'start', interrupted_start), patch.object(StandbyWorker, 'close', close):
+                owner.dialogue.start()
+                await asyncio.wait(tuple(owner.dialogue.initializing))
+                with self.assertRaisesRegex(ProtocolError, 'chat_hermes_cleanup_failed') as raised:
+                    await owner.stop_pilot()
+            self.assertIsInstance(raised.exception.__cause__.__cause__, RuntimeError)
+            close.assert_awaited_once()
+            self.assertTrue(owner.cleanup_failed)
+            self.assertFalse(owner.dialogue.initializing)
+
     async def test_stop_reports_initializer_close_failure_between_freeze_and_drain(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock

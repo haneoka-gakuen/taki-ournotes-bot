@@ -286,7 +286,11 @@ class HermesChat:
                 await asyncio.sleep(.025)
             return worker
         except BaseException:
-            await self._close_worker(worker)
+            try:
+                await self._close_worker(worker)
+            except OSError as exc:
+                # StandbyLane may tolerate startup failure, never failed cleanup.
+                raise ProtocolError('chat_hermes_cleanup_failed', 503) from exc
             raise
 
     async def await_cleanup(self, *, scope=None):

@@ -332,8 +332,10 @@ class CutoffAnswer:
         if board is None:
             return ''
         lines = [f'{REGIONS[self.event.server].label}　{self.event.title}　综合分数榜',
-                 f'活动 {self.event.event_id}　{event_status(self.event)}　截止 {self.total_time_label(self.event.end_ms)}', self.rank_label,
-                 board.status + (f'　源采集 {display_time(board.fetched_ms,self.event.server)}' if board.fetched_ms else '')]
+                 f'活动 {self.event.event_id}　{event_status(self.event)}　截止 {self.total_time_label(self.event.end_ms)}', self.rank_label]
+        if not any(board.score(r) is not None for r in self.ranks) and (saved := self.missing_history(board)):
+            return '\n'.join((*lines, *saved.lines()))
+        lines.append(board.status + (f'　源采集 {display_time(board.fetched_ms,self.event.server)}' if board.fetched_ms else ''))
         for rank in self.ranks:
             player = (f'　ID：{board.player_id(rank) or "未获取"}　{board.player_name(rank) or "未获取"}'
                       if not isinstance(board, TotalHistorySelection) else '')
@@ -352,7 +354,7 @@ class CutoffAnswer:
         if self.total is not None:
             if self.total.source == 'haneoka_archive':
                 if not self.total.fetched_ms:
-                    return (self.total.status,)
+                    return () if self.missing_history(self.total) else (self.total.status,)
                 return (f'{self.total.status}　{self.total_time_label(self.total.fetched_ms)}，非确认终榜。',)
             return ()
         if self.event and self.request.board_scope == 'all':
@@ -545,15 +547,20 @@ class CutoffAnswer:
 
     def missing_history(self, board):
         """Show earlier positions separately. Never lend their scores or owners to the current board."""
-        if not self.trend or board is self.total or self.request.board_scope == 'points':
+        if not self.trend or self.request.board_scope == 'points':
+            return None
+        if board is self.total:
+            if self.historical or self.request.mode != 'trend' or not self.total_history.points:
+                return None
+        elif not board.song.enabled or board.error_code == 'identity_changed':
             return None
         missing = [r for r in self.ranks if board.score(r) is None]
-        if not missing or not board.song.enabled or board.error_code == 'identity_changed':
+        if not missing:
             return None
         _, curves, _, _, current = self._series(board)
         # A stale response with no scores isn't a fresh observation. The matching
         # historical frame (possibly HTTP-Date calibrated) remains valid on its own.
-        if not board.has_values and (board.quality == 'stale' or board.freshness == 'stale'):
+        if board is not self.total and not board.has_values and (board.quality == 'stale' or board.freshness == 'stale'):
             current = None
         ranks = self.ranks if self.request.mode == 'trend' else self.history_ranks or self.ranks
         cells = {}
@@ -1072,6 +1079,9 @@ def _with_movements(answer, source, deadline):
     for board in visible:
         song = None if board is answer.total else board.song
         if not any(board.score(i) is not None for i in answer.ranks):
+            if board is answer.total and answer.missing_history(board):
+                answer = replace(answer, status='partial')
+                continue
             reason = board.status if not any(v is not None for v in board.scores) else '所选名次暂无分数'
             missing.append((song.title if song else '总榜') + '  ' + reason)
             continue
@@ -1247,6 +1257,7 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
     totals = getattr(source,'total_rankings',None)
     total = None
     total_history = HistoryView()
+    read_overview = False
     total_status = rules.total_status
     if historical and not allow_total and rules.total_enabled is not False:
         total_status = '未找到可核对身份的综合榜历史。'
@@ -1280,6 +1291,8 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
                                 else '综合榜历史暂不可用。' if historical else '综合榜活动身份或快照暂不可用。')
             if stop is not None and stop.is_set():
                 return CutoffAnswer(request, event, status='data_unavailable')
+            read_overview = (reader is not None and not historical and request.mode == 'trend'
+                             and (total is None or any(total.score(rank) is None for rank in NODES)))
     if (archived and request.board_scope != 'song' and total is None and rules.total_enabled is not False):
         total = reader.latest_board(event, None, deadline)
     no_songs = not songs or (not historical and all(
@@ -1319,6 +1332,11 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         except SourceError:
             # Still allow the total and its history to stand on their own.
             boards = None
+    if read_overview and not should_stop():
+        try:
+            total_history = totals.history.read(event, NODES, should_stop=should_stop)
+        except SourceError as exc:
+            logging.getLogger(__name__).warning("Total history unavailable region=%s reason=%s", event.server, exc.code)
     if (archive is not None and rules.total_enabled is not False and request.board_scope != 'song'
             and (reader is None or total is None)):
         ranks = (request.ranks or NODES) if request.mode in {'trend', 'discrete'} else ()
@@ -1341,6 +1359,11 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         stop = thread_cancel_event.get()
         if stop is not None and stop.is_set():
             return CutoffAnswer(request, event, status='data_unavailable')
+    if read_overview and total is None and total_history.points and rules.total_enabled is not False:
+        saved = TotalHistorySelection((), None, '综合榜历史观测')
+        overview = CutoffAnswer(request, event, total=saved, total_history=total_history, historical_result=False)
+        if overview.missing_history(saved):
+            total = saved
     if no_songs and rules.total_enabled is False:
         activity = event.event_id if event.server == 'jp' else 'hk' if event.server == 'tw' else event.server
         message = (f'{REGIONS[event.server].label}　{event.title}\n'

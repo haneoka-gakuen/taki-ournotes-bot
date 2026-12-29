@@ -208,13 +208,15 @@ class PublicQueries:
         self.network = BoundedSemaphore(_CONCURRENCY)
         self._capacity = Condition(self.lock)
         self._foreground_waiters = 0
+        self._active_pt_histories = 0
         self._history_turn = Condition()
         self._history_reads = {}
         self.on_arena_release = None
 
     def event_point_page(self, event, first, deadline, *, background=False):
         from .event_points import page
-        return page(self, event, first, deadline, background=background)
+        limit = deadline if background else _reply_limit(deadline, required=True)
+        return page(self, event, first, limit, background=background)
 
     def event_point_pages(self, event, starts, deadline):
         from .event_points import page
@@ -235,13 +237,13 @@ class PublicQueries:
 
     def event_point_player(self, event, profile, deadline):
         from .event_points import player
-        return player(self, event, profile, deadline)
+        return player(self, event, profile, _reply_limit(deadline, required=True))
 
     def event_point_timeline(self, event, position, deadline, *, pages=4):
         from .event_points import timeline
-        return timeline(self, event, position, deadline, pages=pages)
+        return timeline(self, event, position, _reply_limit(deadline), pages=pages)
 
-    def _acquire(self, deadline, limited, background):
+    def _acquire(self, deadline, limited, background, pt_history):
         with self._capacity:
             if not background:
                 self._foreground_waiters += 1
@@ -254,7 +256,11 @@ class PublicQueries:
                     # cache hits, but don't dispatch another HTTP request on that tail.
                     if background and remaining < _MIN_HISTORY_TRANSFER:
                         raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
-                    if not (background and self._foreground_waiters) and self.network.acquire(False):
+                    defer = background and self._foreground_waiters
+                    full = pt_history and self._active_pt_histories >= _CONCURRENCY - 1
+                    if not (defer or full) and self.network.acquire(False):
+                        if pt_history:
+                            self._active_pt_histories += 1
                         return
                     self._capacity.wait(min(.1, remaining))
             finally:
@@ -301,7 +307,8 @@ class PublicQueries:
         return result
 
     def _download(self, path, project, deadline, limited, background):
-        self._acquire(deadline, limited, background)
+        pt_history = '/points/timeline?' in path
+        self._acquire(deadline, limited, background, pt_history)
         try:
             if limited is not None and limited.is_set():
                 raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
@@ -314,6 +321,8 @@ class PublicQueries:
             raise
         finally:
             with self._capacity:
+                if pt_history:
+                    self._active_pt_histories -= 1
                 self.network.release()
                 self._capacity.notify_all()
 

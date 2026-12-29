@@ -155,16 +155,34 @@ class Ledger:
         row = self.db.execute('SELECT region FROM personal_regions WHERE context=?', (context_id,)).fetchone()
         return row[0] if row else None
 
-    def admit(self, request, runtime, delivery, now, *, region_change=None):
+    _removable = (
+        "created<? AND status NOT IN ('preparing','prepared') "
+        "AND NOT EXISTS (SELECT 1 FROM parts WHERE parts.delivery=requests.delivery "
+        "AND parts.status IN ('sending','uncertain')) AND NOT EXISTS "
+        "(SELECT 1 FROM projections p WHERE p.delivery=requests.delivery AND p.state='pending' AND p.expires>?)"
+    )
+
+    def _check_sequence(self, request):
         require(self.active(request.gateway_epoch), 'inactive_epoch', 409)
         row = self.db.execute('SELECT seq FROM highwater WHERE context=?', (request.context_id,)).fetchone()
         require(row is None or request.ingress_seq > row[0], 'stale_admission', 409)
+        return row
+
+    def check_candidate_room(self, request, now):
+        """Read only. Avoid consuming a one-shot selection if admission is already impossible."""
+        row = self._check_sequence(request)
+        if self.db.execute('SELECT count(*) FROM requests').fetchone()[0] >= self.request_capacity:
+            retained = self.db.execute('SELECT count(*) FROM requests WHERE NOT (' + self._removable + ')',
+                                       (now-self.retention, now)).fetchone()[0]
+            require(retained < self.request_capacity, 'ledger_capacity', 503)
+        require(row is not None or self.db.execute('SELECT count(*) FROM highwater').fetchone()[0] < self.context_capacity,
+                'context_capacity', 503)
+
+    def admit(self, request, runtime, delivery, now, *, region_change=None):
+        row = self._check_sequence(request)
         with self.db:
             # Unresolved attempts are never forgotten by routine retention cleanup.
-            self.db.execute("DELETE FROM requests WHERE created<? AND status NOT IN ('preparing','prepared') "
-                            "AND NOT EXISTS (SELECT 1 FROM parts WHERE parts.delivery=requests.delivery "
-                            "AND parts.status IN ('sending','uncertain')) AND NOT EXISTS "
-                            "(SELECT 1 FROM projections p WHERE p.delivery=requests.delivery AND p.state='pending' AND p.expires>?)", (now-self.retention,now))
+            self.db.execute("DELETE FROM requests WHERE " + self._removable, (now-self.retention,now))
             require(self.db.execute('SELECT count(*) FROM requests').fetchone()[0] < self.request_capacity, 'ledger_capacity', 503)
             require(row is not None or self.db.execute('SELECT count(*) FROM highwater').fetchone()[0] < self.context_capacity,
                     'context_capacity', 503)

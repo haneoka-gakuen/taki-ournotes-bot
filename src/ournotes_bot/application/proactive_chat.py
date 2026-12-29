@@ -166,6 +166,7 @@ class ProactiveCandidate:
     image_boundary_id: str = ''
     addressed_message_ids: tuple[str, ...] = ()
     refill_recheck: bool = False
+    image_only: bool = False
 
 
 @dataclass

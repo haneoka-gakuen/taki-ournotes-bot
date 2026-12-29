@@ -508,6 +508,7 @@ class Backend:
                 # Selection consumes a ticket. Wait for the current route, then
                 # select once, after replay and freshness checks, without yielding.
                 require(self.ledger.active(request.gateway_epoch), 'proactive_admission', 409)
+                self.ledger.check_candidate_room(request, self.clock())
                 proactive = select_candidate(request)
                 if proactive is None:
                     return None

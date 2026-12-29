@@ -295,14 +295,20 @@ class ProactiveChat:
                 self.agent.runtime.backend.finish(work,'aborted',reason='chat_settings_changed')
                 self.controller.cancel(scope)
 
-    def platform_allowed(self,request):
+    def platform_allowed(self,request,*,for_coalescing=False):
         runtime=self.agent.runtime
         # Receive/send evidence is independent of the optional proactive service switch.
-        primary=runtime.config.snapshot().for_group(request.conversation_id)
-        if runtime.capabilities.proactive(primary,request.conversation_id):return True
-        if runtime.dedicated_proactive():
-            snapshot=runtime.proactive_snapshot(request.conversation_id)
-            return bool(runtime.proactive_capabilities.proactive(snapshot,request.conversation_id))
+        try:
+            primary=runtime.config.snapshot().for_group(request.conversation_id)
+            if runtime.capabilities.proactive(primary,request.conversation_id):return True
+            if runtime.dedicated_proactive():
+                snapshot=runtime.proactive_snapshot(request.conversation_id)
+                return bool(runtime.proactive_capabilities.proactive(snapshot,request.conversation_id))
+        except ModelError as exc:
+            # Skip only the optional wait. Normal capture still validates the request.
+            if for_coalescing and str(exc) in ('model_not_configured','model_configuration'):
+                return False
+            raise
         return False
 
     def sweep_followups(self):
@@ -324,6 +330,10 @@ class ProactiveChat:
         if not capabilities.proactive(snapshot,request.conversation_id):return None
         if max(policy.proactive.max_calls_per_hour,policy.proactive.max_replies_per_hour)>120:return None
         return policy
+
+    @staticmethod
+    def image_turn(request):
+        return bool(request.attachments or request.reference and request.quote_hint == 'image')
 
     def uses_lightweight(self, group_id, profile, policy):
         return (group_id in self.lightweight_groups and policy is not None and uses_proactive_day_accounting(policy)
@@ -443,7 +453,7 @@ class ProactiveChat:
                 policy=self.configured(request,snapshot)
                 lightweight = self.uses_lightweight(request.conversation_id, snapshot.profile, policy)
                 if lightweight and (excluded or (not reply_to and (request.quote_hint or request.quoted_text))
-                                    or request.quote_hint == 'image'):
+                                    or request.quote_hint == 'image' and request.conversation_id not in self.one_pass_groups):
                     # The ingress can carry an older platform timestamp than already saved chat.
                     self.controller.mark_context_gap(scope, int(self.agent.runtime.backend.clock() * 1000))
                     if not excluded:
@@ -456,7 +466,7 @@ class ProactiveChat:
                     self.control_event(request,status);return False
             target = None if lightweight and ingress_gap else self.controller.target(scope)
             turn = 'advance' if followup is not None else _observation_turn(target, request, lightweight=lightweight)
-            if lightweight and (ingress_gap or request.attachments or turn in ('shift','closed','answered')):
+            if lightweight and (ingress_gap or self.image_turn(request) or turn in ('shift','closed','answered')):
                 self.controller.mark_context_gap(scope, int(self.agent.runtime.backend.clock() * 1000))
                 if ingress_gap:
                     self.control_event(request, 'proactive_ingress_gap')
@@ -539,7 +549,14 @@ class ProactiveChat:
         profile = snapshot.profile
         scope = self.scope(request)
         lightweight = not continuation and self.uses_lightweight(request.conversation_id, profile, policy)
-        if lightweight and (not request.body.strip() or request.attachments or request.quote_hint == 'image'
+        # An image changes the response format, never the group's service entitlement.
+        image_only = lightweight and self.image_turn(request)
+        if image_only:
+            if request.conversation_id not in self.one_pass_groups:
+                self.control_event(request,'chat_service_lightweight_skip')
+                return None
+            lightweight = False
+        if lightweight and (not request.body.strip() or request.quote_hint == 'image'
                             or not request.reference and (request.quote_hint or request.quoted_text)
                             or replies.is_ai_request(request.body)
                             or _WEB_URL.search(unicodedata.normalize('NFKC', request.body))):
@@ -631,7 +648,9 @@ class ProactiveChat:
         try:self.reconcile_costs(request,policy if not continuation else None)
         except (sqlite3.Error, ModelError, ServiceError, ValueError):
             self.control_event(request,'chat_service_usage_unavailable');return None
-        if evidence_route:
+        if image_only:
+            minimum = model_cost = math.ceil(maximum_cost_micro(profile))
+        elif evidence_route:
             minimum = model_cost = math.ceil(maximum_cost_micro(profile) * evidence_calls)
         elif lightweight:
             minimum = self.lightweight_reservation(request.conversation_id, profile)
@@ -646,11 +665,15 @@ class ProactiveChat:
                 model_cost = math.ceil(maximum_cost_micro(profile) * min(4,self.agent.budget.model_calls) + web.unit_cost_micro)
         remaining=self.controller.remaining_cost(scope,
             evidence_reserve_micro=minimum if evidence_route else 0)
+        # A replacement cannot spend a preceding turn's unresolved reservation.
+        if image_only and remaining is not None:
+            if set(self.controller.opportunity_candidates(scope)).intersection(self.controller.pending_costs(scope)):
+                self.control_event(request,'chat_service_usage_unavailable');return None
         if remaining is not None:model_cost=min(model_cost,remaining)
         if model_cost<=0:
             self.control_event(request,'budget_exhausted');return None
         cost=model_cost
-        web = (None if lightweight or evidence_route
+        web = (None if lightweight or evidence_route or image_only
                else (self.agent.runtime.capabilities if continuation else self.owners()[1]).web(snapshot))
         if web:
             cost+=self.agent.budget.web_rounds*web.max_calls*web.unit_cost_micro
@@ -694,6 +717,7 @@ class ProactiveChat:
             self.controller.cancel(self.scope(request));return None
         followup=self.followups.match(self.scope(request),request.message_id)
         if followup is not None:candidate=replace(candidate,followup=followup,continuation=True)
+        if image_only:candidate=replace(candidate,image_only=True)
         if lightweight or evidence_route:
             if addressed_evidence is not None and evidence_context_id:
                 candidate = replace(candidate, messages=tuple(
@@ -726,7 +750,7 @@ class ProactiveChat:
         scope=self.scope(work.request);work.followup_generation=self.followups.changed(scope,work.request.user_id)
         self.addressed[scope]+=1;work.addressed_registered=True
         settings=self.settings(work.request.conversation_id)
-        if work.chat and settings['followup_enabled'] and self.platform_allowed(work.request):
+        if work.chat and settings['followup_enabled'] and self.platform_allowed(work.request,for_coalescing=True):
             now=time.monotonic()
             work.chat_coalesce_until=now+settings['coalesce_seconds'];work.chat_coalesce_deadline=now+8
         if scope in self.controller.groups:self.controller.set_addressed(scope,True)

@@ -3230,6 +3230,8 @@ class ChatAgent:
             staged=False
             prompt=natural_prompt+'\n先回答当前事实问题，依据本轮实际读到的资料。群友的说法只作为待核对线索。'
             visible=decision_messages[1:]
+            # Keep the same approved context for the lookup and answer as for the decision.
+            separate_preview=False
         else:
             visible=await self.image_messages(work,history,deadline,quote_preview=preview)
             if quote_images:visible.insert(0,quote_images)
@@ -3243,6 +3245,10 @@ class ChatAgent:
         if visual_pilot and request.reference and quote_status=='image_unavailable':
             return skip_proactive_evidence('image_not_available')
         visual_one_pass = visual_pilot and any(message.get('images') for message in visible)
+        if work.proactive is not None and work.proactive.image_only:
+            if not visual_one_pass or (request.attachments and
+                    (self.image_scope(request), request.message_id) not in work.image_sources):
+                return skip_proactive_evidence('image_not_available')
         if visual_one_pass:
             # An unsolicited reaction has no lookup step. A second vote without evidence cannot verify a claim.
             if (spoiler_free or lightweight_needs_evidence(user_question) or public_lookup_candidate(user_question)

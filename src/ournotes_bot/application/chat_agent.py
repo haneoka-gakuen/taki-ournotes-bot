@@ -737,6 +737,8 @@ def _task_cancel_instruction(question):
     if re.search(rf'(?:不要|不用|别|勿|禁止|不许)(?:真的?|再|去|帮我|给我|执行)*'
                  rf'(?:(?:把|将){_TASK_OBJECT})?(?:取消|停止|结束)', re.sub(r'\s+', '', text)):
         return None
+    # A final particle belongs to the quantity question, not the cancellation.
+    text = re.sub(r'(?<=多少)[呀啊呢嘛吧哦噢哇啦](?=[？?]\s*$)', '', text)
     sentences = re.split(r'[。；;！!\n]', text)
     quoted_next = False
     for index, raw in enumerate(sentences):
@@ -904,13 +906,14 @@ _STAT_CHANGE = re.compile(
     r'(?:(?:第?\d+级|Lv\.?\d+)[:：]?)?(?:队长时|触发时|发动时)?'
     r'(?:(?:发动|触发)\d+(?:\.\d+)?%|' + _SKILL_STAT +
     r'(?:(?:和|与|及|、)' + _SKILL_STAT + r')*'
-    r'(?:翻倍|加倍|倍增|失效|无效|不变|'
-    r'(?:已|已经)?(?:[为是:]|(?:提高|提升|增加|降低|减少|调整|更正|修正|改|变)[到至为]?)?'
-    rf'[+\-]?{_MECHANIC_NUMBER}(?:%|倍|点|分)?))', re.I)
+    r'(?:翻倍|加倍|倍增|失效|无效|不变|调整|'
+    rf'(?:(?:由|从){_MECHANIC_NUMBER}(?:%|倍|点|分)?)?'
+    r'(?:已|已经)?(?:[为是:]|(?:提高|提升|增加|降低|减少|上调|下调|调整|更正|修正|改|变)[到至为]?)?'
+    rf'[+\-]?{_MECHANIC_NUMBER}(?:%|倍|点|分|个百分点)?))', re.I)
 
 
 def _independent_stat(clause):
-    return _STAT_CHANGE.fullmatch(clause.removesuffix('(国际服)').removesuffix('(日服)'))
+    return _STAT_CHANGE.fullmatch(re.sub(r'\((?:仅限)?(?:国际服|日服)\)$', '', clause))
 
 
 # Variant labels are attached to a name. A version mentioned in the
@@ -919,10 +922,13 @@ _SKILL_VARIANT = re.compile(r'(?:(?:持续)?时间|时长|效果)?(?:强化|加�
 _VARIANT_PREFIX = ('强化', '加强', '进阶', '升级', '增强', '改良', '特别', '限定', '超级', '极限')
 
 
-def _duration_notice_relevant(body, subjects, names, truncated):
+def _duration_notice_relevant(body, subjects, names, truncated, heading):
     # A heading can own subsequent clauses. Only waive a mention after
     # verifying its whole predicate; another clause may still amend it.
     active = pending = False
+    # In a stat announcement the body may omit the heading's subject.
+    if heading and re.search(_SKILL_STAT, _compact_duration(heading)):
+        body = heading + '\n' + body
     for part in re.split(r'[。!?,;\r\n]+', unicodedata.normalize('NFKC', body)):
         clause = _compact_duration(part)
         if not clause:
@@ -945,6 +951,9 @@ def _duration_notice_relevant(body, subjects, names, truncated):
             if predicate and not _independent_stat(predicate):
                 return True
         if not mentions and active:
+            # Skip only a complete aside. A later clause can still change the duration.
+            if re.fullmatch(r'感谢(?:大家|各位|您)?(?:的)?支持|(?:其他|其余)(?:内容|部分)?不变|请在游戏内查看详情', clause):
+                continue
             if not _independent_stat(clause):
                 return True
             pending = False
@@ -1066,12 +1075,13 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                 values[matched[1]] = description
             # A read announcement's title can invalidate a quote, but a
             # title alone cannot establish the duration. Ignore card titles.
-            if name in ('site_read', 'site_search') and notice and fields.get('title'):
-                notices.append((fields['title'], False, False))
+            heading = fields.get('title') if name in ('site_read', 'site_search') and notice else ''
+            if heading:
+                notices.append((heading, False, False, ''))
             for key in ('body', 'text', 'description'):
                 body = fields.get(key)
                 if isinstance(body, str):
-                    notices.append((body, fields.get(key + '_truncated'), True))
+                    notices.append((body, fields.get(key + '_truncated'), True, heading))
     for view_key, skill, value in skill_rows:
         for view in skill_views.get(view_key, ()):
             if view.get('skills_complete') is False or not _duration_consistent(view, skill, value):
@@ -1083,11 +1093,11 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     # this one as a substring does not inherit its duration.
     targets = names | {owner}
     mentions = re.compile('|'.join(re.escape(name) for name in sorted(titles | targets, key=len, reverse=True)))
-    for body, truncated, can_quote in notices:
+    for body, truncated, can_quote, heading in notices:
         value = compact(body)
         if can_quote and not truncated and (found := re.fullmatch(prefix + label + duration, value)):
             values[found[1]] = body
-        elif _duration_notice_relevant(body, mentions, targets, truncated):
+        elif _duration_notice_relevant(body, mentions, targets, truncated, heading):
             found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
             if truncated or not found or found[1] not in values:
                 return ''

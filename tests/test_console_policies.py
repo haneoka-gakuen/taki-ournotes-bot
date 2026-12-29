@@ -9477,6 +9477,38 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertIn('12%', text)
             self.assertNotIn('13%', text)
 
+    def test_bonus_ownership_survives_question_wording_and_section_headings(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        for question in ('红色资料里的 JUST 加成有多少呢？', 'Taki 红色资料里的 just 加成是多少？',
+                         '红色资料里的 JUST 和 COMBO 的加成', '红色资料里的 just 加成和 combo 加成是多少？'):
+            for title, clause, expected in (
+                    ('甲', 'JUST', 0), ('其他演出', 'JUST', 0), ('红色演出', 'JUST', 1),
+                    ('红色演出', '甲中只有 JUST', 0), ('红色演出', 'LUCK', 0)):
+                source = f'# 红色资料\n## {title}\n{clause} 加成为 12%。'
+                with self.subTest(question=question, source=source):
+                    text, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+                    self.assertEqual(info['reply_confirmed'], expected, text)
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(question, [clause.split()[-1]], [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+                        self.assertEqual('12%' in text, bool(expected), text)
+        for prefix in ('Taki ', '立希，', ''):
+            question = prefix + 'JUST 加成是多少呀？'
+            for clause, label, expected in (('甲中只有 JUST', 'JUST', 0), ('其他演出的 COMBO', 'COMBO', 0),
+                                            ('JUST', 'JUST', 1)):
+                with self.subTest(question=question, clause=clause):
+                    text, count, done = self._known_reply(question, [label], [clause + ' 加成为 12%。'], link=0)
+                    self.assertEqual((count, done), (expected, expected), text)
+        valid = '## 红色演出\nJUST 加成为 12%。'
+        other = '## 其他演出\nJUST 加成为 13%。'
+        for parts in ((valid, other), (other, valid)):
+            source = '\n'.join(('# 红色资料', *parts))
+            text, count, done = self._known_reply('红色资料里的 just 加成是多少呀？', ['JUST'], [source], link=0)
+            self.assertEqual((count, done), (1, 1), text)
+            self.assertIn('12%', text)
+            self.assertNotIn('13%', text)
+
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('jp-red', '红券', '红券的领取条件为完成登记。', ('jp',)),
@@ -12837,6 +12869,44 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 text = plan['parts'][0]['text']
                 self.assertIn('焰环：持续14秒' if expect else '没查到', text)
                 self.assertNotIn('26秒', text)
+
+    def test_duration_distinguishes_probability_notices_from_later_time_changes(self):
+        from ournotes_bot.application.chat_agent import _site_duration_quote
+
+        question = '国际服焰环技能持续26秒吗？'
+        skill = dict(skills_complete=True, skills=[dict(name='焰环', description='持续14秒。')])
+        for title, text, valid in (
+                ('焰环触发概率调整', '焰环触发概率调整为30%。', True),
+                ('概率调整', '焰环触发概率调整为30%。感谢支持。', True),
+                ('概率调整', '焰环触发概率由20%调整为30%。其他内容不变。', True),
+                ('概率调整', '焰环触发概率上调5%（仅限国际服）。', True),
+                ('概率调整', '焰环触发概率提高5个百分点。', True),
+                ('概率调整', '焰环触发概率由20%调整为30%。感谢支持。改为20秒。', False),
+                ('焰环触发概率调整', '触发概率上调5%。持续时间改为20秒。', False),
+                ('焰环持续14秒', '公告正文。', True),
+                ('焰环调整为20秒', '', False)):
+            notice = dict(title=title, startAt=0, text=text, text_truncated=False)
+            rows = [dict(role='tool', tool_call_id=name, content=json.dumps(dict(
+                status='ok', data=dict(kind='detail', server='intl', fields=fields))))
+                for name, fields in (('site_search', notice), ('site_read', skill))]
+            seen = {name: ((name,), {}) for name in ('site_search', 'site_read')}
+            for pair in (rows, rows[::-1]):
+                with self.subTest(title=title, text=text, first=pair[0]['tool_call_id']):
+                    answer = _site_duration_quote(pair, seen, question, '是26秒。', followup=False)
+                    self.assertEqual(answer, '焰环：持续14秒。' if valid else '')
+
+    def test_cancel_only_accepts_a_particle_on_the_following_quantity_question(self):
+        from ournotes_bot.application.chat_agent import _task_cancel_instruction
+
+        question = '再确认红色资料里的 just 加成是多少'
+        for particle in '呀啊呢嘛吧哦噢哇啦':
+            with self.subTest(particle=particle):
+                followup = question + particle + '？'
+                self.assertEqual(_task_cancel_instruction('取消任务，' + followup), (question[3:], True))
+                self.assertEqual(_task_cancel_instruction('取消任务，再查' + followup[3:]), (question[3:], True))
+                for prefix in ('不要取消任务，', '是否取消任务，', '取消任务吗，'):
+                    self.assertIsNone(_task_cancel_instruction(prefix + followup))
+                self.assertIsNone(_task_cancel_instruction('取消任务，再确认是否已取消' + particle + '？'))
 
     def test_skill_duration_notice_clauses_separate_version_names_and_stat_changes(self):
         from ournotes_bot.application.chat_agent import _site_duration_quote

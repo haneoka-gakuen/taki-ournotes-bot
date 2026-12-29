@@ -1920,18 +1920,65 @@ def _bonus_query(text):
     return text
 
 
+@dataclass(frozen=True)
+class _BonusRequest:
+    color: str
+    names: tuple[str, ...]
+
+    @property
+    def metrics(self):
+        return tuple(name.casefold() for name in self.names)
+
+    @property
+    def owners(self):
+        return (self.color + '演出', self.color + '资料') if self.color else ()
+
+    def field(self, label):
+        """Only an explicitly named modifier may supply a missing field."""
+        name = _normalize_label(_REGION.sub('', _BOTH.sub('', label)))
+        for owner in self.owners:
+            if name.startswith(owner):
+                name = name[len(owner):].lstrip('里中的 ')
+                break
+        return name.removesuffix('加成').strip().removesuffix('的').strip()
+
+
 def _requested_bonus(question):
     if '加成' not in question:
         return None
-    asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', _normalize_label(_bonus_query(question)))))
-    return re.fullmatch(r'(?:日服|国际服)?(?:([\u3400-\u9fff]色)资料[里中]?的?)?\s*([a-z0-9]+)?\s*加成', asked)
+    # Identify the document and the requested fields independently of
+    # address terms and question endings. Never infer a field from the draft.
+    # Keep the user's spelling for missing items. Fold only comparison keys.
+    query = unicodedata.normalize('NFKC', _bonus_query(question)).strip()
+    query = re.sub(r'^(?:taki(?![a-z0-9_])|立希)[\s,、:]*', '', query, flags=re.I)
+    document = re.search(r'([\u3400-\u9fff]色)资料[里中]?的?', query)
+    if document:
+        asked = query[document.end():].strip()
+    else:
+        asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', query)))
+        asked = re.sub(r'^(?:日服|国际服)的?', '', asked)
+    fields, found, _ = asked.rpartition('加成')
+    if not found:
+        return None
+    metrics = {}
+    if fields.strip():
+        for item in _NAMED_LIST.split(fields):
+            metric = item.strip().removesuffix('加成').strip().removesuffix('的').strip()
+            if not re.fullmatch('[A-Za-z0-9]+', metric):
+                return None
+            metrics.setdefault(metric.casefold(), metric)
+    return _BonusRequest(document[1] if document else '', tuple(metrics.values()))
 
 
-def _bonus_owner(request, label, claim, context):
+def _bonus_owner(request, label, claim, context, section):
     """A modifier identifies the measure, not the object it belongs to."""
-    # The field matcher can isolate the predicate after 中只有. Verify
-    # every scope in the original quote before trusting that predicate.
-    allowed = (request[1] + '演出', request[1] + '资料') if request[1] else ()
+    # A document title cannot override a narrower section. Keep all
+    # enclosing scopes even when the excerpt starts with a bare field.
+    allowed = request.owners
+    for heading in section.splitlines():
+        title = _EXCHANGE_REGION.sub('', _normalize_label(heading)).rstrip(': ')
+        if title and title not in allowed and title != '加成' and request.field(title) not in request.metrics:
+            return False
     *scopes, clause = _EXCLUSIVE_SCOPE.split(_normalize_label(claim))
     if any(_EXCHANGE_REGION.sub('', part.strip(' ,')) not in allowed for part in scopes):
         return False
@@ -1940,15 +1987,15 @@ def _bonus_owner(request, label, claim, context):
     if not present or not modifier:
         # A bare metric is not evidence of a bonus. Leave non-English
         # fields of a generic request to the ordinary owner check.
-        return None if not request[2] and label.endswith('加成') else False
+        return None if not request.metrics and label.endswith('加成') else False
     # Compare normalized keys only. Preserve the source's spelling in the reply.
     metric = modifier[1]
-    if request[2] and request[2] != metric:
+    if request.metrics and metric not in request.metrics:
         return False
-    planned = _normalize_label(label).removesuffix('加成').strip()
+    planned = request.field(label)
     if planned and planned != metric:
         return False
-    owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ')
+    owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ').removesuffix('里').removesuffix('中')
     if not owner and not scopes and context.endswith(claim):
         # A bare modifier after a comma can inherit its owner's scope.
         # A new explicitly named statement binds its own value instead.
@@ -1958,12 +2005,23 @@ def _bonus_owner(request, label, claim, context):
             if owner:
                 break
     if not owner or _SCOPE_LINE.fullmatch(owner):
-        return bool(request[2] or planned)
+        return bool(request.metrics or planned)
     return owner in allowed and metric in ('just', 'combo', 'luck')
 
 
-def _matches_owner(question, label, claim, context, section):
+def _matches_owner(question, label, claim, context, section, *, bound=False):
     """Bind this field to its own subject, including a shared subject in a list."""
+    # A verified link or an incomplete question parse cannot authorize
+    # a conflicting English modifier or a different document owner.
+    if '加成' in question:
+        if request := _requested_bonus(question):
+            bonus = _bonus_owner(request, label, claim, context, section)
+            if bonus is not None:
+                return bonus
+        elif '色资料' in question and re.search(r'[a-zA-Z]+\s*的?\s*加成', claim):
+            return False
+    if bound:
+        return True
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
     effect_label = _REGION.sub('', _BOTH.sub('', label))
     if pair := _BOTH.match(query):
@@ -2193,18 +2251,12 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
         if wanted and (title != _REGION.sub('', _ASK_PREFIX.sub('', wanted[1]))
                        or not _positive_award(claim, wanted[2])):
             return False
-    # An abbreviated plan or a verified link must not change the
-    # requested modifier, even when the label omits the field entirely.
-    if request := _requested_bonus(question):
-        bonus = _bonus_owner(request, _REGION.sub('', _BOTH.sub('', label)), claim, context)
-        if bonus is not None:
-            return bonus
     # An elided exchange cap has its owner in the adjacent source context.
     if owner := _exchange_owner(question, label):
         return _EXCHANGE_REGION.sub('', context).startswith(owner)
     # With repeated properties both sides have already matched the same
     # catalogue identity. The last noun in a shared question cannot override it.
-    return bound or _matches_owner(question, label, claim, context, owners)
+    return _matches_owner(question, label, claim, context, owners, bound=bound)
 
 
 @dataclass(frozen=True)
@@ -2953,6 +3005,9 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
     """
     if not question:
         return None
+    if not row.get('entity_refs') and (request := _requested_bonus(question)) and request.metrics:
+        if metric := request.field(row['label']):
+            return metric in request.metrics
     name = _normalize_label(row['label'])
     if not re.fullmatch(r'[a-z0-9\u3400-\u9fff·・ \-]{1,32}', name) or re.search(r'\d{5}', name):
         return None
@@ -3194,7 +3249,9 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
     if not replacement:
         return text
     sources = [] if task.input_limited else _approved_sources(task, leases)
-    items = list(_asked_items(_document_field(_direct_measure_label(_bonus_query(replacement)))))
+    request = _requested_bonus(replacement)
+    items = ([m + '加成' for m in request.names] if request and request.metrics else
+             list(_asked_items(_document_field(_direct_measure_label(_bonus_query(replacement))))))
     quotes = []
     owner = ''
     missing = []
@@ -3465,6 +3522,8 @@ def _quantity_from_sources(task, sources, question, server):
             query = re.sub(r'在?(?:日服|国际服)的?[:：\s]*(?=持续时间)', '', query, count=1)
         query = re.sub(r'(?:是否有|有没有|有(?=领取上限吗))领取上限吗?[?。!]*$', '领取上限', query)
         label = _direct_measure_label(query)
+        if (request := _requested_bonus(question)) and request.metrics:
+            label = '、'.join(m + '加成' for m in request.names)
         if label and _QUESTION_LIST.search(label) and not task.turn_evidence_rejected:
             if requests := _effect_requests(area[0] + label if area else label):
                 result = _effect_reply(sources, question, server, requests)
@@ -3975,8 +4034,8 @@ class ResearchTask:
         if (len(proposed) == 1 and not targets and not self.turn_planned and not self.priority_only
                 and not proposed[0]['label'].strip() and proposed[0]['knowledge']
                 and not proposed[0]['entity_refs'] and not proposed[0]['fields']
-                and (request := _requested_bonus(question)) and request[2]):
-            proposed = [dict(proposed[0], label=request[2] + ' 加成')]
+                and (request := _requested_bonus(question)) and len(request.metrics) == 1):
+            proposed = [dict(proposed[0], label=request.names[0] + '加成')]
         narrowed = False
         if self.turn_quote_only_label:
             self.turn_evidence_rejected = True
@@ -4102,11 +4161,12 @@ class ResearchTask:
                 if (owner == name and _PROPERTY.fullmatch(field)
                         and self._asked_binding(question, field, ref, entity)):
                     label, bound = field, True
-        if (request := _requested_bonus(question)) and request[2]:
-            # Verify a short label against the full property, not just a
-            # matching token beside some other number in the same passage.
-            if _normalize_label(_REGION.sub('', label)) == request[2]:
-                label += ' 加成'
+        if (request := _requested_bonus(question)) and request.metrics and not entity:
+            metric = request.field(label)
+            if metric:
+                if metric not in request.metrics:
+                    return None
+                label = ''.join(_REGION.findall(label)) + metric + ' 加成'
         if not entity and label.endswith('效果') and (
                 slot := _EFFECT_LABEL.fullmatch(_scoped_effect_label(label, question, server))):
             query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())

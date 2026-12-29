@@ -9453,6 +9453,30 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
                         self.assertEqual('12%' in text, bool(expected), text)
 
+    def test_bonus_scope_survives_exclusive_clauses_and_chat_addressing(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        question = '红色资料里的 just 加成是多少？'
+        for prefix, subject, expected in (
+                ('', '甲中只有', 0), ('', '其他演出中仅有', 0), ('', '红色演出中只有', 1),
+                ('', '甲，', 0), ('', '红色演出，', 1), ('', '甲中只有红色演出的', 0),
+                ('/聊 ', '其他演出的', 0), ('<@123> ', '其他演出的', 0),
+                ('<@!123> ／聊 ', '红色演出的', 1)):
+            source = f'红色资料，{subject} JUST 加成为 12%。'
+            with self.subTest(prefix=prefix, source=source):
+                text, info = site_list_reply(ResearchTask(), [('jp', source)], prefix + question, 'jp')
+                self.assertEqual(info['reply_confirmed'], expected, text)
+                for label in ('JUST', 'just 加成', ''):
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(prefix + question, [label], [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+        for first, second in (('甲中只有 JUST 加成为13%', '红色演出中只有 JUST 加成为12%'),
+                              ('红色演出中只有 JUST 加成为12%', '甲中只有 JUST 加成为13%')):
+            text, count, done = self._known_reply(question, ['JUST'], [first + '，' + second + '。'], link=0)
+            self.assertEqual((count, done), (1, 1), text)
+            self.assertIn('12%', text)
+            self.assertNotIn('13%', text)
+
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('jp-red', '红券', '红券的领取条件为完成登记。', ('jp',)),
@@ -12842,6 +12866,32 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                             for i, fields in enumerate(entries)]
                     answer = _site_duration_quote(rows, seen, '国际服焰环技能持续26秒吗？', '是26秒。', followup=False)
                     self.assertEqual(answer, '焰环：持续14秒。' if body in independent else '')
+
+    def test_skill_duration_checks_auto_read_notice_details_in_either_order(self):
+        from ournotes_bot.application.chat_agent import _site_duration_quote
+
+        skill = dict(server='intl', fields=dict(
+            skills_complete=True, skills=[dict(name='焰环', description='持续14秒。')]))
+        notice = dict(title='公告', startAt=100, text='焰环改为20秒。', text_truncated=False)
+        detail = dict(kind='detail', server='intl', fields=notice)
+        candidates = dict(kind='candidates', server='intl', items=[dict(title='焰环技能持续20秒')])
+        for result, card, expected in (
+                (detail, skill, ''),
+                (dict(detail, fields=dict(notice, title='焰环改为20秒', text='详情见游戏。')), skill, ''),
+                (dict(detail, fields=dict(notice, text='焰环持续14秒', text_truncated=True)), skill, ''),
+                (dict(detail, server='jp'), skill, '焰环：持续14秒。'),
+                (dict(detail, fields=dict(notice, text='强化焰环改为20秒。')), skill, '焰环：持续14秒。'),
+                (dict(detail, fields=dict(notice, text='焰环技能持续20秒')), {}, '焰环技能持续20秒'),
+                (candidates, {}, ''),
+                (dict(candidates, fields=dict(notice, text='焰环技能持续20秒')), {}, '')):
+            rows = [dict(role='tool', tool_call_id=name,
+                         content=json.dumps(dict(status='ok', data=data)))
+                    for name, data in (('site_search', result), ('site_read', card))]
+            seen = {name: ((name,), {}) for name in ('site_search', 'site_read')}
+            for pair in (rows, rows[::-1]):
+                with self.subTest(result=result, first=pair[0]['tool_call_id']):
+                    answer = _site_duration_quote(pair, seen, '国际服焰环技能持续26秒吗？', '是26秒。', followup=False)
+                    self.assertEqual(answer, expected)
 
     def test_read_notice_title_can_contradict_but_not_establish_a_duration(self):
         from ournotes_bot.application.chat_agent import _site_duration_quote

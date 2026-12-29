@@ -1020,7 +1020,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
         if message['role'] != 'tool' or call_id not in seen:
             continue
         name = seen[call_id][0][0]
-        if name not in ('site_read', 'read_entity_fields'):
+        if name not in ('site_search', 'site_read', 'read_entity_fields'):
             continue
         result = json.loads(message['content'])
         data = result.get('data')
@@ -1030,6 +1030,11 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
             if row.get('server') != server:
                 continue
             fields = row.get('fields', {})
+            # A unique notice search can return the same detail as site_read.
+            # Candidate titles and summaries are not a read announcement.
+            notice = 'startAt' in fields and isinstance(fields.get('text'), str)
+            if name == 'site_search' and (row.get('kind') != 'detail' or not notice):
+                continue
             # Text and mechanics can be separate reads. A skill kind alone
             # cannot identify the card, even within the same publication.
             identity = row.get('entity_ref') or row.get('handle') or object()
@@ -1061,7 +1066,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                 values[matched[1]] = description
             # A read announcement's title can invalidate a quote, but a
             # title alone cannot establish the duration. Ignore card titles.
-            if name == 'site_read' and 'startAt' in fields and 'text' in fields and fields.get('title'):
+            if name in ('site_read', 'site_search') and notice and fields.get('title'):
                 notices.append((fields['title'], False, False))
             for key in ('body', 'text', 'description'):
                 body = fields.get(key)

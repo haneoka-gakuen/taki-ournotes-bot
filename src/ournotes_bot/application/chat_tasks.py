@@ -89,9 +89,12 @@ def _shared_value(clause):
     return _SHARED.search(clause, prefix.end() if prefix else 0)
 
 
+_EXCLUSIVE_SCOPE = re.compile(r'中(?:只有|仅有|仅)')
+
+
 def _exclusive_clause(clause):
     # Names in the introductory list cannot qualify the exclusive subject.
-    return re.split(r'中(?:只有|仅有|仅)', clause)[-1].strip()
+    return _EXCLUSIVE_SCOPE.split(clause)[-1].strip()
 
 
 def _field_clauses(sentence, label):
@@ -1768,6 +1771,14 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 if raw != sentence and not knowledge_passage_supports(raw, label, entity, server):
                     continue
                 while left and _RESTRICTION.search(parts[left-1][0].strip()):
+                    # A completed exclusive bonus applies to its own owner.
+                    # Do not attach it to another independently named bonus.
+                    previous = parts[left-1][0].strip()
+                    if (_EXCLUSIVE_SCOPE.search(previous) and _requested_bonus(question)
+                            and re.search(r'加成\s*[为是:：]?\s*[+-]?\d+(?:\.\d+)?\s*%$', previous)
+                            and re.match(r'[\u3400-\u9fff]+(?:的|中(?:只有|仅有|仅))\s*[a-zA-Z]+\s*加成',
+                                         parts[left][0].strip())):
+                        break
                     if (_SUBJECT.match(parts[left][0].strip().removeprefix('且'))
                             and _SUBJECT.match(parts[left-1][0].strip())
                             and _PREDICATE.search(parts[left-1][0])):
@@ -1901,16 +1912,30 @@ def _requested_measure_owners(query, field):
                 yield key.removesuffix(field).rstrip('的 ')
 
 
+def _bonus_query(text):
+    # Repeated chat commands and leading QQ mentions can survive routing.
+    # Discard only complete address tokens, never an arbitrary subject.
+    if '加成' in text:
+        return re.sub(r'^(?:<@!?[\w-]+>\s*|[/／]聊\s+)+', '', text.strip())
+    return text
+
+
 def _requested_bonus(question):
     if '加成' not in question:
         return None
-    asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', _normalize_label(question))))
+    asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', _normalize_label(_bonus_query(question)))))
     return re.fullmatch(r'(?:日服|国际服)?(?:([\u3400-\u9fff]色)资料[里中]?的?)?\s*([a-z0-9]+)?\s*加成', asked)
 
 
-def _bonus_owner(request, label, claim):
+def _bonus_owner(request, label, claim, context):
     """A modifier identifies the measure, not the object it belongs to."""
-    prefix, present, _ = _exclusive_clause(_normalize_label(claim)).partition('加成')
+    # The field matcher can isolate the predicate after 中只有. Verify
+    # every scope in the original quote before trusting that predicate.
+    allowed = (request[1] + '演出', request[1] + '资料') if request[1] else ()
+    *scopes, clause = _EXCLUSIVE_SCOPE.split(_normalize_label(claim))
+    if any(_EXCHANGE_REGION.sub('', part.strip(' ,')) not in allowed for part in scopes):
+        return False
+    prefix, present, _ = clause.lstrip(' ,').partition('加成')
     modifier = re.search(r'([a-z0-9]+)\s*的?\s*$', prefix)
     if not present or not modifier:
         # A bare metric is not evidence of a bonus. Leave non-English
@@ -1924,10 +1949,17 @@ def _bonus_owner(request, label, claim):
     if planned and planned != metric:
         return False
     owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ')
+    if not owner and not scopes and context.endswith(claim):
+        # A bare modifier after a comma can inherit its owner's scope.
+        # A new explicitly named statement binds its own value instead.
+        for part in reversed(_normalize_label(context[:-len(claim)]).strip(' ,').split(',')):
+            lead = re.split(r'[a-z0-9]+\s*的?\s*加成', part, maxsplit=1)[0]
+            owner = _EXCHANGE_REGION.sub('', lead.strip()).rstrip('的: ')
+            if owner:
+                break
     if not owner or _SCOPE_LINE.fullmatch(owner):
         return bool(request[2] or planned)
-    return (bool(request[1]) and owner in (request[1] + '演出', request[1] + '资料')
-            and metric in ('just', 'combo', 'luck'))
+    return owner in allowed and metric in ('just', 'combo', 'luck')
 
 
 def _matches_owner(question, label, claim, context, section):
@@ -2164,7 +2196,7 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
     # An abbreviated plan or a verified link must not change the
     # requested modifier, even when the label omits the field entirely.
     if request := _requested_bonus(question):
-        bonus = _bonus_owner(request, _REGION.sub('', _BOTH.sub('', label)), claim)
+        bonus = _bonus_owner(request, _REGION.sub('', _BOTH.sub('', label)), claim, context)
         if bonus is not None:
             return bonus
     # An elided exchange cap has its owner in the adjacent source context.
@@ -3162,7 +3194,7 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
     if not replacement:
         return text
     sources = [] if task.input_limited else _approved_sources(task, leases)
-    items = list(_asked_items(_document_field(_direct_measure_label(replacement))))
+    items = list(_asked_items(_document_field(_direct_measure_label(_bonus_query(replacement)))))
     quotes = []
     owner = ''
     missing = []
@@ -3415,7 +3447,7 @@ def unplanned_quantity_reply(task, leases, question, server):
 
 def _quantity_from_sources(task, sources, question, server):
     if not task.input_limited and sources:
-        query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())
+        query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', _bonus_query(question)).strip())
         query = re.sub(r'^(?:那(?:么)?|再)?(?:换成|改成|切到)?(?=日服|国际服)', '', query)
         query = _document_field(query)
         if area := _REGION.match(query):

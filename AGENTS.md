@@ -4,7 +4,7 @@
 
 按影响验证用户实际入口。共用行为用同一输入核对各入口。检查方法见[开发指南](docs/DEV_GUIDE.md)。
 
-改动聊天、模型装配或纯查询依赖前，先看[聊天执行边界](docs/CHAT_AGENT_ARCHITECTURE.md#chat-imports)和[架构检查](docs/ARCHITECTURE.md)。跨目录改动也要运行 `python -B scripts/check_architecture.py`。存量例外只适用于登记的依赖和符号。
+改动聊天、模型装配或纯查询依赖前，先看[聊天执行边界](docs/CHAT_AGENT_ARCHITECTURE.md#chat-imports)和[架构检查](docs/ARCHITECTURE.md)。凡改动 Agent 决策、工具调度、证据投影或答复收口，包括跨目录调用方，须遵循 [Agent 专项约定](src/ournotes_bot/agent/AGENTS.md)。跨目录改动也要运行 `python -B scripts/check_architecture.py`。存量例外只适用于登记的依赖和符号。
 
 新增或改动图片、配文时先读 [DESIGN.md](DESIGN.md)。默认沿用最近确认的同类成图。查询或数据更新也要检查新增文字。用同一输入对照群聊缩略图、360 像素宽整图和原图，不用缩字或脚注迁就新字段。
 

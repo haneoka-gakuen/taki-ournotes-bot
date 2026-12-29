@@ -973,6 +973,77 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
             runtime.usage.check_primary(named['day'],case.snapshot.profile,0)
 
 
+    async def test_deleted_memory_stops_pending_publication_but_keeps_receipt_and_charge(self):
+        for removed in ('native1', 'unrelated'):
+            with self.subTest(removed=removed):
+                c = await self.fixture()
+                backend = c.backend
+                agent = backend.model_runtime.agent
+                c.client.request.return_value = c.result('先练这段')
+                first, _ = await c.prepare_native('/聊 先练哪段')
+                c.event(first, 'intent')
+                c.event(first, 'ack')
+                c.now += .01
+                c.client.request.return_value = c.result('再练下一段')
+                plan, attempts = await c.prepare_native('/聊 然后呢', seq=2)
+                delivery = plan['delivery_id']
+                work = backend.works[delivery]
+                before = [backend.model_runtime.usage.get(i) for i in attempts]
+                self.assertEqual(c.event(plan, 'intent')['permission'], 'granted')
+                payload = json.loads(agent.store.final_candidate(delivery, '0')['payload'])
+                self.assertIn('native1', {row['message_id'] for row in payload['sources']})
+                agent.forget(work.request.scope, [removed])
+                await asyncio.gather(work.task, return_exceptions=True)
+                self.assertIsNone(agent.store.final_candidate(delivery, '0'))
+                self.assertEqual(backend.ledger.projection_rows(delivery)[0]['state'], 'blocked')
+                self.assertFalse(c.event(plan, 'ack')['duplicate'])
+                self.assertTrue(c.event(plan, 'ack')['duplicate'])
+                agent.recovery.recover()
+                self.assertIsNone(agent.store.projected(delivery, '0'))
+                self.assertEqual(backend.ledger.projection_rows(delivery)[0]['receipt'], 'success')
+                self.assertEqual([backend.model_runtime.usage.get(i) for i in attempts], before)
+
+    async def test_expiry_remains_final_after_clock_moves_back(self):
+        c = await self.fixture()
+        backend = c.backend
+        c.client.request.return_value = c.result('先练这段')
+        plan, _ = await c.prepare_native('/聊 先练哪段')
+        work = backend.works[plan['delivery_id']]
+        store = backend.model_runtime.agent.store
+        clock = store.clock
+        expires = work.chat_final_expires
+        self.assertIsNotNone(expires)
+        ticks = iter((clock(), expires))
+        with patch.object(store, 'clock', side_effect=lambda: next(ticks, clock())):
+            self.assertFalse(backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+            self.assertFalse(backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+            with self.assertRaises(ProtocolError) as error:
+                c.event(plan, 'intent')
+            self.assertEqual(error.exception.code, 'inactive_delivery')
+
+    async def test_expired_generation_stops_before_staging(self):
+        c = await self.fixture()
+        backend = c.backend
+        agent = backend.model_runtime.agent
+        c.client.request.return_value = c.result('已过期的答复')
+        run = agent.run
+
+        async def expire(work, *args, **kwargs):
+            answer = await run(work, *args, **kwargs)
+            work.content_deadline = time.monotonic() - 1
+            return answer
+
+        with (patch.object(agent, 'run', side_effect=expire),
+              patch.object(backend.conversations, 'capture', wraps=backend.conversations.capture) as capture,
+              patch.object(agent.recovery, 'stage', wraps=agent.recovery.stage) as stage,
+              patch.object(backend.ledger, 'prepared', wraps=backend.ledger.prepared) as prepared):
+            with self.assertRaisesRegex(AssertionError, 'native stopped: expired'):
+                await c.prepare_native('/聊 排练哪一段')
+        for operation in (capture, stage, prepared):
+            operation.assert_not_called()
+        self.assertEqual(agent.store.db.execute('SELECT COUNT(*) FROM chat_final_candidates').fetchone()[0], 0)
+
+
 class ChatBillingCompatibilityTests(unittest.TestCase):
     setUp = fixtures.WeightedUsageTests.setUp
 

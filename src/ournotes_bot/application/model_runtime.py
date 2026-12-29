@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from functools import partial
+from types import MappingProxyType
 import json
 import logging
 import re
@@ -191,6 +192,165 @@ def combo_comparison(question,leases):
     primary,tie=rows.pop()
     return (f'COMBO 区间先比较{primary}；相同时比较{tie}。{note}'
             f'{carry}。因此，满连不保证第一；具体这局落后在哪一项，需要核对单局数据。')
+
+
+@dataclass(frozen=True, slots=True)
+class _Stopped:
+    """Waiting for host cancellation does not grant the ability to signal it."""
+
+    wait: object
+
+
+@dataclass(frozen=True, slots=True)
+class Hooks:
+    """Host operations bound to one admitted turn, never a second execution owner."""
+
+    _runtime: object = field(repr=False)
+    _work: object = field(repr=False)
+    _user: str = field(repr=False)
+    _group: str | None = field(repr=False)
+    _deadline: float
+    model_snapshot: object = field(init=False, repr=False)
+
+    def __post_init__(self):
+        # The model key and other users' bindings remain in the host configuration.
+        snapshot = self._work.model_snapshot
+        profile = replace(snapshot.profile, api_key='host-managed')
+        object.__setattr__(self, 'model_snapshot', replace(snapshot, profile=profile,
+                           bindings=(), groups=(), group_admissions=(), identity_namespace=()))
+
+    request = property(lambda hooks: hooks._work.request)
+    delivery = property(lambda hooks: hooks._work.delivery)
+    text_limit = property(lambda hooks: hooks._work.text_limit)
+    anchor = property(lambda hooks: hooks._work.anchor is not None)
+    missing_anchor = property(lambda hooks: hooks._work.missing_anchor)
+    budget_fallback = property(lambda hooks: hooks._work.budget_fallback)
+    chat_pilot = property(lambda hooks: hooks._work.chat_pilot)
+    hermes_chat = property(lambda hooks: hooks._work.hermes_chat)
+    hermes_pilot = property(lambda hooks: hooks._work.hermes_pilot)
+    hermes_native_fallback = property(lambda hooks: hooks._work.hermes_native_fallback)
+    continuation = property(lambda hooks: hooks._work.continuation)
+    addressed_background = property(lambda hooks: hooks._work.addressed_background)
+    addressed_context_grant = property(lambda hooks: hooks._work.addressed_context_grant)
+    chat_additions = property(lambda hooks: hooks._work.chat_additions)
+    chat_addition_images = property(lambda hooks: hooks._work.chat_addition_images)
+    chat_addition_image_error = property(lambda hooks: hooks._work.chat_addition_image_error)
+    proactive = property(lambda hooks: hooks._work.proactive)
+    proactive_authority = property(lambda hooks: hooks._work.proactive_authority)
+    service_policy = property(lambda hooks: hooks._work.service_policy)
+    service_request_id = property(lambda hooks: hooks._work.service_request_id)
+    turn_budget = property(lambda hooks: hooks._work.turn_budget)
+    model_attempt_limit = property(lambda hooks: hooks._work.model_attempt_limit)
+    model_started_at = property(lambda hooks: hooks._work.model_started_at)
+    model_attempts = property(lambda hooks: hooks._work.model_attempts)
+    active = property(lambda hooks: hooks._work.active)
+    ended = property(lambda hooks: _Stopped(hooks._work.ended.wait))
+    content_deadline = property(lambda hooks: hooks._work.content_deadline)
+
+    def shorten_deadline(self, value):
+        work = self._owner(self._work.chat_state)
+        work.content_deadline = min(work.content_deadline, value)
+
+    def _owner(self, state):
+        require(self._work.chat_state is state and state.hooks is self, 'policy_denied')
+        return self._work
+
+    def _billing(self, state, user, group):
+        work = self._owner(state)
+        require(work.active and not work.ended.is_set() and (user, group) == (self._user, self._group),
+                'policy_denied')
+        return work
+
+    def check(self, state, deadline, leases=()):
+        self._runtime.check(self._owner(state), min(deadline, self._deadline), leases)
+
+    def reserve(self, state, attempt, user, group, bound, *, lightweight_stage=None, max_output_tokens=None):
+        work = self._billing(state, user, group)
+        self._runtime.reserve(work, attempt, user, group, bound, lightweight_stage=lightweight_stage,
+                              max_output_tokens=max_output_tokens)
+
+    def release(self, attempt, reason):
+        # Failed preflight can leave no reservation. Never release a different turn.
+        work = self._owner(self._work.chat_state)
+        require(reason in ('final_not_needed', 'generation_not_needed'), 'invalid_reservation')
+        charge = work.service_request_id or work.request.request_id
+        self._runtime.usage.release(attempt, reason, request_id=charge)
+
+    async def attempt(self, state, messages, tools, user, group, deadline, leases=(), **options):
+        work = self._billing(state, user, group)
+        require(not {'service_policy', 'billing_request_id', 'summary_source_ids'}.intersection(options),
+                'invalid_reservation')
+        return await self._runtime.attempt(work, messages, tools, user, group, min(deadline, self._deadline),
+                                           leases, **options)
+
+    def input_bound(self, state, messages, tools):
+        return self._runtime.input_bound(self._owner(state), messages, tools)
+
+    def lightweight_request(self, state, messages, generation, *, check_bound=True):
+        profile, _, bound = self._runtime.lightweight_request(
+            self._owner(state), messages, generation, check_bound=check_bound)
+        return replace(profile, api_key='host-managed'), None, bound
+
+    def closing_output(self, profile):
+        return self._runtime.closing_output(profile)
+
+    def proactive_charge_denied(self, state, exc):
+        self._runtime.proactive_charge_denied(self._owner(state), exc)
+
+    async def summary(self, state, deadline, *, after_ms):
+        return await self._runtime.agent.maybe_summary(self._owner(state), min(deadline, self._deadline),
+                                                       after_ms=after_ms)
+
+    def decision(self, state, text, *, check_recent=False):
+        return self._runtime.agent.proactive.decision(self._owner(state), text, check_recent=check_recent)
+
+    def parse_decision(self, state, text, *, check_recent=False):
+        return self._runtime.agent.proactive.parse_decision(self._owner(state), text, check_recent=check_recent)
+
+    def commit_decision(self, state, decision):
+        return self._runtime.agent.proactive.commit_decision(self._owner(state), decision)
+
+    def quoted_page(self):
+        anchor = self._work.anchor
+        snapshot = self._runtime.backend.conversations.snapshots.get(anchor.snapshot_id) if anchor else None
+        require(snapshot is not None and 0 <= anchor.page < len(snapshot.pages), 'context_expired')
+        page = snapshot.pages[anchor.page]
+        return snapshot.chat, page.text, tuple(page.evidence)
+
+    def clock(self):
+        return self._runtime.backend.clock()
+
+    def trace(self, kind, **data):
+        self._runtime.backend.diagnostics.chat_event(self.request.request_id, kind, self.clock(), **data)
+
+    def query_repository(self):
+        return self._runtime.backend.query_repository()
+
+    @property
+    def has_knowledge(self):
+        return self._runtime.backend.knowledge is not None
+
+    def valid_sources(self, leases):
+        service = self._runtime.backend.knowledge
+        return service is not None and service.validate_current(leases)
+
+    def knowledge_revision(self):
+        service = self._runtime.backend.knowledge
+        return service.approved_set_revision if service is not None else None
+
+    def approved_sources(self, proofs):
+        # Only expose documents represented in the current model-visible evidence.
+        allowed = getattr(self._runtime.backend.knowledge, 'allowed', None)
+        if not isinstance(allowed, dict):
+            return None
+        return MappingProxyType({c.doc_id: allowed[c.doc_id] for proof in proofs
+                                 for c in proof.chunks if c.doc_id in allowed})
+
+    def vision(self):
+        return self._runtime.capabilities_for(self._work).vision(self._work.model_snapshot)
+
+    def web(self):
+        return self._runtime.capabilities_for(self._work).web(self._work.model_snapshot)
 
 
 class ModelRuntime:
@@ -591,6 +751,25 @@ class ModelRuntime:
         except asyncio.TimeoutError:
             return failure('execution_timeout')
 
+    def _chat_principal(self, work):
+        request = work.request
+        if work.proactive is not None and not work.continuation:
+            user = self.usage.key('service', request.instance_id, request.app_id, request.conversation_id,
+                                  work.service_policy.service_subject_id, 'proactive')
+        else:
+            user = self.usage.key('user', work.model_subject)
+        group = self.usage.key('group', request.conversation_id) if request.kind == 'group' else None
+        return user, group
+
+    def bind_chat(self, work, user, group, deadline):
+        state = work.chat_state
+        require(work.active and not work.ended.is_set() and work.chat and work.native_claimed
+                and state.hooks is None and self.backend.works.get(work.delivery) is work
+                and (user, group) == self._chat_principal(work), 'policy_denied')
+        work.model_attempt_limit = self.agent.budget_for(work).model_calls
+        state.hooks = Hooks(self, work, user, group, deadline)
+        return state
+
     async def prepare_chat(self,work,question):
         try:
             require(bool(question or work.request.attachments or work.request.quoted_text
@@ -601,11 +780,7 @@ class ModelRuntime:
             require(work.model_snapshot is not None and (work.model_subject is not None or work.proactive is not None),'model_not_configured')
             require(not work.native_claimed,'multiple_ai_requests')
             work.native_claimed=True
-            if work.proactive is not None and not getattr(work,'continuation',False):
-                user=self.usage.key('service',work.request.instance_id,work.request.app_id,work.request.conversation_id,
-                    work.service_policy.service_subject_id,'proactive')
-            else:user=self.usage.key('user',work.model_subject)
-            group=self.usage.key('group',work.request.conversation_id) if work.request.kind=='group' else None
+            user, group = self._chat_principal(work)
             async def operation(deadline):
                 # A reviewed replacement may close the work just after it receives a slot.
                 if work.proactive is not None:

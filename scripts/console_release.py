@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import subprocess
 import tarfile
 import zipfile
 
@@ -22,6 +24,8 @@ SOURCE_METADATA = {
 INPUTS_SHA = '40eea95ef2fb80d9bc0f675065276ee12b7428588c19bfbc3172d9e13ca99888'
 NATIVE_SHA = '2528c930b780a24079c04c94f92db33787fff19eef6c1fed5de7ad3efddfbdb4'
 PACKAGE = 'node_modules/@koishijs/plugin-console'
+ASSETS = 'node_modules/taki-console-assets'
+PROJECT_CONFIG = ('package.json', 'package-lock.json')
 CACHE_SPEC = 'file:compat/cache-content-type'
 CACHE_FILES = {
     'LICENSE': 'fbeaf669089d0b5f9b44ebfa64050b53fa4ef2419f9c781bab5f54e4e3b1e588',
@@ -38,6 +42,110 @@ def digest(data):
 
 def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _project_files(gateway, *, installed=False):
+    """Only copied project inputs, never the preview, compiled lib or registry tree."""
+    paths = [gateway / name for name in PROJECT_CONFIG]
+    paths.extend(gateway.glob('*.cjs'))
+    directories = ('console', 'scripts', ASSETS) if installed else ('console', 'scripts')
+    for directory in directories:
+        root = gateway / directory
+        if not root.is_dir() or root.is_symlink():
+            raise ValueError('Missing or linked gateway directory: ' + directory)
+        paths.extend(root.rglob('*'))
+    files = {}
+    for path in paths:
+        name = path.relative_to(gateway).as_posix()
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError('Missing or linked gateway input: ' + name)
+        if path.is_file():
+            files[name] = digest(path.read_bytes())
+    return files
+
+
+def _archive_project_files(stream, prefix):
+    files = {}
+    directories = {prefix + name for name in ('koishi', 'koishi/console', 'koishi/scripts')}
+    with tarfile.open(fileobj=stream, mode='r|*') as archive:
+        for member in archive:
+            if member.isdir() and member.name == prefix.rstrip('/'):
+                continue
+            path = PurePosixPath(member.name)
+            if (not member.name.startswith(prefix) or path.as_posix() != member.name
+                    or '..' in path.parts or '\\' in member.name):
+                raise ValueError('Unexpected project source path: ' + member.name)
+            if member.name in directories:
+                if not member.isdir():
+                    raise ValueError('Non-directory project source: ' + member.name)
+                continue
+            if not member.name.startswith(prefix + 'koishi/'):
+                continue
+            name = member.name[len(prefix + 'koishi/'):]
+            if not (name.startswith(('console/', 'scripts/')) or name in PROJECT_CONFIG
+                    or '/' not in name and name.endswith('.cjs')):
+                continue
+            if name in files or not (member.isfile() or member.isdir()):
+                raise ValueError('Duplicate or nonregular project source: ' + name)
+            files[name] = None if member.isdir() else digest(archive.extractfile(member).read())
+    return {name: value for name, value in files.items() if value is not None}
+
+
+def _compare_inputs(expected, actual, label):
+    for name in sorted(expected.keys() | actual.keys()):
+        if expected.get(name) != actual.get(name):
+            raise ValueError(label + ' differs from target source: ' + name)
+
+
+def project_inputs(checkout, python_bundle, commit):
+    """Use the independent target tree, never a list supplied by the candidate."""
+    if not re.fullmatch('[0-9a-f]{40}', commit):
+        raise ValueError('Invalid project source commit')
+    prefix = 'taki-ournotes-bot-' + commit + '/'
+    if (checkout / '.git').exists():
+        # A dirty checkout or a different HEAD must not redefine a rollback target.
+        raw = subprocess.check_output([
+            'git', '--no-replace-objects', 'archive', '--format=tar', '--prefix=' + prefix, commit, '--',
+            'koishi/console', 'koishi/scripts', ':(glob)koishi/*.cjs', *('koishi/' + n for n in PROJECT_CONFIG),
+        ], cwd=checkout)
+        expected = _archive_project_files(io.BytesIO(raw), prefix)
+    else:
+        # Like the backend measurements, an exported checker requires the trusted
+        # source distribution for this commit, separate from the extracted payload.
+        expected = _project_files(checkout / 'koishi')
+    with zipfile.ZipFile(python_bundle) as bundle:
+        if any(bundle.namelist().count(name) != 1 for name in ('manifest.json', 'source.tar.gz')):
+            raise ValueError('Expected one paired project source archive and manifest')
+        manifest = json.loads(bundle.read('manifest.json'))
+        if manifest['commit'] != commit:
+            raise ValueError('Paired project source commit mismatch')
+        if 'files' in manifest:
+            checksum = hashlib.sha256()
+            with bundle.open('source.tar.gz') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    checksum.update(block)
+            if checksum.hexdigest() != manifest['files'].get('source.tar.gz'):
+                raise ValueError('Paired project source digest mismatch')
+        with bundle.open('source.tar.gz') as stream:
+            _compare_inputs(expected, _archive_project_files(stream, prefix), 'Paired source archive')
+    # copytree dereferences the file:console npm link. The state probe reads
+    # console/ directly, whereas console.cjs serves the installed copy.
+    return {**expected, **{ASSETS + '/' + name.removeprefix('console/'): value
+                           for name, value in expected.items() if name.startswith('console/')}}
+
+
+def verify_project_files(gateway, expected):
+    _compare_inputs(expected, _project_files(gateway, installed=True), 'Packaged gateway')
+    version = read(gateway / 'package-lock.json')['packages'][PACKAGE]['version']
+    if read(gateway / PACKAGE / 'package.json')['version'] != version:
+        raise ValueError('Installed Console version differs from target lock')
+    required = {'console/index.js', 'console/package.json', 'console.cjs', 'run.cjs', 'scripts/probe.cjs'}
+    if version == PACKAGE_VERSION:
+        required.update(('scripts/console-state-probe.cjs', 'scripts/console-rpc-probe.cjs',
+                         'scripts/fixtures/http-v2.json'))
+    if missing := required - expected.keys():
+        raise ValueError('Missing project source: ' + min(missing))
+    return version
 
 
 def tar_files(data, identical_aliases=None):

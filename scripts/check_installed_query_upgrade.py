@@ -1,5 +1,5 @@
 # L3
-# Input: An isolated Python installation containing the built distribution.
+# Input: The source tree beside this script and its isolated installed distribution.
 # Output: Installed module/resource/history smoke-check result; no game-data fetch.
 # Pos: Scripts / release validation; see L2.md.
 # Effects: Temporary SQLite fixture only, no external network or production configuration.
@@ -11,6 +11,45 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+
+
+def _check_agent_inventory(source, installed, code_files, query_code_files):
+    """Compare the checkout (or offline source archive) with the actual installation."""
+    def modules(package):
+        assert package.is_dir(), f"missing package directory: {package}"
+        root = package / "agent"
+        assert not root.is_symlink() and root.resolve().is_relative_to(package.resolve()), "invalid Agent directory"
+        names = set()
+        for path in root.rglob("*"):
+            assert not path.is_symlink() and path.resolve().is_relative_to(root.resolve()), f"invalid Agent path: {path}"
+            if path.suffix == ".py" and path.is_file():
+                names.add(path.relative_to(package).as_posix())
+        return names
+
+    expected, actual = modules(source), modules(installed)
+    assert not expected - actual, f"missing installed Agent files: {sorted(expected - actual)}"
+    assert not actual - expected, f"unexpected installed Agent files: {sorted(actual - expected)}"
+
+    # Backend reads both inventories relative to application/, including ../ paths.
+    def agent_entries(names):
+        for name in names:
+            base = installed.resolve()
+            assert not Path(name).anchor and "\\" not in name, f"invalid inventory path: {name}"
+            path = (base / "application" / name).resolve()
+            assert path.is_relative_to(base), f"inventory path outside package: {name}"
+            if path.is_relative_to(base / "agent"):
+                yield path.relative_to(base).as_posix()
+
+    listed = set()
+    for name in agent_entries(code_files):
+        assert name in actual, f"stale Agent entry in CODE_FILES: {name}"
+        assert name not in listed, f"duplicate Agent entry in CODE_FILES: {name}"
+        listed.add(name)
+    assert not actual - listed, f"missing from CODE_FILES: {sorted(actual - listed)}"
+    for name in agent_entries(query_code_files):
+        raise AssertionError(f"Agent entry in QUERY_CODE_FILES: {name}")
+    for name in sorted(expected):
+        assert (source / name).read_bytes() == (installed / name).read_bytes(), f"different installed Agent file: {name}"
 
 
 def main():
@@ -25,7 +64,13 @@ def main():
             raise AssertionError("installed smoke check must stay offline")
     sys.addaudithook(offline)
     root = Path(__file__).resolve().parents[1]
-    modules = ('application.chat_capabilities', 'application.story_service', 'application.story_cli', 'domain.story', 'sources.story_files', 'query.story_retrieval', 'domain.chat_memory', 'domain.chat_images', 'sources.chat_images', 'application.chat_jobs', 'application.proactive_chat', 'application.chat_proactive_runtime',
+    distribution = importlib.metadata.distribution("taki-ournotes-bot")
+    from ournotes_bot.application import backend_sources
+    installed = Path(distribution.locate_file("ournotes_bot")).resolve()
+    assert Path(backend_sources.__file__).resolve() == installed / "application/backend_sources.py", "wrong inventory location"
+    _check_agent_inventory(root / "src/ournotes_bot", installed, backend_sources.CODE_FILES, backend_sources.QUERY_CODE_FILES)
+    modules = ('agent', 'agent.dispatch', 'agent.evidence', 'agent.planning', 'agent.response',
+               'application.chat_capabilities', 'application.story_service', 'application.story_cli', 'domain.story', 'sources.story_files', 'query.story_retrieval', 'domain.chat_memory', 'domain.chat_images', 'sources.chat_images', 'application.chat_jobs', 'application.proactive_chat', 'application.chat_proactive_runtime',
                "domain.chat", "application.chat_agent", "application.chat_context", "application.chat_store",
                "application.runtime_tasks", "application.notice_gateway", "application.notice_reports", "application.data_owner", "application.backend_bootstrap", "application.backend", "application.backend_protocol", "application.delivery_ledger", "application.replies", "application.reply_preparation", "query.continuation", "query.field_query", "sources.cutoff_history",
                "sources.cutoff_sampler", "rendering.cutoff_trends", "platforms.qq.qq",
@@ -68,7 +113,6 @@ def main():
     sticker = _prepare_reply("ycm", None, None)
     assert hashlib.sha256(sticker.image).hexdigest() == "7fe4279e35e38e16a149d1a222a1d54bb325653f0f0bad05832152f9cf0e744e"
     assert sticker.original_size and sticker.context is None
-    distribution = importlib.metadata.distribution("taki-ournotes-bot")
     from ournotes_bot.query.entity_lexicon import _default_alias_file
     alias_file = _default_alias_file().resolve()
     assert alias_file.is_file(), "missing installed resource: query_aliases.json"

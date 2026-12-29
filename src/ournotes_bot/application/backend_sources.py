@@ -96,3 +96,14 @@ MUSIC_FILES = ('../query/song_selection.py', '../query/song_recommendation.py',
                '../query/song_metrics.py', '../sources/haneoka/song_metrics.py')
 CODE_FILES += ('chat_tool_trace.py', 'song_scope.py', 'song_practice_index.py') + MUSIC_FILES
 QUERY_CODE_FILES += MUSIC_FILES + ('song_practice_index.py',)
+# Keep the established digest order and append the shared parser inputs.
+SONG_QUERY_FILES = ('../natural_query/local_query.py', '../query/song_conditions.py',
+                    '../query/song_parameters.py', '../query/song_identity.py',
+                    '../query/song_analysis.py', '../query/song_analysis_intent.py')
+CODE_FILES += SONG_QUERY_FILES
+QUERY_CODE_FILES += SONG_QUERY_FILES
+
+# Agent decisions are specific to the personal backend. Keep query-only starts independent.
+AGENT_FILES = ('../agent/__init__.py', '../agent/dispatch.py', '../agent/evidence.py',
+               '../agent/planning.py', '../agent/response.py')
+CODE_FILES += AGENT_FILES

@@ -55,6 +55,27 @@ SDIST_REQUIRED = SDIST_BUILD_JSON | {
 MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mp3"}
 
 
+def check_agent_modules(names, *, source):
+    """Compare full package paths. A same-named module elsewhere is not a substitute."""
+    package = Path(__file__).resolve().parents[1] / "src" / "ournotes_bot"
+    expected = {p.relative_to(package).as_posix() for p in (package / "agent").rglob("*.py") if p.is_file()}
+    if "agent/__init__.py" not in expected:
+        raise ValueError("missing Agent package in release source")
+    found = set()
+    for name in names:
+        parts = PurePosixPath(name).parts
+        if source:
+            parts = parts[2:] if len(parts) > 2 and parts[1] == "src" else ()
+        if parts[:2] != ("ournotes_bot", "agent") or not name.endswith(".py"):
+            continue
+        module = "/".join(parts[1:])
+        if module in found or ".." in parts:
+            raise ValueError(f"ambiguous Agent module: {name}")
+        found.add(module)
+    if expected != found:
+        raise ValueError(f"Agent modules differ: missing={sorted(expected - found)}, extra={sorted(found - expected)}")
+
+
 def check(path: Path) -> None:
     if path.name.endswith(".whl"):
         with zipfile.ZipFile(path) as archive:
@@ -65,6 +86,7 @@ def check(path: Path) -> None:
     else:
         raise ValueError("unsupported release archive")
 
+    check_agent_modules(names, source=path.name.endswith(".tar.gz"))
     aliases = False
     code = False
     documents: set[str] = set()

@@ -15,12 +15,12 @@ import zipfile
 
 try:
     from scripts.console_release import (PACKAGE_VERSION, SOURCE_METADATA, VENDOR_FILES,
-                                         installed_npm_materials, verify_downstream, verify_downstream_materials,
-                                         verify_source_vendor)
+                                         installed_npm_materials, project_inputs, verify_downstream,
+                                         verify_downstream_materials, verify_project_files, verify_source_vendor)
 except ModuleNotFoundError:
     from console_release import (PACKAGE_VERSION, SOURCE_METADATA, VENDOR_FILES,
-                                 installed_npm_materials, verify_downstream, verify_downstream_materials,
-                                 verify_source_vendor)
+                                 installed_npm_materials, project_inputs, verify_downstream,
+                                 verify_downstream_materials, verify_project_files, verify_source_vendor)
 
 ROOT = Path(__file__).resolve().parents[1]
 APPLICATION = ROOT / 'src/ournotes_bot/application'
@@ -181,10 +181,7 @@ def build(python_artifact, node, output):
                 raise ValueError('Python bundle commit mismatch')
     else:
         raise ValueError('Use the existing verified Python offline zip')
-    identity = json.loads(subprocess.check_output([str(node),'-e',
-        'console.log(JSON.stringify({version:process.version,platform:process.platform,arch:process.arch}))'],text=True))
-    if identity['version'] != 'v24.19.0': raise ValueError('Unexpected Node version')
-    package=json.loads((ROOT/'koishi/node_modules/@koishijs/plugin-console/package.json').read_text())
+    package=json.loads((ROOT/'koishi/node_modules/@koishijs/plugin-console/package.json').read_bytes())
     downstream=package['version']==PACKAGE_VERSION
     if not downstream and package['version']!='5.30.11':
         raise ValueError('Unknown Console component version')
@@ -217,11 +214,17 @@ def build(python_artifact, node, output):
             shutil.copy2(ROOT/'koishi'/name,gateway/name)
         if downstream:
             verify_downstream(gateway)
+        python=stage/'python'/python_artifact.name;python.parent.mkdir();shutil.copy2(python_artifact,python)
+        inputs = project_inputs(ROOT, python, commit)
+        verify_project_files(gateway, inputs)
+        identity = json.loads(subprocess.check_output([str(node),'-e',
+            'console.log(JSON.stringify({version:process.version,platform:process.platform,arch:process.arch}))'],text=True))
+        if identity['version'] != 'v24.19.0': raise ValueError('Unexpected Node version')
         subprocess.run([str(node),'node_modules/typescript/bin/tsc','-p','tsconfig.json','--outDir',str(gateway/'lib')],cwd=ROOT/'koishi',check=True)
         subprocess.run([str(node),'scripts/probe.cjs'],cwd=gateway,check=True,stdout=subprocess.DEVNULL)
+        verify_project_files(gateway, inputs)
         binary=stage/'bin'/('node.exe' if identity['platform']=='win32' else 'node')
         binary.parent.mkdir();shutil.copy2(node,binary)
-        python=stage/'python'/python_artifact.name;python.parent.mkdir();shutil.copy2(python_artifact,python)
         recovery=stage/'controller';recovery.mkdir()
         for name in ('koishi_control.py','group_policy_guard.py','linux_backend.py','linux_updater.py','offline_bundle.py','release_retention.py','ops_snapshot.py','trusted_actions.py',
                      *RECOVERY_AUTHORITY_FILES, *RECOVERY_LAUNCHER_FILES):

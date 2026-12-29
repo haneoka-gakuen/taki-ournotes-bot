@@ -5,16 +5,18 @@ import json
 import runpy
 from pathlib import Path
 import subprocess
-import sys
+import zipfile
 
 try:
     from scripts.build_koishi_release import LICENSE_SHA256, measure_recovery_entries
-    from scripts.console_release import (PACKAGE_VERSION, VENDOR_FILES, verify_downstream,
-                                         verify_downstream_materials, verify_source_vendor)
+    from scripts.console_release import (PACKAGE_VERSION, VENDOR_FILES, project_inputs, verify_downstream,
+                                         verify_downstream_materials, verify_project_files, verify_source_vendor)
 except ModuleNotFoundError:
     from build_koishi_release import LICENSE_SHA256, measure_recovery_entries
-    from console_release import (PACKAGE_VERSION, VENDOR_FILES, verify_downstream,
-                                 verify_downstream_materials, verify_source_vendor)
+    from console_release import (PACKAGE_VERSION, VENDOR_FILES, project_inputs, verify_downstream,
+                                 verify_downstream_materials, verify_project_files, verify_source_vendor)
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def verify(root, expected_commit):
@@ -24,10 +26,6 @@ def verify(root, expected_commit):
     for name, expected in LICENSE_SHA256.items():
         if hashlib.sha256((root / 'licenses' / name).read_bytes()).hexdigest() != expected:
             raise ValueError('Release license mismatch')
-    # The same strict pairing checked by the trusted controller, before runtime probes.
-    # Do not import from the payload: normal imports can create an unlisted .pyc.
-    controller=runpy.run_path(str(root/'controller/koishi_control.py'))
-    controller['verify_combination'](root,expected_commit)
     listed=set(manifest['files'])
     actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.relative_to(root).as_posix()!='combination.json'}
     if actual!=listed or any(p.is_symlink() for p in root.rglob('*')): raise ValueError('Unlisted or missing payload')
@@ -35,10 +33,25 @@ def verify(root, expected_commit):
         p=root/name
         if p.is_symlink() or not p.resolve().is_relative_to(root) or hashlib.sha256(p.read_bytes()).hexdigest()!=digest:
             raise ValueError('Combination payload mismatch')
+    if 'controller/koishi_control.py' not in listed or manifest['python_artifact'] not in listed:
+        raise ValueError('Missing combination controller or Python artifact')
     artifact=root/manifest['python_artifact']
+    if hashlib.sha256(artifact.read_bytes()).hexdigest()!=manifest['python_sha256']: raise ValueError('Python digest')
+    with zipfile.ZipFile(artifact) as archive:
+        if json.loads(archive.read('manifest.json'))['commit']!=expected_commit: raise ValueError('Python commit')
+    gateway = root / 'gateway'
+    node=root/'bin'/('node.exe' if manifest['node']['platform']=='win32' else 'node')
+    package_version = None
+    # Keep legacy controller-only checks possible. A runnable payload always
+    # needs its project files, even if it omits newer manifest fields.
+    if gateway.exists() or node.exists() or 'lock_sha256' in manifest or manifest['protocol']['major'] != 1:
+        if manifest.get('lock_sha256') != manifest['files'].get('gateway/package-lock.json'):
+            raise ValueError('Gateway lock digest mismatch')
+        package_version = verify_project_files(gateway, project_inputs(ROOT, artifact, expected_commit))
+    # Always run the checker's trusted controller, never code from the combination.
+    controller=runpy.run_path(str(ROOT/'deploy/koishi_control.py'))
+    controller['verify_combination'](root,expected_commit)
     component=manifest.get('console_component')
-    package_path=root/'gateway/node_modules/@koishijs/plugin-console/package.json'
-    package_version=json.loads(package_path.read_text())['version'] if package_path.exists() else None
     if package_version and package_version not in (PACKAGE_VERSION,'5.30.11'):
         raise ValueError('Unknown installed Console version')
     if package_version==PACKAGE_VERSION or (component and component.get('kind')=='taki-downstream'):
@@ -48,11 +61,11 @@ def verify(root, expected_commit):
             raise ValueError('Combination vendor member set differs')
         verify_downstream_materials(root/'licenses/koishi-console')
         verify_source_vendor(artifact)
-        materials=json.loads((root/'licenses/npm-installation.json').read_text())
-        notices=json.loads((root/'licenses/koishi-console/gateway-notices.json').read_text())
+        materials=json.loads((root/'licenses/npm-installation.json').read_bytes())
+        notices=json.loads((root/'licenses/koishi-console/gateway-notices.json').read_bytes())
         if notices['lock_canonical_sha256']!=component['lock_canonical_sha256']:
             raise ValueError('Gateway notice lock mismatch')
-        lock=json.loads((root/'gateway/package-lock.json').read_text())
+        lock=json.loads((root/'gateway/package-lock.json').read_bytes())
         for package in notices['packages']:
             row=lock['packages'].get(package['location'], {})
             if row.get('version')!=package['version'] or row.get('integrity')!=package['npm_integrity']:
@@ -64,15 +77,10 @@ def verify(root, expected_commit):
             for name,digest in package['files'].items():
                 if hashlib.sha256((root/'gateway'/package['location']/name).read_bytes()).hexdigest()!=digest:
                     raise ValueError('Installed npm material mismatch')
-    if hashlib.sha256(artifact.read_bytes()).hexdigest()!=manifest['python_sha256']: raise ValueError('Python digest')
-    import zipfile
-    with zipfile.ZipFile(artifact) as archive:
-        if json.loads(archive.read('manifest.json'))['commit']!=expected_commit: raise ValueError('Python commit')
     if package_version==PACKAGE_VERSION or 'recovery_entrypoints' in manifest:
         backend_digest, entries = measure_recovery_entries(artifact, root/'gateway', expected_commit)
         if manifest.get('recovery_entrypoints') != entries or manifest['backend_code_digest'] != backend_digest:
             raise ValueError('Recovery entry measurements differ')
-    node=root/'bin'/('node.exe' if manifest['node']['platform']=='win32' else 'node')
     identity=json.loads(subprocess.check_output([str(node),'-e','console.log(JSON.stringify({version:process.version,platform:process.platform,arch:process.arch}))'],text=True))
     if identity!=manifest['node']: raise ValueError('Runtime identity')
     subprocess.run([str(node),'scripts/probe.cjs'],cwd=root/'gateway',check=True,stdout=subprocess.DEVNULL)

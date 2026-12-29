@@ -49,6 +49,101 @@ from .conversation_state import Conversations, ReadOnlyContext
 
 logger = logging.getLogger('ournotes_bot.backend')
 HERMES_PILOT_CONTINUATION_SECONDS = 28
+REVOKED_CHAT_REASONS = ('chat_route_changed', 'chat_content_expired', 'chat_memory_deleted')
+
+
+@dataclass(slots=True)
+class HostState:
+    """One turn's draft and source bindings. Delivery rights stay on Work."""
+
+    quote_preview_reference: str | None = None
+    unavailable_quote_image: tuple[str, int] | None = None
+    detached_quote_image_count: int = 0
+    story_versions: tuple = ()
+    persona_version: str = 'taki-v0/legacy-derived'
+    persona_reason: str | None = None
+    chat_context_cuts: set[str] = field(default_factory=set)
+    chat_inline_quote_preview: bool = False
+    chat_display_only: bool = False
+    memory_sources: tuple = ()
+    image_sources: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
+    vision_capability: object = None
+    just_clarification: dict | None = None
+    chat_task: object = None
+    analysis_anchor: object = None
+    analysis_text: str = ''
+    addressed_context_sources: tuple = ()
+    participating_history: tuple = ()
+    prior_exchange_ids: tuple = ()
+    participation: str = ''
+    private_search_texts: tuple = ()
+    private_search_ids: tuple = ()
+    public_question: str = ''
+    entity_evidence: tuple = ()
+    entity_source_version: str = ''
+    entity_owner_version: str = ''
+    web_capability: object = None
+    web_urls: tuple = ()
+    knowledge_scope: object = None
+    knowledge_scope_ambiguous: bool = False
+    knowledge_scope_leases: tuple = ()
+    knowledge_context: object = None
+    knowledge_target: object = None
+    knowledge_scope_at_start: object = None
+    knowledge_correction: str | None = None
+    knowledge_topic_id: str | None = None
+    image_deadline: float = float('inf')
+    image_bytes: int = 0
+    web_rounds_used: int = 0
+    proactive_generation: bool = False
+    hooks: object = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def content_deadline(self):
+        return self.hooks.content_deadline
+
+    @content_deadline.setter
+    def content_deadline(self, value):
+        self.hooks.shorten_deadline(value)
+
+    @property
+    def quote_turn_only(self):
+        return bool(self.quote_preview_reference or self.detached_quote_image_count
+                    or self.chat_inline_quote_preview or self.chat_display_only)
+
+    request = property(lambda state: state.hooks.request)
+    delivery = property(lambda state: state.hooks.delivery)
+    text_limit = property(lambda state: state.hooks.text_limit)
+    anchor = property(lambda state: state.hooks.anchor)
+    missing_anchor = property(lambda state: state.hooks.missing_anchor)
+    budget_fallback = property(lambda state: state.hooks.budget_fallback)
+    chat_pilot = property(lambda state: state.hooks.chat_pilot)
+    hermes_chat = property(lambda state: state.hooks.hermes_chat)
+    hermes_pilot = property(lambda state: state.hooks.hermes_pilot)
+    hermes_native_fallback = property(lambda state: state.hooks.hermes_native_fallback)
+    continuation = property(lambda state: state.hooks.continuation)
+    addressed_background = property(lambda state: state.hooks.addressed_background)
+    addressed_context_grant = property(lambda state: state.hooks.addressed_context_grant)
+    chat_additions = property(lambda state: state.hooks.chat_additions)
+    chat_addition_images = property(lambda state: state.hooks.chat_addition_images)
+    chat_addition_image_error = property(lambda state: state.hooks.chat_addition_image_error)
+    proactive = property(lambda state: state.hooks.proactive)
+    proactive_authority = property(lambda state: state.hooks.proactive_authority)
+    service_policy = property(lambda state: state.hooks.service_policy)
+    service_request_id = property(lambda state: state.hooks.service_request_id)
+    turn_budget = property(lambda state: state.hooks.turn_budget)
+    model_attempt_limit = property(lambda state: state.hooks.model_attempt_limit)
+    model_started_at = property(lambda state: state.hooks.model_started_at)
+    model_snapshot = property(lambda state: state.hooks.model_snapshot)
+    model_attempts = property(lambda state: state.hooks.model_attempts)
+    active = property(lambda state: state.hooks.active)
+    ended = property(lambda state: state.hooks.ended)
+
+
+def _draft(name):
+    # Existing delivery, trace and recovery readers must observe the same draft.
+    return property(lambda work: getattr(work.chat_state, name),
+                    lambda work, value: setattr(work.chat_state, name, value))
 
 
 @dataclass
@@ -70,14 +165,10 @@ class Work:
     task: object = None
     anchor: object = None
     missing_anchor: bool = False
-    quote_preview_reference: str | None = None
-    unavailable_quote_image: tuple[str, int] | None = None
-    detached_quote_image_count: int = 0
     model_attempts: int = 0
     model_stage: str = 'preparation'
     model_attempt_limit: int = 2
     turn_budget: object = None
-    web_rounds_used: int = 0
     content_deadline: float = field(default_factory=lambda: time.monotonic()+600)
     model_snapshot: object = None
     model_subject: str | None = None
@@ -104,23 +195,9 @@ class Work:
     hermes_claim_started: float | None = None
     hermes_claim_finished: float | None = None
     send_deadline: float | None = None
-    story_versions: tuple = ()
-    persona_version: str = 'taki-v0/legacy-derived'
-    persona_reason: str | None = None
-    chat_context_cuts: set[str] = field(default_factory=set)
-    chat_inline_quote_preview: bool = False
-    chat_display_only: bool = False
-    memory_sources: tuple = ()
-    image_sources: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
-    vision_capability: object = None
     continuation: bool = False
-    just_clarification: dict | None = None
-    chat_task: object = None
-    analysis_anchor: object = None
-    analysis_text: str = ''
     chat_additions: tuple = ()
     addressed_background: tuple = ()
-    addressed_context_sources: tuple = ()
     addressed_context_grant: str | None = None
     chat_addition_images: tuple = ()
     chat_addition_image_error: str | None = None
@@ -130,33 +207,57 @@ class Work:
     proactive_authority: str | None = None
     service_policy: object = None
     service_request_id: str = ''
-    participating_history: tuple = ()
-    prior_exchange_ids: tuple = ()
-    participation: str = ''
     addressed_registered: bool = False
     proactive_delivered: bool = False
-    private_search_texts: tuple = ()
-    private_search_ids: tuple = ()
-    public_question: str = ''
-    entity_evidence: tuple = ()
-    entity_source_version: str = ''
-    entity_owner_version: str = ''
-    web_capability: object = None
-    web_urls: tuple = ()
-    knowledge_scope: object = None
-    knowledge_scope_ambiguous: bool = False
-    knowledge_scope_leases: tuple = ()
-    knowledge_context: object = None
-    knowledge_target: object = None
-    knowledge_scope_at_start: object = None
-    knowledge_correction: str | None = None
-    knowledge_topic_id: str | None = None
-    image_deadline: float = float('inf')
-    image_bytes: int = 0
     query_region: Region | None = None
     ranking_owner: str | None = None
     preference_reply: replies.PreparedReply | None = None
     chat_final_expires: float | None = None
+    chat_expired: bool = False
+    mixed_modes: bool = False
+    followup_generation: int | None = None
+    chat_state: HostState = field(default_factory=HostState, repr=False)
+
+    quote_preview_reference = _draft('quote_preview_reference')
+    unavailable_quote_image = _draft('unavailable_quote_image')
+    detached_quote_image_count = _draft('detached_quote_image_count')
+    story_versions = _draft('story_versions')
+    persona_version = _draft('persona_version')
+    persona_reason = _draft('persona_reason')
+    chat_context_cuts = _draft('chat_context_cuts')
+    chat_inline_quote_preview = _draft('chat_inline_quote_preview')
+    chat_display_only = _draft('chat_display_only')
+    memory_sources = _draft('memory_sources')
+    image_sources = _draft('image_sources')
+    vision_capability = _draft('vision_capability')
+    just_clarification = _draft('just_clarification')
+    chat_task = _draft('chat_task')
+    analysis_anchor = _draft('analysis_anchor')
+    analysis_text = _draft('analysis_text')
+    addressed_context_sources = _draft('addressed_context_sources')
+    participating_history = _draft('participating_history')
+    prior_exchange_ids = _draft('prior_exchange_ids')
+    participation = _draft('participation')
+    private_search_texts = _draft('private_search_texts')
+    private_search_ids = _draft('private_search_ids')
+    public_question = _draft('public_question')
+    entity_evidence = _draft('entity_evidence')
+    entity_source_version = _draft('entity_source_version')
+    entity_owner_version = _draft('entity_owner_version')
+    web_capability = _draft('web_capability')
+    web_urls = _draft('web_urls')
+    knowledge_scope = _draft('knowledge_scope')
+    knowledge_scope_ambiguous = _draft('knowledge_scope_ambiguous')
+    knowledge_scope_leases = _draft('knowledge_scope_leases')
+    knowledge_context = _draft('knowledge_context')
+    knowledge_target = _draft('knowledge_target')
+    knowledge_scope_at_start = _draft('knowledge_scope_at_start')
+    knowledge_correction = _draft('knowledge_correction')
+    knowledge_topic_id = _draft('knowledge_topic_id')
+    image_deadline = _draft('image_deadline')
+    image_bytes = _draft('image_bytes')
+    web_rounds_used = _draft('web_rounds_used')
+    proactive_generation = _draft('proactive_generation')
 
     @property
     def hermes_send_deadline(self):
@@ -169,8 +270,7 @@ class Work:
 
     @property
     def quote_turn_only(self):
-        return bool(self.quote_preview_reference or self.detached_quote_image_count
-                    or self.chat_inline_quote_preview or self.chat_display_only)
+        return self.chat_state.quote_turn_only
 
     @property
     def reply_mention(self):
@@ -260,11 +360,14 @@ class Backend:
             return False
         # A staged answer and its source have separate clocks. Never revive
         # either after a clock change. Local failure notices carry no answer.
-        if work.chat_final_expires is not None:
-            return (time.monotonic() >= work.content_deadline
-                    or self.model_runtime.agent.store.clock() >= work.chat_final_expires)
-        return (time.monotonic() >= work.content_deadline
-                and any(reply.business_status == 'success' for reply in work.prepared))
+        if not work.chat_expired:
+            if work.chat_final_expires is not None:
+                work.chat_expired = (time.monotonic() >= work.content_deadline
+                                     or self.model_runtime.agent.store.clock() >= work.chat_final_expires)
+            else:
+                work.chat_expired = (time.monotonic() >= work.content_deadline
+                                     and any(reply.business_status == 'success' for reply in work.prepared))
+        return work.chat_expired
 
     def expire(self):
         self.diagnostics.expire(self.clock())
@@ -332,7 +435,7 @@ class Backend:
 
     def persist_termination(self, work):
         try:
-            revoked = work.terminal_reason in ('chat_route_changed', 'chat_content_expired')
+            revoked = work.terminal_reason in REVOKED_CHAT_REASONS
             self.ledger.finish(work.delivery, work.terminal_status,
                                allow_late_context=work.proactive is None and not revoked)
         except sqlite3.Error as exc:
@@ -346,6 +449,11 @@ class Backend:
             return
         work.terminal_pending = False
         work.terminal_retry_at = None
+        if revoked and work.chat_final_expires is not None:
+            # Discard blocked drafts through the existing recovery path. A late ACK
+            # may record delivery, but must never restore an invalidated answer.
+            agent = self.model_runtime.agent
+            agent.audit(agent.recovery.recover, work.delivery)
         if work.task is None or work.task.done():
             self.works.pop(work.delivery, None)
 
@@ -912,6 +1020,9 @@ class Backend:
             parts = [replace(p, context=ReadOnlyContext(p.text, p.parse_origin, p.evidence))
                      if p.context is None and p.business_status!='processing_hint' else p for p in parts]
             work.prepared = tuple(parts)
+            if self.chat_content_expired(work):
+                self.finish(work, 'expired', reason='chat_content_expired')
+                return
             complete = list(parts)
             if parts and isinstance(parts[-1].context, replies.DeliveryCursor):
                 complete.extend(parts[-1].context.remaining)
@@ -923,7 +1034,9 @@ class Backend:
             if projections:
                 work.chat_final_expires = min(expires for _, _, expires in projections)
             self.ledger.prepared(work.delivery, len(parts), start=int(work.hint),projections=projections)
-            if not parts:
+            if self.chat_content_expired(work):
+                self.finish(work, 'expired', reason='chat_content_expired')
+            elif not parts:
                 self.finish(work, 'finished')
             else:
                 if work.send_deadline is not None:
@@ -1107,7 +1220,7 @@ class Backend:
                 if not (work and work.proactive is not None and work.continuation
                         and self.live(row, payload['gateway_epoch'], sending=False)):
                     payload = {**payload, 'allow_context': False}
-            if work and (work.terminal_reason == 'chat_content_expired' or self.chat_content_expired(work)):
+            if work and (work.terminal_reason in REVOKED_CHAT_REASONS or self.chat_content_expired(work)):
                 payload = {**payload, 'allow_context': False}
             try:
                 changed = self.ledger.ack(delivery, part_id, payload['attempt_id'], payload['result'], payload['message_id'],

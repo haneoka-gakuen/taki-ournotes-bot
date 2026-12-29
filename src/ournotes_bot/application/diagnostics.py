@@ -6,8 +6,6 @@ import re
 import sqlite3
 from pathlib import Path
 
-from ..domain.chat import PERSONA_VERSION
-
 
 _CHAT_OUTCOME_EVENTS = ('control', 'decision', 'error', 'finished')
 _PERSONA_FALLBACKS = ('story_not_configured', 'approval_missing', 'current_missing',
@@ -120,8 +118,11 @@ class Diagnostics:
             if reason=='approved':
                 if not (isinstance(version,str) and re.fullmatch('[0-9a-f]{64}',version)):
                     raise ValueError('chat_persona_data')
-            elif reason not in _PERSONA_FALLBACKS or version!=PERSONA_VERSION:
-                raise ValueError('chat_persona_data')
+            else:
+                # Query-only backends share diagnostics but never need the fallback persona.
+                from ..domain.chat import PERSONA_VERSION
+                if reason not in _PERSONA_FALLBACKS or version!=PERSONA_VERSION:
+                    raise ValueError('chat_persona_data')
             return json.dumps(data)
         if kind=='provider_chat':
             patterns = {'attempt_id': r'[0-9a-f]{32}', 'model': r'[A-Za-z0-9][A-Za-z0-9_./:-]{0,119}',

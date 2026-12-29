@@ -11,6 +11,20 @@ import unittest
 
 
 class PlatformBoundaryTests(unittest.TestCase):
+    def test_shared_song_query_sources_are_measured_by_both_backends(self):
+        from ournotes_bot.application.backend_sources import CODE_FILES, QUERY_CODE_FILES
+
+        # The local /问 parser and the explicit song command share conditions
+        # and song identity. Both ready digests must cover these decisions.
+        shared = ('../natural_query/local_query.py', '../query/song_conditions.py',
+                  '../query/song_parameters.py', '../query/song_identity.py',
+                  '../query/song_analysis.py', '../query/song_analysis_intent.py',
+                  '../query/song_selection.py', '../query/song_query.py', '../query/song_metrics.py')
+        for profile, files in (('full', CODE_FILES), ('query', QUERY_CODE_FILES)):
+            for name in shared:
+                with self.subTest(profile=profile, name=name):
+                    self.assertEqual(files.count(name), 1)
+
     def test_query_composition_has_no_personal_runtime_import_or_digest_reads(self):
         probe = textwrap.dedent("""
             import asyncio
@@ -19,46 +33,140 @@ class PlatformBoundaryTests(unittest.TestCase):
             from pathlib import Path
             import sys
             import tempfile
+            import time
             from types import SimpleNamespace
             from unittest.mock import patch
+            forbidden = []
             class NoPersonal(importlib.abc.MetaPathFinder):
                 def find_spec(self, fullname, path=None, target=None):
-                    if fullname.startswith(('ournotes_bot.application.chat_', 'ournotes_bot.sources.chat_')) or fullname in {
+                    if fullname.startswith(('ournotes_bot.application.chat_', 'ournotes_bot.sources.chat_',
+                                            'ournotes_bot.agent.')) or fullname in {
+                        'ournotes_bot.agent',
+                        'ournotes_bot.domain.chat',
                         'ournotes_bot.application.personal_runtime','ournotes_bot.application.model_runtime',
                         'ournotes_bot.application.haneoka_link','ournotes_bot.application.haneoka_group_link',
                         'ournotes_bot.application.persona','ournotes_bot.application.story_service',
                         'ournotes_bot.application.knowledge_service','ournotes_bot.sources.knowledge_embeddings'}:
+                        forbidden.append(fullname)
                         raise AssertionError('personal import: '+fullname)
             sys.meta_path.insert(0,NoPersonal())
+            def offline(event, args):
+                if event in {'socket.connect', 'socket.getaddrinfo'}:
+                    raise AssertionError('Boundary test must stay offline')
             from ournotes_bot.config import Settings
             from ournotes_bot.application import backend_bootstrap as bootstrap
-            captured=[]
-            create=bootstrap.create_app
-            def actual_app(backend,*args):
-                captured.append(backend)
-                return create(backend,*args)
+            from ournotes_bot.application.backend import RECOVERY_BACKEND
+            from ournotes_bot.application.backend_protocol import CAPABILITY, PROTOCOL, digest
+            from ournotes_bot.data import Song, SongRepository
+            assert 'ournotes_bot.domain.chat_images' in sys.modules
+            assert 'ournotes_bot.domain.chat' not in sys.modules
             read=Path.read_bytes
             def query_digest(path):
-                if path.name in {'model_runtime.py','chat_agent.py','personal_runtime.py','persona.py','haneoka_link.py',
+                if 'agent' in path.parts or path.name in {'chat.py','model_runtime.py','chat_agent.py','personal_runtime.py','persona.py','haneoka_link.py',
                                   'haneoka_group_link.py'}:
                     raise AssertionError('personal digest read: '+path.name)
                 return read(path)
+
+            async def pages(app, backend):
+                # Windows creates a loopback socket pair when the event loop starts.
+                sys.addaudithook(offline)
+
+                async def send(seq, body):
+                    msg = f'm{seq}'
+                    rid = digest(['fixture','app','qq','group','g1','u1',msg])
+                    result = await backend.submit(dict(
+                        protocol=PROTOCOL, request_id=rid, instance_id='fixture', app_id='app',
+                        platform='qq', kind='group', conversation_id='g1', user_id='u1', message_id=msg,
+                        timestamp_ms=int(time.time()*1000), body=body, capability=CAPABILITY,
+                        gateway_epoch='epoch', ingress_seq=seq, trigger='command', reference=None, interaction=None,
+                        policy=dict(natural_query='model',epoch='fixture',global_revision=0,group_revision=0)))
+                    delivery = result['delivery_id']
+                    plan = result
+                    while plan['status'] == 'preparing':
+                        await asyncio.sleep(.01)
+                        plan = backend.lookup(rid, 'epoch')
+                    assert plan['status'] == 'prepared' and plan['send_allowed']
+                    assert backend.diagnostics.read(rid)['parts']
+                    images = []
+                    for part in plan['parts']:
+                        assert part['kind'] == 'image', part
+                        images.append(backend.image(delivery, part['id'], 'epoch'))
+                        event = dict(protocol=PROTOCOL, request_id=rid, plan_version=plan['plan_version'],
+                                     gateway_epoch='epoch', event='intent', part_id=part['id'], attempt_id='a1')
+                        assert backend.apply_event(delivery, event)['permission'] == 'granted'
+                        backend.apply_event(delivery, dict(event, event='ack', result='success',
+                                                          message_id=msg+'-'+str(part['position'])))
+                    return images
+
+                app.freeze()
+                await app.startup()
+                try:
+                    while not backend.ready:
+                        await asyncio.sleep(.01)
+                    await backend.register('epoch')
+                    first, second = await send(1, '/查曲 甲组合成曲\\n/查曲 乙组合成曲')
+                    assert first != second
+                    assert await send(2, '/问 上一页') == [first]
+                    assert await send(3, '/问 下一页') == [second]
+                finally:
+                    await app.cleanup()
+
             with tempfile.TemporaryDirectory() as folder:
                 root=Path(folder)
                 settings=Settings('','','https://fixture.invalid',root/'data/cache.json',6,
                                   ai_api_key='fixture-key',chat_engine='agent',update_notices=True)
                 args=SimpleNamespace(port=8765,instance_id='fixture',app_id='app',state_dir=str(root/'state'))
-                with patch.dict(os.environ,{'OURNOTES_BACKEND_TOKEN':'x'*32,'OURNOTES_RUNTIME_DATA_DIR':str(root/'data')}), \
-                     patch.object(bootstrap,'create_app',side_effect=actual_app), patch.object(Path,'read_bytes',query_digest):
-                    app=bootstrap.build_query_backend(args,settings)
-                assert captured[0].model_runtime is None and captured[0].knowledge is None
+                env = {'OURNOTES_BACKEND_TOKEN':'x'*32, 'OURNOTES_RUNTIME_DATA_DIR':str(root/'data'),
+                       'TAKI_DIAGNOSTICS_ENABLED':'1'}
+                with patch.dict(os.environ, env), patch.object(SongRepository, 'load', lambda self: None), \
+                     patch.object(Path, 'read_bytes', query_digest):
+                    app = bootstrap.build_query_backend(args, settings)
+                backend = app[RECOVERY_BACKEND]
+                repo = backend.repository
+                repo.songs = [Song(i, name, (name,), 'MyGO!!!!!','','','','','',())
+                              for i, name in enumerate(('甲组合成曲1','甲组合成曲2','乙组合成曲1','乙组合成曲2'), 100001)]
+                repo.refresh = repo.refresh_song_traits = lambda: None
+                repo.current_query_view = lambda: repo
+                assert backend.model_runtime is None and backend.knowledge is None
                 assert not any('/v1/chat/' in str(r.resource) for r in app.router.routes())
-                asyncio.run(captured[0].close())
+                asyncio.run(asyncio.wait_for(pages(app, backend), timeout=20))
+                assert not forbidden and 'ournotes_bot.domain.chat' not in sys.modules
         """)
         env={**os.environ,'PYTHONPATH':str(Path(__file__).resolve().parents[1]/'src'),
              'QQ_APP_ID':'','QQ_APP_SECRET':'','AI_API_KEY':''}
-        result=subprocess.run([sys.executable,'-B','-c',probe],env=env,capture_output=True,text=True)
+        result=subprocess.run([sys.executable,'-B','-c',probe],env=env,capture_output=True,text=True,timeout=40)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_personal_backend_keeps_only_valid_persona_fallbacks(self):
+        import asyncio
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ournotes_bot.application.backend import RECOVERY_BACKEND
+        from ournotes_bot.application.backend_bootstrap import build_backend
+        from ournotes_bot.config import Settings
+        from ournotes_bot.domain.chat import PERSONA_VERSION
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            'OURNOTES_BACKEND_TOKEN': 'x'*32, 'OURNOTES_RUNTIME_DATA_DIR': folder, 'TAKI_DIAGNOSTICS_ENABLED': '1',
+        }):
+            root = Path(folder)
+            settings = Settings('', '', 'https://fixture.invalid', root/'cache.json', 6,
+                                knowledge_dir=root/'empty', update_notices=False)
+            args = SimpleNamespace(port=8765, instance_id='fixture', app_id='app', state_dir=str(root/'state'))
+            backend = build_backend(args, settings)[RECOVERY_BACKEND]
+            try:
+                diagnostics = backend.diagnostics
+                request = SimpleNamespace(request_id='r1', kind='group', conversation_id='g1')
+                self.assertTrue(diagnostics.admitted(request, 'delivery', 'epoch', 1, []))
+                valid = dict(reason='story_not_configured', persona_version=PERSONA_VERSION)
+                self.assertTrue(diagnostics.chat_event('r1', 'persona', 2, **valid))
+                self.assertFalse(diagnostics.chat_event('r1', 'persona', 3, reason=valid['reason'],
+                                                        persona_version=PERSONA_VERSION+'-wrong'))
+                self.assertEqual(diagnostics.read('r1')['chat_events'],
+                                 [dict(kind='persona', data=valid, observed_at=2)])
+            finally:
+                asyncio.run(backend.close())
 
     def test_core_works_without_qq_or_credentials(self):
         # A fresh interpreter prevents other tests' imports from hiding a dependency.

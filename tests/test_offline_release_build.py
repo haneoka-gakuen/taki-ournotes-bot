@@ -2,6 +2,7 @@
 import io
 import json
 from pathlib import Path
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -9,13 +10,180 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import build_offline_release as builder
+from scripts import build_koishi_release as combination
+from scripts import check_koishi_release as checker
+from scripts.check_installed_query_upgrade import _check_agent_inventory
 from scripts import check_release_artifact
 from scripts import product_release
+from deploy.koishi_control import verify_combination
 from deploy.product_identity import check_identity, check_scope_binding, read_json
 import copy
 import hashlib
 
 COMMIT = "a" * 40
+
+
+class KoishiPairingTests(unittest.TestCase):
+    installed = 'node_modules/taki-console-assets/'
+    node = {'version': 'v24.19.0', 'platform': 'linux', 'arch': 'x64'}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.checkout = self.root / 'trusted'
+        self.stage = self.root / 'extracted'
+        self.gateway = self.stage / 'gateway'
+        self.artifact = self.stage / 'python.zip'
+        # An older official-npm release has no downstream or recovery measurements.
+        self.source = {
+            'run.cjs': b'run', 'console.cjs': b'entry', 'console/index.js': b'current',
+            'console/package.json': b'{}', 'console/style.css': b'style',
+            'console/brand/taki.png': b'portrait', 'console/chat.js': b'chat',
+            'scripts/probe.cjs': b'probe', 'scripts/console-state-probe.cjs': b'state',
+            'scripts/console-rpc-probe.cjs': b'rpc', 'scripts/fixtures/http-v2.json': b'{}',
+            'package.json': b'{}', 'package-lock.json': b'{"packages":{'
+            b'"node_modules/@koishijs/plugin-console":{"version":"5.30.11"}}}',
+        }
+        for name in ('recovery', 'health', 'operation-journal', 'ops-host', 'ops-controls', 'trusted-actions'):
+            self.source[name + '.cjs'] = name.encode()
+        self.controller = (combination.ROOT / 'deploy/koishi_control.py').read_bytes()
+        self.write(self.checkout, 'deploy/koishi_control.py', self.controller)
+        self.write(self.stage, 'controller/koishi_control.py', self.controller)
+        combination.copy_release_materials(self.stage)
+        for name, data in self.source.items():
+            self.write(self.checkout / 'koishi', name, data)
+            self.write(self.gateway, name, data)
+            if name.startswith('console/'):
+                self.write(self.gateway, self.installed + name[8:], data)
+        self.write(self.gateway, 'node_modules/@koishijs/plugin-console/package.json', b'{"version":"5.30.11"}')
+        self.bundle()
+
+    @staticmethod
+    def write(root, name, data):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def bundle(self, extra=(), prefix=COMMIT, source_digest=None):
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w:gz') as tar:
+            for name, data in [*self.source.items(), *extra]:
+                entry = tarfile.TarInfo(f'taki-ournotes-bot-{prefix}/koishi/{name}')
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        with zipfile.ZipFile(self.artifact, 'w') as z:
+            z.writestr('source.tar.gz', raw.getvalue())
+            z.writestr('manifest.json', json.dumps({'commit': COMMIT, 'files': {
+                'source.tar.gz': source_digest or hashlib.sha256(raw.getvalue()).hexdigest()}}))
+
+    def verify(self, error=None, *, legacy=False):
+        # Rebuild *all* declared digests after injecting the fault. No candidate code runs.
+        files = {p.relative_to(self.stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in self.stage.rglob('*') if p.is_file() and p.name != 'combination.json'}
+        manifest = dict(schema=1, commit=COMMIT, node=self.node, files=files, protocol={'major': 2, 'minor': 0},
+                        capabilities=['group_policies_v1', 'query_chat_contract_v1'],
+                        python_artifact='python.zip', python_sha256=files['python.zip'],
+                        lock_sha256=files['gateway/package-lock.json'])
+        if legacy:
+            manifest.update(protocol={'major': 1, 'minor': 1}, capabilities=['group_policies_v1'])
+        (self.stage / 'combination.json').write_text(json.dumps(manifest))
+        self.assertEqual(verify_combination(self.stage, COMMIT), manifest)
+        with patch.object(checker, 'ROOT', self.checkout), \
+                patch.object(checker.runpy, 'run_path', return_value={'verify_combination': verify_combination}) as load, \
+                patch.object(checker.subprocess, 'check_output', return_value=json.dumps(self.node)) as identity, \
+                patch.object(checker.subprocess, 'run') as probe:
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    checker.verify(self.stage, COMMIT)
+                identity.assert_not_called()
+                probe.assert_not_called()
+            else:
+                self.assertEqual(checker.verify(self.stage, COMMIT), manifest)
+                identity.assert_called_once()
+                probe.assert_called_once()
+            for call in load.call_args_list:
+                self.assertFalse(Path(call.args[0]).is_relative_to(self.stage))
+
+    def test_extracted_matching_sources_and_separate_asset_copies(self):
+        self.verify()
+        self.assertFalse(list(self.stage.rglob('*.pyc')))
+
+    def test_builder_rejects_stale_local_dependency_before_running_node(self):
+        koishi = self.checkout / 'koishi'
+        (koishi / 'compat').mkdir()
+        shutil.copytree(self.gateway / 'node_modules', koishi / 'node_modules')
+        self.write(koishi, self.installed + 'index.js', b'previous')
+        self.write(koishi, 'node_modules/@koishijs/plugin-console/dist/client.js', b'patch fixture')
+        output = self.root / 'result.zip'
+
+        def git(args, **kwargs):
+            self.assertEqual(args[0], 'git')
+            return {'status': b'', 'ls-files': b'', 'rev-parse': COMMIT}[args[1]]
+
+        with patch.object(combination, 'ROOT', self.checkout), \
+                patch.object(combination, 'copy_release_materials'), \
+                patch.object(combination, 'patch_koishi_client'), \
+                patch.object(combination.subprocess, 'check_output', side_effect=git), \
+                patch.object(combination.subprocess, 'run') as execute:
+            with self.assertRaisesRegex(ValueError, 'taki-console-assets/index.js'):
+                combination.build(self.artifact, Path('unused-node'), output)
+            execute.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_one_or_both_copies_stale_even_with_rewritten_manifests(self):
+        self.write(self.gateway, self.installed + 'chat.js', b'old')
+        self.verify('chat.js')
+        self.write(self.gateway, 'console/chat.js', b'old')
+        self.verify('chat.js')
+        self.source['console/chat.js'] = b'old'
+        self.bundle()
+        self.verify('chat.js')
+
+    def test_probe_inputs_and_console_files_cannot_disappear_or_change(self):
+        for name in ('scripts/probe.cjs', 'scripts/console-state-probe.cjs', 'scripts/console-rpc-probe.cjs',
+                     'scripts/fixtures/http-v2.json', 'console/index.js', 'console/style.css', 'console.cjs',
+                     self.installed + 'brand/taki.png', self.installed + 'package.json'):
+            with self.subTest(name=name):
+                path = self.gateway / name
+                original = path.read_bytes()
+                try:
+                    path.unlink()
+                    self.verify(path.name)
+                    path.write_bytes(b'old')
+                    self.verify(path.name)
+                finally:
+                    path.write_bytes(original)
+        self.write(self.gateway, self.installed + 'unexpected.js', b'extra')
+        self.verify('unexpected.js')
+
+    def test_nested_source_requires_unique_members_at_target_commit(self):
+        self.bundle(source_digest='0' * 64)
+        self.verify('source digest')
+        self.bundle(extra=[('console/chat.js', b'chat')])
+        self.verify('chat.js')
+        self.bundle(prefix='b' * 40)
+        self.verify('source')
+        del self.source['scripts/fixtures/http-v2.json']
+        self.bundle()
+        self.verify('http-v2.json')
+
+    def test_legacy_gateway_still_requires_its_own_committed_files(self):
+        # The earliest gateway predates the separate probes and HTTP v2 fixture.
+        for name in ('scripts/console-state-probe.cjs', 'scripts/console-rpc-probe.cjs',
+                     'scripts/fixtures/http-v2.json'):
+            del self.source[name]
+            (self.checkout / 'koishi' / name).unlink()
+            (self.gateway / name).unlink()
+        self.bundle()
+        self.verify(legacy=True)
+        self.write(self.gateway, 'scripts/probe.cjs', b'old')
+        self.verify('probe.cjs', legacy=True)
+
+    def test_installed_console_cannot_select_a_different_component_path(self):
+        self.write(self.gateway, 'node_modules/@koishijs/plugin-console/package.json',
+                   b'{"version":"5.30.10-taki.4"}')
+        self.verify('target lock')
 
 
 class ProductIdentityTests(unittest.TestCase):
@@ -219,6 +387,42 @@ class ProductInventoryTests(unittest.TestCase):
 
 
 class OfflineBuildTests(unittest.TestCase):
+    def test_installed_agent_files_match_source_and_runtime_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "src/ournotes_bot"
+            installed = Path(temporary) / "installed/ournotes_bot"
+            for package in (source, installed):
+                (package / "application").mkdir(parents=True)
+                (package / "domain").mkdir()
+                (package / "domain/chat_images.py").touch()
+            shared = ("../domain/chat_images.py",)
+            _check_agent_inventory(source, installed, shared, shared)
+            names = ("../agent/task.py", "../agent/sub/task.py")
+            for package in (source, installed):
+                (package / "agent/sub").mkdir(parents=True)
+                for name in names:
+                    (package / "application" / name).touch()
+                if package == source:
+                    with self.assertRaisesRegex(AssertionError, "missing installed Agent files"):
+                        _check_agent_inventory(source, installed, shared, shared)
+
+            full = shared + names
+            _check_agent_inventory(source, installed, full, shared)
+            for code, query, error in (
+                (full + ("../../agent/extra.py",), shared, "inventory path outside package"),
+                (full, shared + ("../../agent/extra.py",), "inventory path outside package"),
+                (full[:-1], shared, "missing from CODE_FILES.*agent/sub/task.py"),
+                (full + ("../agent/old.py",), shared, "stale Agent entry"),
+                (full + ("../agent/./task.py",), shared, "duplicate Agent entry"),
+                (full, shared + names[-1:], "Agent entry in QUERY_CODE_FILES"),
+            ):
+                with self.subTest(error=error), self.assertRaisesRegex(AssertionError, error):
+                    _check_agent_inventory(source, installed, code, query)
+
+            (installed / "agent/sub/task.py").write_bytes(b"old_revision = True\n")
+            with self.assertRaisesRegex(AssertionError, "different installed Agent file.*agent/sub/task.py"):
+                _check_agent_inventory(source, installed, full, shared)
+
     def test_working_tree_and_stale_build_files_cannot_enter_commit_bundle(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -243,7 +447,8 @@ class OfflineBuildTests(unittest.TestCase):
                 if args[1] == "status":
                     return b""
                 if args[1] == "ls-tree":
-                    return "\n".join(committed)
+                    self.assertIn("-z", args)
+                    return "\0".join(committed) + "\0"
                 if args[1] == "show":
                     return "1700000000\n"
                 self.fail("unexpected Git read")
@@ -284,6 +489,24 @@ class OfflineBuildTests(unittest.TestCase):
                 with tarfile.open(fileobj=io.BytesIO(bundle.read("source.tar.gz")), mode="r:gz") as source:
                     self.assertEqual(source.extractfile("taki-ournotes-bot-" + COMMIT + "/src/ournotes_bot/commands.py").read(),
                                      committed["src/ournotes_bot/commands.py"])
+
+    def test_git_archive_cannot_drop_tracked_agent_modules_before_packaging(self):
+        # Both the wheel and its installed check use the same extracted
+        # archive. A filtered module needs a separate reference to Git.
+        module = "src/ournotes_bot/agent/strategy/响应.py"
+        tracked = "src/ournotes_bot/agent/__init__.py\0" + module + "\0"
+
+        def extract(archive, source, commit):
+            package = source / "src/ournotes_bot/agent"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_bytes(b"")
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(builder, "require_target"), \
+                patch.object(builder.subprocess, "check_output", side_effect=[COMMIT, b"", tracked, "1700000000"]), \
+                patch.object(builder, "archive_source"), patch.object(builder, "extract_archive", side_effect=extract), \
+                patch.object(builder, "run", side_effect=AssertionError("unexpected build or download")):
+            with self.assertRaisesRegex(SystemExit, module):
+                builder.build(Path(directory))
 
     def test_changed_tracked_source_is_rejected_before_build_or_download(self):
         with patch.object(builder, "require_target"), \

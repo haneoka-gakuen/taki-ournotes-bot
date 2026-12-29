@@ -38,7 +38,9 @@ def build(output: Path, *, capture_query_plan: bool = False):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT):
         raise SystemExit("Build requires unchanged tracked source")
-    tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", commit], cwd=ROOT, text=True).splitlines()
+    tracked = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "--name-only", commit], cwd=ROOT, encoding="utf-8"
+    ).rstrip("\0").split("\0")
     if any("local-ops" in Path(name).parts or Path(name).name == ".env" for name in tracked):
         raise SystemExit("Private operational files cannot be published")
     epoch = subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True).strip()
@@ -49,6 +51,12 @@ def build(output: Path, *, capture_query_plan: bool = False):
         archive_source(source_archive, commit, cwd=ROOT)
         source = staging / "source"
         extract_archive(source_archive, source, commit)
+        # The wheel and the offline installation check both use this archive.
+        # Detect export-ignore omissions while the Git tree is still available.
+        missing = [name for name in tracked if name.startswith("src/ournotes_bot/agent/")
+                   and name.endswith(".py") and not (source / name).is_file()]
+        if missing:
+            raise SystemExit(f"Missing tracked Agent modules in source archive: {missing}")
         wheels = staging / "wheelhouse"
         wheels.mkdir()
         lock = source / "deploy/linux-cp312.lock"

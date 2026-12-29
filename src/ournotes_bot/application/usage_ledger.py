@@ -303,10 +303,11 @@ class UsageLedger:
             self.check(date,row['user_key'],row['group_key'],amount,profile,exclude=attempt,request=row['request_id'])
             self.db.execute("UPDATE attempts SET state='started',started=?,day=?,created=? WHERE id=?",(now,date,created,attempt))
 
-    def release(self,attempt,code):
+    def release(self,attempt,code,*,request_id=None):
         with self.db:
-            changed=self.db.execute("UPDATE attempts SET state='released',reserved='0',settled=?,error_code=? WHERE id=? AND state='reserved'",
-                            (self.clock(),code,attempt)).rowcount
+            changed=self.db.execute("UPDATE attempts SET state='released',reserved='0',settled=?,error_code=? WHERE id=? AND state='reserved' "
+                                    "AND (? IS NULL OR request_id=?)",
+                            (self.clock(),code,attempt,request_id,request_id)).rowcount
             if changed:self.db.execute("UPDATE attempt_actions SET status='released' WHERE attempt=?",(attempt,))
 
     def _adjustment(self,attempt,kind,date,observed,before,after,*,evidence_ref=None,evidence_digest=None):

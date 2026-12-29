@@ -4254,6 +4254,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('日服', pending[0]['question'])
         self.assertIn('选择乐曲', plan['parts'][0]['text'])
         self.assertIn('公式还没核到', plan['parts'][0]['text'])
+        self.assertIn(chunk.text, plan['parts'][0]['text'])
+        self.assertIn('比较顺序', plan['parts'][0]['text'])
         work = self.backend.works[plan['delivery_id']]
         self.assertTrue(work.knowledge_scope_ambiguous)
         self.event(plan, 'intent'); self.event(plan, 'ack')
@@ -4672,6 +4674,34 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts),1)
         self.assertIn('200 抽必出 SSR',plan['parts'][0]['text'])
 
+    def test_unconfirmed_sections_are_not_projected_as_rules(self):
+        from ournotes_bot.query.rule_evidence import RuleEvidence, draw_passage
+
+        for rule, text in (
+                (RuleEvidence('just_window'), '同类扩窗可以叠加。'),
+                (RuleEvidence('just_card', '77', ('4',)), '留影77 Lv.4 固定持续8秒。'),
+                (RuleEvidence('just_score'), '先比较区间 JUST 数量，再看 PERFECT 数量。')):
+            for prefix in ('传言：\n', '## 待确认的提议\n', '下列说法错误：\n'):
+                self.assertFalse(rule.project({'passages': [{'text': prefix+text}]})['passages'])
+            body = '传言：\n' + text + '\n\n如何判断？' + text + '仅限多人。'
+            self.assertEqual(rule.project({'passages': [{'text': body}]})['passages'],
+                             [{'text': text+'仅限多人。'}])
+
+        for server, clause, expected in (
+                ('jp', '仅限国际服。', False), ('intl', '仅限日服。', False),
+                ('common', '国际服除外。', False), ('common', '仅限日服和国际服。', True),
+                ('intl', '日服不适用。', True), ('jp', '不适用于日服。', False)):
+            rule = RuleEvidence('just_window', server=server)
+            passage = '同类扩窗可以叠加。'+clause
+            rows = rule.project({'passages': [{'text': passage}]})['passages']
+            self.assertEqual(rows, [{'text': passage}] if expected else [])
+
+        question = '100 抽必出 SSR 吗？'
+        self.assertFalse(draw_passage('100 抽必出 SR。', question))
+        self.assertFalse(draw_passage('120 抽必出留影。', question))
+        self.assertEqual(draw_passage('传言：\n100 抽必出 SSR。\n\n120 抽必出 SSR。', question),
+                         '120 抽必出 SSR。')
+
     async def test_explicit_draw_guarantee_requires_a_rule_for_the_requested_reward(self):
         from types import SimpleNamespace
         from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
@@ -4685,6 +4715,16 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 ('100 抽获得的招募点可兑换留影。',False),
                 ('100 抽必出留影？当前规则只提供兑换。',False),
                 ('100 抽必出留影。以上结论未经核实。',False),
+                ('以下只是传言：\n120 抽必出留影。',False),
+                ('传言：\n\n120 抽必出留影。',False),
+                ('本池 100 抽必出留影。仅限日服。',False),
+                ('120 抽必出留影。国际服不适用。',False),
+                ('仅限国际服。120 抽必出留影。',True),
+                ('120 抽必出留影。仅适用于日服和国际服。',True),
+                ('## 待确认的假设\n120 抽必出留影。',False),
+                ('100 抽必出留影。该结论未经证实。',False),
+                ('本期卡池 120 抽必出留影。每期单独累计。只限首次。',True),
+                ('本期卡池 120 抽必出留影，点数不会跨池继承。',True),
                 ('100 抽必出留影。该规则已撤回。',False),
                 ('本期卡池 100 抽必出留影。点数不会跨池继承。',True),
                 ('200 抽必出 SSR，招募点可兑换留影。',False),
@@ -4697,15 +4737,17 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                     code='ok',lease=EvidenceLease('fixture',scope,(chunk,)))
                 knowledge.prepare_evidence.return_value = {'passages':[{'text':passage}]}
                 plan,attempts = await self.prepare_native(question,seq=seq)
-                self.assertEqual(attempts,[])
-                self.assertEqual(knowledge.retrieve.call_args.args[1],scope)
-                part = plan['parts'][0]
-                if valid:
-                    self.assertIn(line.removesuffix('。'),part['text'])
-                else:
-                    self.assertEqual(part['business_status'],'source_unavailable')
-                    self.assertEqual(part['text'],'国际服抽卡保底我不知道')
-                self.event(plan,'intent');self.event(plan,'ack')
+                try:
+                    self.assertEqual(attempts,[])
+                    self.assertEqual(knowledge.retrieve.call_args.args[1],scope)
+                    part = plan['parts'][0]
+                    if valid:
+                        self.assertIn(line.removesuffix('。'),part['text'])
+                    else:
+                        self.assertEqual(part['business_status'],'source_unavailable')
+                        self.assertEqual(part['text'],'国际服抽卡保底我不知道')
+                finally:
+                    self.event(plan,'intent');self.event(plan,'ack')
         self.client.request.assert_not_awaited()
 
     async def test_on_mechanic_keeps_adjacent_number_and_condition_in_source_order(self):

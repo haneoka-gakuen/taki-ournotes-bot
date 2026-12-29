@@ -47,7 +47,7 @@ from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen
 from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms, evidence_json
 from ..query.rule_evidence import (
     DRAW_GUARANTEE, RULE_ROUTES, RuleEvidence, card_detail as has_card_detail,
-    card_question as just_card_question, draw_passage, guarantee_supported,
+    card_question as just_card_question, draw_passage, guarantee_supported, listed_fields,
 )
 from ..sources.errors import ChartDataError
 from ..data import DataError
@@ -610,7 +610,7 @@ def _mechanic_passage_covers(text, body, mechanic, question):
     return bool(_MECHANIC_RULE.search(body) or _MECHANIC_CONDITION.search(body))
 
 
-def matching_mechanic_passage(leases, mechanic, question):
+def matching_mechanic_passage(leases, mechanic, question, *, server=None):
     question = unicodedata.normalize('NFKC', question)
     for lease in leases:
         sections = {}
@@ -633,7 +633,7 @@ def matching_mechanic_passage(leases, mechanic, question):
                 prefix = heading[0] if heading else ''
                 body = ''.join(text.removeprefix(prefix) for text in run)
                 if mechanic[0] == '保底':
-                    body = draw_passage(body, question)
+                    body = draw_passage(prefix + body, question, server=server)
                     if not body:
                         continue
                 passage = prefix + body
@@ -2548,6 +2548,8 @@ class ChatAgent:
         scope = result.pop('_knowledge_scope', None)
         single = result.pop('_knowledge_lease', None)
         proofs = (single,) if single is not None else result.pop('_knowledge_leases', ())
+        if route == 'just_score' and result.get('status') == 'ok' and (note := listed_fields(result)):
+            result['partial_answer'] = note
         return result, leases, scope, proofs
 
     async def prepare_topics(self, work, topics, registry, site, leases, tool_deadline, deadline, trace):
@@ -3740,9 +3742,18 @@ class ChatAgent:
                                                   action='public_check',status=public_check.kind)
         web_failure = 'no_evidence'
         mixed_rules = False
+        partial_answer = ''
         if topics:
             lines, pending, leases, operations, has_local_answer = await self.prepare_topics(
                 work, topics, registry, site, leases, tool_deadline, deadline, trace_evidence)
+            if len(pending) > 1:
+                remaining = []
+                for item in pending:
+                    if note := item.get('just_evidence', {}).get('partial_answer'):
+                        lines.append(note)
+                    else:
+                        remaining.append(item)
+                pending = remaining
             if pending:
                 available = []
                 for item in pending:
@@ -3762,6 +3773,8 @@ class ChatAgent:
             messages.append({'role':'user','content':json.dumps({'pending_questions':pending},ensure_ascii=False)})
             lookup = 'web_search' if any('public_check' in item for item in pending) else ''
             mixed_rules = any('just_evidence' in item for item in pending)
+            if len(pending) == 1:
+                partial_answer = pending[0].get('just_evidence', {}).get('partial_answer', '')
             web_only = all('public_check' in item for item in pending)
             force_final = (all('story_evidence' in item or 'just_evidence' in item for item in pending)
                            or runtime.input_bound(work,messages,initial_tools)>work.model_snapshot.profile.max_input_tokens)
@@ -3864,7 +3877,7 @@ class ChatAgent:
                 self.proactive.trace(work,'tool',name='knowledge_search',status=result['status'])
                 scoped = tuple(lease for lease in proofs if lease.scope.server==mechanic_server)
                 if draw_guarantee:
-                    passage = matching_mechanic_passage(scoped,mechanic,user_question)
+                    passage = matching_mechanic_passage(scoped, mechanic, user_question, server=mechanic_server)
                     if passage:
                         local_text = quote_prefix+f'{_REGION_NAME[mechanic_server]}已审核资料摘录\n{passage}'
                         work.knowledge_scope = scope
@@ -3874,7 +3887,12 @@ class ChatAgent:
                         local_text = quote_prefix+f'{_REGION_NAME[mechanic_server]}抽卡保底我不知道。'
                 elif result['status']=='ok' and scope is not None and scope.server==mechanic_server and any(
                         RuleEvidence(route, just_card, just_levels).matches(chunk) for lease in scoped for chunk in lease.chunks):
-                    if route=='just_minimum':
+                    if result.get('partial_answer'):
+                        local_text = quote_prefix + result['partial_answer']
+                        work.knowledge_scope = scope
+                        work.knowledge_scope_leases = proofs
+                        status = 'success'
+                    elif route=='just_minimum':
                         local_text = (quote_prefix+'还定不了要几张满破判定卡。'+_REGION_NAME[mechanic_server]
                                       +'资料能说明扩窗怎么叠，要估张数还得看具体留影、技能等级和你想把判定窗扩到多少。')
                         work.knowledge_scope = scope
@@ -4234,6 +4252,9 @@ class ChatAgent:
                             return PreparedReply('',business_status='proactive_'+work.participation)
                     else:
                         text = result.text
+                        # Keep the verified fields and both gaps when a mixed draft omits them.
+                        if partial_answer and partial_answer.rstrip('。') != text.strip().rstrip('。'):
+                            text = partial_answer
                     if (not (operations or web_citations or site.source_notes or leases or activity_result or has_local_answer)
                             and _LOOKUP_CLAIM.search(text)):
                         if work.proactive is not None:
@@ -4686,7 +4707,7 @@ class ChatAgent:
                                     and not json.loads(call.arguments).get('followup')):
                                 mechanic_passage = matching_mechanic_passage(
                                     (lease for lease in proofs if lease.scope.server == mechanic_server),
-                                    mechanic, user_question)
+                                    mechanic, user_question, server=mechanic_server)
                         if not proactive_evidence and output['status'] in ('not_available','no_results','source_unavailable','empty'):
                             output['next_step']='用site_search查Haneoka的具体对象或相关公告，读详情后结合已有资料回答。'
                             tool_message['content']=json.dumps(output,ensure_ascii=False)
@@ -5323,11 +5344,12 @@ class ChatAgent:
                 rule = None
                 if evidence_route in RULE_ROUTES:
                     levels = just_card_question(source_question, {})[1] if just_card else ()
-                    rule = RuleEvidence(evidence_route, just_card, levels)
+                    target_server = requested_server(scope_question) or 'jp'
+                    rule = RuleEvidence(evidence_route, just_card, levels, target_server)
                     focus = {'focus_query': rule.focus}
                     retrieval_query = rule.focus if evidence_route in ('just_score','just_window') else scope_question
                     args = {**args, 'query': retrieval_query, 'followup': False,
-                            'server': requested_server(scope_question) or 'jp'}
+                            'server': target_server}
                 if args.get('followup'):
                     group=self.context.scope(work.request)
                     saved=work.knowledge_context or self.knowledge_scopes.get((group,work.request.user_id))

@@ -292,6 +292,9 @@ class RankingInsightsTests(TestCase):
             return read_arena(src, view='race', region='jp', band=1, season=season,
                               store=repo.arena_history, **kwargs)
 
+        short = race(frame(-1, 172, 1), duration_ms=360*MINUTE)
+        self.assertEqual(short.rows[0].net, 8)
+        self.assertEqual(short.status, 'partial')
         self.assertEqual(race(frame(-1, 172, 1)).rows[0].net, 8)
         late = replace(frame(-1, 172, 1), stamp=NOW-MINUTE+1)
         for result in (race(), race(late), race(frame(-51, 165, 1), frame(-51, 168, 1), frame(-4, 170, 1)),

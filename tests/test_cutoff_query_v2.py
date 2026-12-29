@@ -674,6 +674,24 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual(answer.total.score(2), 110_000_000)
         self.assertIn('125,000,001', answer.text)
 
+    def test_partial_current_total_does_not_publish_storage_diagnostics(self):
+        from ournotes_bot.commands import resolve_command
+        from ournotes_bot.sources.cutoff_history import HistoryView
+        from ournotes_bot.sources.total_rankings import TotalRankingSnapshot, event_key
+
+        _, source, _, event, sample = self._official_fixture()
+        event = replace(event, total_ranking_enabled=True)
+        stamp = sample.fetched_ms
+        note = '综合榜历史暂不可用，未改查单曲历史。'
+        total = TotalRankingSnapshot(event_key(event), 'haneoka', (None, 110_000_000), stamp, stamp, stamp)
+        history = SimpleNamespace(read=lambda *a, **kw: HistoryView(warning=note))
+        source.total_rankings = SimpleNamespace(connected=True, capture=lambda *a: total, history=history)
+        with patch.object(source, 'event', return_value=event):
+            answer = resolve_command('/查榜线 总榜', SimpleNamespace(event_cutoffs=source)).cutoff
+        self.assertEqual(answer.total_history.warning, note)
+        self.assertIn('110000000', answer.text)
+        self.assertNotIn(note, answer.text)
+
     def test_haneoka_outage_reads_only_a_matching_local_song_partition(self):
         from ournotes_bot.sources.history_partitions import TIMES
 

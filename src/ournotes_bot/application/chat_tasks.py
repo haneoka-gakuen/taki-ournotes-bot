@@ -1901,16 +1901,21 @@ def _requested_measure_owners(query, field):
                 yield key.removesuffix(field).rstrip('的 ')
 
 
-def _bonus_owner(question, label, claim):
-    """A modifier identifies the measure, not the object it belongs to."""
-    asked = _direct_measure_label(_ASK_PREFIX.sub('', _normalize_label(question)))
-    request = re.fullmatch(r'(?:日服|国际服)?(?:([\u3400-\u9fff]色)资料[里中]?的?)?\s*([a-z0-9]+)?\s*加成', asked)
-    if not request:
+def _requested_bonus(question):
+    if '加成' not in question:
         return None
+    asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', _normalize_label(question))))
+    return re.fullmatch(r'(?:日服|国际服)?(?:([\u3400-\u9fff]色)资料[里中]?的?)?\s*([a-z0-9]+)?\s*加成', asked)
+
+
+def _bonus_owner(request, label, claim):
+    """A modifier identifies the measure, not the object it belongs to."""
     prefix, present, _ = _exclusive_clause(_normalize_label(claim)).partition('加成')
     modifier = re.search(r'([a-z0-9]+)\s*的?\s*$', prefix)
     if not present or not modifier:
-        return None
+        # A bare metric is not evidence of a bonus. Leave non-English
+        # fields of a generic request to the ordinary owner check.
+        return None if not request[2] and label.endswith('加成') else False
     # Compare normalized keys only. Preserve the source's spelling in the reply.
     metric = modifier[1]
     if request[2] and request[2] != metric:
@@ -1919,7 +1924,7 @@ def _bonus_owner(question, label, claim):
     if planned and planned != metric:
         return False
     owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ')
-    if not owner or _measure_lead_in(owner):
+    if not owner or _SCOPE_LINE.fullmatch(owner):
         return bool(request[2] or planned)
     return (bool(request[1]) and owner in (request[1] + '演出', request[1] + '资料')
             and metric in ('just', 'combo', 'luck'))
@@ -1998,11 +2003,6 @@ def _matches_owner(question, label, claim, context, section):
                     return any(name and owner.endswith(name) and _measure_lead_in(owner.removesuffix(name))
                                for name in ([target] if target else names)
                                for owner in _NAMED_LIST.split(prefix.removesuffix('的').strip()))
-    # Check the complete owner before reducing a skill to its effect label.
-    if effect_label.endswith('加成') and re.search(r'[A-Za-z]', claim):
-        bonus = _bonus_owner(question, effect_label, claim)
-        if bonus is not None:
-            return bonus
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
@@ -2161,6 +2161,12 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
         if wanted and (title != _REGION.sub('', _ASK_PREFIX.sub('', wanted[1]))
                        or not _positive_award(claim, wanted[2])):
             return False
+    # An abbreviated plan or a verified link must not change the
+    # requested modifier, even when the label omits the field entirely.
+    if request := _requested_bonus(question):
+        bonus = _bonus_owner(request, _REGION.sub('', _BOTH.sub('', label)), claim)
+        if bonus is not None:
+            return bonus
     # An elided exchange cap has its owner in the adjacent source context.
     if owner := _exchange_owner(question, label):
         return _EXCHANGE_REGION.sub('', context).startswith(owner)
@@ -3274,9 +3280,15 @@ _MEASURE_CONFIRMATION = re.compile(
     r'\d+(?:\.\d+)?\s*(?:秒钟?|分钟|次|层)(?:对吗|吗|么|对不对|(?=\?))[\s?。!]*$')
 
 
+_BONUS_CONFIRMATION = re.compile(
+    r'(加成)\s*(?:是|为|有)?\s*[+-]?\d+(?:\.\d+)?\s*%\s*(?:对吗|吗|么|对不对|(?=\?))[\s?。!]*$')
+
+
 def _measure_question(question):
     # A suggested number asks for verification. Look up the named field
     # without making the suggestion part of the subject or evidence.
+    if '加成' in question:
+        question = _BONUS_CONFIRMATION.sub(r'\1', question)
     return _MEASURE_CONFIRMATION.sub(r'\1', question)
 
 
@@ -3926,6 +3938,13 @@ class ResearchTask:
         return row['label']
 
     def set_requirements(self, goal, targets, proposed, proofs, *, question='', server=''):
+        # Only one explicit user request can identify a missing task name.
+        # Existing plans and entity-bound fields keep their original slots.
+        if (len(proposed) == 1 and not targets and not self.turn_planned and not self.priority_only
+                and not proposed[0]['label'].strip() and proposed[0]['knowledge']
+                and not proposed[0]['entity_refs'] and not proposed[0]['fields']
+                and (request := _requested_bonus(question)) and request[2]):
+            proposed = [dict(proposed[0], label=request[2] + ' 加成')]
         narrowed = False
         if self.turn_quote_only_label:
             self.turn_evidence_rejected = True
@@ -4051,6 +4070,11 @@ class ResearchTask:
                 if (owner == name and _PROPERTY.fullmatch(field)
                         and self._asked_binding(question, field, ref, entity)):
                     label, bound = field, True
+        if (request := _requested_bonus(question)) and request[2]:
+            # Verify a short label against the full property, not just a
+            # matching token beside some other number in the same passage.
+            if _normalize_label(_REGION.sub('', label)) == request[2]:
+                label += ' 加成'
         if not entity and label.endswith('效果') and (
                 slot := _EFFECT_LABEL.fullmatch(_scoped_effect_label(label, question, server))):
             query = _ASK_PREFIX.sub('', unicodedata.normalize('NFKC', question).strip())

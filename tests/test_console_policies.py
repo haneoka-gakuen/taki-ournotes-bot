@@ -9426,6 +9426,33 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
                         self.assertEqual('12%' in text, bool(expected), text)
 
+    def test_bonus_request_controls_the_owner_even_with_an_abbreviated_label(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        for ending in ('是多少？', '有 12% 吗？'):
+            question = '红色资料里的 just 加成' + ending
+            for fact, label, expected in (
+                    ('其他演出的 JUST 加成为12%', 'JUST', 0),
+                    ('甲的 JUST 加成为12%', 'Just', 0),
+                    ('红色角色的 JUST 加成为12%', 'just', 0),
+                    ('其他演出时 JUST 加成为12%', 'JUST 加成', 0),
+                    ('其他演出/JUST 加成为12%', 'JUST', 0),
+                    ('甲的 JUST 加成为12%', '甲的 JUST 加成为12%', 0),
+                    ('红色演出的 COMBO 加成为12%', 'COMBO', 0),
+                    ('红色演出的 JUST 倍率为12%', 'JUST', 0),
+                    ('红色演出的 just 加成为12%', '', 1),
+                    ('甲的 JUST 加成为12%', '', 0),
+                    ('红色演出的 COMBO 加成为12%', '', 0),
+                    ('红色演出的 just 加成为12%', 'JUST', 1)):
+                source = '红色资料，' + fact + '。'
+                with self.subTest(question=question, source=source, label=label):
+                    text, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+                    self.assertEqual(info['reply_confirmed'], expected, text)
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(question, [label], [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+                        self.assertEqual('12%' in text, bool(expected), text)
+
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('jp-red', '红券', '红券的领取条件为完成登记。', ('jp',)),
@@ -12786,6 +12813,50 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 text = plan['parts'][0]['text']
                 self.assertIn('焰环：持续14秒' if expect else '没查到', text)
                 self.assertNotIn('26秒', text)
+
+    def test_skill_duration_notice_clauses_separate_version_names_and_stat_changes(self):
+        from ournotes_bot.application.chat_agent import _site_duration_quote
+
+        conflicts = (
+            '官方宣布焰环改为20秒', '新版本焰环时间延长', '焰环在新版改为20秒', '焰环时间新版改为20秒', '焰环持续时间新版为20秒', '焰环时间旧版14秒，新版20秒',
+            '焰环持续时间以新版为准', '焰环时间已更新为新版', '焰环效果与伤害倍率翻倍', '焰环效果改为两倍',
+            '焰环效果翻倍', '焰环时间翻倍', '焰环时间延长', '焰环时间缩短', '焰环时间减半',
+            '国际服的焰环改为20秒', '国际服的焰环现为20秒', '现在焰环现为20秒', '当前焰环改为20秒',
+            '新版焰环改为20秒', '调整后焰环为20秒', '本次维护结束后，焰环正式版持续20秒',
+            '公告：焰环触发概率改为50%。\n焰环效果改为两倍', '焰环触发概率为30%，时间翻倍',
+            '焰环强化版改为20秒。焰环时间翻倍', '焰环\n触发概率改为50%\n仅队长生效')
+        independent = (
+            '国际服：焰环触发概率改为50%', '公告：焰环伤害倍率改为2倍', '更新说明\n焰环触发概率改为50%',
+            '焰环触发50%', '焰环触发时伤害倍率翻倍', '焰环触发概率已改为50%', '焰环伤害倍率更正为2倍',
+            '焰环伤害倍率改为两倍', '焰环触发概率改为50%（国际服）', '焰环时间强化版改为20秒',
+            '强化焰环效果改为两倍', '苍焰环持续30秒', '焰环触发概率改为50%。\n焰环伤害倍率翻倍',
+            '【焰环】\n触发概率改为50%，伤害倍率改为两倍。', '新版焰环触发概率50%。强化焰环时间翻倍')
+        skills = dict(skills_complete=True, skills=[dict(name='焰环', description='持续14秒。'),
+                                                         dict(name='苍焰环', description='持续30秒。')])
+        seen = {'0': (('site_read',), {}), '1': (('site_read',), {})}
+        for body in conflicts + independent:
+            for entries in ((skills, dict(text=body)), (dict(text=body), skills)):
+                with self.subTest(body=body, skill_first=entries[0] == skills):
+                    rows = [dict(role='tool', tool_call_id=str(i),
+                                 content=json.dumps(dict(status='ok', data=dict(server='intl', fields=fields))))
+                            for i, fields in enumerate(entries)]
+                    answer = _site_duration_quote(rows, seen, '国际服焰环技能持续26秒吗？', '是26秒。', followup=False)
+                    self.assertEqual(answer, '焰环：持续14秒。' if body in independent else '')
+
+    def test_read_notice_title_can_contradict_but_not_establish_a_duration(self):
+        from ournotes_bot.application.chat_agent import _site_duration_quote
+
+        skill = dict(skills_complete=True, skills=[dict(name='焰环', description='持续14秒。')])
+        for title, fields, accept in (('焰环改为20秒', skill, False), ('焰环技能持续20秒', {}, False),
+                                      ('焰环概率翻倍', skill, True), ('焰环强化版持续20秒', skill, True)):
+            with self.subTest(title=title):
+                notice = dict(title=title, startAt=100, text='请在游戏内查看详情。')
+                rows = [dict(role='tool', tool_call_id=str(i),
+                             content=json.dumps(dict(status='ok', data=dict(server='intl', fields=item))))
+                        for i, item in enumerate((fields, notice))]
+                seen = {'0': (('site_read',), {}), '1': (('site_read',), {})}
+                answer = _site_duration_quote(rows, seen, '国际服焰环技能持续26秒吗？', '是26秒。', followup=False)
+                self.assertEqual(answer, '焰环：持续14秒。' if accept else '')
 
     def test_duration_notices_preserve_skill_boundaries_and_conditions(self):
         from ournotes_bot.application.chat_agent import _site_duration_quote

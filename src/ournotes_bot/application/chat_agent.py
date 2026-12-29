@@ -905,7 +905,50 @@ _STAT_CHANGE = re.compile(
     r'(?:(?:发动|触发)\d+(?:\.\d+)?%|' + _SKILL_STAT +
     r'(?:(?:和|与|及|、)' + _SKILL_STAT + r')*'
     r'(?:翻倍|加倍|倍增|失效|无效|不变|'
-    r'(?:[为是:]|(?:提高|提升|增加|降低|减少|调整|改|变)[到至为]?)?[+\-]?\d+(?:\.\d+)?(?:%|倍|点|分)?))', re.I)
+    r'(?:已|已经)?(?:[为是:]|(?:提高|提升|增加|降低|减少|调整|更正|修正|改|变)[到至为]?)?'
+    rf'[+\-]?{_MECHANIC_NUMBER}(?:%|倍|点|分)?))', re.I)
+
+
+def _independent_stat(clause):
+    return _STAT_CHANGE.fullmatch(clause.removesuffix('(国际服)').removesuffix('(日服)'))
+
+
+# Variant labels are attached to a name. A version mentioned in the
+# predicate ("在新版", "时间已更新为新版") is not part of that name.
+_SKILL_VARIANT = re.compile(r'(?:(?:持续)?时间|时长|效果)?(?:强化|加强|进阶|升级|增强|改良|特别|限定)版')
+_VARIANT_PREFIX = ('强化', '加强', '进阶', '升级', '增强', '改良', '特别', '限定', '超级', '极限')
+
+
+def _duration_notice_relevant(body, subjects, names, truncated):
+    # A heading can own subsequent clauses. Only waive a mention after
+    # verifying its whole predicate; another clause may still amend it.
+    active = pending = False
+    for part in re.split(r'[。!?,;\r\n]+', unicodedata.normalize('NFKC', body)):
+        clause = _compact_duration(part)
+        if not clause:
+            continue
+        mentions = list(subjects.finditer(clause))
+        for index, match in enumerate(mentions):
+            start, end = match.span()
+            prefix = clause[:start]
+            tail = clause[end:mentions[index + 1].start() if index + 1 < len(mentions) else None]
+            if pending:
+                return True
+            active = (match[0] in names and not _SKILL_VARIANT.match(tail)
+                      and not prefix.endswith(_VARIANT_PREFIX))
+            if not active:
+                continue
+            if truncated:
+                return True
+            predicate = tail.lstrip('】」》])”"').removeprefix('技能').lstrip('的:')
+            pending = not predicate
+            if predicate and not _independent_stat(predicate):
+                return True
+        if not mentions and active:
+            if not _independent_stat(clause):
+                return True
+            pending = False
+    return pending
 
 
 def _duration_consistent(fields, skill, amount):
@@ -917,7 +960,7 @@ def _duration_consistent(fields, skill, amount):
             continue
         for description in entry.get('levels', {}).values():
             description = _compact_duration(description or '')
-            if not description or _STAT_CHANGE.fullmatch(description):
+            if not description or _independent_stat(description):
                 continue
             if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
                                 + re.escape(amount), description):
@@ -968,6 +1011,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
             return ''
     values = {}
     names = set()
+    titles = set()
     notices = []
     skill_rows = []
     skill_views = {}
@@ -996,6 +1040,8 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                 # In typed rows “技能” may be a category following the exact name.
                 title = skill.get('name') or ''
                 short = compact(title)
+                if short:
+                    titles.add(short)
                 if not short or owner not in (short, short + '技能'):
                     continue
                 if fields.get('skills_complete') is not True:
@@ -1013,10 +1059,14 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                     description = title + '：' + description
                 skill_rows.append((view_key, skill, matched[1]))
                 values[matched[1]] = description
+            # A read announcement's title can invalidate a quote, but a
+            # title alone cannot establish the duration. Ignore card titles.
+            if name == 'site_read' and 'startAt' in fields and 'text' in fields and fields.get('title'):
+                notices.append((fields['title'], False, False))
             for key in ('body', 'text', 'description'):
                 body = fields.get(key)
                 if isinstance(body, str):
-                    notices.append((body, fields.get(key + '_truncated')))
+                    notices.append((body, fields.get(key + '_truncated'), True))
     for view_key, skill, value in skill_rows:
         for view in skill_views.get(view_key, ()):
             if view.get('skills_complete') is False or not _duration_consistent(view, skill, value):
@@ -1024,28 +1074,15 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     # A typed skill may provide a shorter, exact name for a conflicting
     # notice, regardless of which source the model read first.
     subjects = '|'.join(re.escape(name) for name in sorted(names | {owner}, key=len, reverse=True))
-    # Look for complete names before removing line breaks. The issuer,
-    # a heading or a condition can precede the name, in either read order.
-    boundary = r'[^\w·-]'
-    # An explicit time amount also identifies a revision with an unfamiliar verb.
-    # Keep the subject boundary on both sides, including version suffixes.
-    cue = (r'(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到|关于|有关|针对'
-           r'|修正|更正|调整|变更|修改|修复|更新|[本此这]次|现行|实际|同时|另外|将|把')
-    revision = (r'(?:说明|时间)?(?:现已|已经|已|将|现)?(?:(?:调整|变更|更正|修改|修正|更新|改|变)[为至到成后]|'
-                r'(?:[\u3400-\u9fff]{0,3}[为至到成是])?'
-                r'(?=\d+(?:\.\d+)?(?:秒钟?|分钟)))|(?:说明|时间)(?=[:：]|持续|为|是|\d|$)')
-    related = re.compile(r'(?:^|' + boundary + '|' + cue + r')(?:' + subjects + r')(?:技能)?'
-                         r'(?![\u3400-\u9fff]{0,8}版)(?=$|' + boundary + '|' + revision +
-                         r'|的|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|加倍|队长|缩短|延长|不|触发|有效|失效|无效)')
-    for body, truncated in notices:
+    # Prefer the longest known title so that a different skill containing
+    # this one as a substring does not inherit its duration.
+    targets = names | {owner}
+    mentions = re.compile('|'.join(re.escape(name) for name in sorted(titles | targets, key=len, reverse=True)))
+    for body, truncated, can_quote in notices:
         value = compact(body)
-        separated = '\n'.join(compact(line) for line in body.splitlines())
-        if not truncated and (found := re.fullmatch(prefix + label + duration, value)):
+        if can_quote and not truncated and (found := re.fullmatch(prefix + label + duration, value)):
             values[found[1]] = body
-        elif match := related.search(separated):
-            if (not truncated and match.start() == 0
-                    and _STAT_CHANGE.fullmatch(separated[match.end():].lstrip(':的'))):
-                continue
+        elif _duration_notice_relevant(body, mentions, targets, truncated):
             found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
             if truncated or not found or found[1] not in values:
                 return ''

@@ -277,7 +277,8 @@ def scope_for(question,args,previous=None,*,reset_on_server_change=False,pending
     dates,versions=scope_mentions(question)
     reset=bool(dates or versions or re.search(r'当前|现在|現時|目前',question)
                or reset_on_server_change and previous and server!=previous.server)
-    if (default_version is not None and args['version']==default_version and not dates and not versions
+    if (default_version is not None and args['version']==default_version and args['date'] is None
+            and not dates and not versions
             and not (previous and not reset and (previous.version or previous.date))
             and not historical):
         # Echoing deployment context is not an explicit user version request.

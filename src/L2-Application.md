@@ -8,7 +8,7 @@
 
 原生模型的 transport 阶段、耗时和受限上游请求 ID 由 model_runtime 按 request／attempt 关联到既有诊断库及运行日志；不保存请求/响应正文，不更改模型调用次数与费用收口。字段及阶段边界见[运行说明](../docs/CHAT_AGENT_RUNBOOK.md#模型传输诊断)。
 
-[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 协调最终候选暂存、首回执后的幂等历史投影及撤权清理；不恢复发送或接续资格。同一轮已投影历史共用一次知识审核快照，下一轮重新读取。存储升级与回退门见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
+[chat_recovery.py](ournotes_bot/application/chat_recovery.py) 暂存最终候选，收到成功回执后只写一次历史。发送前核对候选和来源，启动与维护时核对已归档提问、回复、来源关系及留存的回执。旧记录没有正文指纹，沿用已有证明。撤权保留送达事实并清除失效历史。[conversation_state.py](ournotes_bot/application/conversation_state.py) 按投递标识撤销对应查询话题与翻页引用。恢复不给予发送资格。同一轮历史共用一次知识审核快照，下一轮重新读取。存储升级与回退见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。
 
 ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及审计副本；保留可识别的人类参与消息、有效候选和新投影。来源清理与 schema 4 升级同事务完成，旧版不得绕过这一迁移。
 
@@ -16,7 +16,13 @@ ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及�
 
 可选聊天由 [application/chat_agent.py](ournotes_bot/application/chat_agent.py) 编排，复用 ModelRuntime 许可与结算；[chat_context.py](ournotes_bot/application/chat_context.py) 恢复有界参与片段和成功 ACK 回复；[chat_store.py](ournotes_bot/application/chat_store.py) 独占 30 日记忆、派生关系与删除墓碑。预算、规范化消息、人格 v0 和已确认的社区用语说明在 [domain/chat.py](ournotes_bot/domain/chat.py)；连续群聊的输入保留与用语边界见[聊天基线](../docs/CHAT_AGENT_BASELINE.md#连续群聊与社区用语)。旧 persona 话题卡仅用于 legacy，以下 U2/U3 保留该范围；协议 2.2 与现状见 [聊天架构](../docs/CHAT_AGENT_ARCHITECTURE.md)。
 
-[chat_tasks.py](ournotes_bot/application/chat_tasks.py) 保存按群及发言者隔离、15 分钟有效的研究任务对象与要求，依照工具字段证据计算完成情况，成功 ACK 后提交跨轮状态；旧事实不自动成为新一轮证据。[model_admin.py](ournotes_bot/application/model_admin.py) 持久保存群交流设置与不主动搭话名单，并提供带版本保护的设置读写和任务／日志投影；管理路由在 [backend.py](ournotes_bot/application/backend.py)。续聊使用用户聊天模型与额度，独立于群主动服务开关；平台能力和每次发送许可沿用原链路。
+[chat_tasks.py](ournotes_bot/application/chat_tasks.py) 保存按群及发言者隔离、15 分钟有效的研究任务对象与要求，本轮首次设定后保留各项要求。工具字段按对象核对，知识引用须在当轮模型输入中可见，并由正文支持对应对象与字段。核对双服时使用明确共用的说明或双方各自的依据。收束期间审核依据失效时整条答复停止，撤销本轮知识进度，保留已核对的非知识字段。成功 ACK 后才提交跨轮状态。新问题或用户明确缩小范围时可替换要求。先答某一项时保留原问题的其他缺项，旧证据需重新核对。公告同时列出奖励和截止时间时，单项更正只影响对应内容，撤销整条公告则两项同时失效。用户明确取消时清除旧任务，停止沿用原有答稿和检索范围。若同一条消息明确要求另查，只引用取消后核实的新资料。后端直接取证的 JUST 问题独立处理，避免继承上一项资料任务。研究记录区分执行前拒绝、执行后截断、查询时缺项与最终进度。未建任务不写缺项数，旧记录缺少依据时显示未核验。
+
+已建的知识任务用本轮最后一次输入中可见、获准且适用的完整原文，逐项核对答复和进度。并列提问按原问配对对象和属性，某对象的条件与另一对象的时间不能互换。资料中的物品作废和规则撤回分开判断。模型从未关联某一项时，只有原问明确、原文一致且没有指定实体，才可就地摘录，这不会把任务记成已完成。拒绝或撤回的关联不能靠其他段落补认。后续读取与原依据冲突，或追问切服后原依据不再适用时，进度和回复都重新标出缺项。任务已取消且未取得新依据时，不发送原任务的知识草稿。
+
+模型标明引用并正确保留原文、条件和单位时沿用答复，引用标记不发送。模型漏引、改写数字或漏答时，直接用能核实的原文短句，说明哪些项目没查到。全部缺失时只说没查到。答复不再交回模型精简。控制台分开显示查到的字段、按对象核对的知识项和平台回执。核对诊断只记来源、总项数与已核实数，不存原文和标记。
+
+[model_admin.py](ournotes_bot/application/model_admin.py) 持久保存群交流设置与不主动搭话名单，并提供带版本保护的设置读写和任务／日志投影；管理路由在 [backend.py](ournotes_bot/application/backend.py)。续聊使用用户聊天模型与额度，独立于群主动服务开关；平台能力和每次发送许可沿用原链路。
 
 [diagnostics.py](ournotes_bot/application/diagnostics.py) 保存有界请求诊断和未受理交流事件，按群组合展示控制决定、任务进度、资料补查耗时与结果。`conversation_events` 不建立交付请求，日志不授予发送许可；元数据字段白名单与 24 小时清理适用于该通道。中止原因／阶段和按持久账本校准内存费用的前后数值也沿用该通道，不授予发送许可。
 

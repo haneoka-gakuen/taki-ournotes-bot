@@ -255,7 +255,7 @@ async function main(){
   const costsSource=fs.readFileSync(require.resolve('../console/costs.js'),'utf8')
     .replace(/^import .*?;\r?\n/gm,'')+'\nconst {h}=globalThis.consoleStateFixture;const stamp=String;'
   const costsModule='data:text/javascript;base64,'+Buffer.from(costsSource).toString('base64')
-  const {requestConclusion,chatEventsView,chatOutcomeLabel}=await import(costsModule)
+  const {requestConclusion,chatEventsView,chatOutcomeLabel,executionView}=await import(costsModule)
   await groupConversationViewProbe(sessionState(),costsModule)
   const chatEvents=[
     {kind:'transport',data:{attempt_id:'lookup',stage:'complete',name:'none'}},
@@ -317,6 +317,99 @@ async function main(){
   assert.ok(JSON.stringify(chatEventsView(premise)).includes('按给定关系推导 · 前提来自群友'))
 
   personaRequestDetails(chatEventsView)
+
+  function researchDetail(query,task,delivery_state='complete'){
+    const event={kind:'research',data:{action:'knowledge_search',status:'ok',...query}}
+    const chat_events=task?[event,{kind:'task',data:{action:'result',...task}}]:[event]
+    function visible(node){
+      if(typeof node==='string')return node
+      if(!node||['details','time'].includes(node.type))return ''
+      return (Array.isArray(node.children)?node.children:[node.children]).map(visible).join(' ')
+    }
+    return visible(executionView({delivery_state,confirmed_parts:delivery_state==='complete'?1:0,part_count:1,chat_events}))
+  }
+  const noPlan=researchDetail({task_status:'no_task'})
+  assert.match(noPlan,/未建资料任务/)
+  assert.match(noPlan,/工具执行 成功/)
+  assert.doesNotMatch(noPlan,/待补字段 0/)
+  assert.match(researchDetail({task_status:'no_task'},null,'closed_unsent'),/已结束，未发送/)
+  const legacy=researchDetail({task_missing:0},{status:'completed',total:3,completed:3})
+  assert.match(legacy,/字段进度未核验/)
+  assert.doesNotMatch(legacy,/待补字段 0|资料已齐/)
+  const bound=researchDetail({task_status:'waiting',task_missing:3},
+    {status:'partial',total:3,completed:1,task_missing:2})
+  assert.match(bound,/平台已确认 1 \/ 1/)
+  assert.match(bound,/查询时 等待补充 · 待补字段 3/)
+  assert.match(bound,/部分完成 · 1 \/ 3 · 待补字段 2/)
+  const clipped=researchDetail({status:'budget_exhausted',execution_status:'ok',task_status:'waiting',task_missing:3})
+  assert.match(clipped,/工具执行 成功 · 工具结果 预算不足/)
+  assert.match(clipped,/1 次 · 成功 · 工具结果 预算不足/)
+  const skipped=researchDetail({status:'budget_exhausted',execution_status:'skipped',task_status:'no_task'})
+  assert.match(skipped,/未执行 1 次/)
+  assert.doesNotMatch(skipped,/1 次 · 未执行/)
+  const rejected=researchDetail({status:'query_date_mismatch',execution_status:'skipped',task_status:'no_task'})
+  assert.match(rejected,/未执行 1 次 · 工具结果 日期不符/)
+  assert.match(rejected,/工具未执行 · 工具结果 日期不符/)
+  assert.doesNotMatch(rejected,/query_date_mismatch|1 次 · 未执行/)
+  const incomplete=researchDetail({task_status:'waiting',task_missing:3},{status:'completed',task_missing:0})
+  assert.match(incomplete,/字段进度未核验/)
+  assert.doesNotMatch(incomplete,/undefined|资料已齐/)
+  const historicalResearch=researchDetail({status:'budget_exhausted',task_missing:0,total:3,completed:3})
+  assert.match(historicalResearch,/执行未核验/)
+  assert.match(historicalResearch,/工具结果 预算不足/)
+  assert.doesNotMatch(historicalResearch,/字段进度 3 \/ 3|工具执行 预算不足|待补字段 0/)
+  const general=chatEventsView([{kind:'decision',data:{status:'budget_exhausted'}}])
+  assert.match(JSON.stringify(general),/本次交流额度已用完/)
+  const pending=researchDetail({task_status:'waiting',task_missing:3},
+    {status:'completed',total:3,completed:3,task_missing:0},'uncertain')
+  assert.match(pending,/平台回执未齐 0 \/ 1/)
+  assert.match(pending,/资料已齐 · 3 \/ 3/)
+  assert.doesNotMatch(pending,/答复依据/)
+
+  const found={status:'completed',total:3,completed:3,task_missing:0}
+  const proof={reply_total:3,reply_confirmed:3,reply_source:'model'}
+  const reply=(fields)=>researchDetail({task_status:'waiting',task_missing:3},{...found,...fields})
+  assert.match(reply({...proof,reply_confirmed:1}),/答复依据未核实/)
+  for(const [source,count,label] of [['model',3,'与原文一致'],['local',1,'按原文整理'],['local',3,'按原文整理']]){
+    const text=reply({...proof,reply_source:source,reply_confirmed:count})
+    assert.match(text,/字段进度 已查到字段 3 \/ 3/)
+    assert.equal(text.split(`答复依据 ${count} / 3 · `+label).length,3,'summary and task result')
+    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|reply_source|model|local/)
+  }
+  assert.match(reply({...proof,reply_total:6,reply_confirmed:6}),/答复依据 6 \/ 6 · 与原文一致/)
+  const mixed=reply({status:'partial',completed:2,task_missing:1,...proof,reply_total:1,reply_confirmed:1})
+  assert.match(mixed,/已查到字段 2 \/ 3 · 待补字段 1/)
+  assert.match(mixed,/答复依据 1 \/ 1 · 与原文一致/)
+  const unverified=reply({...proof,reply_source:'unverified',reply_confirmed:0})
+  assert.match(unverified,/答复依据 未核实/)
+  assert.match(unverified,/答复依据未核实/)
+  assert.doesNotMatch(unverified,/资料已齐|答复依据 0 \/ 3|unverified/)
+  for(const bad of [{reply_total:0},{reply_total:'3'},{reply_total:3.5},{reply_total:2**53},
+    {reply_confirmed:-1},{reply_confirmed:4},{reply_confirmed:2},
+    {reply_total:7,reply_confirmed:7},{reply_source:'local',reply_total:7},
+    {reply_source:'local',reply_confirmed:0},{reply_source:'local',reply_confirmed:true},
+    {total:undefined},{total:1.5},{total:'3'},{total:1000001},{total:1000000,reply_total:1000001,reply_source:'local'},
+    {reply_confirmed:0},{reply_confirmed:0.5},{reply_confirmed:null},{reply_source:'unknown'},
+    {reply_source:undefined},{reply_source:'unverified'}]){
+    const text=reply({...proof,...bad})
+    assert.match(text,/答复依据未核实/)
+    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|与原文一致|按原文整理|答复依据 \d/)
+  }
+  for(const missing of [{reply_total:3},{reply_confirmed:1},{reply_source:'local'}]){
+    assert.doesNotMatch(reply(missing),/资料已齐|答复依据/)
+  }
+  const task=(request_id,action,extra={})=>({request_id,kind:'task',data:{...found,action,...extra}})
+  const groupEvents=chatEventsView([task('old','result'),task('new','set'),task('new','result',proof),
+    task('other','set',proof),task(undefined,'result'),task(undefined,'result',proof)],{group:true})
+  const rows=groupEvents.children.find(node=>node.type==='ol').children
+    .map(node=>node.children.find(child=>child.type==='p').children)
+  assert.match(rows[0],/资料已齐/)
+  assert.match(rows[1],/已查到字段 3 \/ 3/)
+  assert.match(rows[2],/答复依据 3 \/ 3 · 与原文一致/)
+  assert.doesNotMatch(rows[3],/答复依据/)
+  assert.match(rows[4],/资料已齐/)
+  assert.doesNotMatch(rows[4],/答复依据|已查到字段/)
+  assert.match(rows[5],/已查到字段 3 \/ 3 · 答复依据 3 \/ 3 · 与原文一致/)
 
   const provider=[{kind:'provider_chat',data:{stage:'decision',model:'fixture-model',
     persona_reason:'revision_mismatch',context:{observed:3,images:1}}}]

@@ -1,4 +1,5 @@
 """Offline failure and recovery checks at the chat backend and storage boundaries."""
+import asyncio
 import json
 import os
 import sqlite3
@@ -10,8 +11,8 @@ from unittest.mock import patch
 
 import test_console_policies as fixtures
 import test_continuation as memory
-from ournotes_bot.application.backend_protocol import Request
-from ournotes_bot.domain.model_calls import AttemptResult, Usage
+from ournotes_bot.application.backend_protocol import PROTOCOL, ProtocolError, Request
+from ournotes_bot.domain.model_calls import AttemptResult, ModelError, ToolCall, Usage
 
 
 class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
@@ -21,6 +22,309 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         case.addAsyncCleanup = self.addAsyncCleanup
         await case.asyncSetUp()
         return case
+
+    async def test_invalid_arguments_do_not_lose_the_next_read(self):
+        for seq, (name, args) in enumerate((
+                ('group_memory_search', dict(query='  ')),
+                ('group_memory_read', dict(message_ids=['bad\nvalue'])),
+                ('knowledge_read', dict(server='jp', document_id='')),
+                ('knowledge_search', dict(server='jp', version=None, date='2026-02-30')),
+                ('knowledge_search', dict(server='jp', version=None, date=None, query='   ')),
+                ('group_memory_search', dict(query='密'*121)),
+        ), 1):
+            with self.subTest(tool=name, seq=seq):
+                case = await self.fixture()
+                case.backend.knowledge, _ = case._autonomy_knowledge([
+                    ('sample-rule', '合成规则', '## 第二节\n合成规则第二节。', ('jp',))])
+                bodies = case.capture_native_bodies()
+                case.client.request.side_effect = [
+                    case.result(calls=(ToolCall('bad', name, json.dumps(args)),
+                                       ToolCall('good', 'catalog_info', '{"kind":"help","query":""}'))),
+                    case.result('可以查看帮助')]
+                question = '2026-02-30 ' if seq == 4 else ''
+                plan, attempts = await case.prepare_native('/聊 '+question+'请查日服规则和帮助', seq=seq)
+                self.assertEqual(len(attempts), 2)
+                outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                self.assertEqual(outputs[0], {'status':'tool_arguments_invalid', 'retryable':True})
+                self.assertEqual(outputs[1]['status'], 'ok')
+                case.event(plan, 'intent')
+                case.event(plan, 'ack')
+
+    async def test_story_fact_uses_the_whole_chat_question_across_300(self):
+        from test_platform_boundary import StoryPublicationTests
+        from ournotes_bot.sources.story_files import source_content_hash
+        fixture = StoryPublicationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        bundle = fixture.bundle(kind='official_summary')
+        scene = bundle['scenes'][0]
+        scene.update(title='立希与海铃', next_scene=None,
+                     utterances=[dict(scene['utterances'][0], text_ja='立希和八幡海铃是同班同学。')])
+        bundle['scenes'] = [scene]
+        bundle['sources'][0]['content_sha256'] = source_content_hash([scene])
+        fixture.publish(bundle)
+        questions = ['海希什么关系'.rjust(size,'。') for size in (300,301,500)]
+        questions.append('海希'*148+'什么关系')
+        for seq, question in enumerate(questions, 1):
+            with self.subTest(size=len(question),seq=seq):
+                case = await self.fixture()
+                case.backend.model_runtime.agent.story = fixture.service
+                bodies = case.capture_native_bodies()
+                case.client.request.return_value = case.result('资料说她们同班')
+                plan, attempts = await case.prepare_native('/聊 '+question, seq=seq)
+                self.assertEqual((plan['parts'][0]['business_status'],len(attempts)), ('success',1))
+                evidence = json.loads(bodies[-1]['messages'][-2]['content'])['story_evidence']
+                self.assertEqual([s['scene_id'] for s in evidence['scenes']], [scene['scene_id']])
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+
+    async def test_parallel_abort_drains_sibling_before_returning(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        started, closed = asyncio.Event(), asyncio.Event()
+        async def execute(work, call, *args, **kwargs):
+            if call.id == 'fail':
+                await started.wait()
+                raise ModelError('story_revoked')
+            started.set()
+            try:
+                await asyncio.sleep(2)
+            finally:
+                closed.set()
+        case.client.request.return_value = case.result(calls=tuple(
+            ToolCall(key, 'site_search' if key=='fail' else 'knowledge_search', '{}')
+            for key in ('fail', 'pending')))
+        with patch.object(agent,'execute',side_effect=execute):
+            plan, attempts = await case.prepare_native('/聊 请查日服规则和帮助')
+        self.assertTrue(started.is_set())
+        self.assertTrue(closed.is_set())
+        self.assertEqual(len(attempts), 1)
+        self.assertNotEqual(plan['parts'][0]['business_status'], 'success')
+
+    async def test_recovery_rejects_changed_question_answer_or_receipt(self):
+        for fault in ('question','reply','source','receipt'):
+            with self.subTest(fault=fault):
+                case = await self.fixture()
+                agent = case.backend.model_runtime.agent
+                plan, _ = await case.prepare_native('/聊 合成提问')
+                delivery = plan['delivery_id']
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+                ledger, store = case.backend.ledger, agent.store
+                self.assertTrue(store.projected(delivery,'0'))
+                if fault=='receipt':
+                    with ledger.db:
+                        ledger.db.execute("UPDATE parts SET message='other' WHERE delivery=?", (delivery,))
+                else:
+                    with store.db:
+                        if fault=='source':
+                            store.db.execute('DELETE FROM memory_dependencies')
+                        else:
+                            store.db.execute("UPDATE memory_messages SET text='changed' WHERE role=?",
+                                             ('user' if fault=='question' else 'assistant',))
+                agent.recovery.recover()
+                agent.recovery.recover()
+                self.assertIsNone(store.projected(delivery,'0'))
+                self.assertEqual(ledger.parts(delivery)[0]['receipt'],'success')
+                self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+
+    async def test_forget_while_reads_wait_cancels_the_owned_batch(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        ready = asyncio.Event()
+        active = set()
+        async def waiting(work, call, *args, **kwargs):
+            active.add(call.id)
+            if len(active)==2:
+                ready.set()
+            try:
+                await asyncio.sleep(5)
+            finally:
+                active.remove(call.id)
+        case.client.request.return_value = case.result(calls=(
+            ToolCall('a','site_search','{}'), ToolCall('b','knowledge_search','{}')))
+        with patch.object(agent,'execute',side_effect=waiting):
+            prepare = asyncio.create_task(case.prepare_native('/聊 请查日服规则和帮助'))
+            await asyncio.wait_for(ready.wait(), 5)
+            workers = tuple(case.backend.models.tasks)
+            agent.forget(fixtures.Request_scope())
+            with self.assertRaisesRegex(AssertionError, 'native stopped: aborted'):
+                await prepare
+            _, pending = await asyncio.wait(workers, timeout=1)
+            self.assertFalse(pending)
+        self.assertFalse(active)
+        self.assertFalse(agent.store.recent(fixtures.Request_scope()))
+        case.client.request.assert_awaited_once()
+
+    async def test_denied_context_after_ack_also_revokes_inherited_history(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        case.client.request.return_value = case.result('合成标记甲')
+        plan, _ = await case.prepare_native('/聊 合成提问')
+        case.event(plan,'intent')
+        case.event(plan,'ack')
+        case.client.request.return_value = case.result('合成标记乙')
+        second, _ = await case.prepare_native('/聊 然后呢',seq=2)
+        case.event(second,'intent')
+        case.event(second,'ack')
+        event = dict(protocol=PROTOCOL, request_id=plan['request_id'], plan_version=1, gateway_epoch='e1',
+                     event='ack', part_id='0', attempt_id='a1', result='success', allow_context=False,
+                     message_id='accepted-'+plan['request_id'][:8])
+        self.assertTrue(case.backend.apply_event(plan['delivery_id'],event)['duplicate'])
+        agent.recovery.recover()
+        self.assertFalse(any(r['role']=='assistant' for r in agent.store.recent(fixtures.Request_scope())))
+        for item in (plan,second):
+            self.assertFalse(case.backend.lookup(item['request_id'],'e1')['send_allowed'])
+            self.assertEqual(case.backend.ledger.parts(item['delivery_id'])[0]['receipt'],'success')
+
+    async def test_changed_question_before_intent_cannot_authorize_a_send(self):
+        case = await self.fixture()
+        plan, _ = await case.prepare_native('/聊 合成提问')
+        store = case.backend.model_runtime.agent.store
+        with store.db:
+            store.db.execute("UPDATE memory_messages SET text='changed' WHERE role='user'")
+        with self.assertRaises(ProtocolError):
+            case.event(plan,'intent')
+        self.assertFalse(case.backend.ledger.has_unknown(plan['delivery_id']))
+
+    async def test_disabling_chat_after_intent_preserves_receipt_only(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 合成提问')
+        runtime = case.backend.model_runtime
+        charge = runtime.usage.get(attempts[0])
+        case.event(plan,'intent')
+        case.backend.settings = replace(case.backend.settings,chat_engine='legacy')
+        case.event(plan,'ack')
+        case.backend.settings = replace(case.backend.settings,chat_engine='agent')
+        case.event(plan,'ack')
+        self.assertFalse(runtime.agent.store.projected(plan['delivery_id'],'0'))
+        self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+        self.assertEqual(runtime.usage.get(attempts[0]),charge)
+        self.assertFalse(case.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+
+    async def test_late_continuation_ack_rechecks_retention_after_send_cutoff(self):
+        for revoked in (False, True):
+            with self.subTest(revoked=revoked):
+                case = await self.fixture(fixtures.ChatServiceIntegrationTests)
+                observed = await case.continuation_fixture()
+                case.client.request.return_value = case.result('{"participation":"reply","text":"继续看尾段"}')
+                plan, attempts, _ = await case.candidate(observed)
+                delivery = plan['delivery_id']
+                work = case.backend.works[delivery]
+                self.assertTrue(work.continuation)
+                self.assertEqual(len(attempts), 1)
+                usage = case.backend.model_runtime.usage
+                charge = usage.get(attempts[0])
+                self.assertEqual(case.event(plan, 'intent')['permission'], 'granted')
+
+                # The worker has already handed the reply to the gateway.
+                work.hermes_send_deadline = time.monotonic()
+                self.assertFalse(case.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+                with self.assertRaises(ProtocolError) as denied:
+                    case.event(plan, 'intent')
+                self.assertEqual(denied.exception.code, 'inactive_delivery')
+                if revoked:
+                    case.backend.model_runtime.capabilities.proactive.return_value = False
+                for duplicate in (False, True):
+                    receipt = case.event(plan, 'ack')
+                    self.assertTrue(receipt['recorded'])
+                    self.assertEqual(receipt['duplicate'], duplicate)
+                    self.assertEqual(case.backend.ledger.parts(delivery)[0]['receipt'], 'success')
+                    self.assertEqual(usage.get(attempts[0]), charge)
+                    history = case.agent.store.recent(work.request.scope)
+                    self.assertEqual(sum(row['role']=='assistant' and row['text']=='继续看尾段'
+                                         for row in history), int(not revoked))
+
+    async def test_retired_chat_accepts_late_receipt_without_history(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 准备后切换网关')
+        case.event(plan,'intent')
+        runtime = case.backend.model_runtime
+        cost = runtime.usage.get(attempts[0])
+        await case.backend.register('e2')
+        await asyncio.sleep(0)
+        for _ in range(2):
+            case.event(plan,'ack')
+            self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+            self.assertIsNone(runtime.agent.store.projected(plan['delivery_id'],'0'))
+            self.assertEqual(runtime.usage.get(attempts[0]),cost)
+
+    async def test_replayed_denial_invalidates_completed_and_partial_query_topics(self):
+        for count in (1,2):
+            with self.subTest(parts=count):
+                case = await self.fixture(memory.BackendContinuationTests)
+                if count==2:
+                    case.backend.gate.prepare.return_value=memory.PreparedReply('',pages=tuple(
+                        memory.PreparedReply('页'+str(i),context=case.context()) for i in range(count)),
+                        context=case.context())
+                plan = await case.prepare(case.request('withdrawn',1))
+                self.assertEqual(len(plan['parts']),count)
+                key = case.backend.works[plan['delivery_id']].key
+                case.event(plan,'intent')
+                case.event(plan,'ack')
+                self.assertIn(plan['delivery_id'],case.backend.conversations.snapshots)
+                if count==1:
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                    self.assertNotIn(plan['delivery_id'],case.backend.works)
+                result = case.backend.apply_event(plan['delivery_id'],dict(protocol=PROTOCOL,
+                    request_id=plan['request_id'],gateway_epoch='e1',plan_version=1,event='ack',
+                    part_id=plan['parts'][0]['id'],attempt_id='a1',result='success',
+                    message_id='accepted-'+plan['request_id'][:8],allow_context=False))
+                self.assertTrue(result['duplicate'])
+                self.assertFalse(result['send_allowed'])
+                self.assertIsNone(case.backend.contexts.get(key))
+                self.assertNotIn(plan['delivery_id'],case.backend.conversations.snapshots)
+                self.assertEqual(case.backend.ledger.parts(plan['delivery_id'])[0]['receipt'],'success')
+                if count==2:
+                    with self.assertRaises(ProtocolError):
+                        case.event({**plan,'parts':[plan['parts'][1]]},'intent')
+
+    async def test_withdrawn_ack_cannot_supply_a_prior_research_goal(self):
+        case = await self.fixture()
+        bodies = case.capture_native_bodies()
+        task = dict(action='set',goal='合成目标甲',entity_refs=[], requirements=[
+            dict(label='合成规则',entity_refs=[],fields=[],knowledge=True,difficulty='')])
+        case.client.request.side_effect = [
+            case.result(calls=(ToolCall('t','research_task',json.dumps(task)),)),
+            case.result('资料不足'),case.result('资料不足'),case.result('没有旧话题')]
+        plan,_ = await case.prepare_native('/聊 请研究一下合成规则')
+        case.event(plan,'intent')
+        case.event(plan,'ack')
+        agent = case.backend.model_runtime.agent
+        self.assertTrue(any(t.goal==task['goal'] for t in agent.tasks.tasks.values()))
+        case.backend.apply_event(plan['delivery_id'],dict(protocol=PROTOCOL,request_id=plan['request_id'],
+            plan_version=1,gateway_epoch='e1',event='ack',part_id='0',attempt_id='a1',result='success',
+            allow_context=False,message_id='accepted-'+plan['request_id'][:8]))
+        bodies.clear()
+        case.client.request.side_effect = None
+        case.client.request.return_value = case.result('没有旧话题')
+        await case.prepare_native('/聊 继续',seq=2)
+        self.assertTrue(bodies)
+        self.assertNotIn(task['goal'],str(bodies[0]['messages']))
+
+    async def test_revocation_between_projection_and_completion_survives_replay(self):
+        case = await self.fixture()
+        plan, attempts = await case.prepare_native('/聊 合成撤权')
+        delivery = plan['delivery_id']
+        ledger = case.backend.ledger
+        runtime = case.backend.model_runtime
+        charge = runtime.usage.get(attempts[0])
+        with self.assertRaises(ProtocolError):
+            case.event(plan, 'ack')
+        case.event(plan,'intent')
+        with patch.object(ledger,'projection_done',side_effect=sqlite3.OperationalError('write interrupted')):
+            case.event(plan,'ack')
+        self.assertIsNotNone(runtime.agent.store.projected(delivery,'0'))
+        event = dict(protocol=PROTOCOL, request_id=plan['request_id'], plan_version=1, gateway_epoch='e1',
+                     event='ack', part_id='0', attempt_id='a1', result='success', allow_context=False,
+                     message_id='accepted-'+plan['request_id'][:8])
+        self.assertTrue(case.backend.apply_event(delivery,event)['duplicate'])
+        self.assertTrue(case.event(plan,'ack')['duplicate'])
+        self.assertIsNone(runtime.agent.store.projected(delivery,'0'))
+        self.assertEqual(ledger.projection_rows(delivery)[0]['state'],'blocked')
+        self.assertEqual(ledger.parts(delivery)[0]['receipt'],'success')
+        self.assertEqual(runtime.usage.get(attempts[0]),charge)
 
     async def test_required_ledger_or_final_staging_write_failure_never_exposes_generated_reply(self):
         faults = (

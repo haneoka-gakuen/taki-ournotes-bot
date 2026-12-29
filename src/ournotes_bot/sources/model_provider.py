@@ -234,7 +234,8 @@ def response_citations(items):
                     yield {'url':url,'title':title,'start_index':annotation.get('start_index'),'end_index':annotation.get('end_index')}
 
 
-def request_body(profile, messages, tools, *, parallel_tool_calls=False):
+def request_body(profile, messages, tools, *, parallel_tool_calls=False, include_image_data=True):
+    """For input estimates, omit only the separately budgeted image data URLs."""
     if any(message.get('images') for message in messages):
         require(profile.wire_profile=='openai-responses-v1','image_capability_unverified')
     if profile.wire_profile=='openai-responses-v1':
@@ -252,9 +253,13 @@ def request_body(profile, messages, tools, *, parallel_tool_calls=False):
                 if message.get('images'):
                     require(role=='user','model_protocol_error')
                     import base64
-                    content=[{'type':'input_text','text':content},*({'type':'input_image',
-                        'image_url':'data:'+image.mime+';base64,'+base64.b64encode(image.data).decode('ascii'),
-                        'detail':message['image_detail']} for image in message['images'])]
+                    content=[{'type':'input_text','text':content}]
+                    for image in message['images']:
+                        part={'type':'input_image'}
+                        if include_image_data:
+                            part['image_url']='data:'+image.mime+';base64,'+base64.b64encode(image.data).decode('ascii')
+                        part['detail']=message['image_detail']
+                        content.append(part)
                 inputs.append({'role':'developer' if role=='system' else role,'content':content})
             for call in message.get('tool_calls',[]):
                 inputs.append({'type':'function_call','call_id':call['id'],**call['function']})

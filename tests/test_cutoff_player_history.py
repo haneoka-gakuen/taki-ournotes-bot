@@ -616,6 +616,52 @@ class PersonalStandingTests(unittest.TestCase):
                                mode='records', region='jp', arena=arena)
             self.assertEqual([r.delta for r in result.records], expected)
 
+    def test_history_song_deltas_check_both_editions_and_keep_original_rows(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from ournotes_bot.commands import resolve_command
+        from ournotes_bot.domain.player_watch import Entry, Frame
+
+        profile = '55000000000'
+        scores = {4: 45_000_000, 3: 40_000_000, 2: 60_000_000, 1: 30_000_000}
+        events = tuple(replace(event(ident=str(i)), total_ranking_enabled=True) for i in scores)
+
+        def latest_many(pending, profiles, deadline):
+            return {key: (Frame(NOW, {profile: Entry(4, key[0], scores[key[0]], 'A')}, True), None)
+                    for key in pending}
+
+        observations = SimpleNamespace(events=lambda region, deadline: events, latest_many=latest_many)
+        source = SimpleNamespace(foreground=nullcontext, deadline=lambda: 10, monotonic=lambda: 0,
+                                 clock=lambda: NOW / 1000, player_observations=observations)
+        repository = SimpleNamespace(event_cutoffs=source)
+        for limit in (None, 30_000_000, 60_000_000, 100_000_000):
+            with self.subTest(limit=limit):
+                if limit is not None:
+                    source.score_display_limit = limit
+                answer = resolve_command(f'/查榜线 查岗 {profile} 历史', repository).watch
+                total, song = (block.rows for block in answer.histories[0].blocks if block.title == '与上一期对比')
+                self.assertEqual([r[-1] for r in total], ['+5,000,000', '-20,000,000', '+30,000,000', '—'])
+                self.assertEqual([r[:-1] for r in song], [r[:-1] for r in total])
+                self.assertEqual(song[2][3], '60,000,000')
+                if limit and limit >= 60_000_000:
+                    self.assertEqual(song, total)
+                else:
+                    first = '—' if limit == 30_000_000 else '+5,000,000'
+                    self.assertEqual([r[-1] for r in song], [first, '—', '—', '—'])
+
+    def test_player_deltas_use_song_score_limit_only_for_songs(self):
+        from ournotes_bot.domain.player_watch import Entry, Frame
+        from ournotes_bot.domain.watch_records import Board, Period, summarize
+
+        key = 'player'
+        frames = tuple(Frame(NOW+i, {key: Entry(1, 1, score, 'A')}, True)
+                       for i, score in enumerate((30_000_001, 50_000_000, 50_000_001)))
+        for board, expected in ((Board('单曲', '5'), [19_999_999]), (Board('总榜'), [1, 19_999_999])):
+            row = summarize(board, frames, key, Period(7, '一期', NOW, NOW+100),
+                            mode='main', region='jp', arena=False)
+            self.assertEqual([r.delta for r in row.records], expected)
+            self.assertEqual(row.entry.score, 50_000_001)
+
     def test_player_deltas_skip_source_zeros_and_outliers_without_hiding_rows(self):
         from ournotes_bot.domain.player_watch import project
         from ournotes_bot.domain.watch_records import Board, Period, summarize
@@ -623,7 +669,7 @@ class PersonalStandingTests(unittest.TestCase):
 
         key = '55094686404'
         period = Period(7, '一期', NOW, NOW + 3600000)
-        for ident, missing in (('', 0), ('5', 0), ('5', 30000001)):
+        for ident, missing in (('', 0), ('5', 0), ('5', 50_000_001)):
             frames = tuple(project(NOW + i * 60000, replace(
                 board(event(), scores=(score,), player_ids=(key,)), source='haneoka'))
                 for i, score in enumerate((100, missing, 120)))

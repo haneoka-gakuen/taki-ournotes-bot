@@ -234,10 +234,11 @@ def _board_head(c, page, board, art, x, y, width):
     else:
         c.text(left, y + 70, title, 45, INK, True, width=tw * .40 if extent or status else tw)
         if extent or status:
-            c.text(left + min(142, tw * .44), y + (49 if extent and status else 70),
+            label_x = left + min(tw * .44, max(142, measure(title, 45, True) + 24))
+            c.text(label_x, y + (49 if extent and status else 70),
                    extent or status, 34, _UP, True, width=tw * .56)
-        if extent and status:
-            c.text(left + min(142, tw * .44), y + 95, status, 28, MUTED, width=tw * .56)
+            if extent and status:
+                c.text(label_x, y + 95, status, 28, MUTED, width=tw * .56)
     _timings(c, right - info, y + 70, info, fields)
 
 
@@ -512,7 +513,8 @@ def paint(sheet, card_face):
         groups.append((y, group))
         count = max(len(board['rows']) for board in group)
         if page.get('grouped'):
-            y += (220 if spread else 157) + max(b.get('insightHeight', 0) for b in group)
+            y += 220 if spread else 157
+        y += max(b.get('insightHeight', 0) for b in group)
         y += (0 if page['arena'] else 141) + row_height * count
     note_size, line_height = (46, 62) if page['arena'] else (31, 45)
     notes = [line for note in page.get('notes', ()) for line in wrap(note, sheet.width - 94, note_size)]

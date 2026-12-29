@@ -14,6 +14,7 @@ import time
 from ..domain.public_queries import ArenaRequest, PublicQueryError
 from ..domain.query_cancellation import thread_cancel_event
 from ..domain.ranking_history import personal_history
+from ..domain.ranking_scores import DEFAULT_SONG_SCORE_LIMIT
 from ..domain.player_watch import Frame
 from ..domain.regions import REGIONS
 from ..domain.watch_activity import MINUTE, Measurement, duel
@@ -275,9 +276,10 @@ class _Reader:
                         profiles[key] = row.entry
                 if current:
                     rows[key].append((period, tuple(current)))
+        score_limit = getattr(self.source, 'score_display_limit', DEFAULT_SONG_SCORE_LIMIT)
         histories = tuple(PlayerHistory(key, profiles[key], tuple(rows[key]),
                                         tuple((origins or {}).get(key, ())),
-                                        personal_history(rows[key], r.arena)) for key in subjects)
+                                        personal_history(rows[key], r.arena, score_limit=score_limit)) for key in subjects)
         if not any(row.observed for player in histories for _, items in player.periods for row in items):
             if not r.arena:
                 self.check_history_failure()
@@ -479,7 +481,7 @@ class _Reader:
                         series, key, anonymous = public, selected[r.position], True
             sections.append(summarize(board, series, key, window, mode=r.mode, region=r.region, arena=r.arena,
                                       hours=None if r.window.dated else r.hours, rest_minutes=r.rest_minutes,
-                                      score_limit=getattr(self.source, 'score_display_limit', 30_000_000)))
+                                      score_limit=getattr(self.source, 'score_display_limit', DEFAULT_SONG_SCORE_LIMIT)))
             if r.recent and r.mode in ('activity', 'rest'):
                 measured = sections[-1].measurement
                 sections[-1] = replace(sections[-1], measurement=replace(measured, rows=measured.rows[:r.recent]))

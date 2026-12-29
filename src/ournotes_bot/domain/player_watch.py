@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .ranking_scores import exceeds_score_limit
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Entry:
@@ -18,7 +20,7 @@ class Entry:
     source_zero: bool = False
 
     def comparison_score(self, limit=None):
-        if self.source_zero or (limit is not None and self.score > limit):
+        if self.source_zero or exceeds_score_limit(self.score, limit):
             return None
         return self.score
 

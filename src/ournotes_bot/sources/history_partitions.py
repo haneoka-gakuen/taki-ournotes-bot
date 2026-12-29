@@ -181,6 +181,12 @@ class ProviderHistory:
         except ValueError:
             return HistoryView(warning='不支持的provider历史合同，未读取其他来源。')
 
+    def read_official(self, event, song, ranks):
+        """Read the declared event's partition even if its live snapshot is missing."""
+        if event.source != 'haneoka' or event.provider != 'official' or song not in event.songs or not song.enabled:
+            return HistoryView()
+        return self.store(('official', CONTRACT, TIMES['official'])).read(event, song, ranks)
+
     def read(self, event, song, ranks, **kwargs):
         return self.legacy.read(event, song, ranks, **kwargs)
 

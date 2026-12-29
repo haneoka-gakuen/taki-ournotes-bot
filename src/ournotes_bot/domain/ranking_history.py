@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from .ranking_changes import HOUR
 from .ranking_insights import Block, _at, clock, compare_periods, number, signed
+from .ranking_scores import DEFAULT_SONG_SCORE_LIMIT
 
 
 def _percent(value, total):
@@ -34,7 +35,7 @@ def _axis(values, label, *, rank=False):
     return (Block(label, (), curves=(tuple(points),), bounds=(0, count-1), ticks=ticks, rank_axis=rank),)
 
 
-def personal_history(periods, arena):
+def personal_history(periods, arena, *, score_limit=DEFAULT_SONG_SCORE_LIMIT):
     """Compare successive selected editions on the same board, including real absences as gaps."""
     unit = '季' if arena else '期'
     boards = {}
@@ -54,6 +55,7 @@ def personal_history(periods, arena):
         summary = (str(len(ranks)), 'T'+str(min(ranks)), str(sum(r <= 10 for r in ranks)),
                    str(sum(r <= 100 for r in ranks)))
         result.append(Block(title + ' · 历届成绩', ('上榜次数', '最佳名次', '前十', '前百'), (summary,)))
+        limit = score_limit if not arena and key else None
         labels, rows = [], []
         for i, (period, _) in enumerate(periods):
             item, prev = entries.get(i), entries.get(i+1)
@@ -62,7 +64,7 @@ def personal_history(periods, arena):
             if not item:
                 continue
             movement = _change(prev.rank, item.rank) if prev else '—'
-            diff = _change(item.score, prev.score) if prev else '—'
+            diff = _change(item.comparison_score(limit), prev.comparison_score(limit)) if prev else '—'
             rows.append((name, 'T'+str(item.rank) if item.rank else '—', movement, number(item.score), diff))
         result.extend(_axis(list(reversed(labels)), '名次走势', rank=True))
         result.append(Block('与上一期对比' if not arena else '与上一季对比',

@@ -49,7 +49,7 @@ class TotalHistorySelection:
     scores: tuple[int | None, ...]
     fetched_ms: int | None
     status: str
-    source = 'haneoka_archive'
+    source: str = field(default='haneoka_archive', kw_only=True)
     quality = 'history'
     display_ranks = notes = ()
     server_ms = received_ms = None

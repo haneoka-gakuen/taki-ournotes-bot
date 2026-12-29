@@ -4,6 +4,7 @@ from functools import partial
 import re
 
 from ...domain.public_queries import PublicQueryError
+from ..json_validation import decode_json
 from ..moenotes_events import player_identity
 from .identity import GAME_REGIONS
 from .public_queries import observed_snapshot
@@ -148,15 +149,27 @@ def _timeline(event, position, before, snapshot, data):
     return result, cursor
 
 
-def timeline(client, event, position, deadline, *, pages=4, limited=None):
+def timeline_snapshot(event, position, snapshot):
+    return _timeline(event, position, None, snapshot, decode_json(snapshot.body))
+
+
+def timeline_path(event, position):
     _require(type(position) is int and 1 <= position <= 999_999_999)
-    path = _path(event, "v2") + f"/timeline?rank={position}"
-    cursor = None
+    return _path(event, "v2") + f"/timeline?rank={position}"
+
+
+def timeline_page(client, event, position, deadline, *, before=None, limited=None, turn=None):
+    path = timeline_path(event, position)
+    url = path + (f"&before={before}" if before else "")
+    return client.read(url, deadline=deadline, background=True, limited=limited,
+                       turn=turn, project=partial(_timeline, event, position, before))
+
+
+def timeline(client, event, position, deadline, *, pages=4, limited=None, before=None):
+    cursor = before
     # Keep the newest measured points even when an older page isn't available.
     for _ in range(min(pages, 4)):
-        url = path + (f"&before={cursor}" if cursor else "")
-        rows, cursor = client.read(url, deadline=deadline, background=True, limited=limited,
-                                   project=partial(_timeline, event, position, cursor))
+        rows, cursor = timeline_page(client, event, position, deadline, before=cursor, limited=limited)
         yield from rows
         if not cursor or cursor <= event.start_ms:
             break

@@ -12,6 +12,7 @@ from datetime import datetime
 from .player_watch import Entry, Frame
 from .ranking_changes import prior_movement
 from .ranking_insights import Block, clock, number, signed
+from .ranking_scores import DEFAULT_SONG_SCORE_LIMIT
 from .regions import REGIONS
 from .watch_activity import RECENT_LIMIT, REST_MINUTES, Measurement, activity, confirmed_pairs, rates, rest, samples
 
@@ -336,7 +337,8 @@ def _rank_breaks(frames, trend, joined):
 
 
 def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, period: Period, *,
-              mode: str, region: str, arena: bool, event_points=False, score_limit=30_000_000, hours=24, rest_minutes=REST_MINUTES) -> Standing:
+              mode: str, region: str, arena: bool, event_points=False, score_limit=DEFAULT_SONG_SCORE_LIMIT,
+              hours=24, rest_minutes=REST_MINUTES) -> Standing:
     """Rank-only changes belong on the graph. Unknown samples never establish an exit."""
     last = frames[-1] if frames else None
     if not last or not profile:
@@ -347,7 +349,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     first = (min(period.start or frames[0].stamp, end) + offset) // _DAY
     points, changes, daily = [], [], {}
     previous = visible = best = previous_score = None
-    limit = score_limit if board.music_id and not arena else None
+    limit = score_limit if board.music_id and not arena and not event_points else None
     prior = first_seen = None
     crossed = False
     gap = False

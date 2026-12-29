@@ -21,7 +21,7 @@ from ..domain.knowledge import KnowledgeError
 from ..domain.model_calls import ModelError
 from ..domain.story import StoryError
 from .backend_protocol import ProtocolError, require
-from .hermes_standby import StandbyLane
+from .hermes_standby import StandbyLane, drain_standby
 
 
 logger = logging.getLogger(__name__)
@@ -239,7 +239,11 @@ class HermesChat:
 
     async def stop_pilot(self):
         self.freeze_pilot()
-        await asyncio.gather(self.dialogue.stop(), self.proactive.stop())
+        try:
+            await drain_standby(self.dialogue.stop(), self.proactive.stop())
+        except Exception:
+            self.cleanup_failed = True
+            raise
 
     def directory(self, key):
         return Path(mkdtemp(dir=self.scratch, prefix=f'run-{key}-'))

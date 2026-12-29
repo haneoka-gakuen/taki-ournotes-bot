@@ -11,6 +11,14 @@ from .backend_protocol import ProtocolError
 logger = logging.getLogger(__name__)
 
 
+async def drain_standby(*operations):
+    """Keep the route paused until every sibling has stopped, even on failure."""
+    results = await asyncio.gather(*operations, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
 class StandbyLane:
     def __init__(self, prepare, capacity, *, compact=False):
         self.prepare = prepare
@@ -116,4 +124,4 @@ class StandbyLane:
             self.enabled = False
             ready, self.ready = self.ready, []
             self.changed.notify_all()
-        await asyncio.gather(*(worker.close() for worker in ready), *self.initializing)
+        await drain_standby(*(worker.close() for worker in ready), *self.initializing)

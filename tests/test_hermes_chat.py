@@ -18,6 +18,37 @@ TOKEN = 'x' * 32
 
 
 class CompactStandbyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_stop_drains_siblings_and_other_lane_before_return(self):
+        from types import SimpleNamespace
+
+        owner = HermesChat(None, None)
+        failed, gate = asyncio.Event(), asyncio.Event()
+        closed = []
+
+        async def delayed(label):
+            await gate.wait()
+            closed.append(label)
+
+        async def fail():
+            failed.set()
+            raise OSError('synthetic close failure')
+
+        owner.dialogue.ready.extend([SimpleNamespace(close=fail),
+                                     SimpleNamespace(close=lambda: delayed('dialogue'))])
+        owner.proactive.ready.append(SimpleNamespace(close=lambda: delayed('proactive')))
+        task = asyncio.create_task(owner.stop_pilot())
+        try:
+            await asyncio.wait_for(failed.wait(), 5)
+            await asyncio.wait({task}, timeout=.05)
+            returned_early = task.done()
+        finally:
+            gate.set()
+            with self.assertRaises(OSError):
+                await task
+        self.assertFalse(returned_early)
+        self.assertCountEqual(closed, ['dialogue', 'proactive'])
+        self.assertTrue(owner.cleanup_failed)
+
     async def test_named_claim_after_tool_uses_remaining_deadline(self):
         from time import monotonic
         from types import SimpleNamespace
@@ -227,6 +258,27 @@ class HermesRouteTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_disable_cancels_pending_step_without_refill(self):
         await self.check_disable_in_flight(False)
+
+    async def test_disable_reports_failed_idle_cleanup_after_route_saved(self):
+        from unittest.mock import AsyncMock, patch
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+
+        self.runtime.hermes.close()
+        owner = self.runtime.hermes = HermesChat(Path(sys.executable), self.scratch, 'g1', compact=True)
+        owner.dialogue.prepare = AsyncMock(return_value=StandbyWorker(owner))
+        owner.proactive.prepare = AsyncMock(return_value=StandbyWorker(owner))
+        self.assertEqual((await self.select(True))[0], 200)
+        await asyncio.gather(*owner.dialogue.initializing, *owner.proactive.initializing)
+        self.assertEqual(len(owner.dialogue.ready), 1)
+        with patch('ournotes_bot.application.hermes_chat.rmtree', side_effect=OSError):
+            status, response = await self.select(False)
+        self.assertEqual(status, 503)
+        self.assertEqual(response['error'], 'chat_hermes_cleanup_failed')
+        current = await self.group_settings()
+        self.assertFalse(current['settings']['hermes_enabled'])
+        self.assertFalse(current['hermes_available'])
+        self.assertFalse(self.backend.chat_switches)
+        self.assertEqual((await self.select(True))[0], 409)
 
     async def test_disable_cancels_running_step_without_refill(self):
         await self.check_disable_in_flight(True)

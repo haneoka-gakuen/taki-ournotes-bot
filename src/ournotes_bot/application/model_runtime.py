@@ -380,7 +380,13 @@ class ModelRuntime:
             if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
                 self.hermes.start_pilot()
             else:
-                await self.hermes.stop_pilot()
+                try:
+                    await self.hermes.stop_pilot()
+                except OSError as exc:
+                    raise ProtocolError('chat_hermes_cleanup_failed', 503) from exc
+                # Closing an idle worker can fail after the active runs were checked.
+                if self.hermes.cleanup_failed:
+                    raise ProtocolError('chat_hermes_cleanup_failed', 503)
 
     def request_stop(self):
         self.stopping=True

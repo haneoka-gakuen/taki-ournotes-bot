@@ -475,6 +475,82 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertRegex(reply.text, 'T10000　—.*历史.*14:45:40.*0 PT')
         self.assertNotIn('预计终榜', reply.text)
 
+    def test_pt_history_leaves_room_for_a_foreground_query_across_batches(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+
+        client = self.repo.public_queries
+        release, busy, foreground = Event(), Event(), Event()
+        history = []
+        lock = Lock()
+
+        def serve(url, limit, timeout):
+            if '/points/timeline?' in url:
+                with lock:
+                    history.append(url)
+                    if len(history) == 2:
+                        busy.set()
+                release.wait(3)
+            if '/arena/' in url:
+                foreground.set()
+                data = dict(cutoffs=[dict(atMs=NOW, scores=['180', '90', '80', '70'])])
+                return 200, json.dumps(data).encode(), {}
+            return self.fetch(url, limit, timeout)
+
+        def batch(positions):
+            token = CURRENT_CONTENT_DEADLINE.set(time.monotonic()+6)
+            try:
+                return client.event_point_timelines(self.current, positions, self.source.deadline())
+            finally:
+                CURRENT_CONTENT_DEADLINE.reset(token)
+
+        client.fetch = serve
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(batch, (1, 2, 3))
+            other = pool.submit(batch, (1000, 5000, 10000))
+            try:
+                self.assertTrue(busy.wait(2))
+                arena = pool.submit(client.arena_timeline, 'jp', 2, 1)
+                self.assertTrue(foreground.wait(1))
+                self.assertEqual(arena.result()[1][NOW], 180)
+            finally:
+                release.set()
+            for task in first, other:
+                self.assertEqual(list(task.result().values()), [(), (), ()])
+
+    def test_single_pt_uses_remaining_reply_time_and_preserves_current(self):
+        import time
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+
+        def fetch(url, limit, timeout):
+            times.append(timeout)
+            if '/points/timeline?' in url:
+                raise TimeoutError()
+            return self.fetch(url, limit, timeout)
+
+        self.repo.public_queries.fetch = fetch
+        for seconds, calls, upper in ((6, 2, 4), (1.5, 1, .75)):
+            times = []
+            self.repo.public_queries.cache.clear()
+            token = CURRENT_CONTENT_DEADLINE.set(time.monotonic()+seconds)
+            try:
+                answer = resolve_command('/查榜线 PT 单档 T10000', self.repo).cutoff
+            finally:
+                CURRENT_CONTENT_DEADLINE.reset(token)
+            self.assertEqual(answer.point_board.lines[0].score, 10000)
+            self.assertEqual(len(times), calls)
+            self.assertLessEqual(max(times), upper)
+
+    def test_point_changes_do_not_cross_missing_values_or_long_gaps(self):
+        self.missing.add(901)
+        self.point_history({1000: [(-1000, 700), (-901001, 500), (-950000, None),
+                                   (-1000000, 300), (-1050000, 300)]})
+        answer = resolve_command('/查榜线 PT 分速表', self.repo).watch
+        block, = answer.sections[0].measurement.blocks
+        self.assertEqual([row[2] for row in block.rows], ['0'])
+
     def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
         from ournotes_bot.application.point_sampling import PointSampler
         from ournotes_bot.sources.point_experiment import PointExperiment

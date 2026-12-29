@@ -1,5 +1,6 @@
 """Project one tool result without publishing unaccepted references to later calls."""
 
+import json
 from dataclasses import dataclass
 
 from ..domain.knowledge import KnowledgeScope
@@ -55,3 +56,43 @@ def project_result(name, output, *, previous, citations, narrow):
 def merge_leases(current, additions):
     """Keep execution order, excluding permissions already held before this read."""
     return (*current, *(item for item in additions if item not in current))
+
+
+TASK_READ_TOOLS = (
+    'site_search', 'site_read', 'knowledge_search', 'knowledge_read', 'calculate', 'web_search',
+    'catalog_info', 'support_card_search', 'member_card_search', 'song_search', 'chart_get', 'read_entity_fields',
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProgress:
+    """One visible result may add a reading, reopen a gap, or leave both unchanged."""
+
+    reading: tuple | None = None  # Reference, label and server for the current tool.
+    gap: str = ''
+    recovered: bool = False
+
+
+def read_progress(call, output, scope, site_reading):
+    """Use the projected status. An oversized result may have been replaced before this point."""
+    status = output.get('status')
+    if status in ('no_results', 'missing', 'budget_exhausted', 'tool_timeout'):
+        return ReadProgress(gap=f'{call.name}:{status}')
+    if status not in ('ok', 'partial', 'already_visible'):
+        return ReadProgress()
+    if call.name in ('knowledge_search', 'knowledge_read'):
+        # A search and a document read can recover one another. The task decides which gaps clear.
+        ref = str(output.get('document_id') or call.name)
+        server = str((scope.server if scope else '') or '')
+        return ReadProgress((ref, '', server), recovered=status == 'ok')
+    if call.name == 'calculate':
+        ref = json.loads(call.arguments).get('description') or 'calc'
+        return ReadProgress((ref, 'ok', ''))
+    if call.name == 'site_search':
+        args = json.loads(call.arguments)
+        data = output.get('data') if isinstance(output.get('data'), dict) else {}
+        ref = f"{args.get('resource', '')}:{args.get('query', '')}"
+        return ReadProgress((ref, '', data.get('server', 'jp')))
+    if call.name == 'site_read':
+        return ReadProgress(site_reading or None)
+    return ReadProgress((status, '', ''))

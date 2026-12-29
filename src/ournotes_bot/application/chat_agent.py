@@ -17,7 +17,7 @@ from functools import partial
 from urllib.parse import urlsplit, unquote
 
 from ..agent.dispatch import ReadHooks, ToolWindow, assistant_tool_batch, parallel_read_groups
-from ..agent.evidence import merge_leases, project_result
+from ..agent.evidence import TASK_READ_TOOLS, merge_leases, project_result, read_progress
 from ..agent.planning import FollowupMenu, RoundState, needs_coverage_check
 from ..agent.response import (WEB_MARKER as _WEB_MARKER, WEB_URL as _WEB_URL, append_web_sources,
                               assemble_reply, cited_web_answer, closing_instruction, delivered_web_urls,
@@ -4662,34 +4662,17 @@ class ChatAgent:
                     if proactive_evidence and required and output['status'] in ('budget_exhausted','quota_exceeded'):
                         return skip_proactive_evidence('proactive_evidence_budget_exhausted',
                                                        reason=output.get('reason',output['status']))
-                    if task_enabled and call.name in ('site_search','site_read','knowledge_search','knowledge_read',
-                                                      'calculate','web_search','catalog_info','support_card_search',
-                                                      'member_card_search','song_search','chart_get','read_entity_fields'):
+                    if task_enabled and call.name in TASK_READ_TOOLS:
                         if not work.chat_task.last_question:
                             work.chat_task.last_question = user_question
-                        out_status = output.get('status')
-                        if out_status in ('ok','partial','already_visible'):
-                            if call.name in ('knowledge_search','knowledge_read'):
-                                # A document read can recover a failed search and vice versa.
-                                # Keep failed attempts in diagnostics, not as open requirements.
-                                if out_status == 'ok':
-                                    work.chat_task.recovered_knowledge_read(user_question)
-                                work.chat_task.record_read(call.name, str(output.get('document_id') or call.name),
-                                                           server=str((knowledge_scope.server if knowledge_scope else '') or ''))
-                            elif call.name == 'calculate':
-                                work.chat_task.record_read('calculate', json.loads(call.arguments).get('description') or 'calc', 'ok')
-                            elif call.name == 'site_search':
-                                data_obj = output.get('data') if isinstance(output.get('data'), dict) else {}
-                                s_args = json.loads(call.arguments)
-                                work.chat_task.record_read('site_search', f"{s_args.get('resource','')}:{s_args.get('query','')}", server=data_obj.get('server','jp'))
-                            elif call.name == 'site_read':
-                                if site_reading:
-                                    ref, title, server = site_reading
-                                    work.chat_task.record_read('site_read', ref, title, server=server)
-                            else:
-                                work.chat_task.record_read(call.name, out_status)
-                        elif out_status in ('no_results','missing','budget_exhausted','tool_timeout'):
-                            work.chat_task.record_gap(f'{call.name}:{out_status}')
+                        progress = read_progress(call, output, knowledge_scope, site_reading)
+                        if progress.recovered:
+                            work.chat_task.recovered_knowledge_read(user_question)
+                        if progress.reading is not None:
+                            ref, label, server = progress.reading
+                            work.chat_task.record_read(call.name, ref, label, server=server)
+                        elif progress.gap:
+                            work.chat_task.record_gap(progress.gap)
                     if activity_questions and call.name=='catalog_info' and activity_result is None:
                         activity_result=output['status']
                         if not mixed_countdown:

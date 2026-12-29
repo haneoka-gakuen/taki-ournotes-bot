@@ -161,6 +161,7 @@ def arena_document(value):
 
 
 _CONCURRENCY = 3
+_PT_HISTORY_CONCURRENCY = _CONCURRENCY - 1
 _TIMEOUT = 25
 _OVERVIEW_TIMELINE_TIMEOUT = 6
 _OVERVIEW_HISTORY_BUDGET = 12
@@ -233,7 +234,8 @@ class PublicQueries:
         def read_history(position, limited, end):
             return tuple(timeline(self, event, position, end, pages=1, limited=limited))
 
-        return self._ranking_batch(((p, p) for p in positions), read_history, 'pt-history', _reply_limit(deadline))
+        return self._ranking_batch(((p, p) for p in positions), read_history, 'pt-history', _reply_limit(deadline),
+                                   workers=_PT_HISTORY_CONCURRENCY)
 
     def event_point_player(self, event, profile, deadline):
         from .event_points import player
@@ -257,7 +259,7 @@ class PublicQueries:
                     if background and remaining < _MIN_HISTORY_TRANSFER:
                         raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
                     defer = background and self._foreground_waiters
-                    full = pt_history and self._active_pt_histories >= _CONCURRENCY - 1
+                    full = pt_history and self._active_pt_histories >= _PT_HISTORY_CONCURRENCY
                     if not (defer or full) and self.network.acquire(False):
                         if pt_history:
                             self._active_pt_histories += 1
@@ -684,7 +686,8 @@ class PublicQueries:
         earliest = min(end for _, end in self._history_reads.values())
         return earliest - time.monotonic() - (_SINGLE_HISTORY_TIMEOUT - .5)
 
-    def _ranking_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False):
+    def _ranking_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False,
+                       workers=_CONCURRENCY):
         limited = Event()
         if rate_limited:
             limited.set()
@@ -735,10 +738,10 @@ class PublicQueries:
                     with changed:
                         results[key] = value
 
-        pool = ThreadPoolExecutor(max_workers=_CONCURRENCY, thread_name_prefix=thread_name)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_name)
         pending = set()
         try:
-            pending = {pool.submit(copy_context().run, worker) for _ in range(min(len(items), _CONCURRENCY))}
+            pending = {pool.submit(copy_context().run, worker) for _ in range(min(len(items), workers))}
             while pending:
                 with changed:
                     limit = deadline if queue else last_end

@@ -79,7 +79,7 @@ def _read_history(client, event, targets, deadline, history, errors):
     if not targets or 'rate_limited' in errors or time.monotonic() >= deadline:
         return
     single = len(history) == 1
-    stop = deadline if single else min(deadline, time.monotonic() + 6)
+    stop = deadline if single else min(deadline, time.monotonic() + 8)
     batch = getattr(client, "event_point_timelines", None)
     results = batch(event, targets, stop) if not single and batch else None
     for p in targets:

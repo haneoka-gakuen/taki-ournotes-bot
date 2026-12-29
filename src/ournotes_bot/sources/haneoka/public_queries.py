@@ -162,6 +162,8 @@ def arena_document(value):
 
 _CONCURRENCY = 3
 _PT_HISTORY_CONCURRENCY = _CONCURRENCY - 1
+_PT_HISTORY_BUDGET = 8
+_PT_HISTORY_RESERVE = 2
 _TIMEOUT = 25
 _OVERVIEW_TIMELINE_TIMEOUT = 6
 _OVERVIEW_HISTORY_BUDGET = 12
@@ -227,6 +229,56 @@ class PublicQueries:
 
         return self._ranking_batch(((first, first) for first in starts), read_page,
                                    'pt-page', _reply_limit(deadline, required=True))
+
+    def event_point_overview(self, event, starts, positions, deadline, *, single):
+        """Prioritize current windows and let free workers fetch their timelines."""
+        from .event_points import page, timeline, timeline_path
+
+        limit = _reply_limit(deadline, required=True)
+        remaining = max(0, limit - time.monotonic())
+        page_end = limit - min(_PT_HISTORY_RESERVE, remaining / 6)
+
+        with self.lock:
+            cached = [p for p in positions if timeline_path(event, p) in self.cache]
+        queued = [p for p in positions if p not in cached]
+        first_wave = queued[:_PT_HISTORY_CONCURRENCY] if len(queued) > _PT_HISTORY_CONCURRENCY else ()
+        pages_done = Event()
+        pending = set(starts)
+        grace = time.monotonic() + min(_CLOSE_RESERVE, remaining / 8)
+        history_end = _reply_limit(deadline)
+
+        def read(job, limited, end):
+            nonlocal history_end
+            first, position = job
+            if position is None:
+                with self.lock:
+                    crowded = len(starts) >= _CONCURRENCY and first != starts[0] and len(pending) > 1
+                try:
+                    return page(self, event, first, min(page_end, end) if crowded else end, limited=limited)
+                finally:
+                    with self.lock:
+                        pending.remove(first)
+                        if not pending:
+                            pages_done.set()
+            pages_done.wait(max(0, grace - time.monotonic()))
+            with self.lock:
+                if not single:
+                    history_end = min(history_end, time.monotonic() + _PT_HISTORY_BUDGET)
+                stop = min(history_end, end)
+            if position in first_wave:
+                stop = min(stop, time.monotonic() + _PT_HISTORY_BUDGET - _PT_HISTORY_RESERVE)
+            samples = []
+            try:
+                samples.extend(timeline(self, event, position, stop, pages=4 if single else 1, limited=limited))
+            except PublicQueryError as exc:
+                if not samples or exc.status == 'invalid_source':
+                    raise
+                return samples, exc.status
+            return samples, None
+
+        jobs = [(first, None) for first in starts] + [(None, p) for p in cached + queued]
+        results = self._ranking_batch(((job, job) for job in jobs), read, 'pt-overview', limit)
+        return ({first: results[first, None] for first in starts}, {p: results[None, p] for p in positions})
 
     def event_point_timelines(self, event, positions, deadline, *, rate_limited=False):
         from .event_points import timeline

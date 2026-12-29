@@ -234,10 +234,11 @@ def _board_head(c, page, board, art, x, y, width):
     else:
         c.text(left, y + 70, title, 45, INK, True, width=tw * .40 if extent or status else tw)
         if extent or status:
-            c.text(left + min(142, tw * .44), y + (49 if extent and status else 70),
+            label_x = left + min(tw * .44, max(142, measure(title, 45, True) + 24))
+            c.text(label_x, y + (49 if extent and status else 70),
                    extent or status, 34, _UP, True, width=tw * .56)
-        if extent and status:
-            c.text(left + min(142, tw * .44), y + 95, status, 28, MUTED, width=tw * .56)
+            if extent and status:
+                c.text(label_x, y + 95, status, 28, MUTED, width=tw * .56)
     _timings(c, right - info, y + 70, info, fields)
 
 

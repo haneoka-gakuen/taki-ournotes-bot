@@ -148,9 +148,13 @@ def _timeline(event, position, before, snapshot, data):
     return result, cursor
 
 
-def timeline(client, event, position, deadline, *, pages=4, limited=None):
+def timeline_path(event, position):
     _require(type(position) is int and 1 <= position <= 999_999_999)
-    path = _path(event, "v2") + f"/timeline?rank={position}"
+    return _path(event, "v2") + f"/timeline?rank={position}"
+
+
+def timeline(client, event, position, deadline, *, pages=4, limited=None):
+    path = timeline_path(event, position)
     cursor = None
     # Keep the newest measured points even when an older page isn't available.
     for _ in range(min(pages, 4)):

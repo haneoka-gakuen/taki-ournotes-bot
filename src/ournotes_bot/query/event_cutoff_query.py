@@ -342,7 +342,8 @@ class CutoffAnswer:
             lines.append(f'T{rank}：{self.score_label(board, rank)}' + player)
         if self.trend or self.request.numeric_only:
             lines.extend(self.metrics_text(board))
-        lines.extend((*board.notes,self.total_history.warning))
+        if board.source != 'haneoka' or self.historical:
+            lines.extend(board.notes)
         if self.total_history.points:
             lines.append('综合榜历史截至：' + display_time(self.total_history.points[-1].time_ms,self.event.server))
         source = 'Haneoka 历史' if board.source == 'haneoka_archive' else board.source
@@ -560,7 +561,8 @@ class CutoffAnswer:
         _, curves, _, _, current = self._series(board)
         # A stale response with no scores isn't a fresh observation. The matching
         # historical frame (possibly HTTP-Date calibrated) remains valid on its own.
-        if board is not self.total and not board.has_values and (board.quality == 'stale' or board.freshness == 'stale'):
+        if (not any(score is not None for score in board.scores)
+                and (board.quality == 'stale' or getattr(board, 'freshness', None) == 'stale')):
             current = None
         ranks = self.ranks if self.request.mode == 'trend' else self.history_ranks or self.ranks
         cells = {}
@@ -1257,11 +1259,12 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
     totals = getattr(source,'total_rankings',None)
     total = None
     total_history = HistoryView()
-    read_overview = False
+    needs_local_history = False
     total_status = rules.total_status
     if historical and not allow_total and rules.total_enabled is not False:
         total_status = '未找到可核对身份的综合榜历史。'
     include_total = allow_total and request.board_scope != 'song'
+    current_overview = include_total and not historical and request.mode == 'trend'
     try_unknown = historical or request.board_scope == 'total' or event.source == 'tracker'
     if include_total and totals is not None and (rules.total_enabled is True or rules.total_enabled is None and try_unknown):
         if historical or totals.connected:
@@ -1291,8 +1294,8 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
                                 else '综合榜历史暂不可用。' if historical else '综合榜活动身份或快照暂不可用。')
             if stop is not None and stop.is_set():
                 return CutoffAnswer(request, event, status='data_unavailable')
-            read_overview = (reader is not None and not historical and request.mode == 'trend'
-                             and (total is None or any(total.score(rank) is None for rank in NODES)))
+            needs_local_history = (reader is not None and current_overview
+                                   and (total is None or any(total.score(rank) is None for rank in NODES)))
     if (archived and request.board_scope != 'song' and total is None and rules.total_enabled is not False):
         total = reader.latest_board(event, None, deadline)
     no_songs = not songs or (not historical and all(
@@ -1332,7 +1335,7 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         except SourceError:
             # Still allow the total and its history to stand on their own.
             boards = None
-    if read_overview and not should_stop():
+    if needs_local_history and not should_stop():
         try:
             total_history = totals.history.read(event, NODES, should_stop=should_stop)
         except SourceError as exc:
@@ -1359,8 +1362,11 @@ def _cutoff_for_event(request, source, event, deadline, historical, saved_song_i
         stop = thread_cancel_event.get()
         if stop is not None and stop.is_set():
             return CutoffAnswer(request, event, status='data_unavailable')
-    if read_overview and total is None and total_history.points and rules.total_enabled is not False:
-        saved = TotalHistorySelection((), None, '综合榜历史观测')
+    if total_history.warning:
+        logging.getLogger(__name__).warning("Total history region=%s event=%s reason=%s",
+                                           event.server, event.event_id, total_history.warning)
+    if current_overview and total is None and total_history.points and rules.total_enabled is not False:
+        saved = TotalHistorySelection((), None, '综合榜历史观测', source=event.source)
         overview = CutoffAnswer(request, event, total=saved, total_history=total_history, historical_result=False)
         if overview.missing_history(saved):
             total = saved

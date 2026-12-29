@@ -56,6 +56,232 @@ class ArchitectureTests(unittest.TestCase):
                     self.assertIn(gate.Violation("deterministic-no-model", "ournotes_bot." + module,
                                                  "ournotes_bot." + target), self.check()[0])
 
+    def test_chat_has_no_host_implementation_or_private_contract(self):
+        self.write("application.backend", "")
+        self.write("application.backend_protocol", "")
+        for code in ("from .backend import _send",
+                     "from . import backend as host\nhost._send()",
+                     "from . import backend as host\ngetattr(host, '_send')"):
+            with self.subTest(code=code):
+                self.write("application.chat_agent", code)
+                new, _ = self.check()
+                self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.chat_agent",
+                                             "ournotes_bot.application.backend", "_send"), new)
+        self.write("application.chat_agent", "from .backend_protocol import _decode")
+        self.assertIn("private-boundary", {v.rule for v in self.check()[0]})
+        self.write("application.chat_agent", "from .backend_protocol import ProtocolError")
+        self.assertEqual(self.check(), (set(), set()))
+        for source, target in (("application.chat_tasks", "application.backend"),
+                               ("application.chat_agent", "application.delivery_ledger"),
+                               ("application.proactive_chat", "application.usage_ledger"),
+                               ("application.hermes_chat", "application.personal_runtime"),
+                               ("agent.decisions", "application.model_runtime"),
+                               ("agent.tools", "sources.model_provider")):
+            with self.subTest(source=source, target=target):
+                self.write(source, f"from ournotes_bot.{target} import Owner")
+                self.assertIn(gate.Violation("chat-no-host", "ournotes_bot." + source,
+                                             "ournotes_bot." + target), self.check()[0])
+
+    def test_query_composition_rejects_personal_code_including_helpers(self):
+        for source, code in (
+            ("application.query_runtime", "from .model_runtime import ModelRuntime"),
+            ("application.reply_preparation", "from ..ai_client import AIClient"),
+            ("application.backend_protocol", "from .model_runtime import ModelRuntime"),
+            ("application.replies", "def f():\n from .chat_agent import ChatAgent"),
+            ("natural_query.parser", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n import ournotes_bot.application.chat_store"),
+            ("query.test", "import ournotes_bot.agent.executor"),
+            ("structured_query", "from importlib import import_module as load\nload('ournotes_bot.application.proactive_chat')"),
+            ("commands", "import ournotes_bot.sources.chat_images"),
+            ("natural_query.query_agent", "from ..ai_client import AIClient"),
+        ):
+            with self.subTest(source=source, code=code):
+                self.write(source, code)
+                self.assertTrue(any(v.source == "ournotes_bot." + source and v.rule == "deterministic-no-model"
+                                    for v in self.check()[0]))
+                self.write(source, "")
+        self.write("application.query_runtime", "from . import helper")
+        self.write("application.helper", "from .chat_agent import ChatAgent")
+        self.assertIn(gate.Violation("deterministic-no-model", "ournotes_bot.application.helper",
+                                     "ournotes_bot.application.chat_agent"), self.check()[0])
+
+    def test_legacy_client_type_does_not_allow_client_imports(self):
+        self.policy["debts"] = {"old": {"reason": "Error handling", "owner": "Query", "remove_when": "Move error"}}
+        for module, rule in (("natural_query.query_agent", "deterministic-no-model"),
+                             ("application.backend", "host-no-chat-core")):
+            self.policy["exceptions"] = [["query-client-type", module, "ai_client", "AIClientError", "old"]]
+            allowed = "from ..ai_client import AIClientError as Error"
+            self.write(module, allowed)
+            self.assertEqual(self.check(), (set(), set()))
+            for extra in (", AIClient", "\nimport ournotes_bot.ai_client as client"):
+                with self.subTest(module=module, extra=extra):
+                    self.write(module, allowed + extra)
+                    new, stale = self.check()
+                    self.assertFalse(stale)
+                    self.assertIn(gate.Violation(rule, "ournotes_bot." + module, "ournotes_bot.ai_client"), new)
+            self.write(module, "")
+            self.assertTrue(self.check()[1])
+
+    def test_shared_image_contract_does_not_grant_execution_access(self):
+        self.write("domain.chat_images", "from dataclasses import dataclass")
+        for source in ("application.backend_protocol", "application.query_runtime",
+                       "application.chat_agent", "query.new", "agent.decisions"):
+            self.write(source, "from ..domain.chat_images import parse_attachments")
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("domain.chat_images", "from ..application.chat_agent import ChatAgent")
+        self.assertIn("pure-contract", {v.rule for v in self.check()[0]})
+
+    def test_composition_root_can_wire_chat_but_shared_backend_cannot_load_it(self):
+        self.write("application.backend_bootstrap", "def _build_backend(query_only):\n if query_only: pass\n"
+                   " else:\n  from .personal_runtime import configure_personal\n  from ..ai_query import AIQueryParser")
+        self.write("application.personal_runtime", "from .model_runtime import ModelRuntime")
+        self.write("application.model_runtime", "from .chat_agent import ChatAgent")
+        self.write("application.backend", "async def chat_status(request):\n from .chat_admin import status")
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("application.backend", "async def chat_status(request):\n from .chat_admin import status, start")
+        self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+        self.write("application.backend", "from .chat_agent import ChatAgent")
+        self.assertIn("host-no-chat-core", {v.rule for v in self.check()[0]})
+
+    def test_query_root_checks_import_time_and_indirect_dependencies(self):
+        self.write("application.helper.__init__", "from ..chat_agent import ChatAgent")
+        self.write("application.helper.child", "")
+        for source, code in (
+            ("backend_bootstrap", "from .personal_runtime import configure_personal"),
+            ("backend_bootstrap", "def build_query_backend():\n from ..ai_query import AIQueryParser"),
+            ("backend", "from .chat_admin import status"),
+            ("backend", "from .helper.child import item"),
+            ("query_runtime", "import ournotes_bot.application.helper.child"),
+        ):
+            with self.subTest(source=source, code=code):
+                self.write("application." + source, code)
+                self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+                self.write("application." + source, "")
+        self.write("application.chat_agent", "from .helper.child import item")
+        self.write("application.helper.child", "from ..backend import _send")
+        self.assertIn("chat-no-host", {v.rule for v in self.check()[0]})
+
+    def test_implicit_package_init_and_helpers_cannot_bypass_roots(self):
+        for name in ("__init__", "application.__init__"):
+            with self.subTest(name=name):
+                self.write(name, "import ournotes_bot.ai_client")
+                self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+                self.write(name, "")
+        self.write("application.backend", "from .backend_bootstrap import build_backend")
+        self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
+        self.write("application.backend", "from .recovery_entry import recover")
+        self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
+        self.write("application.backend", "")
+        self.write("application.recovery_entry", "from .backend_bootstrap import build_backend")
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("application.delivery_ledger", "from .bridge import run")
+        self.write("application.bridge", "from .chat_agent import ChatAgent")
+        self.assertIn("host-no-chat-core", {v.rule for v in self.check()[0]})
+
+    def test_agent_and_service_private_names_do_not_leak_across_roles(self):
+        for module, code in (("agent.decisions", "from ..config import _INTERNAL"),
+                             ("config", "from .agent.decisions import _secret"),
+                             ("application.model_admin", "from .chat_jobs import _other"),
+                             ("application.model_runtime", "from .backend_protocol import _decode")):
+            with self.subTest(module=module):
+                self.write(module, code)
+                self.assertIn("private-boundary", {v.rule for v in self.check()[0]})
+                self.write(module, "")
+
+    def test_local_import_aliases_do_not_escape_their_scope(self):
+        self.write("application.backend_protocol", "")
+        self.write("application.chat_topics", "")
+        host = "def f():\n from . import backend_protocol as mod\n return mod."
+        chat = "def g():\n from . import chat_topics as mod\n return mod._normalize()\n"
+        load = "def f():\n from importlib import import_module as load\n return load('ournotes_bot.ai_client')\n"
+        data = "def g(raw):\n from json import loads as load\n return load(raw)\n"
+        for reverse in (False, True):
+            def join(a, b):
+                return b + a if reverse else a + b
+
+            with self.subTest(reverse=reverse, access="private"):
+                self.write("application.chat_agent", join(host + "_decode()\n", chat))
+                self.assertEqual({v.symbol for v in self.check()[0]}, {"_decode"})
+            with self.subTest(reverse=reverse, access="public"):
+                self.write("application.chat_agent", join(host + "ProtocolError\n", chat))
+                self.assertEqual(self.check(), (set(), set()))
+            with self.subTest(reverse=reverse, access="dynamic"):
+                self.write("query.new", join(load, data))
+                self.assertEqual({v.rule for v in self.check()[0]}, {"deterministic-no-model"})
+                self.write("query.new", "")
+        self.write("query.new", "")
+        self.write("application.chat_agent", "from . import backend_protocol as mod\n"
+                   "def f(mod): return mod._meta\ndef g():\n mod = object()\n return mod._meta")
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("query.new", "from importlib import import_module as load\n"
+                   "items = [load for load in []]\nload('ournotes_bot.ai_client')")
+        self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+
+    def test_method_sees_late_globals_but_not_class_aliases(self):
+        self.write("application.backend_protocol", "")
+        self.write("application.chat_topics", "")
+        self.write("application.chat_agent", "class C:\n from . import chat_topics as mod\n"
+                   " def m(self): return mod._decode()\nfrom . import backend_protocol as mod")
+        with self.subTest(access="protocol"):
+            self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.chat_agent",
+                                         "ournotes_bot.application.backend_protocol", "_decode"), self.check()[0])
+        self.write("query.new", "class C:\n from json import loads as load\n"
+                   " def m(self): return load('ournotes_bot.ai_client')\n"
+                   "from importlib import import_module as load")
+        with self.subTest(access="dynamic"):
+            self.assertIn("deterministic-no-model", {v.rule for v in self.check()[0]})
+        self.write("query.new", "")
+        self.write("application.chat_agent", "class C:\n from . import backend_protocol as mod\n"
+                   " def m(self): return mod._normalize()\nfrom . import chat_topics as mod")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_chat_helper_cannot_reexport_private_service_symbols(self):
+        self.write("application.chat_agent", "from .helper import decode")
+        for service in ("backend_protocol", "story_service"):
+            with self.subTest(service=service):
+                self.write("application.helper", f"from .{service} import _decode as decode")
+                self.assertIn(gate.Violation("private-boundary", "ournotes_bot.application.helper",
+                                             "ournotes_bot.application." + service, "_decode"), self.check()[0])
+        self.write("application.helper", "from .backend_protocol import decode")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_recovery_is_an_entry_even_behind_personal_services(self):
+        self.write("application.recovery_entry", "from .backend_bootstrap import build_backend")
+        self.write("main", "from .application.recovery_entry import recover")
+        self.write("application.backend", "async def chat_status(request):\n from .chat_admin import status")
+        self.write("application.chat_agent", "from .story_service import read")
+        self.assertEqual(self.check(), (set(), set()))
+        for source in ("query.new", "application.query_runtime", "application.story_service",
+                       "application.chat_admin", "application.helper"):
+            for suffix in ("", ".child"):
+                with self.subTest(source=source, suffix=suffix):
+                    self.write(source, f"from ournotes_bot.application.recovery_entry{suffix} import recover")
+                    self.assertIn("no-bootstrap-backedge", {v.rule for v in self.check()[0]})
+                    self.write(source, "")
+
+    def test_shared_services_keep_their_internal_private_dependencies(self):
+        self.write("application.chat_agent", "from .helper import decode")
+        self.write("application.helper.__init__", "from .impl import _run as decode")
+        self.write("application.helper.impl", "from ..backend_protocol import decode\nfrom ..story_service import read")
+        self.write("application.backend_protocol", "from .replies import _fmt")
+        self.assertEqual(self.check(), (set(), set()))
+        for service in ("backend_protocol", "story_service"):
+            with self.subTest(service=service):
+                self.write("application.helper.impl", f"from ..{service} import _decode as decode")
+                self.assertEqual({v.symbol for v in self.check()[0]}, {"_decode"})
+
+    def test_dotted_private_access_and_dynamic_fromlist(self):
+        self.write("application.backend_protocol", "")
+        module = "ournotes_bot.application.backend_protocol"
+        for expression in (module + "._decode", f"getattr({module}, '_decode')"):
+            with self.subTest(expression=expression):
+                self.write("application.chat_agent", f"import {module}\n{expression}")
+                self.assertIn("private-boundary", {v.rule for v in self.check()[0]})
+        for code in ("__import__('ournotes_bot.application', fromlist=['chat_agent'])",
+                     "__import__('ai_client', globals(), locals(), (), 1)"):
+            with self.subTest(code=code):
+                self.write("commands", code)
+                self.assertIn("dynamic-import", {v.rule for v in self.check()[0]})
+
     def test_source_query_and_bootstrap_new_edges_fail(self):
         for module, code, rule in (
             ("sources.new", "from ..query import new", "source-direction"),
@@ -130,6 +356,8 @@ class ArchitectureTests(unittest.TestCase):
     def test_invalid_policy_is_rejected(self):
         self.policy["debts"] = {"old": {"reason": "existing", "owner": "Query", "remove_when": "migration"}}
         for rule, source, target in (("deterministic-no-model", "query.old", "ai_client"),
+                                     ("host-no-chat-core", "application.backend", "application.chat_agent"),
+                                     ("chat-no-host", "application.chat_agent", "application.backend"),
                                      ("query-direction", "query.*", "commands"),
                                      ("core-no-qq", "query.old", "platforms.qq"),
                                      ("pure-contract", "domain.records", "data")):

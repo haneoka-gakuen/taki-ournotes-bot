@@ -569,16 +569,20 @@ def _fact_score(scene, source, query, needles, groups, work, regions, episode, f
 
 def search_scenes(bundle:StoryBundle,query,filters=None,*,limit=6,excluded_sources=(),facts_only=False,
                   pinned_source_id=None,required_participants=()):
-    require(isinstance(query,str) and 0<len(query.strip())<=300,'story_query')
+    # Host fact lookups use the whole question, including qualifiers at its end.
+    # Model-supplied search strings retain the smaller tool limit.
+    require(isinstance(query,str) and 0<len(query.strip())<=(1200 if facts_only else 300),'story_query')
     require(type(limit) is int and 1<=limit<=10,'story_limit')
     filters={} if filters is None else filters
     require(isinstance(filters,dict) and set(filters)<={'work','source_kind','character','source_id','chapter'},'story_filter')
     require(all(isinstance(value,str) and 0<len(value)<=100 for value in filters.values()),'story_filter')
     if facts_only:
         question = normalized(query)
-        expanded = _PAIR_NAMES.sub('八幡海鈴 椎名立希', question)
+        # A repeated shorthand describes the same pair. Expand each run once
+        # so a valid short query cannot exhaust the alias budget by repetition.
+        expanded = re.sub(r'(?:海希|希海)(?:\s*(?:海希|希海))*', '八幡海鈴 椎名立希', question)
         trace = [{'from': name, 'to': '八幡海鈴 椎名立希'}
-                 for name in dict.fromkeys(_PAIR_NAMES.findall(query))]
+                 for name in dict.fromkeys(_PAIR_NAMES.findall(question))]
         father_roles = dict.fromkeys(_SAKIKO_FATHER.findall(expanded))
         if father_roles:
             expanded = _SAKIKO_FATHER.sub('豐川清告', expanded)

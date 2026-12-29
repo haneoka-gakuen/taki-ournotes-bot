@@ -3,7 +3,7 @@
 # Effects: Local Markdown/approval reads, single-owner SQLite and explicit confirmed imports; no network/QQ/model generation.
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import logging
 import os
@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 
-from ..domain.knowledge import EvidenceLease, KnowledgeError, KnowledgeScope, Retrieval, SemanticEncoder
+from ..domain.knowledge import (EvidenceLease, KnowledgeError, KnowledgeScope, RegionalApplicability,
+                                Retrieval, SemanticEncoder)
 from ..query.knowledge_retrieval import (SemanticBuildError, add_vectors, bounded, build_lexical_index,
     checked_vector, complete_sections, evidence_json, normalized, rank, split_document)
 from ..sources.knowledge_files import (canonical, decode_json, digest, eligible, parse_approvals,
@@ -23,6 +24,52 @@ from ..sources.knowledge_files import (canonical, decode_json, digest, eligible,
 from ..sources.knowledge_native import NativeKnowledgeScan
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_version(value) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _configured_versions(settings):
+    shared = _configured_version(getattr(settings, 'knowledge_chat_version', None))
+    jp = _configured_version(getattr(settings, 'knowledge_chat_version_jp', None)) or shared
+    intl = _configured_version(getattr(settings, 'knowledge_chat_version_intl', None)) or shared
+    return {'jp': jp, 'intl': intl, 'common': jp if jp == intl else None}
+
+
+def evidence_version(settings, server: str) -> str | None:
+    """Cross-server defaults require agreement. Never infer a release from a date."""
+    return _configured_versions(settings).get(server)
+
+
+def baseline_scopes(settings, scope: KnowledgeScope):
+    """Add one compatible default without treating it as an explicit user version."""
+    if scope.version is not None or scope.date is not None:
+        return (scope,), ()
+    configured = _configured_versions(settings)
+    versions = tuple((key, configured[key]) for key in scope.servers if configured[key])
+    version = configured[scope.server]
+    scopes = (scope, replace(scope, version=version)) if version else (scope,)
+    return scopes, versions
+
+
+def _matches(doc, scope, today, versions):
+    if not set(scope.servers) <= set(doc.servers):
+        return False
+    app = doc.applicability
+    if isinstance(app, RegionalApplicability):
+        # A current shared rule may have different release numbers on each server.
+        if any(getattr(app.server_versions, key, None) != value for key, value in versions):
+            return False
+    return app.matches(scope, today)
+
+
+def baseline_version_context(version: str) -> dict:
+    return {
+        'version': version,
+        'source': 'configured_evidence_baseline',
+        'note': '这是所问区服的资料基线，不能据此断言其他区服相同或线上为最新版。问现行规则时，带版本的结论先注明适用版本。没有后续依据就说明现行情况未核实。',
+    }
 
 
 @dataclass(frozen=True)
@@ -275,10 +322,10 @@ class KnowledgeService:
 
     def retrieve_scopes(self, query, scopes, approved_set_revision, limit=6, *,
                         max_chars=6000, focus_query=None, prioritize_adjacent=False, document_ids=None,
-                        rank_scopes=False):
+                        rank_scopes=False, regional_versions=()):
         """Keep separate proofs. Chat may present groups in first-hit order."""
         scopes = tuple(dict.fromkeys(scopes))
-        require(bool(scopes), 'knowledge_scope_missing')
+        require(bool(scopes) and all(isinstance(scope, KnowledgeScope) for scope in scopes), 'knowledge_scope_missing')
         require(isinstance(query, str) and 0 < len(query.strip()) <= 500, 'knowledge_query_size')
         require(focus_query is None or isinstance(focus_query,str) and 0 < len(focus_query.strip()) <= 500, 'knowledge_query_size')
         bounded((), limit, max_chars)
@@ -289,8 +336,7 @@ class KnowledgeService:
             def response(code, chunks=(), mode=None):
                 selected = {}
                 for chunk in chunks:
-                    scope = next(s for s in scopes if set(s.servers) <= set(chunk.servers)
-                                 and chunk.applicability.matches(s, today))
+                    scope = next(s for s in scopes if _matches(chunk, s, today, regional_versions))
                     selected.setdefault(scope, []).append(chunk)
                 # Assign each passage to its first eligible scope before sorting.
                 # Preserve all scopes, including empty ones, and the default API order.
@@ -306,8 +352,7 @@ class KnowledgeService:
             allowed = {
                 approval.key for doc, approval in self.allowed.values()
                 if (document_ids is None or doc.id in document_ids)
-                and any(doc.game == scope.game and set(scope.servers) <= set(doc.servers)
-                        and doc.applicability.matches(scope, today) for scope in scopes)
+                and any(doc.game == scope.game and _matches(doc, scope, today, regional_versions) for scope in scopes)
             }
             rows = tuple(row for row in self.index if row.chunk.key in allowed)
             if not rows:
@@ -343,9 +388,21 @@ class KnowledgeService:
 
     def read_document(self, scope: KnowledgeScope, document_id: str, *,
                       section: str | None = None, offset: int = 0,
-                      limit: int = 6, max_chars: int = 6000) -> DocumentRead:
+                      limit: int = 6, max_chars: int = 6000,
+                      expected_key: tuple[str, str, int] | None = None, regional_versions=()) -> DocumentRead:
         """Read ordered chunks of one approved, in-scope document without bypassing revocation or scope."""
         require(isinstance(scope, KnowledgeScope), 'knowledge_scope_missing')
+        return self.read_document_scopes((scope,), document_id, section=section, offset=offset,
+                                         limit=limit, max_chars=max_chars, expected_key=expected_key,
+                                         regional_versions=regional_versions)
+
+    def read_document_scopes(self, scopes, document_id: str, *,
+                             section: str | None = None, offset: int = 0,
+                             limit: int = 6, max_chars: int = 6000,
+                             expected_key: tuple[str, str, int] | None = None, regional_versions=()) -> DocumentRead:
+        """Read ordered chunks of one approved document against candidate scopes in one observation."""
+        scopes = tuple(dict.fromkeys(scopes))
+        require(bool(scopes) and all(isinstance(scope, KnowledgeScope) for scope in scopes), 'knowledge_scope_missing')
         require(isinstance(document_id, str) and 0 < len(document_id.strip()) <= 200, 'knowledge_query_size')
         require(section is None or (isinstance(section, str) and len(section.strip()) <= 200), 'knowledge_query_size')
         require(type(offset) is int and offset >= 0, 'retrieval_budget')
@@ -355,16 +412,22 @@ class KnowledgeService:
         with self.lock:
             version = self.approved_set_revision
             today = datetime.fromtimestamp(self.clock(), timezone.utc).date().isoformat()
-            empty = EvidenceLease(version, scope, ())
+            empty = EvidenceLease(version, scopes[0], ())
             if not self.available:
                 return DocumentRead('unavailable', empty)
             pair = self.allowed.get(doc_id)
             if pair is None:
-                return DocumentRead('missing', empty)
+                return DocumentRead('stale' if expected_key is not None else 'missing', empty)
             doc, approval = pair
-            if not (doc.game == scope.game and set(scope.servers) <= set(doc.servers)
-                    and doc.applicability.matches(scope, today)):
+            if expected_key is not None and approval.key != expected_key:
+                return DocumentRead('stale', empty)
+            matched = next((
+                scope for scope in scopes
+                if doc.game == scope.game and _matches(doc, scope, today, regional_versions)
+            ), None)
+            if matched is None:
                 return DocumentRead('scope_mismatch', empty)
+            empty = EvidenceLease(version, matched, ())
             all_chunks = tuple(split_document(doc, approval))
             section_map = {}
             chunk_meta = []
@@ -400,9 +463,9 @@ class KnowledgeService:
             if not selected:
                 return DocumentRead('unavailable', empty, total_chunks=len(target_chunks),
                                     offset=offset, has_more=False, sections=section_list)
-            lease = EvidenceLease(version, scope, selected)
+            lease = EvidenceLease(version, matched, selected)
         if not self.validate_current((lease,)):
-            return DocumentRead('unavailable', EvidenceLease(version, scope, ()))
+            return DocumentRead('unavailable', EvidenceLease(version, matched, ()))
         return DocumentRead('ok', lease, mode=None, total_chunks=len(target_chunks),
                             offset=offset, has_more=(offset + len(selected)) < len(target_chunks),
                             sections=section_list)
@@ -501,10 +564,16 @@ class KnowledgeService:
         return self._validate_observed(leases, allowed)
 
     def prepare_evidence(self, lease):
-        if not lease.chunks or not self.valid(lease):
+        return self.prepare_groups((lease,))
+
+    def prepare_groups(self, leases):
+        # Use the same combined size limit as retrieval, even for multiple scopes.
+        leases = tuple(leases)
+        chunks = tuple(chunk for lease in leases for chunk in lease.chunks)
+        if not chunks or not all(lease.chunks for lease in leases) or not self.validate_current(leases):
             raise KnowledgeError('knowledge_evidence_unavailable')
-        text = evidence_json(lease.chunks)
-        require(len(lease.chunks) <= 6 and len(text) <= 6000, 'retrieval_budget')
+        text = evidence_json(chunks)
+        require(len(chunks) <= 6 and len(text) <= 6000, 'retrieval_budget')
         return text
 
     def import_confirmed(self, staging: Path, delivery: dict, *, expected=None):

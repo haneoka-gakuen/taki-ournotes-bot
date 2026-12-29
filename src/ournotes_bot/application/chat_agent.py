@@ -10,6 +10,7 @@ import ipaddress
 import time
 import uuid
 import unicodedata
+from copy import deepcopy
 from dataclasses import dataclass, replace, asdict
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit, unquote, parse_qsl
 
 from ..config import runtime_data_dir
 from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
+from ..domain.chat_memory import SCOPE_FIELDS, message_id, search_terms
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError, KnowledgeScope
 from ..domain.model_calls import ModelError, ToolCall, require
@@ -38,7 +40,8 @@ from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen
 from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms
 from ..sources.errors import ChartDataError
 from ..data import DataError
-from .runtime_tasks import finish_thread
+from .runtime_tasks import finish_thread, run_reads
+from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
 from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
@@ -47,7 +50,9 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
                           private_context, public_source_question, required_card_setup, requires_public_source,
                           site_directions, site_page_hint, source_guidance, web_excluded)
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
-                         read_entity_fields, task_transition)
+                         read_entity_fields, task_transition, cancelled_knowledge_reply, grounded_knowledge_reply,
+                         requests_skill_values, requests_quantity_field, duration_question, unplanned_quantity_reply,
+                         REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -286,14 +291,6 @@ def just_card_question(question, named):
     return (next(iter(cards)) if len(cards)==1 else '', levels, missing)
 
 
-def evidence_version(settings, server):
-    """Cross-server defaults require agreement. Never infer a release from a date."""
-    shared = getattr(settings, 'knowledge_chat_version', None)
-    jp = getattr(settings, 'knowledge_chat_version_jp', None) or shared
-    intl = getattr(settings, 'knowledge_chat_version_intl', None) or shared
-    return {'jp': jp, 'intl': intl, 'common': jp if jp == intl else None}.get(server)
-
-
 def just_source_matches(route, card, chunk):
     if chunk.doc_id not in _JUST_EVIDENCE[route][1]:
         return False
@@ -315,10 +312,287 @@ _MECHANIC_CHUNK = re.compile(r'(.+:s\d+):p([1-9]\d*):[0-9a-f]{16}')
 _MECHANIC_HEADING = re.compile(r'(?:#{1,4} [^\n]*\n)+')
 _MECHANIC_QUANTITY = re.compile(r'(?:多少|几)\s*(分钟|抽|次|分|点|倍|秒|张|个)|多少|多大|多高')
 _MECHANIC_NUMBER = r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万点]+)'
+_MECHANIC_VALUE = re.compile(
+    rf'(?:双倍|翻倍|\d+|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍抽秒成]|分钟|次(?!要))'
+    rf'|(?:加成|倍率|概率|掉率|上限|数值|保底)\s*(?:大概|约)?(?:为|是|有|等于|[=：:])?\s*{_MECHANIC_NUMBER})')
 _MECHANIC_CONDITION_QUESTION = re.compile(r'条件|限制|适用|前提|什么情况|什么时候|(?:能|可|会)否|跨期|跨池|继承')
 _MECHANIC_CONDITION = re.compile(r'仅限|只(?:能|在|限)|才|必须|须|限于|适用于|不能|不(?:跨|继承|计入|累计)|(?:达到|满足).+后|(?:各|每)(?:期|个卡池).+单独')
 _MECHANIC_RULE = re.compile(r'为(?!了)|等于|是指|指的是|达到|累计|触发|兑换|判定为|计为|按.+(?:计算|计分)|[=×÷]')
 _PITY_THRESHOLD = re.compile(r'必(?:出|得)|保证|触发|兑(?:换|取)|交换|换取|(?:次数|阈值|标准)[:：]')
+
+
+_MECHANIC_FACTOR = re.compile(
+    rf'翻倍|双倍|百分之\s*{_MECHANIC_NUMBER}|{_MECHANIC_NUMBER}\s*(?:[%％倍]|成[零一二三四五六七八九]?)')
+
+
+# Match points or bare amounts only in a claim about a factor. IDs, dates,
+# note counts and unrelated calculations can occur in the same answer.
+_FACTOR_FIELD = re.compile(r'(?:加成|倍率|概率|掉率|效率)$')
+_FACTOR_VALUE = re.compile(_MECHANIC_FACTOR.pattern +
+    r'|(?P<amount>[+-]?(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)(?:点|分)?)')
+
+
+def _clarifying_subject(text, question):
+    """A clarification may repeat the user's title or ID without asserting a value."""
+    text = text.strip().rstrip('?？')
+    if _MECHANIC_FACTOR.search(text):
+        return False
+    subject = r'(?:(?:国际服|日服)的?)?(?:哪[一两几]?(?:个|张|首|种|条|项)|什么)[\w ]{0,8}'
+    if re.fullmatch(r'(?:请问[，, ]*)?(?:你(?:说|问|指)的是|你想(?:改)?[查问]|是)?'
+                    rf'{subject}(?:[，, ]?还是{subject})?', text):
+        return not _MECHANIC_VALUE.search(text)
+    if re.fullmatch(r'你(?:是)?想(?:改)?[查问](?:的是)?(?:国际服|日服)的?'
+                    r'(?:持续时间|冷却时间|触发条件|上限|倍率|加成)[，, ]?还是(?:别的|其他)(?:内容|方面)?', text):
+        return True
+    echo = re.fullmatch(r'(?:请确认一下[，, ]*)?你(?:说|问|指)的是(.{1,60}?)吗', text)
+    return bool(echo and (echo[1] in question or re.fullmatch(r'《[^\d《》？?。！!]{1,30}》', echo[1])))
+
+
+_FACTOR_REQUEST = re.compile(r'(?:加成|掉率|倍率|概率|效率)(?:分别)?(?:是|为|有)?(?:多少|几倍|多大|多高|几成)')
+# A direct question can quote an estimate instead of asking for a value.
+# Parse the field and number without requiring any particular linking words.
+_FACTOR_ESTIMATE = rf'[^?？。；;，,！!\d]{{0,8}}{_MECHANIC_NUMBER}(?:[%％点分倍])?(?:对|正确|是)?[吗嘛么吧]?'
+_FACTOR_AMOUNT_QUERY = re.compile(rf'(?:加成|掉率|倍率|概率|效率){_FACTOR_ESTIMATE}$')
+_FACTOR_SCOPE = r'(?:(?:日服|国际服)(?:[和与及、]?(?:日服|国际服))?|(?:[两各]个?|双)(?:区服|服务器|服))'
+_FACTOR_CHECK = re.compile(r'核实|查证|确认|真假|真的(?=[吗嘛么吧？?]|$)|属实|是否|对吗|正确吗|是不是')
+_QUOTE_GLOSS = re.compile(
+    r'(?:引文|引用|原文)(?:里)?写的是?([^，,。！？!?；;\n]+)[，,](?:我)?还?没(?:有)?核实[。！!]?')
+
+
+def _factor_request(question, preview, answer):
+    """A direct game-rule question need not have made a knowledge call."""
+    text = re.sub(r'[\s的]', '', question)
+    material = text + (preview or '')
+    if not (re.search(r'加成|掉率', material)
+            or (re.search(r'得分|抽卡|出货|卡池|日服|国际服|谱面', material)
+                and re.search(r'倍率|概率|效率', material))):
+        return False
+    if (preview and _MECHANIC_FACTOR.search(preview) and re.search(r'什么意思|写了什么', question)
+            and re.search(r'确实|肯定|属实', answer)):
+        return True
+    if _FACTOR_CHECK.search(question) or (preview and _QUOTE_GLOSS.fullmatch(answer.strip())):
+        return True
+    if re.search(r'假设|给定|已知|如果', text) and re.search(r'相加|相乘|乘以|加上|减去|除以|[+×÷=]', text):
+        return False
+    for clause in re.split(r'[，,。；;！？!?\n]', text):
+        if re.search(r'假设|给定|已知|如果|改写|翻译|复述', clause):
+            continue
+        if _FACTOR_REQUEST.search(clause):
+            return True
+        # A named subject may precede a numerical estimate. The unit is
+        # normalized only for detecting the request, never for evidence.
+        if _FACTOR_AMOUNT_QUERY.search(clause.replace('个百分点', '点')):
+            return True
+        if _FACTOR_FIELD.search(clause.removesuffix('呢')) and re.search(
+                rf'得分|抽卡|出货|卡池|谱面|技能|掉率|{_FACTOR_SCOPE}', clause):
+            return True
+    return False
+
+
+def _quoted_factor_gloss(question, preview, answer):
+    """A literal gloss may report what a quotation says without verifying it."""
+    if not preview or not re.search(r'什么意思|复述|原文|写了什么', question):
+        return False
+    if _FACTOR_CHECK.search(question) or _MECHANIC_QUANTITY.search(question):
+        return False
+    preview = preview.strip().rstrip('。')
+    if answer.strip().rstrip('。') == preview:
+        return True
+    gloss = _QUOTE_GLOSS.fullmatch(answer.strip())
+    if not gloss:
+        return False
+    return gloss[1] == preview or bool(
+        _MECHANIC_FACTOR.fullmatch(preview) and gloss[1].endswith(preview) and gloss[1] in question)
+
+
+def _visible_factor_sources(messages, seen, question, *, site_only=False):
+    """Only current tool evidence can support a rule. A preview is not a verified message."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return
+    for message in messages:
+        if message['role'] != 'tool' or message.get('tool_call_id') not in seen:
+            continue
+        name = seen[message['tool_call_id']][0][0]
+        if site_only and name not in ('site_read', 'read_entity_fields'):
+            continue
+        # web_search.data is a second model's answer, not the cited page.
+        if name not in ('site_read', 'read_entity_fields', 'song_analysis'):
+            continue
+        result = json.loads(message['content'])
+        if result.get('status') != 'ok':
+            continue
+        data = result.get('data')
+        if isinstance(data, str):
+            if not server or (server in ('jp', 'intl') and data.startswith(_REGION_NAME[server])):
+                yield server, data
+        elif isinstance(data, dict):
+            for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
+                if server and server != 'common' and row.get('server') != server:
+                    continue
+                fields = row.get('fields', {})
+                if site_only and (fields.get('text_truncated') or fields.get('body_truncated')):
+                    continue
+                for skill in fields.get('skills', ()):
+                    description = skill.get('description')
+                    if not description:
+                        continue
+                    if site_only:
+                        if fields.get('skills_complete') is not True:
+                            continue
+                        # A bare field belongs to the name in this same structured row.
+                        # Never attach that name to a sentence naming another owner.
+                        from .chat_tasks import _EFFECT_FIELD, _RECOVERY_AMOUNT
+                        title = (skill.get('name') or '').strip()
+                        bare = description.strip()
+                        if re.fullmatch(r'[\w-]{2,32}', title) and (
+                                re.match(_EFFECT_FIELD, bare) or re.fullmatch(_RECOVERY_AMOUNT + r'[。.]?', bare)):
+                            description = title + ' ' + description
+                    yield row.get('server'), description
+                for key in ('body', 'text', 'description'):
+                    if isinstance(fields.get(key), str):
+                        yield row.get('server'), fields[key]
+
+
+def _unplanned_factor_missing(text, question, sources, *, rebuilding=False):
+    """Match a short claim including its object and field, not a bare number."""
+    from .chat_tasks import _direct_fields
+
+    def compact(value):
+        value = re.sub(r'[\s的]', '', value).replace('％', '%')
+        # A colon can separate the exact owner from its field in a site row.
+        value = re.sub(r'(?<=\w)[:：](?=加成|倍率|概率|掉率|效率)', '', value)
+        return re.sub(r'(^|[，,。；;])(日服|国际服)[:：]', r'\1\2', value)
+
+    # Consume the entire unit. “99个百分点” is neither “99%” nor “百分”.
+    factor_value = re.compile(rf'{_MECHANIC_NUMBER}个百分点|{_FACTOR_VALUE.pattern}')
+
+    asked = re.search(rf'(?:^|[?？。；;，,！!])(?:请问)?{_FACTOR_SCOPE}?(?:这个|这张卡)?'
+                      r'([^?？。；;，,！!]{0,50}?(加成|倍率|概率|掉率|效率))'
+                      rf'(?:分别)?(?:是|有|为)?(?:多少|几倍|多高|多大|几成|{_FACTOR_ESTIMATE})?'
+                      r'[呢呀啊嘛]*($|[?？。；;，,！!])', compact(question).replace('个百分点', '点'))
+    # Split only the user's requested labels. Never use an answer or a
+    # neighbouring sentence to supply a missing owner.
+    subjects = {label for label, _ in _direct_fields(asked[1])} if asked else set()
+    if asked and not subjects:
+        subjects.add(asked[1])
+    date = r'(?:\d{4}年)?\d{1,2}月\d{1,2}日'
+    calendar = rf'(?:活动|开放|举办)?(?:时间|日期|期间)[:：]?{date}(?:至|到|[-~～]){date}。'
+
+    def short_facts(value):
+        # A suffix, limitation or correction cannot be dropped. Allow only
+        # complete, independent short facts for differently named objects.
+        parts = compact(value).rstrip('。').split('。')
+        owners = set()
+        for part in parts:
+            item = _MECHANIC_FACTOR.search(part) or factor_value.search(part)
+            if (not item or item.end() != len(part) or _MECHANIC_CONDITION.search(part)
+                    or re.search(r'[，,；;！？!?]', part)):
+                return False
+            if len(parts) > 1:
+                owner = re.sub(r'(?:为|是|有|[:：])$', '', part[:item.start()])
+                if not asked or not owner.endswith(asked[2]) or owner in owners:
+                    return False
+                owners.add(owner)
+        return True
+
+    def claims(value, origin):
+        for part in re.split(r'[，。；;！!\n]|,(?!\d)', value):
+            clause = compact(part)
+            if origin != 'answer' and clause.endswith(('?', '？')):
+                continue
+            for item in factor_value.finditer(clause):
+                subject = re.sub(r'(?:为|是|有|[:：])$', '', clause[:item.start()])
+                suffix = re.match(r'(加成|倍率|概率|掉率|效率)', clause[item.end():])
+                if suffix:
+                    subject += suffix[0]
+                if item['amount'] and not _FACTOR_FIELD.search(re.sub(r'(?:大概|大约|约|等于|[=≈])$', '', subject)):
+                    if not asked or origin != 'answer':
+                        continue
+                    # A point value remains a claim with modifiers on either
+                    # side. A different unit, note count or song ID does not.
+                    tail = clause[item.end():]
+                    points = item[0].endswith(('点', '分')) and not tail.startswith('钟')
+                    if not points and (re.search(r'物量|编号|ID', subject, re.I)
+                                       or (tail.endswith(('?', '？')) and asked[2] not in subject
+                                           and re.fullmatch(r'你(?:指|问|说)是.+', subject))
+                                       or not re.fullmatch(r'(?:左右|上下)?[呢呀啊吧嘛哦啦吗?？]*', tail)):
+                        continue
+                if asked:
+                    owner = asked[1].removesuffix(asked[2])
+                    if origin == 'answer' and len(subjects) == 1 and subject in ('', owner, asked[2]):
+                        subject = asked[1]
+                    elif origin != 'answer' and (not owner or subject not in subjects):
+                        # A duration is part of the claim, including in an exact quotation.
+                        timed = re.fullmatch(r'\d+(?:\.\d+)?秒内(.+)', subject)
+                        if timed and timed[1] in subjects:
+                            yield subject, item[0]
+                        continue
+                yield subject, item[0]
+
+    required = set(claims(text, 'answer'))
+    if not required:
+        # A bare verdict answers the estimate in the question. A comparison
+        # also asserts a fact without stating either amount. Only inspect a
+        # draft that could actually be sent, not one replaced by site excerpts.
+        if (rebuilding or not asked or re.search(r'翻译|改写|复述|假设|已知|如果|给定', asked[1])
+                or not _factor_request(question, '', text)):
+            return False
+        # Separate note counts and IDs can still be reported with a missing
+        # bonus. An additional unsupported clause must not inherit that pass.
+        for part in re.split(r'[，,。；;！？!?\n]', compact(text)):
+            if not part or re.fullmatch(r'[\w《》-]{0,40}(?:物量|编号|ID)(?:是|为|[:：])?\d+(?:个|键)?',
+                                       part, re.I):
+                continue
+            if not _UNKNOWN_RULE.fullmatch(re.sub(r'^.{0,24}?(?:加成|掉率|倍率|概率|效率)', '', part)):
+                return True
+        return False
+    draft = compact(re.sub(r'\[W\d+\]', '', text)).rstrip('。')
+    try:
+        comparing = requested_server(question) == 'common'
+    except ModelError:
+        return True
+    scoped = {}
+    if comparing:
+        parts = re.split(r'[。；;](?=日服|国际服)', draft)
+        if len(parts) == 2:
+            for part in parts:
+                label = re.match(r'日服|国际服', part)
+                if label and any(claims(part, 'answer')):
+                    scoped[label[0]] = part
+    regions = {}
+    for server, source in sources:
+        # Ignore only a standalone date-range header, never a correction or a qualifier.
+        body = re.sub('^' + calendar, '', compact(source)).rstrip('。')
+        region = _REGION_NAME.get(server)
+        # Only the tool's own region may be redundant in its text. Keep
+        # limitations verbatim even when reporting a gap for the other region.
+        quoted = draft
+        if server in ('jp', 'intl'):
+            body = body.removeprefix(region)
+            if comparing:
+                other = '国际服' if server == 'jp' else '日服'
+                gap = rf'{other}(?:暂时|还)?(?:(?:没有|没|未)查到(?:能确认资料|相关资料)?|暂无资料)'
+                quoted = re.sub(rf'^{gap}[，,。；;]|[，,。；;]{gap}$', '', draft)
+                # Independently labelled quotations may each carry their
+                # own restrictions. Every value is still checked below.
+                if len(scoped) == 2:
+                    quoted = scoped[region]
+        if body != quoted and (not region or region + body != quoted) and not short_facts(body):
+            continue
+        for subject, value in claims(body, 'source'):
+            if region:
+                required.discard((region + subject, value))
+            if not comparing:
+                required.discard((subject, value))
+            elif server in ('jp', 'intl'):
+                matched = regions.setdefault((subject, value), set())
+                matched.add(server)
+                if len(matched) == 2:
+                    required.discard((subject, value))
+                    required.discard(('两服' + subject, value))
+    return bool(required)
 
 
 def _mechanic_passage_covers(text, body, mechanic, question):
@@ -428,6 +702,486 @@ class ChapterLookup:
                  for row in result['items']]
         return {'status':result['status'], 'items':items, 'source_revision':self.version[0],
                 'revocation_revision':self.version[1]}
+
+
+_TASK_OBJECT = r'(?:这个|当前的?|本次的?|这轮的?|刚才的?|上一个|之前的?)?(?:资料|研究|查询)?任务'
+_CANCEL_TASK = re.compile(
+    rf'(?:taki|立希)?(?:请|麻烦)?(?:帮我)?(?:'
+    rf'(?:把|将){_TASK_OBJECT}(?:取消|停止|结束)(?:一下)?|'
+    rf'(?:取消|停止|结束)(?:一下)?{_TASK_OBJECT})(?:吧|了)?', re.I)
+_CANCEL_PROHIBITION = re.compile(
+    r'(?:taki|立希)?(?:请|麻烦|你|先|暂时|千万|务必|还是|最好|可)*'
+    r'(?:不要|别了?|切?勿|禁止|不许)[啊呀吧啦]?', re.I)
+
+
+_CANCEL_QUOTE = re.compile(
+    r'举(?:一?个)?例(?:子)?|比如|例如|比方说|示例|原话是|'
+    r'(?:有人|[他她]们?|群友|朋友|群主|对方|管理员|公告|原文|引文|通知|消息)(?:里|中)?'
+    r'(?:刚才|之前|刚刚)?(?:说(?:道|过)?|写着|写道|提到|表示)|'
+    r'(?:原文|引文|引用|原话)(?:是|如下)?(?=[:：,，]|$)')
+_STOP_LOOKUP = re.compile(r'(?:请)?(?:不要|别)查[这那](?:一)?(?:张|个|条|首|项)了')
+_NEW_LOOKUP = re.compile(r'(?:再|然后|接着|接下来|另外|改)?(查(?:询|一下)?|核对|确认)\s*(.{2,64}?)\s*吧?[?？]?')
+
+
+def _task_cancel_instruction(question):
+    # Only a complete instruction can cancel a plan. Gameplay questions can
+    # start with the same words, e.g. “取消任务会退还体力吗？”.
+    text = chat_query_question(question)
+    # An explicit veto, even at the end, overrides a possible cancellation.
+    if re.search(rf'(?:不要|不用|别|勿|禁止|不许)(?:真的?|再|去|帮我|给我|执行)*'
+                 rf'(?:(?:把|将){_TASK_OBJECT})?(?:取消|停止|结束)', re.sub(r'\s+', '', text)):
+        return None
+    # A final particle belongs to the quantity question, not the cancellation.
+    text = re.sub(r'(?<=多少)[呀啊呢嘛吧哦噢哇啦](?=[？?]\s*$)', '', text)
+    sentences = re.split(r'[。；;！!\n]', text)
+    quoted_next = False
+    for index, raw in enumerate(sentences):
+        sentence = re.sub(r'\s+', '', raw)
+        if not sentence:
+            continue
+        quoted, quoted_next = quoted_next, False
+        if cue := _CANCEL_QUOTE.search(sentence):
+            # An introduction can be separated from its example by a full
+            # stop or a line break. A completed quote must not veto a new ask.
+            quoted_next = bool(re.fullmatch(r'(?:上面说的|如下|这样|说明|说)?[:：,，]?', sentence[cue.end():]))
+            continue
+        if quoted:
+            continue
+        clauses = re.split('[,，]', sentence)
+        # Only an explicit second lookup can own the final question mark.
+        if (len(clauses) == 2 and _CANCEL_TASK.fullmatch(clauses[0])
+                and re.fullmatch(r'再(?:查(?:询|一下)?|核对|确认)[^?？]+多少[？?]', clauses[1])
+                and _NEW_LOOKUP.fullmatch(clauses[1])):
+            sentence = sentence[:-1]
+        if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
+            continue
+        for i, part in enumerate(clauses):
+            if not (_CANCEL_TASK.fullmatch(part) or (
+                    _STOP_LOOKUP.fullmatch(part) and i+1 < len(clauses)
+                    and clauses[i+1].startswith('改查') and _NEW_LOOKUP.fullmatch(clauses[i+1]))):
+                continue
+            # A detached prohibition can govern the next clause. A negative
+            # substring within a reason (e.g. “特别慢”) cannot.
+            if i and (re.search(r'如果|假如|假设|要是', clauses[i-1])
+                      or _CANCEL_PROHIBITION.fullmatch(clauses[i-1])):
+                continue
+            # A bare verb followed by a description can be the topic of
+            # a gameplay statement. Require a request or a clear next step.
+            if (i + 1 == len(clauses) or re.search(r'请|麻烦|帮我|吧$', part)
+                    or re.match(r'再|然后|接着|接下来|另外|改查|换成', clauses[i+1])):
+                remaining = re.split('[，,]', raw, maxsplit=i+1)
+                rest = (remaining[-1] if i+1 < len(clauses) else
+                        sentences[index+1] if index+1 < len(sentences) else '').strip()
+                new = _NEW_LOOKUP.fullmatch(rest)
+                if new:
+                    target = new[2].strip()
+                    if new[1] in ('确认', '核对'):
+                        target = re.sub(r'^一下\s*', '', target)
+                        if not target or re.fullmatch(r'(?:是否)?(?:已(?:经)?)?取消(?:了)?(?:原任务|任务)?', target):
+                            return '', True
+                    # Keep a leading server qualifier for both the read and the
+                    # visible evidence check. A server in the new ask wins.
+                    if i and re.fullmatch(r'日服|国际服|國際服|台服|臺服|jp|intl', clauses[i-1], re.I):
+                        try:
+                            if not requested_server(target):
+                                target = _REGION_NAME[requested_server(clauses[i-1])] + target
+                        except ModelError:
+                            pass  # The read must still reject an unsupported server.
+                    return target, True
+                return '', False
+    return None
+
+
+def _requests_task_cancel(question):
+    return _task_cancel_instruction(question) is not None
+
+
+def _research_task_fields(task):
+    return task.evidence_fields() if task is not None else {'task_status': 'no_task'}
+
+
+def _replacement_lookup(question):
+    instruction = _task_cancel_instruction(question)
+    return instruction[0] if instruction else ''
+
+
+def _correction_task(tasks, request, delivery, valid_source, question, server, history_ids):
+    # A correction can specify a priority in the same pending task. Background
+    # information and a new topic must not change the selected server.
+    focus = None if server else re.fullmatch(
+        r'(.+?)[，,。；;：:]\s*((?:请)?(?:先|优先|只).+)', question.strip())
+    if not server and not focus:
+        return None
+    previous = tasks.knowledge_plan(request, valid_source)
+    if not delivery:
+        # A pending task may have no prior knowledge lookup. Only its
+        # current, acknowledged labels can be reused, never its evidence.
+        if (not focus or not previous or not previous.delivery
+                or previous.plan_server or previous.delivery not in history_ids):
+            return None
+        delivery = previous.delivery
+    if (not previous or previous.delivery != delivery or not previous.plan_question
+            or len(previous.requirements) < 2 or previous.coverage()['status'] == 'completed'
+            or len(previous.source_messages) >= 40):
+        return None
+    if server:
+        return server, ''
+    server = knowledge_server_correction(focus[1])
+    if not server and re.fullmatch(r'不对[，,。；;：:]\s*(?:日服|国际服|國際服|台服|臺服)', focus[1]):
+        server = requested_server(focus[1])
+    if server and deepcopy(previous).focus_question(focus[2])[1]:
+        return server, focus[2]
+    return None
+
+
+_SHORT_SERVER = re.compile(
+    r'(?!(?:日服|国际服)吧[。！!]*$)(?:(?:那(?:么)?|再)[，,]?)?(?:这(?:个|种|项|条)?(?:效果|机制|规则|技能)(?:在)?[，,]?)?'
+    r'(?:(?:改|换|切换?|转)(?:回|成|到|查))?(?:日服|国际服)(?:的?呢|吧)?[？?。！!]*')
+_RULE_DETAIL = re.compile(
+    rf'持续(?:时间|时长|多久|多长|几(?:秒|分钟)|多少|\s*(?:为|是)?\s*{_MECHANIC_NUMBER}\s*(?:秒|分钟))'
+    r'|触发条件|怎么触发|如何触发|兑换上限')
+_SWITCH_ASSERTION = re.compile(
+    rf'(?:(?:也|还|仍|依然)是(?:[这那]样|如此|[的吧呢啊呀]?(?=\s*(?:[。！!，,；;]|$)))|一样|同样|相同|一致|不变|没变|照旧'
+    rf'|不同|(?:有|没有?|无)(?:任何)?(?:区别|差异|变化|差别)|差不多|差不了多少|同上|同步|(?:仍|还|依然)是原(?:来|先))'
+    rf'|{_MECHANIC_NUMBER}\s*(?:秒|分钟|次|抽|倍|[%％])|\d+\s*(?:个|件|张|点)'
+    rf'|(?:大概|大约|约|估计|应该|接近|可能|(?:盲)?猜(?:测)?)(?:是|为|有)?\s*{_MECHANIC_NUMBER}'
+    rf'|(?:(?:^|日服|国际服|是|为)\s*{_MECHANIC_NUMBER}|\d+(?:[.,]\d+)*)\s*(?:左右)?[吧呢啊呀]?(?=\s*(?:[.。！!，,；;（(\n]|$))')
+_RULE_CLAIM = re.compile(r'半(?:秒|分钟|小时)|触发|(?:日服|国际服).*(?:一样|相同|一致|不变)')
+_UNKNOWN_RULE = re.compile(r'(?:我)?(?:暂时|目前|还)?(?:不知道|不清楚|不确定|没查到(?:能确认的资料)?)[。！!]*')
+
+
+def _direct_rule_request(question):
+    # A model can skip retrieval for the fully spelled-out follow-up too.
+    return (re.search('日服|国际服', question) and _RULE_DETAIL.search(question)
+            and re.search(r'多少|多久|多长|几(?:秒|分钟)|什么|如何|怎么|呢|吗|[?？]', question)
+            and not re.search('翻译|改写|复述|假设|如果|已知|日程|开服|维护', question)
+            and ('活动' not in question or '技能' in question))
+
+
+def _web_rule_request(question, text, site_available):
+    if _direct_rule_request(question):
+        return True
+    if re.search(r'翻译|改写|复述|假设|已知|如果|给定', question):
+        return False
+    # Do not attach an unrelated web citation to a current site value.
+    return (site_available and _factor_request(question, '', text)
+            or re.search(r'触发概率|伤害倍率|兑换上限', question)
+            or '技能' in question and _RULE_DETAIL.search(question)
+            or '效果' in question and re.search(r'触发概率|伤害倍率', text))
+
+
+def _switch_conversation(text):
+    # A first-person play count isn't the answer to a rule lookup. Match
+    # the entire sentence so an attached value still requires a source.
+    return re.fullmatch(r'(?:日服|国际服)?[，, ]?我(?:也|还)?(?:在)?(?:日服|国际服)?'
+                        rf'(?:玩|打|试)过\s*{_MECHANIC_NUMBER}\s*(?:次|局|把)[。！!]*', text.strip())
+
+
+def _resource_rule_question(question):
+    """A gameplay yes/no question can be independent of the current field lookup."""
+    return (re.search(r'任务|关卡|挑战|演出|抽卡|副本', question)
+            and re.search(r'体力|奖励|道具|入场券|代币|抽卡券', question)
+            and re.search(r'会不会|能不能|是否|能否|[吗么]|[会能].*[?？]', question)
+            and not re.search(r'翻译|改写|复述|假设|已知|给定|你觉得|你认为', question))
+
+
+def _rule_claim_requires_evidence(text, question, switch, scoped):
+    # A rule lookup is determined by the request. Its answer can assert
+    # equivalence to the previous server without ever repeating a number.
+    if text.rstrip().endswith(('?', '？')) and _clarifying_subject(text, question):
+        return False
+    if ((switch and (scoped or _SWITCH_ASSERTION.search(text))) or _direct_rule_request(question)
+            or requests_skill_values(question)):
+        return True
+    # Without a bound question, do not infer a subject from another user.
+    return bool(_RULE_CLAIM.search(text))
+
+
+def _compact_duration(value):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).rstrip('。!')
+
+
+# A level can be ignored only if every subject is an independent stat.
+# An unqualified change to the effect may also change its duration.
+_SKILL_STAT = r'(?:(?:触发|发动)?概率|伤害倍率|伤害|倍率|分数|得分|加成|冷却|(?:得分|伤害|分数)加成)'
+_STAT_CHANGE = re.compile(
+    r'(?:(?:第?\d+级|Lv\.?\d+)[:：]?)?(?:队长时|触发时|发动时)?'
+    r'(?:(?:发动|触发)\d+(?:\.\d+)?%|' + _SKILL_STAT +
+    r'(?:(?:和|与|及|、)' + _SKILL_STAT + r')*'
+    r'(?:翻倍|加倍|倍增|失效|无效|不变|调整|'
+    rf'(?:(?:由|从){_MECHANIC_NUMBER}(?:%|倍|点|分)?)?'
+    r'(?:已|已经)?(?:[为是:]|(?:提高|提升|增加|降低|减少|上调|下调|调整|更正|修正|改|变)[到至为]?)?'
+    rf'[+\-]?{_MECHANIC_NUMBER}(?:%|倍|点|分|个百分点)?))', re.I)
+
+
+def _independent_stat(clause):
+    return _STAT_CHANGE.fullmatch(re.sub(r'\((?:仅限)?(?:国际服|日服)\)$', '', clause))
+
+
+# Variant labels are attached to a name. A version mentioned in the
+# predicate ("在新版", "时间已更新为新版") is not part of that name.
+_SKILL_VARIANT = re.compile(r'(?:(?:持续)?时间|时长|效果)?(?:强化|加强|进阶|升级|增强|改良|特别|限定)版')
+_VARIANT_PREFIX = ('强化', '加强', '进阶', '升级', '增强', '改良', '特别', '限定', '超级', '极限')
+
+
+def _duration_notice_relevant(body, subjects, names, truncated, heading):
+    # A heading can own subsequent clauses. Only waive a mention after
+    # verifying its whole predicate; another clause may still amend it.
+    active = pending = False
+    # In a stat announcement the body may omit the heading's subject.
+    if heading and re.search(_SKILL_STAT, _compact_duration(heading)):
+        body = heading + '\n' + body
+    for part in re.split(r'[。!?,;\r\n]+', unicodedata.normalize('NFKC', body)):
+        clause = _compact_duration(part)
+        if not clause:
+            continue
+        mentions = list(subjects.finditer(clause))
+        for index, match in enumerate(mentions):
+            start, end = match.span()
+            prefix = clause[:start]
+            tail = clause[end:mentions[index + 1].start() if index + 1 < len(mentions) else None]
+            if pending:
+                return True
+            active = (match[0] in names and not _SKILL_VARIANT.match(tail)
+                      and not prefix.endswith(_VARIANT_PREFIX))
+            if not active:
+                continue
+            if truncated:
+                return True
+            predicate = tail.lstrip('】」》])”"').removeprefix('技能').lstrip('的:')
+            pending = not predicate
+            if predicate and not _independent_stat(predicate):
+                return True
+        if not mentions and active:
+            # Skip only a complete aside. A later clause can still change the duration.
+            if re.fullmatch(r'感谢(?:大家|各位|您)?(?:的)?支持|(?:其他|其余)(?:内容|部分)?不变|请在游戏内查看详情', clause):
+                continue
+            if not _independent_stat(clause):
+                return True
+            pending = False
+    return pending
+
+
+def _duration_consistent(fields, skill, amount):
+    """A single unqualified duration must also hold across the visible skill levels."""
+    seconds = float(re.match(r'\d+(?:\.\d+)?', amount)[0]) * (60 if amount.endswith('分钟') else 1)
+    owner = _compact_duration(skill['name'])
+    for entry in fields.get('skill_levels', ()):
+        if _compact_duration(entry.get('name') or '') != owner:
+            continue
+        for description in entry.get('levels', {}).values():
+            description = _compact_duration(description or '')
+            if not description or _independent_stat(description):
+                continue
+            if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
+                                + re.escape(amount), description):
+                return False
+    for entry in fields.get('skill_mechanics', ()):
+        if entry.get('kind') != skill.get('kind'):
+            continue
+        for effect in entry.get('effects', ()):
+            if any(effect.get(key) for key in ('condition_summary', 'release_condition', 'reset_condition')):
+                return False
+            for row in (effect, *effect.get('per_level', ())):
+                if 'duration_sec' in row and row['duration_sec'] != seconds:
+                    return False
+    return True
+
+
+def _site_duration_quote(messages, seen, question, text, *, followup):
+    """None leaves other questions alone. An empty quote is a checked but unsupported duration."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return None
+    if server not in ('jp', 'intl'):
+        return None
+
+    compact = _compact_duration
+
+    area = _REGION_NAME[server]
+    query = duration_question(compact(question).removeprefix('请问'))
+    query = re.sub(r'在?' + area + r'的?:?', '', query, count=1)
+    asked = re.fullmatch(r'([\w-]{2,32}?)(?:的|:)?持续时间(?:是多少|多少)?\??', query)
+    if not asked or requests_skill_values(question):
+        return None
+    owner = asked[1]
+    prefix = rf'(?:{area}:?)?'
+    label = re.escape(owner) + r'(?:的|:)?'
+    amount = r'(\d+(?:\.\d+)?(?:秒钟?|分钟))'
+    duration = r'持续(?:时间)?(?:为|是)?' + amount
+    # Reconstruct the answer from the whole source. A draft, including any
+    # web citation, cannot establish a value. Do not simplify a second
+    # conditional value into a single unconditional answer.
+    draft = compact(_WEB_MARKER.sub('', text))
+    if not followup:
+        # A correction can reject the user's estimate before or after the fact.
+        if estimate := re.search(amount + r'吗?\??$', compact(question)):
+            draft = re.sub(r'(?:不是|并非)' + re.escape(estimate[1]), '', draft)
+        if len(set(re.findall(amount, draft))) > 1:
+            return ''
+    values = {}
+    names = set()
+    titles = set()
+    notices = []
+    skill_rows = []
+    skill_views = {}
+    for message in messages:
+        call_id = message.get('tool_call_id')
+        if message['role'] != 'tool' or call_id not in seen:
+            continue
+        name = seen[call_id][0][0]
+        if name not in ('site_search', 'site_read', 'read_entity_fields'):
+            continue
+        result = json.loads(message['content'])
+        data = result.get('data')
+        if result.get('status') != 'ok' or not isinstance(data, dict):
+            continue
+        for row in data.get('items', []) if name == 'read_entity_fields' else [data]:
+            if row.get('server') != server:
+                continue
+            fields = row.get('fields', {})
+            # A unique notice search can return the same detail as site_read.
+            # Candidate titles and summaries are not a read announcement.
+            notice = 'startAt' in fields and isinstance(fields.get('text'), str)
+            if name == 'site_search' and (row.get('kind') != 'detail' or not notice):
+                continue
+            # Text and mechanics can be separate reads. A skill kind alone
+            # cannot identify the card, even within the same publication.
+            identity = row.get('entity_ref') or row.get('handle') or object()
+            view_key = (identity, row.get('release'), row.get('text_release'))
+            if 'skill_levels' in fields or 'skill_mechanics' in fields:
+                skill_views.setdefault(view_key, []).append(fields)
+            for skill in fields.get('skills', ()):
+                # In typed rows “技能” may be a category following the exact name.
+                title = skill.get('name') or ''
+                short = compact(title)
+                if short:
+                    titles.add(short)
+                if not short or owner not in (short, short + '技能'):
+                    continue
+                if fields.get('skills_complete') is not True:
+                    return ''
+                names.add(short)
+                if len(names) > 1:
+                    return ''
+                description = skill.get('description') or ''
+                named = rf'(?:(?:{re.escape(short)}|{re.escape(owner)})(?:的|:)?)'
+                matched = re.fullmatch(prefix + named + duration, compact(description))
+                if not matched:
+                    matched = re.fullmatch(prefix + duration, compact(description))
+                    if not matched:
+                        return ''
+                    description = title + '：' + description
+                skill_rows.append((view_key, skill, matched[1]))
+                values[matched[1]] = description
+            # A read announcement's title can invalidate a quote, but a
+            # title alone cannot establish the duration. Ignore card titles.
+            heading = fields.get('title') if name in ('site_read', 'site_search') and notice else ''
+            if heading:
+                notices.append((heading, False, False, ''))
+            for key in ('body', 'text', 'description'):
+                body = fields.get(key)
+                if isinstance(body, str):
+                    notices.append((body, fields.get(key + '_truncated'), True, heading))
+    for view_key, skill, value in skill_rows:
+        for view in skill_views.get(view_key, ()):
+            if view.get('skills_complete') is False or not _duration_consistent(view, skill, value):
+                return ''
+    # A typed skill may provide a shorter, exact name for a conflicting
+    # notice, regardless of which source the model read first.
+    subjects = '|'.join(re.escape(name) for name in sorted(names | {owner}, key=len, reverse=True))
+    # Prefer the longest known title so that a different skill containing
+    # this one as a substring does not inherit its duration.
+    targets = names | {owner}
+    mentions = re.compile('|'.join(re.escape(name) for name in sorted(titles | targets, key=len, reverse=True)))
+    for body, truncated, can_quote, heading in notices:
+        value = compact(body)
+        if can_quote and not truncated and (found := re.fullmatch(prefix + label + duration, value)):
+            values[found[1]] = body
+        elif _duration_notice_relevant(body, mentions, targets, truncated, heading):
+            found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
+            if truncated or not found or found[1] not in values:
+                return ''
+    if len(values) == 1:
+        return next(iter(values.values()))
+    return ''
+
+
+def _carried_rule(task, question):
+    # A single unlinked lookup can be answered locally without confirming a
+    # saved task. Never substitute for new, rejected or entity-bound work.
+    if (not question or not task.goal or task.turn_planned or task.turn_evidence_rejected
+            or task.turn_knowledge_requested or len(task.requirements) != 1):
+        return False
+    item = task.requirements[0]
+    if not item['knowledge'] or item['entity_refs'] or item.get('evidence'):
+        return False
+
+    def subject(value):
+        value = re.sub(r'[\s的]', '', unicodedata.normalize('NFKC', value))
+        return re.sub(r'^(?:日服|国际服):?', '', value)
+
+    label = subject(item['label'])
+    target = subject(duration_question(question))
+    return bool(label and re.fullmatch(re.escape(label) + r'(?:(?:是|为|有)?多少|几次|多久|呢)?[?。!]*', target))
+
+
+def _applicable_knowledge(work, question, proofs):
+    """Apply the current question and the scope actually accepted on a follow-up."""
+    try:
+        server = requested_server(question)
+    except ModelError:
+        return (), ''
+    previous = work.knowledge_context[1] if work.knowledge_context else None
+    server = (server or (work.knowledge_target[0] if work.knowledge_target else None)
+              or (previous.server if previous else 'jp'))
+    dates, versions = map(set, scope_mentions(question))
+    if (previous and previous.server == server and not dates and not versions
+            and not re.search(r'当前|现在|現時|目前', question)):
+        if previous.date:
+            dates.add(previous.date)
+        if previous.version:
+            versions.add(previous.version)
+    return tuple(proof for proof in proofs
+                 if proof.scope.server in (server, 'common')
+                 and (not dates or dates == {proof.scope.date})
+                 and (not versions or versions == {proof.scope.version})), server
+
+
+def _visible_knowledge(messages, issued):
+    """Intersect model-visible tool rows with the trusted lease, never its metadata."""
+    visible_leases = []
+    for message in messages:
+        if message['role'] != 'tool':
+            continue
+        proofs = issued.get(message.get('tool_call_id'))
+        if not proofs:
+            continue
+        try:
+            output = json.loads(message['content'])
+            if output.get('status') != 'ok':
+                continue
+            data = output['data']
+            packets = [json.loads(data)] if isinstance(data, str) else data
+            if not isinstance(packets, list) or len(packets) != len(proofs):
+                continue
+            for packet, proof in zip(packets, proofs):
+                approved = {chunk.chunk_id: chunk for chunk in proof.chunks}
+                kept = []
+                seen_ids = set()
+                for row in packet['passages']:
+                    cid = row['chunk_id']
+                    chunk = approved.get(cid)
+                    if (chunk and cid not in seen_ids and not row.get('truncated')
+                            and row['text'] == chunk.text and row['chunk_sha256'] == chunk.chunk_sha256):
+                        seen_ids.add(cid)
+                        kept.append(chunk)
+                if kept:
+                    visible_leases.append(replace(proof, chunks=tuple(kept)))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return tuple(visible_leases)
 
 
 def projected_readings(task, name, data, question):
@@ -696,6 +1450,27 @@ def band_alias_reference():
             '未登记或有歧义的叫法需要简短澄清。')
 
 
+def validate_chat_call(call,registry):
+    tool,args=validate_call(call,registry)
+    # Only translate input errors, never storage failures or revoked authority.
+    try:
+        if tool.kind=='memory':
+            if call.name=='group_memory_search':
+                search_terms(args['query'])
+            else:
+                for mid in args['message_ids']:
+                    message_id(mid)
+        elif tool.kind in ('knowledge','knowledge_read'):
+            KnowledgeScope(server=args['server'],version=args.get('version'),date=args.get('date'))
+            if any(key in args and not args[key].strip() for key in ('document_id','query')):
+                raise ValueError('empty_query')
+        elif call.name=='story_search' and not args['query'].strip():
+            raise ValueError('empty_query')
+    except ValueError:
+        raise ModelError('tool_arguments_invalid') from None
+    return tool,args
+
+
 def chat_tools():
     tools={name:tool for name,tool in TOOLS.items()
            if tool.kind not in ('social','conversation','clarification','gap','visible')}
@@ -754,6 +1529,7 @@ class ChatAgent:
         self.tools=chat_tools()
         self.audit_failures=0
         self.knowledge_scopes={}
+        self.site_topics = {}
         self.tasks=TaskContexts()
         root=getattr(runtime.backend.settings,'story_dir',None)
         self.story=StoryService(root) if root else None
@@ -765,7 +1541,7 @@ class ChatAgent:
         self.service_budget=ServiceBudget(runtime.usage,runtime.backend.instance_id,runtime.backend.app_id)
         self.service_lock=asyncio.Lock()
         self.proactive=ProactiveChat(self)
-        self.recovery=ChatRecovery(self)
+        self.recovery=ChatRecovery(self,on_revoke=self.discard_revoked_tasks)
 
     @staticmethod
     def named_group_turn(work):
@@ -1020,9 +1796,56 @@ class ChatAgent:
                     row=json.loads(item['content'])
                     if 'message_id' in row and not self.store.source_valid(request.scope,row['message_id'],row['timestamp_ms']):
                         return False
-            return all(len(self.store.read(request.scope,list(work.memory_sources[i:i+48]))['messages'])==len(work.memory_sources[i:i+48])
-                       for i in range(0,len(work.memory_sources),48))
+            return len(self.store.source_timestamps(request.scope,work.memory_sources))==len(work.memory_sources)
         except (sqlite3.Error, ModelError, ServiceError, OSError, ValueError):return False
+
+    def _prior_quantity_question(self, work, previous_lookup, server, direct_scope):
+        """Reuse a recent acknowledged question, never a number from the old answer."""
+        saved = work.knowledge_context or direct_scope
+        if (server not in ('jp', 'intl') or work.proactive is not None or work.quote_turn_only
+                or not previous_lookup):
+            return ''
+        # After several switches the original question may be outside the
+        # model window. Keep only its ID and revalidate it like a correction.
+        self.context.sweep()
+        group = self.context.scope(work.request)
+        if saved:
+            if previous_lookup[1] != saved[0]:
+                return ''
+            topic_id = saved[4] if len(saved) > 4 and saved[4] else previous_lookup[0]
+        else:
+            topic_id = self.site_topics.get((group, work.request.user_id, previous_lookup[1]))
+            if not topic_id:
+                return ''
+        if not any(row.message_id == topic_id for row in self.context.scopes.get(group, ())):
+            return ''
+        if saved and not work.knowledge_context:
+            # A fresh search need not ask to inherit the old scope. Use the
+            # acknowledged topic only, never the previous server's evidence.
+            service = self.runtime.backend.knowledge
+            if (self.knowledge_scopes.get((group, work.request.user_id)) != saved
+                    or not service or not service.validate_current(saved[2])):
+                return ''
+        try:
+            rows = self.store.read(work.request.scope, [topic_id])['messages']
+        except (sqlite3.Error, OSError, ValueError):
+            return ''
+        if not rows:
+            return ''
+        row = rows[0]
+        if (row['role'] != 'user' or row['speaker_id'] != work.request.user_id
+                or row.get('reply_to') or row.get('image_attachments')):
+            return ''
+        question = row['text'].removeprefix('/聊').strip()
+        subject = re.sub(r'^(?:请问[，,\s]*)?(?:日服|国际服)的?[：:\s]*', '', question)
+        if subject == question:
+            subject = re.sub(r'在?(?:日服|国际服)的?[：:\s]*(?=持续|触发条件|兑换上限)', '', subject, count=1)
+        if not subject or re.search(r'日服|国际服|双服|两服', subject):
+            return ''
+        if topic_id not in work.memory_sources:
+            self.bind_memory(work, rows)
+        work.knowledge_topic_id = topic_id
+        return _REGION_NAME[server] + subject
 
     def bind_memory(self,work,rows):
         work.memory_sources=tuple(dict.fromkeys((*work.memory_sources,*(row['message_id'] for row in rows))))
@@ -1214,8 +2037,10 @@ class ChatAgent:
         self.context.scopes.pop(key,None)
         self.context.revisions.pop(key,None)
         self.tasks.clear(scope)
-        for item in list(self.knowledge_scopes):
-            if item[0]==key:self.knowledge_scopes.pop(item,None)
+        for scopes in (self.knowledge_scopes, self.site_topics):
+            for item in list(scopes):
+                if item[0] == key:
+                    scopes.pop(item, None)
         self.images.forget_scope(json.dumps(scope,sort_keys=True,separators=(',',':')))
         self.proactive.clear(scope)
         backend=self.runtime.backend
@@ -1223,6 +2048,17 @@ class ChatAgent:
         for work in list(backend.works.values()):
             if work.request.scope==scope:backend.finish(work,'aborted',reason='chat_memory_deleted')
         return result
+
+    def discard_revoked_tasks(self,scope,removed):
+        # An ACK may revoke an answer after its task was committed. The store
+        # also purges replies derived from it, possibly for another speaker.
+        group=tuple(scope[key] for key in SCOPE_FIELDS)
+        for tasks in (self.tasks.tasks,self.tasks.paused):
+            for key,task in list(tasks.items()):
+                if key[0]==group and task.delivery in removed:
+                    tasks.pop(key,None)
+        # Knowledge lookups independently require a visible message and a
+        # current lease. A failed follow-up must leave the previous scope intact.
 
     def audit(self,operation,*args):
         """Visible audit is secondary to usage and durable delivery facts."""
@@ -1234,26 +2070,44 @@ class ChatAgent:
             logger.error('Chat audit unavailable operation=%s failures=%s',operation.__name__,self.audit_failures)
             return False
 
-    def task_event(self,work,action):
+    def task_event(self,work,action,**reply):
         coverage=work.chat_task.coverage()
         data=dict(action=action,status='cancelled' if action=='cancel' else coverage['status'],
                   total=len(coverage['items']),completed=sum(item['complete'] for item in coverage['items']),
-                  entities=len(work.chat_task.targets))
+                  entities=len(work.chat_task.targets), **reply)
+        if action != 'cancel':
+            data['task_missing'] = data['total'] - data['completed']
         if not work.quote_turn_only:
             self.audit(self.store.event,work.delivery,'task/'+uuid.uuid4().hex,'task',data)
         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'task',self.runtime.backend.clock(),**data)
 
-    async def research(self,work,name,args,site,deadline,turn_deadline,leases):
+    def cancel_task(self, work):
+        task = work.chat_task
+        if not work.quote_turn_only and task.transition!='switch':
+            self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
+            task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
+        task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+        task.document_colors.clear()
+        task.verified_knowledge.clear()
+        task.turn_cancelled = True
+        task.input_limited=False
+        self.task_event(work,'cancel')
+
+    async def research(self,work,name,args,site,deadline,turn_deadline,leases,*,visible_knowledge=None,answer_server=''):
         task=work.chat_task
         if name=='research_task':
             if args['action']=='cancel':
-                if not work.quote_turn_only and task.transition!='switch':
-                    self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
-                    task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
-                task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
-                task.input_limited=False
-                self.task_event(work,'cancel')
+                if task.turn_cancelled:
+                    return {'status':'ok','data':{'task':'already_cancelled'}}
+                if not _requests_task_cancel(work.public_question):
+                    return {'status':'task_cancel_denied','retryable':False,
+                            'data':'请保留当前任务并说明未核实的部分。'}
+                self.cancel_task(work)
                 return {'status':'ok','data':{'task':'cancelled'}}
+            if task.turn_cancelled:
+                return {'status':'task_cancelled','retryable':False}
+            if any(item['knowledge'] for item in args['requirements']):
+                task.turn_knowledge_requested = True
             refs=[*args['entity_refs'],*(ref for item in args['requirements'] for ref in item['entity_refs'])]
             require(all(ref in task.entities for ref in refs),'query_entity_mismatch')
             require(bool(args['goal'].strip()) and bool(args['requirements']),'tool_arguments_invalid')
@@ -1263,9 +2117,17 @@ class ChatAgent:
                    for item in args['requirements'] for binding in item.get('evidence', ())):
                 return {'status':'unissued_evidence','retryable':True,
                         'data':'每项只能关联本轮已读的 chunk_id 和该项指定的对象。'}
-            task.goal=args['goal'];task.targets=args['entity_refs'];task.requirements=args['requirements']
+            proofs = work.knowledge_scope_leases if visible_knowledge is None else visible_knowledge
+            narrowed = task.set_requirements(args['goal'], args['entity_refs'], args['requirements'],
+                                             proofs, question=task.turn_question or work.public_question,
+                                             server=answer_server)
             self.task_event(work,'set')
-            return {'status':'ok','data':task.context()}
+            context = task.context()
+            if narrowed:
+                context['note'] = '已保留原要求，请按实际覆盖说明缺口。'
+            if work.proactive is None and task.verified_knowledge:
+                context['note'] += REPLY_EVIDENCE_NOTE
+            return {'status':'ok','data':context}
         require(all(ref in task.entities for ref in args['entity_refs']),'query_entity_mismatch')
         question = chat_query_question(work.public_question)
         server = requested_server(question)
@@ -1707,7 +2569,7 @@ class ChatAgent:
         return True
 
     async def host_knowledge(self, work, question, meta_question, server, route, registry, site, leases,
-                             tool_deadline, deadline, *, just_card='', guarantee=False):
+                             tool_deadline, deadline, *, just_card='', guarantee=False, tool_trace=None):
         """Read the separately scoped claim through the same checked tool as a single ask."""
         dates, versions = scope_mentions(chat_query_question(meta_question))
         args = dict(server=server, date=dates[0] if dates else None, version=versions[0] if versions else None)
@@ -1715,11 +2577,14 @@ class ChatAgent:
         try:
             result, leases = await self.execute(work, call, question, site, leases, tool_deadline, deadline,
                                                 registry=registry, meta_question=meta_question, evidence_route=route,
-                                                just_card=just_card, mechanic_server=server if guarantee else None)
+                                                just_card=just_card, mechanic_server=server if guarantee else None,
+                                                tool_trace=tool_trace)
         except KnowledgeError as exc:
             if str(exc) != 'scope_date':
                 raise
             result = {'status':'query_date_mismatch'}
+            if tool_trace is not None:
+                tool_trace.reject(result['status'])
         scope = result.pop('_knowledge_scope', None)
         single = result.pop('_knowledge_lease', None)
         proofs = (single,) if single is not None else result.pop('_knowledge_leases', ())
@@ -2120,16 +2985,29 @@ class ChatAgent:
         background_only=chat_background_only(tool_question,scoped_question)
         scope_note=('用户的游玩服务器只是背景，未要求跨服核对。图鉴按实际读到的条目回答，玩法机制默认核对日服。来源尾注由程序添加。'
                     if background_only else '')
+        correction_focus = None
         saved_scope=self.knowledge_scopes.get((self.context.scope(request),request.user_id))
-        if explicit_text and not has_quote and not route and saved_scope and saved_scope[0] in history_ids:
-            work.knowledge_correction=knowledge_server_correction(user_question)
+        if explicit_text and not has_quote and not route and (not saved_scope or saved_scope[0] in history_ids):
+            if saved_scope:
+                work.knowledge_correction=knowledge_server_correction(user_question)
+            if retain_turn and not (transition or standalone or topics):
+                corrected = _correction_task(self.tasks, request, saved_scope[0] if saved_scope else None,
+                                             valid_source, user_question, work.knowledge_correction, history_ids)
+                if corrected and (not saved_scope or not corrected[1] or (
+                        runtime.backend.knowledge is not None
+                        and runtime.backend.knowledge.validate_current(saved_scope[2]))):
+                    work.knowledge_correction, correction_focus = corrected
             if work.knowledge_correction:
                 work.knowledge_scope_at_start=saved_scope
-                lookup='knowledge_search'
+                if not correction_focus:
+                    lookup='knowledge_search'
                 scoped_question=_REGION_NAME[work.knowledge_correction]+' '+scoped_question
                 scope_note=(f'玩家将上一条资料问题的区服更正为{_REGION_NAME[work.knowledge_correction]}。'
                             '用 knowledge_search 按新服重查原问题，日期和版本按本轮确认的范围处理。')
-            elif (play_server:=personal_play_server(user_question)) and play_server!=saved_scope[1].server:
+                if not saved_scope:
+                    scope_note=(f'玩家更正了待查任务的区服。按{_REGION_NAME[work.knowledge_correction]}'
+                                '重查指定对象和资料，不沿用旧服证据。')
+            elif saved_scope and (play_server:=personal_play_server(user_question)) and play_server!=saved_scope[1].server:
                 # This may just be small talk. Only a model-selected follow-up can bind it to the prior lookup.
                 work.knowledge_scope_at_start=saved_scope
                 scope_note=('玩家提到自己的游玩区服。若承接刚才的资料问题，用 knowledge_search 按玩家的区服重查原题；'
@@ -2404,11 +3282,29 @@ class ChatAgent:
         card_correction = re.match(
             r'^不是[这那](?:一)?张[，,、。！!：:\s]+(?:我(?:说|指)的(?:是)?|是|换成)',
             user_question.strip()) is not None
+        # Only the user's own instruction counts, never text in the quote preview.
+        instruction = (_task_cancel_instruction(question) if explicit_text and retain_turn
+                       and not transition and not topics and not work.chat_additions else None)
+        replacement, cancel_now = instruction or ('', False)
+        bare_cancel = False
+        if (plain_request and instruction == ('', False)
+                and _CANCEL_TASK.fullmatch(user_question.strip().rstrip('。！!'))):
+            # A whole-turn instruction may stand alone. Never guess between
+            # two plans or clear another speaker's task.
+            bare_cancel = cancel_now = self.tasks.knowledge_plan(request, valid_source, include_paused=True) is not None
         work.chat_task=(self.tasks.begin(request,valid_source,
-                            inherit=not (card_correction or public_check.kind) and (follow or not (
+                            question=(correction_focus or user_question) if explicit_text and not has_quote else '',
+                            inherit=not (cancel_now or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
                             transition=transition,catalog_version=cat_ver)
                         if retain_turn and task_enabled else ResearchTask())
+        if correction_focus is not None and work.chat_task.plan_question:
+            task = work.chat_task
+            if not correction_focus:
+                task.turn_question, task.priority_only = task.plan_question, True
+            if task.priority_only:
+                task.turn_corrected = True
+                task.plan_server = work.knowledge_correction
         if follow and not work.chat_task.analysis:
             if proactive_evidence:
                 return skip_proactive_evidence('context_expired')
@@ -2488,10 +3384,29 @@ class ChatAgent:
             trace_evidence('story_registry','registered')
         story_handles={}
         pending_chapter_handles={}
-        pending_knowledge_chunks=set()
+        issued_knowledge = {}
+        last_binding_coverage = None
+        visible_knowledge = ()
         fact_windows=set()
         chapter_lookup=None
         story_tools_prepared=set()
+        answer_server = ''
+
+        def project_knowledge(inputs):
+            nonlocal visible_knowledge, answer_server
+            if not issued_knowledge:
+                return
+            proofs = _visible_knowledge(inputs, issued_knowledge)
+            applicable, answer_server = _applicable_knowledge(work, replacement or scoped_question, proofs)
+            task = work.chat_task
+            if task.priority_only and task.plan_server and task.plan_server != answer_server:
+                applicable = ()
+            if applicable != visible_knowledge:
+                visible_knowledge = applicable
+                task.refresh_knowledge(applicable, task.turn_question or work.public_question,
+                                       server=answer_server,
+                                       approved=getattr(runtime.backend.knowledge, 'allowed', None))
+
         def evidence_reply(text,status='success'):
             decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')
             text=self.proactive.decision(work,json.dumps(decision,ensure_ascii=False))
@@ -2617,6 +3532,7 @@ class ChatAgent:
             image_detail=vision.detail if any(item.get('images') for item in messages) else 'none')
         # Host plans, identity hints and separate quote previews are turn-local.
         settings_reply = ''
+        previous_lookup = None
         context=[]
         for message in messages:
             if message['role']=='system':continue
@@ -2638,6 +3554,9 @@ class ChatAgent:
                 before=next((json.loads(m['content']) for m in reversed(context[:-2]) if m['role']=='user'),None)
                 if (before and before.get('message_id') and answer.get('message_id') and
                         answer.get('reply_to')==before['message_id'] and current.get('message_id')==request.message_id):
+                    if (before.get('speaker_id') == request.user_id and not before.get('reply_to')
+                            and not before.get('image_attachments')):
+                        previous_lookup = before['message_id'], answer['message_id']
                     # Do not widen the history window for unaddressed participation.
                     if context[-3]['role']=='user':
                         work.prior_exchange_ids=(before['message_id'],answer['message_id'])
@@ -2662,12 +3581,34 @@ class ChatAgent:
                                 note = {'role':'system','content':guide}
                                 if runtime.input_bound(work,[*messages,note],initial_tools)<=work.model_snapshot.profile.max_input_tokens:
                                     messages.append(note)
+            # An unnamed replacement is not permission to pick a card or
+            # to overwrite the speaker's pending comparison on delivery.
+            if (plain_request and not (transition or named or request.attachments or work.chat_additions)
+                    and work.chat_task.goal
+                    and re.fullmatch(r'(?:请)?(?:改查|换查|换成)另(?:外)?一张卡(?:片)?[吧。！!？?]*', user_question.strip())
+                    and (pending := self.tasks.knowledge_plan(request, valid_source)) is not None
+                    and pending.coverage()['status'] != 'completed'):
+                settings_reply = '你想改查哪张卡？'
+                # Preserve the original receipt without extending its lifetime.
+                # A delayed clarification cannot restore a replaced scope.
+                if saved_scope and saved_scope[0] == pending.delivery and saved_scope[0] in history_ids:
+                    work.knowledge_context = saved_scope
+                    work.knowledge_target = saved_scope[3] if len(saved_scope)>3 else None
             self.audit(self.store.begin,work,context)
+            if cancel_now:
+                # The new task already excludes the old plan. Record the cancellation
+                # once the run exists, still before the first model call.
+                self.cancel_task(work)
+                work.knowledge_scope_at_start = saved_scope
             self.bind_memory(work,[json.loads(item['content']) for item in context if 'message_id' in json.loads(item['content'])])
             self.audit(self.store.bind_sources,work.delivery,work.request.scope,list(work.memory_sources))
-            if settings_reply:
+            if bare_cancel:
+                # Keep the cancelled task on the work so its ACK retires the saved scope.
+                settings_reply = '已取消原任务。'
+            elif settings_reply:
                 # This ACK must not replace or extend the previous field comparison.
                 work.chat_task = None
+            if settings_reply:
                 runtime.check(work, deadline, leases)
                 self.audit(self.store.generated,work.delivery,settings_reply)
                 return PreparedReply(settings_reply, parse_origin='policy', processing_route='local',
@@ -2860,13 +3801,17 @@ class ChatAgent:
                     trace_evidence('story_registry', 'story_not_configured')
             else:
                 started = time.monotonic()
+                host = ToolTrace('knowledge_search', True, 0, 'host', started=started)
                 result, leases, scope, proofs = await self.host_knowledge(
                     work, question, meta_question, mechanic_server, route, registry, site, leases, tool_deadline,
-                    deadline, just_card=just_card, guarantee=draw_guarantee)
+                    deadline, just_card=just_card, guarantee=draw_guarantee, tool_trace=host)
                 trace = dict(action='knowledge_search',status=result['status'],evidence_route=route,
-                             elapsed_ms=round((time.monotonic()-started)*1000))
+                             elapsed_ms=round((time.monotonic()-started)*1000),
+                             **_research_task_fields(work.chat_task))
+                if host.started is None:
+                    trace['execution_status'] = 'skipped'
                 if retain_turn:
-                    self.audit(self.store.event,work.delivery,'research/1','research',trace)
+                    self.audit(self.store.event,work.delivery,'research/host','research',trace)
                 runtime.backend.diagnostics.chat_event(request.request_id,'research',runtime.backend.clock(),**trace)
                 self.proactive.trace(work,'tool',name='knowledge_search',status=result['status'])
                 scoped = tuple(lease for lease in proofs if lease.scope.server==mechanic_server)
@@ -3081,7 +4026,9 @@ class ChatAgent:
                              if story_fact else '只输出本轮回复。用实际读到的审核资料回答，缺失的结论直接说不知道。'
                              if just_evidence else '本轮检索预算结束。结合当前群聊和已有结果决定是否接话，按 reply/skip/defer 的 JSON 格式输出，不要再调用工具。'
                              if work.proactive is not None and not proactive_evidence else '本轮检索预算结束。用已有资料和计算结果给出完整结论；确实查不到的单项简短标明具体缺口，不再调用工具。')
-                    if work.chat_task.goal:closing+='\n任务完成情况：'+json.dumps(work.chat_task.coverage(),ensure_ascii=False)+'；逐项回应，缺资料的项目直接说具体缺口。'
+                    if work.chat_task.goal:
+                        project_knowledge(messages)
+                        closing+='\n任务完成情况：'+json.dumps(work.chat_task.coverage(),ensure_ascii=False)+'；逐项回应，缺资料的项目直接说具体缺口。'
                     if scope_note:closing+='\n'+scope_note
                     messages.append({'role':'system','content':reply_closing(closing)})
                 reservation=final_attempt if final else None
@@ -3162,8 +4109,7 @@ class ChatAgent:
                     work.proactive_generation=False
                 # These tool results were in this model input. Sibling calls in
                 # one assistant response cannot cite each other's future output.
-                work.chat_task.knowledge_chunks.update(pending_knowledge_chunks)
-                pending_knowledge_chunks.clear()
+                project_knowledge(messages)
                 for handle, layer in pending_chapter_handles.items():
                     story_handles.setdefault(handle, layer)
                 pending_chapter_handles.clear()
@@ -3192,7 +4138,13 @@ class ChatAgent:
                         return PreparedReply(quote_prefix+f'{region}{subsystem or ""}{field}我不知道。',
                                              business_status='source_unavailable')
                     coverage=work.chat_task.coverage()
-                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked and not final
+                    # A binding result already returned the same per-item gaps. Keep the
+                    # original reminder for unbound answers or unread entity fields.
+                    shown = last_binding_coverage == coverage and all(
+                        gap == 'knowledge' or gap.endswith('/knowledge')
+                        for item in coverage['items'] for gap in item['missing'])
+                    if (work.chat_task.goal and not story_fact and coverage['status']!='completed' and not coverage_checked
+                            and not shown and not final
                             and work.model_attempts<budget.model_calls-(2 if staged else 1)):
                         coverage_checked=True
                         messages.append({'role':'system','content':'收束前实际覆盖检查：'+json.dumps(coverage,ensure_ascii=False)+
@@ -3238,6 +4190,7 @@ class ChatAgent:
                                     return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc))
                                 raise
                             finally:work.proactive_generation=False
+                            project_knowledge(generation)
                             require(not generated.tool_calls and isinstance(generated.text,str)
                                     and 0<len(generated.text.strip())<=4000,'model_protocol_error')
                             require('<TAKI_SKIP>' not in generated.text or generated.text.strip()=='<TAKI_SKIP>',
@@ -3262,20 +4215,194 @@ class ChatAgent:
                         if work.proactive is not None:
                             return skip_proactive_evidence('unsupported_lookup')
                         text = '光凭这几句，我还不能确认。'
-                    if work.chat_task.goal:
-                        self.task_event(work,'result')
-                    if site.source_notes:
+                    reply = {}
+                    # A detached quotation may create an editing plan without
+                    # querying any knowledge. It still uses normal compaction.
+                    quote_only = (work.quote_turn_only and not work.knowledge_scope_leases
+                                  and not any(key[0] in ('knowledge_search', 'knowledge_read')
+                                              for key, _ in seen.values()))
+                    marker = 'taki_evidence' in text.casefold()
+                    cancelled = work.chat_task.turn_cancelled
+                    switch = _SHORT_SERVER.fullmatch(re.sub(r'\s+', '', work.public_question))
+                    if switch and _switch_conversation(text):
+                        switch = None
+                    prior = ''
+                    if switch:
+                        direct_scope = saved_scope if visible_knowledge or site.source_notes else None
+                        area = answer_server or requested_server(work.public_question)
+                        bare = re.fullmatch(r'(?:日服|国际服)[。！!]*', work.public_question.strip())
+                        if not bare or visible_knowledge or site.source_notes or work.knowledge_context:
+                            prior = self._prior_quantity_question(work, previous_lookup, area, direct_scope)
+                    quantity_question = prior or work.public_question
+                    task = work.chat_task
+                    carried = _carried_rule(task, prior)
+                    lookup_attempted = any(sig[0] in ('knowledge_search', 'knowledge_read')
+                                           for sig, _ in seen.values())
+                    # A bare server name may be a choice in casual conversation.
+                    bound_switch = lookup_attempted or (switch and (saved_scope or prior) and not bare)
+                    rule_claim = _rule_claim_requires_evidence(
+                        text, quantity_question, switch, bound_switch)
+                    # A web citation points into a model summary. Rebuild game
+                    # values from this turn's original passages, including partial hits.
+                    web_rule = (getattr(work, 'web_rounds_used', 0)
+                                and _web_rule_request(quantity_question, text, bool(site.source_notes)))
+                    quantity_field = requests_quantity_field(quantity_question)
+                    # A web summary or an unrelated site hit is no better
+                    # evidence for an explicit mechanic than an empty search.
+                    explicit_field = quantity_field and re.search(
+                        r'冷却|持续时间|持续时长|消耗|间隔|兑换上限|领取上限|叠加上限', quantity_question)
+                    check_quantity = (
+                        (switch and (bound_switch or rule_claim or _MECHANIC_FACTOR.search(text)
+                                     or re.search(r'(?:持续|兑换上限|倍率|加成)|\d+\s*(?:秒|分钟|次|抽)', text)))
+                        or web_rule or _direct_rule_request(quantity_question) or requests_skill_values(quantity_question)
+                        or (quantity_field
+                            and (explicit_field or lookup_attempted or _ON_TITLE.search(quantity_question)
+                                 or _ON_MECHANICS.search(quantity_question)
+                                 or re.search(r'日服|国际服|技能|道具|冷却|得分加成|领取上限|兑换上限|叠加上限', quantity_question)))
+                        or (marker or task.turn_evidence_rejected or lookup_attempted)
+                        and (_MECHANIC_QUANTITY.search(quantity_question) or _RULE_DETAIL.search(quantity_question)
+                             or _ON_MECHANICS.search(quantity_question) or '加成' in quantity_question
+                             or '效果' in quantity_question and re.search(r'技能|、|和|与', quantity_question)))
+                    # A field-only plan cannot certify a rule. Decide from the
+                    # question even if the model set knowledge=False.
+                    field_only = (task.goal and check_quantity
+                                  and not any(row['knowledge'] for row in task.requirements))
+                    direct = not task.goal or field_only
+                    # Other tool results cannot vouch for a duration or a
+                    # number carried across servers. Keep exact site facts.
+                    check_duration = (
+                        switch and (rule_claim or _MECHANIC_VALUE.search(text))
+                        or '持续' in quantity_question and _direct_rule_request(quantity_question))
+                    # A fresh unbound plan may use this turn's site text for the answer only.
+                    # It must never acquire a knowledge binding or advance task progress.
+                    site_plan = (task.turn_planned and not task.turn_evidence_rejected and not task.input_limited
+                                 and task.requirements and not task.targets and not task.turn_first
+                                 and all(row['knowledge'] and not row['entity_refs'] and not row.get('evidence')
+                                         for row in task.requirements))
+                    site_list = ((direct or site_plan) and not cancelled and not marker and not visible_knowledge
+                                 and not (has_local_answer or activity_result or work.quote_turn_only)
+                                 and (web_rule or (site.source_notes or web_citations)
+                                      and (explicit_field or requests_skill_values(quantity_question)))
+                                 and not _clarifying_subject(text, work.public_question))
+                    site_quote = None
+                    if (check_duration and site.source_notes and (direct or site_plan)
+                            and not (cancelled or marker or visible_knowledge or work.quote_turn_only
+                                     or has_local_answer or activity_result)
+                            and not _clarifying_subject(text, work.public_question)):
+                        site_quote = _site_duration_quote(messages, seen, quantity_question, text, followup=bool(prior))
+                    if site_quote == '':
+                        # A general list lookup could split off a condition or
+                        # accept a value from an incomplete skill index.
+                        text = '没查到能确认的资料。'
+                        reply = dict(reply_confirmed=0, reply_source='unverified')
+                    elif site_list and not site_quote:
+                        # Named skill effects are rebuilt from original fields only.
+                        # The discarded draft may omit field names or quote a wrong value.
+                        from .chat_tasks import requests_skill_effects, site_list_reply
+                        values = tuple(_visible_factor_sources(messages, seen, quantity_question, site_only=True))
+                        exact = any(body.strip().rstrip('。') == text.strip().rstrip('。') for _, body in values)
+                        if (not exact and not web_citations and not requests_skill_effects(quantity_question)
+                                and _unplanned_factor_missing(text, quantity_question, values, rebuilding=True)):
+                            values = ()
+                        text, reply = site_list_reply(task, values, quantity_question, answer_server)
+                        if reply['reply_confirmed']:
+                            site_quote = text
+                    elif site_quote:
+                        # A field-only task keeps the same acknowledged question as a direct site lookup.
+                        if direct:
+                            task.turn_site_topic = work.knowledge_topic_id if prior else work.request.message_id
+                        text = site_quote
+                        reply = dict(reply_confirmed=1, reply_source='local')
+                    elif cancelled:
+                        text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
+                    elif (lookup_attempted and not check_quantity
+                          and not (work.proactive or work.quote_turn_only or has_local_answer or activity_result)
+                          and not any(row['knowledge'] for row in task.requirements)
+                          and _resource_rule_question(work.public_question)
+                          and not _clarifying_subject(text, work.public_question)):
+                        # An unrelated field-only plan cannot vouch for a new rule.
+                        # Only repeat a complete, scoped statement of the proposition.
+                        proposition = re.sub(r'[吗么]?[?？]?$', '', work.public_question.strip())
+                        originals = {chunk.text.strip().rstrip('。') for proof in visible_knowledge
+                                     for chunk in proof.chunks if chunk.chunk_id in task.knowledge_chunks}
+                        if not task.input_limited and originals == {proposition}:
+                            text = originals.pop() + '。'
+                            reply = dict(reply_confirmed=1, reply_source='local')
+                        else:
+                            text = '没查到能确认的资料。'
+                            reply = dict(reply_confirmed=0, reply_source='unverified')
+                    elif ((direct or carried)
+                          and (check_quantity or (work.proactive is None
+                               and _factor_request(work.public_question, preview, text)))
+                          and not _clarifying_subject(text, work.public_question)
+                          and not (work.quote_turn_only and work.missing_anchor and not marker
+                                   and _quoted_factor_gloss(work.public_question, preview, text))
+                          and ((check_quantity and not (has_local_answer or activity_result or work.quote_turn_only)
+                                and (field_only or explicit_field or not (site.source_notes or web_citations)
+                                     or (visible_knowledge and (web_rule or requests_skill_values(quantity_question)))
+                                     or check_duration)
+                                and (field_only or marker or _MECHANIC_VALUE.search(text)
+                                     or rule_claim or web_rule or '领取上限' in quantity_question
+                                     or explicit_field and _MECHANIC_VALUE.search(quantity_question)
+                                     or visible_knowledge and _UNKNOWN_RULE.fullmatch(text.strip())))
+                               or _unplanned_factor_missing(text, work.public_question,
+                                    _visible_factor_sources(messages, seen, work.public_question)))):
+                        # Another attempted tool or an unrelated hit cannot
+                        # support a quantity. A direct lookup can still quote
+                        # a matching, visible source without creating a task.
+                        text, reply = unplanned_quantity_reply(
+                            work.chat_task, visible_knowledge, quantity_question, answer_server)
+                        if carried:
+                            reply['reply_total'] = 1
+                        if not reply['reply_confirmed']:
+                            # Retain only the calendar the host supplied for this request.
+                            for message in messages:
+                                call_id = message.get('tool_call_id')
+                                if message['role'] != 'tool' or call_id not in seen:
+                                    continue
+                                name = seen[call_id][0][0]
+                                if name == 'activity_schedule':
+                                    if not re.search(r'活动|这期|当期|下期', work.public_question):
+                                        continue
+                                elif name != 'catalog_info' or not activity_questions:
+                                    continue
+                                result_data = json.loads(message['content'])
+                                if result_data.get('status') not in ('ok', 'partial'):
+                                    continue
+                                schedule, status = self.calendar_reply(result_data, confirm_day, queried_day)
+                                if status == 'success':
+                                    text = schedule + '\n' + text
+                                    break
+                    elif ((work.chat_task.goal and not quote_only) or marker
+                          or (work.chat_task.turn_knowledge_requested and work.chat_task.turn_evidence_rejected
+                              and not _clarifying_subject(text, work.public_question))):
+                        text, reply = grounded_knowledge_reply(
+                            work.chat_task, visible_knowledge,
+                            work.chat_task.turn_question or work.public_question,
+                            text, work.text_limit - len(reply_prefix), server=answer_server)
+                    if site.source_notes and not (reply or cancelled):
                         # Replace standalone model-written Haneoka labels with the verified footer.
                         text=re.sub(r'(?im)^[ \t]*(?:来源|資料來源|资料来源|source)[：:][ \t]*Haneoka'
                             r'(?:[ \t]*[（(](?:日服|国际服(?:英文)?)[）)]|[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*[（(](?:版本[ \t]*)?[\w.-]+[）)]|[ \t]*(?:角色)?(?:数据|资料|档案))'
                             r'|[ \t]*/[ \t]*(?:日服|国际服(?:英文)?)'
                             r'(?:[ \t]*/[ \t]*版本[ \t]+[\w.-]+)?)?[ \t]*$', '', text).rstrip()
-                    attribution = site.attribution() if site.source_notes else ''
-                    draft, sources = cited_web_answer(text, web_citations.values())
+                    show_site = site.source_notes and (site_quote or not (reply or cancelled))
+                    attribution = site.attribution() if show_site else ''
+                    draft, sources = (text, ()) if reply or cancelled else cited_web_answer(text, web_citations.values())
                     text = append_web_sources(reply_prefix + draft + attribution, sources)
                     status = 'success'
-                    if len(chat_text(text)) > work.text_limit:
+                    if reply or cancelled:
+                        # No subsequent model rewrite may undo the source check.
+                        if len(chat_text(text)) > work.text_limit:
+                            text, status = CHAT_TOO_LONG, 'model_response_too_long'
+                            task.turn_site_topic = ''
+                            reply.update(reply_confirmed=0, reply_source='unverified')
+                        if work.proactive is not None:
+                            revised = dict(participation='reply', text=text) if status == 'success' else dict(participation='skip')
+                            decision = self.proactive.parse_decision(work, json.dumps(revised, ensure_ascii=False),
+                                                                      check_recent=check_recent)
+                    elif len(chat_text(text)) > work.text_limit:
                         unused_final = final_attempt if final_attempt != reservation else None
                         text = None if late_web and time.monotonic() >= deadline else await self.compact_answer(
                             work, user_question, draft, reply_prefix, attribution, sources, user, group,
@@ -3290,13 +4417,17 @@ class ChatAgent:
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)
                         if decision.text is None:
+                            if work.chat_task.goal:
+                                self.task_event(work,'result',**reply)
                             return PreparedReply('', business_status='proactive_skip')
-                    if work.proactive is None and retain_turn:
+                    elif retain_turn:
                         if web_only and sources and status=='success':
                             work.web_urls=delivered_web_urls(text,sources)
                         self.audit(self.store.generated,work.delivery,text)
                         await self.maybe_summary(work,deadline,after_ms=summary_cutoff)
                     runtime.check(work,reply_deadline,leases)
+                    if work.chat_task.goal:
+                        self.task_event(work,'result',**reply)
                     return PreparedReply(text,parse_origin='model',processing_route='model',business_status=status,
                                          evidence=leases,evidence_deadline=work.content_deadline if leases else None)
                 require(not final,'model_attempt_limit')
@@ -3390,13 +4521,18 @@ class ChatAgent:
                         evidence_route='public_fact' if web_only and event_lookup else route, just_card=just_card,
                         mechanic_server=mechanic_server if mechanic else None,
                         activity_questions=activity_questions if activity_result is None else (),
-                        activity_day=queried_day,
+                        activity_day=queried_day, visible_knowledge=visible_knowledge, answer_server=answer_server,
                     )
                 executed_results = {}
                 async def _execute_traced(idx, current_leases, kwargs):
                     trace = traces[idx]
                     trace.started = time.monotonic()
-                    response = await self.execute(work, calls[idx], tool_question, site, current_leases,
+                    if work.chat_task.turn_cancelled and (
+                            not replacement or calls[idx].name not in ('knowledge_search', 'knowledge_read', 'research_task')):
+                        trace.reject('task_cancelled')
+                        trace.ended = time.monotonic()
+                        return {'status':'task_cancelled','retryable':False}, current_leases
+                    response = await self.execute(work, calls[idx], replacement or tool_question, site, current_leases,
                                                   tool_deadline, deadline, tool_trace=trace, **kwargs)
                     trace.ended = time.monotonic()
                     return response
@@ -3404,26 +4540,38 @@ class ChatAgent:
                 if can_parallel:
                     site_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('site_search','site_read')]
                     web_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'web_search']
-                    ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name == 'knowledge_search']
-                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices)
+                    ks_indices = [idx for idx in run_indices if batch_slots[idx][1].name in ('knowledge_search','knowledge_read')]
+                    story_reads = [idx for idx in run_indices if story_fact and batch_slots[idx][1].name == 'story_read']
+                    serial_sets = set(site_indices) | set(web_indices) | set(ks_indices) | set(story_reads)
                     parallel_indices = [idx for idx in run_indices if idx not in serial_sets]
                     base_leases = leases
                     common_exec_kwargs = _exec_kwargs()
+                    # A handle is usable only after the model saw its result.
+                    # Fact windows are shared, so check repeated reads in order.
+                    issued_handles = dict(story_handles)
 
                     async def _run_one(idx):
-                        out, new_l = await _execute_traced(idx, base_leases, common_exec_kwargs)
+                        runtime.check(work,deadline,base_leases)
+                        kwargs = common_exec_kwargs
+                        if calls[idx].name in ('story_read','story_search'):
+                            kwargs = dict(kwargs,story_handles=dict(issued_handles))
+                        out, new_l = await _execute_traced(idx, base_leases, kwargs)
+                        runtime.check(work,deadline,new_l)
+                        if kwargs is not common_exec_kwargs:
+                            story_handles.update((k,v) for k,v in kwargs['story_handles'].items() if k not in issued_handles)
                         executed_results[idx] = (out, tuple(item for item in new_l if item not in base_leases))
 
                     async def _run_serial(indices):
                         for idx in indices:
-                            runtime.check(work,deadline,leases)
                             await _run_one(idx)
 
                     coros = [_run_one(idx) for idx in parallel_indices]
                     if site_indices: coros.append(_run_serial(site_indices))
                     if web_indices: coros.append(_run_serial(web_indices))
+                    if story_reads: coros.append(_run_serial(story_reads))
                     if ks_indices: coros.append(_run_serial(ks_indices))
-                    await asyncio.gather(*coros)
+                    await run_reads(coros, work.ended)
+                last_binding_coverage = None
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
@@ -3441,8 +4589,17 @@ class ChatAgent:
                     else:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
+                    if call.name=='research_task' and output['status']!='ok':
+                        work.chat_task.turn_evidence_rejected = True
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
-                        pending_knowledge_chunks.clear()
+                        replacement = _replacement_lookup(work.public_question)
+                        work.knowledge_scope_at_start = saved_scope
+                        work.knowledge_scope = work.knowledge_context = work.knowledge_target = None
+                        work.knowledge_scope_leases = ()
+                        issued_knowledge.clear()
+                        visible_knowledge = ()
+                        answer_server = ''
+                        knowledge_results.clear()
                         visible_card_fields.clear()
                     site_reading=output.pop('_site_reading',None)
                     image_input=output.pop('_image_input',None)
@@ -3582,8 +4739,8 @@ class ChatAgent:
                     if call.name=='activity_schedule' and output['status'] in ('not_available','no_results','partial','ok'):
                         trace_evidence('catalog_info',output['status'])
                     if call.name in ('knowledge_search','knowledge_read'):
-                        if task_enabled and output['status'] in ('ok','already_visible'):
-                            pending_knowledge_chunks.update(chunk_ids)
+                        if task_enabled and output['status'] == 'ok' and proofs:
+                            issued_knowledge[call.id] = proofs
                         if output['status']=='ok':
                             if evidence_key is not None:
                                 knowledge_results[evidence_key] = call.id
@@ -3597,12 +4754,13 @@ class ChatAgent:
                         if not proactive_evidence and output['status'] in ('not_available','no_results','source_unavailable','empty'):
                             output['next_step']='用site_search查Haneoka的具体对象或相关公告，读详情后结合已有资料回答。'
                             tool_message['content']=json.dumps(output,ensure_ascii=False)
-                    if knowledge_scope is not None and output['status']=='ok':
+                    if knowledge_scope is not None and output['status']=='ok' and not work.chat_task.turn_cancelled:
                         if work.knowledge_scope is not None and work.knowledge_scope!=knowledge_scope:
                             work.knowledge_scope_ambiguous=True
                         work.knowledge_scope=knowledge_scope
+                        added=(knowledge_lease,) if knowledge_lease else knowledge_leases
                         work.knowledge_scope_leases=(*work.knowledge_scope_leases,
-                            *((knowledge_lease,) if knowledge_lease else knowledge_leases))
+                            *(item for item in added if item not in work.knowledge_scope_leases))
                     if knowledge_context is not None and output['status']=='knowledge_context':
                         saved,rows,target=knowledge_context
                         self.bind_memory(work,rows)
@@ -3620,11 +4778,18 @@ class ChatAgent:
                     if retain_turn:
                         self.audit(self.store.event, work.delivery, 'tool/'+str(tool_events), 'tool',
                                    trace.event(executed_output, output))
+                    if call.name == 'research_task' and output['status'] == 'ok':
+                        sent = output['data']
+                        if any(item.get('evidence') for item in sent.get('requirements', ())):
+                            last_binding_coverage = sent['coverage']
                     if call.name in ('knowledge_search','knowledge_read','calculate','site_search','site_read','read_entity_fields','song_analysis','story_search','story_read') or (
                             activity_questions and call.name=='catalog_info'):
                         fallback=call.name in ('site_search','site_read') and any(key[0]=='knowledge_search' for key,value in seen.values())
                         data=dict(action=call.name,status=output['status'],elapsed_ms=round((time.monotonic()-trace.queued)*1000),
-                                  research_fallback=fallback,task_missing=sum(not item['complete'] for item in work.chat_task.coverage()['items']))
+                                  research_fallback=fallback,**_research_task_fields(work.chat_task))
+                        execution = trace.execution_status(executed_output)
+                        if execution != output['status']:
+                            data['execution_status'] = execution
                         if proactive_evidence:
                             data['evidence_route']=route
                         if retain_turn:
@@ -3661,6 +4826,14 @@ class ChatAgent:
                         messages.append(guidance)
             raise ModelError('model_attempt_limit')
         except ModelError as exc:
+            task = work.chat_task
+            if str(exc) == 'knowledge_revoked' and task is not None and task.goal:
+                # The approval check covers the entire reply. A successful ACK
+                # for the stop notice must not save its old knowledge progress.
+                task.refresh_knowledge((), work.public_question)
+                total = sum(len(item['entity_refs']) or 1 for item in task.requirements if item['knowledge'])
+                if total:
+                    self.task_event(work, 'result', reply_total=total, reply_confirmed=0, reply_source='unverified')
             if previous_web and not web_citations:
                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
                     return missing_public_fact('quota_exceeded')
@@ -3749,7 +4922,8 @@ class ChatAgent:
         finally:
             if name == 'site_search' and site.notice_read_status is not None:
                 backend.diagnostics.chat_event(work.request.request_id, 'research', backend.clock(),
-                    action='site_read', status=site.notice_read_status, automatic=True)
+                    action='site_read', status=site.notice_read_status, automatic=True,
+                    **_research_task_fields(getattr(work, 'chat_task', None)))
         if site.expires_at is not None:
             work.content_deadline = min(work.content_deadline, time.monotonic() + site.expires_at - time.time())
         return json.loads(text)
@@ -3774,7 +4948,8 @@ class ChatAgent:
                     raise
                 result = None
             runtime.backend.diagnostics.chat_event(work.request.request_id, 'research', runtime.backend.clock(),
-                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True)
+                action='site_search', status='source_unavailable' if result is None else 'ok', automatic=True,
+                **_research_task_fields(getattr(work, 'chat_task', None)))
             status = 'source_unavailable'
             if result is None:
                 text = '日程公告暂时读不到，这个截止时间还没法确认'
@@ -3930,18 +5105,30 @@ class ChatAgent:
                 lines.append(f'[活动公告详情]({source_url})')
         return '\n'.join(lines), 'success'
 
-    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None):
+    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None,visible_knowledge=None,answer_server=''):
         runtime=self.runtime
+
+        def rejected(result, reason=None):
+            # Explicitly mark preflight failures. A real lookup can return the
+            # same business error after a read, so its status alone is not proof.
+            if tool_trace is not None:
+                tool_trace.reject(reason or result['status'])
+            return result, leases
+
         try:
-            tool,args=validate_call(call,self.tools if registry is None else registry)
+            tool,args=validate_chat_call(call,self.tools if registry is None else registry)
         except ModelError as exc:
             # Only model-generated call shape errors are recoverable. Never
             # echo arguments or exception text, and leave host gates fail-closed.
             if str(exc) not in ('tool_unregistered','tool_arguments_invalid'):raise
-            return {'status':str(exc),'retryable':True},leases
+            return rejected({'status':str(exc),'retryable':True})
         try:
+            if (call.name == 'knowledge_search' and args.get('followup')
+                    and getattr(getattr(work, 'chat_task', None), 'turn_cancelled', False)):
+                return rejected({'status':'task_cancelled','retryable':False})
             if tool.kind=='research':
-                return await self.research(work,call.name,args,site,deadline,turn_deadline,leases),leases
+                return await self.research(work,call.name,args,site,deadline,turn_deadline,leases,
+                                           visible_knowledge=visible_knowledge,answer_server=answer_server),leases
             if tool.kind=='calculate':
                 remaining=min(1.5,max(0.2,deadline-time.monotonic()))
                 calc=await finish_thread(partial(run_calculation,args['code'],timeout_seconds=remaining))
@@ -3949,45 +5136,91 @@ class ChatAgent:
                 if calc.status!='ok':
                     out['retryable']=True
                 return out,leases
-            if tool.kind=='knowledge_read':
+            if tool.kind in ('knowledge','knowledge_read'):
                 knowledge=runtime.backend.knowledge
+                if knowledge is None and tool_trace is not None:
+                    tool_trace.reject('not_available')
+            if tool.kind=='knowledge_read':
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':args['server']}},leases
-                scope_question=chat_query_question(question)
-                background_only=chat_background_only(question,scope_question)
-                if background_only:
+                source_question=(meta_question or question) if evidence_route in _JUST_EVIDENCE else question
+                scope_question=chat_query_question(source_question)
+                background_only=chat_background_only(source_question,scope_question)
+                if work.knowledge_correction:
+                    scope_question=_REGION_NAME[work.knowledge_correction]+' '+scope_question
+                    background_only=False
+                elif background_only:
                     args={**args,'server':'jp'}
+                previous=None
+                pending_server=None
+                if not background_only:
+                    if work.knowledge_scope is not None and not work.knowledge_scope_ambiguous:
+                        previous=work.knowledge_scope
+                    elif work.knowledge_context is not None:
+                        previous=work.knowledge_context[1]
+                        if work.knowledge_target:
+                            pending_server=work.knowledge_target[0]
                 context_version=evidence_version(runtime.backend.settings,args['server'])
+                allow_common=(not (evidence_route or mechanic_server or work.proactive)
+                              if work.knowledge_scope is None and work.knowledge_context is None
+                              else not work.knowledge_scope_ambiguous and work.knowledge_scope==KnowledgeScope(server='common'))
                 scope=scope_for(scope_question,{'server':args['server'],'version':args.get('version'),'date':args.get('date')},
-                                default_version=context_version,
-                                allow_common=not work.knowledge_scope_ambiguous and
-                                             work.knowledge_scope==KnowledgeScope(server='common'))
+                                previous,reset_on_server_change=True,pending_server=pending_server,
+                                default_version=context_version,allow_common=allow_common)
+                candidate_scopes,versions=baseline_scopes(runtime.backend.settings,scope)
+                doc_id=args['document_id'].strip()
+                prior_hits=tuple(dict.fromkeys(
+                    (lease.scope,chunk.key)
+                    for lease in work.knowledge_scope_leases
+                    for chunk in lease.chunks
+                    if chunk.doc_id==doc_id
+                ))
                 await finish_thread(knowledge.observe)
-                read=await finish_thread(partial(knowledge.read_document,scope,args['document_id'],
-                    section=args.get('section') or None,offset=args.get('offset',0)))
-                if read.code=='scope_mismatch' and context_version and scope.version is None and scope.date is None:
-                    alt_scope=replace(scope,version=context_version)
-                    alt_read=await finish_thread(partial(knowledge.read_document,alt_scope,args['document_id'],
+                runtime.check(work,turn_deadline,leases)
+                if prior_hits:
+                    matched_hits=tuple((hit_scope,hit_key) for hit_scope,hit_key in prior_hits
+                                       if hit_scope in candidate_scopes)
+                    if not matched_hits:
+                        return {'status':'scope_mismatch','data':'该资料不适用于当前区服、版本或日期范围。',
+                                'sections':[],'retryable':True},leases
+                    hit_keys={hit_key for _,hit_key in matched_hits}
+                    if len(hit_keys)!=1:
+                        return {'status':'stale','data':'资料版本已变化，请重新查询。',
+                                'sections':[],'retryable':False},leases
+                    read_scopes=tuple(dict.fromkeys(hit_scope for hit_scope,_ in matched_hits))
+                    expected_key=next(iter(hit_keys))
+                else:
+                    read_scopes=candidate_scopes
+                    expected_key=None
+                if len(read_scopes)==1 and expected_key is None and not versions:
+                    read=await finish_thread(partial(knowledge.read_document,read_scopes[0],args['document_id'],
                         section=args.get('section') or None,offset=args.get('offset',0)))
-                    if alt_read.code=='ok':
-                        scope,read=alt_scope,alt_read
+                else:
+                    read=await finish_thread(partial(knowledge.read_document_scopes,read_scopes,args['document_id'],
+                        section=args.get('section') or None,offset=args.get('offset',0),
+                        expected_key=expected_key, regional_versions=versions))
                 if read.code!='ok':
+                    runtime.check(work,turn_deadline,leases)
                     return {'status':read.code,'data':read.message,'sections':list(read.sections),
-                            'retryable':read.code!='unavailable'},leases
-                leases=(*leases,read.lease)
+                            'retryable':read.code not in ('unavailable','stale')},leases
+                if read.lease not in leases:
+                    leases=(*leases,read.lease)
                 evidence=await finish_thread(partial(knowledge.prepare_evidence,read.lease))
                 runtime.check(work,turn_deadline,leases)
-                return {'status':'ok','document_id':args['document_id'],'data':evidence,
+                output={'status':'ok','document_id':args['document_id'],'data':evidence,
                         'sections':list(read.sections),'total_chunks':read.total_chunks,
                         'offset':read.offset,'has_more':read.has_more,
-                        '_knowledge_scope':scope,'_knowledge_lease':read.lease},leases
+                        '_knowledge_scope':scope,'_knowledge_lease':read.lease}
+                if read.lease.scope!=scope:
+                    output['version_context']=baseline_version_context(read.lease.scope.version)
+                return output,leases
             if tool.kind=='image':
                 require(vision is not None and runtime.capabilities_for(work).vision(work.model_snapshot)==vision,'image_capability_unverified')
                 work.vision_capability=vision
                 if args['message_id'] not in image_handles:raise ImageError('image_not_available')
                 scope=self.image_scope(work.request);mid=args['message_id'];ref=self.images.get(scope,mid)
-                if (scope,mid) in work.image_sources:return {'status':'already_visible','message_id':mid},leases
+                if (scope,mid) in work.image_sources:return rejected({'status':'already_visible','message_id':mid})
                 count=work.detached_quote_image_count+sum(len(self.images.get(key,message).attachments) for key,message in work.image_sources)
                 if count+len(ref.attachments)>3:raise ImageError('image_count_exceeded')
                 loaded=await self.load_images(work,ref.attachments,ref.timestamp_ms,deadline,cached=ref.images)
@@ -4024,18 +5257,19 @@ class ChatAgent:
                         story_handles.update((item['handle'],item['source_kind']) for item in output.get('items',[]))
                     else:
                         output=await finish_thread(chapter_lookup.search,self.story,args)
+                        if output['status']=='story_scope_mismatch' and 'source_revision' not in output:
+                            return rejected(output)
                 else:
-                    if fact_windows is not None and args['handle'] not in story_handles:
-                        return {'status':'story_handle_unissued','retryable':True,
-                                'note':'只能从本轮剧情候选或已读场景的 handle 补读。'},leases
-                    require(args['handle'] in story_handles,'story_handle_unissued')
+                    if args['handle'] not in story_handles:
+                        return rejected({'status':'story_handle_unissued','retryable':True,
+                                'note':'只能从本轮剧情候选或已读场景的 handle 补读。'})
                     handle = args['handle']
                     chapter_hit = fact_windows is not None and story_handles[handle] is not None
                     before, after = args.get('before',0 if chapter_hit else 1), args.get('after',0 if chapter_hit else 1)
                     if chapter_hit and (before or after):
-                        return {'status':'story_scope_mismatch','note':'补查章节的候选只可读取命中场景。'},leases
+                        return rejected({'status':'story_scope_mismatch','note':'补查章节的候选只可读取命中场景。'})
                     if fact_windows is not None and (handle,before,after) in fact_windows:
-                        return {'status':'already_visible','note':'此场景范围已读，可据已有正文作答或补读缺少的前后文。'},leases
+                        return rejected({'status':'already_visible','note':'此场景范围已读，可据已有正文作答或补读缺少的前后文。'})
                     output=await finish_thread(partial(self.story.read,handle,before=before,after=after))
                     if fact_windows is None:
                         story_handles.update((output[key],None) for key in ('previous_handle','next_handle') if output.get(key))
@@ -4053,17 +5287,13 @@ class ChatAgent:
             elif tool.kind=='web':
                 require(web is not None and runtime.capabilities_for(work).web(work.model_snapshot)==web,'chat_capability_revoked')
                 if getattr(work,'web_rounds_used',0)>=self.budget_for(work).web_rounds:
-                    if tool_trace is not None:
-                        tool_trace.reason = 'web_round_limit'
                     runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
                         status='web_round_limit',model_attempts=work.model_attempts)
-                    return {'status':'budget_exhausted','retryable':False},leases
+                    return rejected({'status':'budget_exhausted','retryable':False}, 'web_round_limit')
                 work.web_capability=web
                 final_slots=2 if evidence_route!='public_lookup' and work.proactive is not None and work.model_snapshot.profile.wire_profile=='openai-responses-v1' else 1
                 if work.model_attempts>=self.budget_for(work).model_calls-final_slots:
-                    if tool_trace is not None:
-                        tool_trace.reason = 'model_call_limit'
-                    return {'status':'budget_exhausted','retryable':False},leases
+                    return rejected({'status':'budget_exhausted','retryable':False}, 'model_call_limit')
                 names=[row.display_name for row in self.context.scopes.get(self.context.scope(work.request),()) if row.role=='user' and len(row.display_name)>=2]
                 isolated = evidence_route=='public_lookup' or private_context(work.request.body)
                 query=public_search_query(args['query'].strip(),(work.request.user_id,work.request.conversation_id,
@@ -4102,28 +5332,26 @@ class ChatAgent:
                 output={'status':'ok','data':evidence}
                 if call.name=='site_read' and output['data'].get('kind')=='detail':
                     resource,row=site.handles[args['handle']]
-                    res_server=output['data'].get('server') or 'jp'
-                    base_res=resource.split(':')[0]
-                    all_kind_map={'songs':'song','cards':'card','support_cards':'support_card',
-                                  'gachas':'gacha','events':'event','characters':'character','notices':'notice'}
-                    mapped_kind=all_kind_map.get(base_res)
-                    if mapped_kind:
-                        rid=row['id'] if isinstance(row,dict) else row.id
-                        rtitle=(row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name',''))
-                        work.chat_task.record_entity(mapped_kind,rid,rtitle,server=res_server)
-                        output['_site_reading']=(entity_ref(mapped_kind,rid),rtitle,res_server)
-                    kind={'songs':'song','cards':'card','support_cards':'support_card'}.get(resource)
+                    server=output['data'].get('server')
+                    require(server in ('jp','intl'),'source_unavailable')
+                    # Only notice handles have a regional suffix. Catalogue
+                    # detail carries its server separately from the resource.
+                    kind={'songs':'song','cards':'card','support_cards':'support_card',
+                          'gachas':'gacha','events':'event','characters':'character',
+                          'notices':'notice'}.get(resource.split(':', 1)[0])
                     if kind:
-                        version=catalog_version(site.source_catalog)
-                        require(not work.entity_source_version or work.entity_source_version==version,'query_source_changed')
-                        work.entity_source_version=version
-                        name=getattr(row,'title','') or getattr(row,'name','')
-                        item=EntityEvidence(kind,row.id,args['handle'],name if len(name)<=256 else '')
-                        work.entity_evidence=tuple(dict.fromkeys((*work.entity_evidence,item)))
-                        ref=entity_ref(kind,row.id)
-                        identity=dict(ref=ref,kind=kind,id=row.id,name=name)
-                        work.chat_task.entities[ref]=identity
-                        output['data']['entity_ref']=ref
+                        rid=row['id'] if isinstance(row,dict) else row.id
+                        title=row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name','')
+                        if kind in RESOURCES:
+                            version=catalog_version(site.source_catalog)
+                            require(not work.entity_source_version or work.entity_source_version==version,'query_source_changed')
+                            work.entity_source_version=version
+                            item=EntityEvidence(kind,rid,args['handle'],title if len(title)<=256 else '')
+                            work.entity_evidence=tuple(dict.fromkeys((*work.entity_evidence,item)))
+                        ref=work.chat_task.record_entity(kind,rid,title,server=server)
+                        output['_site_reading']=(ref,title,server)
+                        if kind in RESOURCES:
+                            output['data']['entity_ref']=ref
             elif tool.kind=='knowledge':
                 source_question = (meta_question or question) if evidence_route in _JUST_EVIDENCE else question
                 scope_question=chat_query_question(source_question)
@@ -4134,9 +5362,17 @@ class ChatAgent:
                 if work.knowledge_correction:
                     scope_question=_REGION_NAME[work.knowledge_correction]+' '+scope_question
                     background_only=False
-                    args={**args,'followup':True}
+                    # Pending labels can exist before the first knowledge read.
+                    # They authorize a fresh lookup, never a previous answer.
+                    if (work.knowledge_scope_at_start is None and work.chat_task.turn_corrected
+                            and work.chat_task.priority_only):
+                        if (self.context.scope(work.request),work.request.user_id) in self.knowledge_scopes:
+                            return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                             'data':'之前的资料问题已变更，请说明要查的规则。'})
+                        args={**args,'server':work.knowledge_correction,'followup':False}
+                    else:
+                        args={**args,'followup':True}
                 elif background_only:args={**args,'server':'jp'}
-                knowledge=runtime.backend.knowledge
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':requested_server(scope_question) or 'jp'}},leases
@@ -4158,8 +5394,8 @@ class ChatAgent:
                     group=self.context.scope(work.request)
                     saved=work.knowledge_context or self.knowledge_scopes.get((group,work.request.user_id))
                     if work.knowledge_correction and self.knowledge_scopes.get((group,work.request.user_id))!=work.knowledge_scope_at_start:
-                        return {'status':'knowledge_context_unavailable','retryable':True,
-                                'data':'之前的资料问题已变更，请说明要查的规则。'},leases
+                        return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                'data':'之前的资料问题已变更，请说明要查的规则。'})
                     recent={row.message_id for row in self.context.scopes.get(group,())}
                     pending=saved[3] if saved and len(saved)>3 else None
                     ids=[saved[0],*([pending[1]] if pending else [])] if saved else []
@@ -4171,8 +5407,8 @@ class ChatAgent:
                         topic_id=(saved[4] if len(saved)>4 and saved[4] else found[saved[0]]['reply_to'])
                         topic_rows=self.store.read(work.request.scope,[topic_id])['messages'] if topic_id in recent else []
                         if not topic_rows or topic_rows[0]['role']!='user' or topic_rows[0]['speaker_id']!=work.request.user_id:
-                            return {'status':'knowledge_context_unavailable','retryable':True,
-                                    'data':'上一条资料问题已不可用，请说明要查的规则。'},leases
+                            return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                    'data':'上一条资料问题已不可用，请说明要查的规则。'})
                         rows.extend(topic_rows)
                         work.knowledge_topic_id=topic_id
                         query_limit=500  # KnowledgeService.retrieve accepts at most 500 characters.
@@ -4187,8 +5423,8 @@ class ChatAgent:
                         key=(group,work.request.user_id)
                         if saved is not None and self.knowledge_scopes.get(key)==saved:
                             self.knowledge_scopes.pop(key,None)
-                        return {'status':'knowledge_context_unavailable','retryable':True,
-                                'data':'没有可继承的近期知识范围。若当前问题完整，可独立查询；否则请结合对话自然澄清缺少的条件。'},leases
+                        return rejected({'status':'knowledge_context_unavailable','retryable':True,
+                                'data':'没有可继承的近期知识范围。若当前问题完整，可独立查询；否则请结合对话自然澄清缺少的条件。'})
                     if work.knowledge_context is None:
                         scope=saved[1]
                         explicit=requested_server(scope_question)
@@ -4257,13 +5493,14 @@ class ChatAgent:
                     retrieval_options['prioritize_adjacent'] = True
                 retrieval_identity = (focus.get('focus_query'), focus.get('document_ids'),
                                       retrieval_options.get('prioritize_adjacent', False),retrieval_options.get('limit',6))
-                if context_version and scope.version is None and scope.date is None:
+                scopes,versions=baseline_scopes(runtime.backend.settings,scope)
+                if versions:
                     # A configured evidence baseline supplements general documents;
                     # it does not turn their unknown version into a verified one.
-                    scopes=(scope,replace(scope,version=context_version))
                     await finish_thread(knowledge.observe)
+                    runtime.check(work,turn_deadline,leases)
                     cache=self.proactive.controller.knowledge_leases(work.proactive) if work.proactive is not None else knowledge_cache
-                    key=(query,scopes,knowledge.approved_set_revision,
+                    key=(query,scopes,versions,knowledge.approved_set_revision,
                          work.proactive_authority,retrieval_identity)
                     new_leases=cache.get(key) if cache is not None else None
                     if new_leases is not None and not await finish_thread(partial(knowledge.validate_current,new_leases)):
@@ -4271,10 +5508,12 @@ class ChatAgent:
                         new_leases=None
                     if new_leases is None:
                         results=await finish_thread(partial(knowledge.retrieve_scopes,key[0],scopes,
-                            knowledge.approved_set_revision,rank_scopes=True,**retrieval_options))
+                            knowledge.approved_set_revision,rank_scopes=True,regional_versions=versions,**retrieval_options))
                         if results[0].code!='ok':
                             return {'status':results[0].code,'data':results[0].message,'retryable':True},leases
                         new_leases=tuple(r.lease for r in results if r.lease.chunks)
+                        if not new_leases:
+                            return {'status':'missing','retryable':True},leases
                     if evidence_route in _JUST_EVIDENCE:
                         new_leases=tuple(narrowed for lease in new_leases
                                          if (narrowed:=just_lease(lease,evidence_route,just_card)).chunks)
@@ -4283,15 +5522,16 @@ class ChatAgent:
                     runtime.check(work,turn_deadline,leases)
                     data=[json.loads(await finish_thread(partial(knowledge.prepare_evidence,lease)))
                           for lease in new_leases]
-                    leases=(*leases,*new_leases)
+                    leases=(*leases,*(lease for lease in new_leases if lease not in leases))
                     runtime.check(work,turn_deadline,leases)
                     if cache is not None:
                         if key not in cache and len(cache)>=2:del cache[next(iter(cache))]
                         cache[key]=new_leases
-                    return {'status':'ok','data':data,**conditions(new_leases),'version_context':{
-                        'version':context_version,'source':'configured_evidence_baseline',
-                        'note':'这是所问区服的资料基线，不能据此断言其他区服相同或线上为最新版。问现行规则时，带版本的结论先注明适用版本。没有后续依据就说明现行情况未核实。'},
-                        '_knowledge_scope':scope,'_knowledge_leases':new_leases},leases
+                    output={'status':'ok','data':data,**conditions(new_leases),
+                            '_knowledge_scope':scope,'_knowledge_leases':new_leases}
+                    if context_version:
+                        output['version_context']=baseline_version_context(context_version)
+                    return output,leases
                 await finish_thread(knowledge.observe)
                 runtime.check(work,turn_deadline,leases)
                 cache=self.proactive.controller.knowledge_leases(work.proactive) if work.proactive is not None else knowledge_cache
@@ -4311,7 +5551,8 @@ class ChatAgent:
                     lease=just_lease(lease,evidence_route,just_card)
                     if not lease.chunks:
                         return {'status':'missing','retryable':False},leases
-                leases=(*leases,lease)
+                if lease not in leases:
+                    leases=(*leases,lease)
                 evidence=await finish_thread(partial(knowledge.prepare_evidence,lease))
                 runtime.check(work,turn_deadline,leases)
                 if cache is not None:
@@ -4323,8 +5564,8 @@ class ChatAgent:
             elif tool.kind=='activity_schedule':
                 regions = activity_schedule_regions(chat_query_question(meta_question or question), args.get('clause'))
                 if regions is None:
-                    return {'status':'activity_scope_unclear','retryable':True,
-                            'data':'请在 clause 中原样填所问的一个完整子句，保留那句的区服。仍无法区分时再澄清。'},leases
+                    return rejected({'status':'activity_scope_unclear','retryable':True,
+                            'data':'请在 clause 中原样填所问的一个完整子句，保留那句的区服。仍无法区分时再澄清。'})
                 selected = _ACTIVITY_SCHEDULE_FIELDS[args['field']]
                 output = await self.load_activity_evidence(work, tuple((region, selected) for region in regions))
                 output['answer'] = self.calendar_reply(output, '', None)[0]
@@ -4353,25 +5594,28 @@ class ChatAgent:
             # Scope, permission, cancellation and source revocation terminate the
             # host turn. Source availability affects only this tool result.
             if tool.kind=='research' and str(exc) in ('query_entity_mismatch','tool_arguments_invalid'):
-                return {'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'},leases
+                return rejected({'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'})
             if tool.kind=='meta' and str(exc) in ('invalid_argument','unsupported_field'):
-                if tool_trace is not None and isinstance(exc, MetaGroundingError):
-                    tool_trace.reason = exc.reason
-                return {'status':str(exc),'retryable':str(exc)=='invalid_argument',
-                        'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'},leases
+                reason = exc.reason if isinstance(exc, MetaGroundingError) else str(exc)
+                return rejected({'status':str(exc),'retryable':str(exc)=='invalid_argument',
+                        'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'}, reason)
             if tool.kind in ('song.search','chart.get') and str(exc)=='invalid_argument':
-                return {'status':'invalid_argument','retryable':True,
+                return rejected({'status':'invalid_argument','retryable':True,
                         'data':'歌曲或谱面条件与原话不符，未执行查询。区分难易评价和 EASY、HARD 等难度档。'
-                               '保留等级、难度和其他限制，按已查到的资料回答或只追问缺项，别猜曲名和排名。'},leases
+                               '保留等级、难度和其他限制，按已查到的资料回答或只追问缺项，别猜曲名和排名。'})
             if tool.kind in ('field','info') and str(exc) in ('invalid_argument','query_entity_mismatch','tool_arguments_invalid'):
                 schedule_hint = ('问的是《Our Notes》活动日程时，改用 activity_schedule。'
                                  if tool.name=='catalog_info' and registry and _ACTIVITY_SCHEDULE_TOOL.name in registry else '')
-                return {'status':str(exc),'retryable':True,
+                return rejected({'status':str(exc),'retryable':True,
                         'data':'此工具未能对应当前多项条件。'+schedule_hint+
-                               '可用site_search/site_read确认对象，再用research_task和read_entity_fields逐项读取比较。'},leases
+                               '可用site_search/site_read确认对象，再用research_task和read_entity_fields逐项读取比较。'})
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
+            if tool_trace is not None and str(exc) in (
+                    'query_server_mismatch','query_date_mismatch','query_version_mismatch',
+                    'knowledge_scope_ambiguous','query_difficulty_mismatch'):
+                tool_trace.reject(str(exc))
             if str(exc)=='query_server_mismatch':
                 # Reject the mismatched read before IO; let this chat turn ask
                 # for clarification or explain already delivered material.
@@ -4382,7 +5626,7 @@ class ChatAgent:
                 # The scope check has already rejected it, before any site IO.
                 return {'status':str(exc),'retryable':False,
                         'data':'站内列表不能按指定版本或日期筛选，本次补查未执行。用已核实的同范围资料回答，缺项单独说明。'},leases
-            if tool.kind=='knowledge' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
+            if tool.kind in ('knowledge','knowledge_read') and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 return {'status':str(exc),'retryable':True,
                         'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'},leases
             if tool.kind=='chart.get' and str(exc)=='query_difficulty_mismatch':
@@ -4392,7 +5636,9 @@ class ChatAgent:
                         'data':'本轮消息中的谱面难度与调用参数不一致；该查询未执行。可依据其他已核实资料回答，或请用户明确难度。'},leases
             if tool.kind=='web' and work.proactive is None and str(exc)=='primary_budget_exceeded':
                 return {'status':'quota_exceeded','retryable':False},leases
-            if tool.kind=='web' and str(exc) in ('quota_exceeded','provider_unavailable','provider_error','model_incomplete','model_refused','private_search_query'):
+            if tool.kind=='web' and str(exc)=='private_search_query':
+                return rejected({'status':str(exc),'retryable':False})
+            if tool.kind=='web' and str(exc) in ('quota_exceeded','provider_unavailable','provider_error','model_incomplete','model_refused'):
                 return {'status':str(exc),'retryable':False},leases
             if str(exc) not in ('source_unavailable','model_input_too_large'):
                 raise
@@ -4449,6 +5695,21 @@ class ChatAgent:
                 and followup.answer_id==work.request.message_id and self.proactive.valid(work,sending=True))
             if work.proactive is None or trusted_followup:
                 key=(self.context.scope(work.request),work.request.user_id)
+                if getattr(getattr(work,'chat_task',None),'turn_cancelled',False):
+                    # A late receipt cannot forget a newer turn's scope.
+                    if (not work.quote_turn_only and work.chat_task.transition != 'switch'
+                            and self.knowledge_scopes.get(key) == work.knowledge_scope_at_start):
+                        self.knowledge_scopes.pop(key,None)
+                    return True
+                # Only an acknowledged original site quote can provide a topic.
+                # It grants no knowledge scope and carries no source or value.
+                topic = getattr(work.chat_task, 'turn_site_topic', '')
+                if (topic and audit_ok and event_ok and work.proactive is None
+                        and not work.quote_turn_only and not work.knowledge_scope_ambiguous
+                        and work.knowledge_scope is None and work.knowledge_context is None):
+                    self.site_topics[(*key, message_id)] = topic
+                    while len(self.site_topics) > 1024:
+                        self.site_topics.pop(next(iter(self.site_topics)))
                 previous=work.knowledge_context
                 # Do not resurrect a cleared candidate or overwrite a newer turn.
                 if previous is not None and self.knowledge_scopes.get(key)!=previous:return True

@@ -17,3 +17,5 @@ class ReadOnlyContext:
     knowledge_scope: KnowledgeScope | None = None
     focus: str = ''
     chat_topic: str = ''
+    # Only this suffix of evidence belongs to the last displayed knowledge answer.
+    answer_lease_count: int = 1

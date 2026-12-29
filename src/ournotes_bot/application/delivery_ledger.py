@@ -227,7 +227,7 @@ class Ledger:
             require(row['status'] in ('sending', 'uncertain'), 'receipt_transition', 409)
         with self.db:
             if not allow_context:
-                self.db.execute("UPDATE projections SET state='blocked' WHERE delivery=? AND state IN ('candidate','pending')",
+                self.db.execute("UPDATE projections SET state='blocked' WHERE delivery=? AND state IN ('candidate','pending','done')",
                                 (delivery,))
             if duplicate: return False
             self.db.execute('UPDATE parts SET status=?,receipt=?,message=? WHERE delivery=? AND id=?',
@@ -244,4 +244,4 @@ class Ledger:
 
     def projection_done(self,delivery,part,state):
         require(state in ('done','blocked','expired','gap'),'projection_state')
-        with self.db:self.db.execute('UPDATE projections SET state=? WHERE delivery=? AND part=?',(state,delivery,part))
+        with self.db:self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part=? AND state!='blocked'",(state,delivery,part))

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from fractions import Fraction
 from functools import partial
 import json
 import logging
@@ -29,6 +28,7 @@ from .model_admin import ModelAdmin
 from .usage_ledger import UsageLedger, day
 from .conversation_state import ReadOnlyContext
 from .runtime_tasks import finish_thread
+from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
 from .backend_protocol import ProtocolError
 from . import replies
 from .persona import VOICE, chat_topic, chat_prompt, chat_needs_evidence
@@ -175,11 +175,11 @@ def failure(code):
                                  parse_origin='policy',processing_route='model')
 
 
-def combo_comparison(question,lease):
+def combo_comparison(question,leases):
     """Render the approved table's order instead of asking a model to infer it."""
     if not (re.search(r'COMBO',question,re.I) and re.search(r'满连|第一|排名|名次',question)):
         return None
-    text='\n'.join(chunk.text for chunk in lease.chunks)
+    text='\n'.join(chunk.text for lease in leases for chunk in lease.chunks)
     rows=set(re.findall(r'^区间：COMBO；首要比较：([^\n；]+)；相同后继续比较：([^\n]+)',text,re.M))
     note='所有比较项都相同才并列。'
     carry='COMBO不把进区间前的连击直接算进去'
@@ -598,8 +598,21 @@ class ModelRuntime:
             require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
                     'image_count_exceeded')
             image_tokens=image_count*vision.max_image_tokens
-        if body is None or image_count:
+        if body is None and image_count:
+            # Fit optional tools against the same text and image parts used at dispatch.
+            body=bound_body(profile,messages,tools,include_image_data=False)
+        elif body is None:
             body=bound_body(profile,[{key:value for key,value in message.items() if key not in ('images','image_detail')} for message in messages],tools)
+        elif image_count:
+            # Keep the final schema and tool choices. Only image data has a separate token bound.
+            inputs = []
+            for item in body['input']:
+                if item.get('role') == 'user' and isinstance(item.get('content'), list):
+                    parts = [{k: v for k, v in part.items() if k != 'image_url'}
+                             if part.get('type') == 'input_image' else part for part in item['content']]
+                    item = {**item, 'content': parts}
+                inputs.append(item)
+            body = {**body, 'input': inputs}
         return len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode())+4096+image_tokens
 
     def lightweight_request(self,work,messages,generation,*,check_bound=True):
@@ -661,6 +674,15 @@ class ModelRuntime:
         flexible=(getattr(work,'chat',False) and work.proactive is None and service_policy is None
                   and billing_request_id is None and max_output_tokens is None
                   and profile.wire_profile=='openai-responses-v1')
+        charge_id = billing_request_id or work.service_request_id or work.request.request_id
+        if reservation is not None:
+            require(web is None, 'invalid_reservation')
+            held_input, held_output = self.usage.reply_limits(reservation, charge_id, user, group, profile)
+            if not flexible and not light:
+                # A spare decision hold can fund compaction, but not a full generation.
+                require(max_output_tokens is None or type(max_output_tokens) is int and max_output_tokens == held_output,
+                        'invalid_reservation')
+                max_output_tokens = held_output
         if flexible and require_tool and len(tools)==1 and tools[0]['function']['name']=='web_search':
             max_output_tokens=min(1024,profile.max_output_tokens)
         if light:
@@ -698,41 +720,29 @@ class ModelRuntime:
                 # the wire check above and reserve the profile's full input
                 # allowance, then settle with the provider's reported usage.
                 bound=profile.max_input_tokens
-        attempt=reservation or uuid.uuid4().hex
-        billing_request_id=billing_request_id or work.service_request_id or work.request.request_id
+        attempt=reservation if reservation is not None else uuid.uuid4().hex
         if reservation is None:
             try:
-                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
-                             max_output_tokens=max_output_tokens)
+                self.reserve(work,attempt,user,group,bound,billing_request_id=charge_id,action_budget=action_budget,
+                             max_output_tokens=profile.max_output_tokens)
             except ModelError as exc:
                 # Only a pre-admission denial can narrow the output. Hosted context and
                 # all allowed search fees remain reserved, including on unknown usage.
                 limit=self.closing_output(profile)
                 if (not flexible or limit>=profile.max_output_tokens
                         or str(exc) not in ('quota_exceeded','primary_budget_exceeded')):raise
-                self.reserve(work,attempt,user,group,bound,billing_request_id=billing_request_id,action_budget=action_budget,
-                             max_output_tokens=limit)
                 profile=replace(profile,max_output_tokens=limit)
+                self.reserve(work,attempt,user,group,bound,billing_request_id=charge_id,action_budget=action_budget,
+                             max_output_tokens=profile.max_output_tokens)
                 body['max_output_tokens']=limit
+        elif flexible:
+            require(not tools, 'invalid_reservation')
+            limit=self.usage.fit_reply(attempt,profile,bound)
+            profile=replace(profile,max_output_tokens=limit)
+            body['max_output_tokens']=limit
         else:
-            held=self.usage.get(attempt)
-            require(held['request_id']==billing_request_id and held['state']=='reserved','invalid_reservation')
-            if flexible:
-                require(not tools and not action_budget and held['user_key']==user and held['group_key']==group,
-                        'invalid_reservation')
-                limit=self.usage.fit_reply(attempt,profile,bound)
-                profile=replace(profile,max_output_tokens=limit)
-                body['max_output_tokens']=limit
-            elif light or max_output_tokens is not None:
-                limits=self.usage.db.execute(
-                    'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?',(attempt,)).fetchone()
-                output_key=next(key for key in ('max_output_tokens','max_completion_tokens','max_tokens') if key in body)
-                require(limits is not None
-                        and (not light or tuple(limits)==(profile.max_input_tokens,profile.max_output_tokens))
-                        and bound<=limits['input_bound'] and body[output_key]<=limits['output_bound']
-                        and held['config_version']==profile.config_version
-                        and Fraction(held['reserved'])>=profile.reserve(bound,body[output_key]),
-                        'invalid_reservation')
+            require(bound <= held_input and profile.max_output_tokens == held_output
+                    and (not light or held_input == profile.max_input_tokens), 'invalid_reservation')
         started=False;began=time.monotonic();kind='generation' if not tools else 'routing';transport={}
         work.model_stage=('generation' if getattr(work,'proactive_generation',False)
                           else 'decision' if work.proactive is not None else 'model')
@@ -741,6 +751,11 @@ class ModelRuntime:
         work.hermes_marks = marks
         def validate_dispatch():
             self.check(work,deadline,leases)
+            output_key = ('max_output_tokens' if profile.wire_profile == 'openai-responses-v1'
+                          else 'max_completion_tokens' if profile.provider == 'openai' else 'max_tokens')
+            require(type(body.get(output_key)) is int and body[output_key] == profile.max_output_tokens
+                    and body.get('max_tool_calls') == (web_calls if web is not None else None),
+                    'invalid_reservation')
             if summary_source_ids:
                 sources=self.agent.store.read(work.request.scope,summary_source_ids)['messages']
                 require(len(sources)==len(summary_source_ids),'chat_memory_deleted')
@@ -756,7 +771,7 @@ class ModelRuntime:
             require(time.monotonic()<permitted_until,'permission_expired')
             try:
                 self.usage.start(attempt,profile,admit_rollover=self.proactive_charge_check(
-                    work,billing_request_id,replacing_attempt=attempt))
+                    work,charge_id,replacing_attempt=attempt))
             except ServiceError as exc:
                 self.proactive_charge_denied(work,exc)
             started=True
@@ -877,6 +892,11 @@ class ModelRuntime:
                 self.trace_provider_chat(work, attempt, profile, body, bound, light, web)
             body.clear()  # No prompt/response state retained by the runtime owner.
 
+    async def _prepare_knowledge_evidence(self,knowledge,answer_leases):
+        if len(answer_leases)==1:
+            return await finish_thread(partial(knowledge.prepare_evidence,answer_leases[0]))
+        return await finish_thread(partial(knowledge.prepare_groups,answer_leases))
+
     async def run(self,work,question,history,leases,user,group,deadline,*,query_only=False):
         self.check(work,deadline,leases)
         context=work.anchor.context if work.anchor else None
@@ -884,6 +904,9 @@ class ModelRuntime:
         previous_scope=getattr(context,'knowledge_scope',None)
         focus=getattr(context,'focus','')
         task='explain'
+        prior_count=getattr(context,'answer_lease_count',1)
+        display_leases=()
+        baseline_note=None
         if re.search(r'(?:https?://|www\.)\S+',question,re.I) and re.search(r'读|打开|访问|浏览|抓取|爬取|执行|总结|概括',question):
             return self.text_reply('我目前能查 Haneoka 的已登记目录和游戏公告，不能直接读取或执行任意网址。告诉我想查的名称或公告主题即可。',
                                    question,(),leases)
@@ -912,11 +935,12 @@ class ModelRuntime:
             require(isinstance(result.text,str) and bool(result.text.strip()),'model_protocol_error')
             if THANKS.fullmatch(question):
                 return self.text_reply('不客气。',question,history,leases,topic=topic,scope=previous_scope,
-                                       facts=getattr(context,'facts',''),focus=focus,chat=getattr(context,'chat_topic',''))
+                                       facts=getattr(context,'facts',''),focus=focus,
+                                       chat=getattr(context,'chat_topic',''),answer_lease_count=prior_count)
             require(bool(LIGHT_CHAT.fullmatch(question)),'model_no_evidence')
             require(len(result.text)<=300,'model_response_too_long')
             return self.text_reply(result.text,question,history,leases,topic=topic,scope=previous_scope,
-                                   facts=getattr(context,'facts',''),focus=focus)
+                                   facts=getattr(context,'facts',''),focus=focus,answer_lease_count=prior_count)
         tool,args=validate_call(result.tool_calls[0])
         require(not query_only or tool.kind not in ('social','conversation'),'query_tool_denied')
         if tool.kind=='site':
@@ -945,7 +969,7 @@ class ModelRuntime:
         if tool.kind=='conversation':
             text={'thanks':'不客气。','goodbye':'下次见。','clarify':'你指的是哪一项？请带上名称或引用想问的那条回答。'}[args['intent']]
             return self.text_reply(text,question,history,leases,topic=topic,scope=previous_scope,
-                                   facts=getattr(context,'facts',''),focus=focus,
+                                   facts=getattr(context,'facts',''),focus=focus,answer_lease_count=prior_count,
                                    chat=getattr(context,'chat_topic','') if args['intent']=='thanks' else '')
         if tool.kind=='visible':
             require(bool(work.anchor),'context_expired')
@@ -957,9 +981,13 @@ class ModelRuntime:
             if getattr(context,'facts',''):
                 evidence=context.facts
             elif leases:
-                # The latest lease is the displayed answer's evidence. Older
-                # dependencies remain checked, but cannot crowd out this answer.
-                evidence=self.backend.knowledge.prepare_evidence(leases[-1])
+                # The displayed answer's leases preserve first-hit order across
+                # baseline groups. Older dependencies remain checked, but cannot
+                # crowd out this answer.
+                require(self.backend.knowledge is not None,'knowledge_unavailable')
+                display_leases=leases[-prior_count:]
+                self.check(work,deadline,leases)
+                evidence=await self._prepare_knowledge_evidence(self.backend.knowledge,display_leases)
             else:
                 context=work.anchor.context
                 if isinstance(context,ReadOnlyContext) and context.origin=='model':
@@ -973,8 +1001,12 @@ class ModelRuntime:
             require(self.backend.knowledge is not None,'knowledge_unavailable')
             followup=args.get('followup',False)
             require(not followup or bool(topic and previous_scope),'context_expired')
-            retrieval_question=(topic[:max(0,499-len(question))]+'\n'+question) if followup else question
-            scope=scope_for(question,args,previous_scope if followup else None)
+            retrieval_question=question
+            if followup and len(question)<499:
+                retrieval_question=topic[:499-len(question)]+'\n'+question
+            context_version=evidence_version(self.backend.settings,args['server'])
+            scope=scope_for(question,args,previous_scope if followup else None,
+                            reset_on_server_change=True,default_version=context_version)
             topic,previous_scope=retrieval_question,scope
             focus=question
             task=args.get('mode','explain')
@@ -987,14 +1019,32 @@ class ModelRuntime:
                 retrieval_question=retrieval_question[:450]+' 进房 选曲 难度 区间 JUST COMBO LUCK'
                 focus_query='多人激奏 房间ID 好友邀请 各自选择难度'
             knowledge=self.backend.knowledge
+            scopes,versions=baseline_scopes(self.backend.settings,scope)
             await finish_thread(knowledge.observe)
-            retrieval=await finish_thread(partial(knowledge.retrieve,retrieval_question,scope,knowledge.approved_set_revision,
-                                                  focus_query=focus_query))
             self.check(work,deadline,leases)
-            if retrieval.code!='ok':
-                return replies.PreparedReply(retrieval.message,business_status='knowledge_'+retrieval.code,parse_origin='model',processing_route='model')
-            leases=tuple(lease for lease in leases if lease!=retrieval.lease)+(retrieval.lease,)
-            evidence=await finish_thread(partial(knowledge.prepare_evidence,retrieval.lease))
+            if versions:
+                results=await finish_thread(partial(knowledge.retrieve_scopes,retrieval_question,scopes,
+                                                    knowledge.approved_set_revision,focus_query=focus_query,
+                                                    rank_scopes=True,regional_versions=versions))
+                self.check(work,deadline,leases)
+                if results[0].code!='ok':
+                    return replies.PreparedReply(results[0].message,business_status='knowledge_'+results[0].code,parse_origin='model',processing_route='model')
+                new_leases=tuple(item.lease for item in results if item.lease.chunks)
+            else:
+                retrieval=await finish_thread(partial(knowledge.retrieve,retrieval_question,scopes[0],
+                                                      knowledge.approved_set_revision,focus_query=focus_query))
+                self.check(work,deadline,leases)
+                if retrieval.code!='ok':
+                    return replies.PreparedReply(retrieval.message,business_status='knowledge_'+retrieval.code,parse_origin='model',processing_route='model')
+                new_leases=(retrieval.lease,)
+            if not new_leases:
+                return replies.PreparedReply('暂时没有适用于这个问题的已审核资料。',business_status='knowledge_missing',parse_origin='model',processing_route='model')
+            display_leases=new_leases
+            leases=tuple(lease for lease in leases if lease not in new_leases)+new_leases
+            self.check(work,deadline,leases)
+            evidence=await self._prepare_knowledge_evidence(knowledge,new_leases)
+            if context_version and any(lease.scope!=scope for lease in new_leases):
+                baseline_note=baseline_version_context(context_version)['note']
         else:
             topic,previous_scope='',None
             focus=question
@@ -1021,13 +1071,17 @@ class ModelRuntime:
             evidence='\n\n'.join(output.texts)
             require(len(evidence)<=6000,'model_input_too_large')
         # Only a bounded second text generation. It gets a new reservation and permit.
-        if leases and previous_scope:
-            comparison=combo_comparison(focus,leases[-1])
+        if display_leases and previous_scope:
+            comparison=combo_comparison(focus,display_leases)
             if comparison is not None:
                 self.check(work,deadline,leases)
-                return self.text_reply(comparison,question,history,leases,topic=topic,scope=previous_scope,focus=focus)
+                return self.text_reply(comparison,question,history,leases,topic=topic,scope=previous_scope,
+                                       focus=focus,answer_lease_count=len(display_leases))
         call=result.tool_calls[0]
-        messages[0]={'role':'system','content':PERSONA+'\n'+GENERATION+'\n当前回答任务：'+task+'。'+TASKS[task]}
+        system_content=PERSONA+'\n'+GENERATION+'\n当前回答任务：'+task+'。'+TASKS[task]
+        if baseline_note:
+            system_content+='\n'+baseline_note
+        messages[0]={'role':'system','content':system_content}
         if tool.kind=='visible' and focus:
             # A rephrase needs the last substantive question/display, not every
             # earlier topic. The display is an editing target, never evidence.
@@ -1042,7 +1096,8 @@ class ModelRuntime:
         require(len(generated.text)<=800,'model_response_too_long')
         self.check(work,deadline,leases)
         return self.text_reply(generated.text,question,history,leases,
-                               facts=evidence if previous_scope is None else '',topic=topic,scope=previous_scope,focus=focus)
+                               facts=evidence if previous_scope is None else '',topic=topic,scope=previous_scope,
+                               focus=focus,answer_lease_count=len(display_leases) or 1)
 
     async def run_site(self,work,question,history,leases,user,group,deadline,result):
         work.model_attempt_limit=4
@@ -1107,8 +1162,8 @@ class ModelRuntime:
                                    facts='\n'.join(session.evidence),focus=question)
 
     @staticmethod
-    def text_reply(text,question,history,leases,*,facts='',topic='',scope=None,focus='',chat=''):
+    def text_reply(text,question,history,leases,*,facts='',topic='',scope=None,focus='',chat='',answer_lease_count=1):
         history=(*history,('user',question),('assistant',text))[-20:]
         while sum(len(text) for _,text in history)>8000: history=history[1:]
-        context=ReadOnlyContext(text,'model',tuple(leases),tuple(history),facts,topic,scope,focus,chat)
+        context=ReadOnlyContext(text,'model',tuple(leases),tuple(history),facts,topic,scope,focus,chat,answer_lease_count=answer_lease_count)
         return replies.PreparedReply(text,context=context,business_status='success',parse_origin='model',processing_route='model',evidence=tuple(leases))

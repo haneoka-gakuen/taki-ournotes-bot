@@ -291,6 +291,35 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertIsNone(resolve_command('/查榜线 歌榜', self.repo).cutoff.point_board)
         self.assertFalse(self.calls)
 
+    def test_slow_first_pt_page_does_not_block_independent_windows(self):
+        from threading import Event
+
+        later_page = Event()
+
+        def delayed(url, limit, timeout):
+            if url.endswith('/points/ranking?start=4901'):
+                later_page.set()
+            if url.endswith('/points/ranking?start=1') and not later_page.wait(1):
+                return 503, b'{}', {}
+            return self.fetch(url, limit, timeout)
+
+        self.repo.public_queries.fetch = delayed
+        answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        self.assertEqual([row.ap for row in answer.point_board.rows],
+                         [19999, 19998, 19997, 19990, 19900, 19000, 15000, 10000])
+        self.assertEqual(sum(path.endswith('/points/ranking') for path in self.calls), 4)
+
+    def test_pt_rate_limit_stops_queued_pages_and_optional_history(self):
+        def limited(url, limit, timeout):
+            self.calls.append(url)
+            return 429, b'{}', {'retry-after': '30'}
+
+        self.repo.public_queries.fetch = limited
+        answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        self.assertEqual(answer.status, 'rate_limited')
+        self.assertLessEqual(len(self.calls), 3)
+        self.assertTrue(all('/points/ranking' in url for url in self.calls))
+
     def test_missing_pt_window_preserves_song_and_does_not_issue_predictions(self):
         self.missing.add(4901)
         answer = resolve_command('/查榜线', self.repo).cutoff

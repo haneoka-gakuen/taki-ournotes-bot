@@ -302,6 +302,21 @@ class RankingInsightsTests(TestCase):
             self.assertIsNone(result.start_ms)
             self.assertIsNone(result.rows[0].net)
 
+    def test_unrelated_first_score_does_not_hide_intermediate_race_scores(self):
+        from ournotes_bot.rendering.arena_rank_html import build_arena_rank
+
+        def first(score):
+            return Frame(NOW-51*MINUTE, {PLAYER: Entry(1, 1, score, '甲'),
+                                        '11000000011': Entry(11, 11, 100, '乙')}, False)
+
+        repo = arena_repository((first(165), first(168), frame(-4, 170, 1), frame(0, 180, 1)))
+        detail = resolve_command('/查激奏榜线 MyGO 前十竞速', repo).info
+        view, = detail.views
+        self.assertIsNone(view.arena.standings.start_ms)
+        panel = build_arena_rank(view, None, None).model
+        self.assertIn('170', [c['text'] for c in panel['rows'][0]['cells']])
+        self.assertNotIn('净增排名', [c[0] for c in panel['columns']])
+
     def test_daily_net_and_elapsed_comparisons_do_not_extrapolate(self):
         from ournotes_bot.domain.ranking_insights import compare_periods, daily_scores
         from ournotes_bot.domain.ranking_changes import HOUR, DAY

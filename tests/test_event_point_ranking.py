@@ -409,6 +409,72 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(answer.point_board.lines[-1].score, 10000)
         self.assertNotIn('503', answer.text)
 
+    def point_history(self, samples):
+        from dataclasses import replace
+        from urllib.parse import parse_qs, urlsplit
+
+        self.current = replace(self.current, start_ms=NOW-7200000, end_ms=NOW+7200000)
+
+        def serve(url, limit, timeout):
+            if '/points/timeline?' not in url:
+                return self.fetch(url, limit, timeout)
+            rank = int(parse_qs(urlsplit(url).query)['rank'][0])
+            rows = samples.get(rank, ())
+            if rows == 429:
+                return 429, b'{}', {'retry-after': '30'}
+            data = [dict(atMs=NOW+offset, score=value) for offset, value in rows]
+            return 200, json.dumps(dict(samples=data, nextBefore=None)).encode(), {}
+
+        self.repo.public_queries.fetch = serve
+
+    def test_point_changes_preserve_each_ranks_own_intervals(self):
+        self.missing.add(901)
+        self.point_history({100: [(-600000, 17900), (-1200000, 15900)],
+                            1000: [(-598000, 16400), (-1198000, 15400)]})
+        answer = resolve_command('/查榜线 PT 分速表', self.repo).watch
+        self.assertEqual(answer.status, 'success')
+        block, = answer.sections[0].measurement.blocks
+        self.assertEqual([r[1:3] for r in block.rows], [('+2,000', '—'), ('—', '+1,000'), ('+2,000', '—')])
+        self.assertEqual(len({r[0] for r in block.rows}), 3)
+
+    def test_optional_pt_rate_limit_keeps_measured_rates(self):
+        self.missing.add(9901)
+        self.point_history({1: [(-3600000, 17999)], 10000: 429})
+        result = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertIn('+2,000', result.text)
+        self.assertNotIn('查询条件', result.text)
+
+    def test_rate_limit_without_a_measurable_interval_reports_the_source(self):
+        self.repo.public_queries.fetch = lambda *a: (429, b'{}', {'retry-after': '30'})
+        for mode in ('时速表', '分速表'):
+            result = resolve_command('/查榜线 PT '+mode, self.repo).watch
+            self.assertEqual(result.status, 'rate_limited')
+
+    def test_future_pt_cannot_displace_the_other_ranks_hour(self):
+        self.missing.add(9901)
+        self.point_history({1: [(-3600000, 17999)], 10000: [(3600000, 19000), (0, 10000), (-3600000, 8200)]})
+        answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertIn('+2,000', answer.text)
+        self.assertIn('+1,800', answer.text)
+        board = resolve_command('/查榜线 PT', self.repo).cutoff.point_board
+        self.assertEqual(board.lines[-1].samples, ((NOW-3600000, 8200), (NOW, 10000)))
+        self.assertIsNone(board.lines[-1].score)
+
+    def test_history_only_pt_text_preserves_time_and_zero_when_drawing_fails(self):
+        from unittest.mock import patch
+        from ournotes_bot.application.replies import prepare_reply
+
+        self.missing.update((1, 901, 4901, 9901))
+        self.point_history({1: [(-900000, 15100), (-1200000, 9000)],
+                            10000: [(-960000, 0), (-1200000, 0)]})
+        with patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=True), \
+             patch('ournotes_bot.application.replies._capture_ranking', side_effect=ValueError):
+            reply = prepare_reply('/查榜线 PT', self.repo, None)
+        self.assertIsNone(reply.image)
+        self.assertRegex(reply.text, 'T1　—.*历史.*14:46:40.*15,100 PT')
+        self.assertRegex(reply.text, 'T10000　—.*历史.*14:45:40.*0 PT')
+        self.assertNotIn('预计终榜', reply.text)
+
     def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
         from ournotes_bot.application.point_sampling import PointSampler
         from ournotes_bot.sources.point_experiment import PointExperiment

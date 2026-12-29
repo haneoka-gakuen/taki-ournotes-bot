@@ -437,6 +437,54 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual([r[1:3] for r in block.rows], [('+2,000', '—'), ('—', '+1,000'), ('+2,000', '—')])
         self.assertEqual(len({r[0] for r in block.rows}), 3)
 
+    def test_pt_history_keeps_earlier_results_when_next_event_is_limited(self):
+        from dataclasses import replace
+
+        previous = replace(self.current, event_id='9', start_ms=NOW-86400000,
+                           end_ms=NOW-7200000, point_ranking_status='archived')
+        self.source.player_observations = SimpleNamespace(events=lambda *a: (previous,))
+        self.source.clock = self.clock
+
+        def serve(url, limit, timeout):
+            if '/events/9/' in url:
+                return 429, b'{}', {'retry-after': '30'}
+            return self.fetch(url, limit, timeout)
+
+        self.repo.public_queries.fetch = serve
+        for action, score in (('人数 历史', '10,000'), ('查岗 8000000001 历史', '19,999')):
+            with self.subTest(action=action):
+                answer = resolve_command('/查榜线 PT '+action, self.repo).watch
+                self.assertEqual(answer.status, 'partial', answer.text)
+                self.assertIn(score, answer.text)
+
+    def test_partial_pt_limit_distinguishes_missing_day_from_invalid_day(self):
+        from dataclasses import replace
+
+        self.missing.update((1, 901, 4901, 9901))
+        self.point_history({1: [(-86400000, 1000)], 10000: 429})
+        self.current = replace(self.current, start_ms=NOW-2*86400000)
+        for day, status in ((3, 'rate_limited'), (4, 'invalid_arguments')):
+            answer = resolve_command(f'/查榜线 PT 分速表 第{day}天', self.repo).watch
+            self.assertEqual(answer.status, status, answer.text)
+
+    def test_pt_page_limit_allows_cached_history_without_new_transfers(self):
+        self.point_history({1: [(-3600000, 17999)]})
+        client = self.repo.public_queries
+        list(client.event_point_timeline(self.current, 1, self.source.deadline()))
+        calls = []
+
+        def serve(url, limit, timeout):
+            calls.append(url)
+            if 'start=9901' in url:
+                return 429, b'{}', {'retry-after': '30'}
+            return self.fetch(url, limit, timeout)
+
+        client.fetch = serve
+        answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertEqual(answer.status, 'partial', answer.text)
+        self.assertIn('+2,000', answer.text)
+        self.assertFalse(any('/timeline?' in url for url in calls))
+
     def test_optional_pt_rate_limit_keeps_measured_rates(self):
         self.missing.add(9901)
         self.point_history({1: [(-3600000, 17999)], 10000: 429})

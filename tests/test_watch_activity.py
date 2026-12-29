@@ -527,6 +527,26 @@ class RankingOptionsTests(TestCase):
             self.assertEqual(block.ticks, ('第1季', '第2季', '第3季'))
             self.assertEqual(block.curves[0], ((0, 9, True), (2, 10, True)))
 
+    def test_total_trends_keep_high_scores_but_exclude_disputed_and_source_zero_rows(self):
+        repo = repository((frame(-60, 6_834_296), frame(-5, 95_300_747),
+                           frame(-4, 96_000_000, unreliable=True),
+                           Frame(NOW, {PLAYER: Entry(10, 10, 0, '星灯', source_zero=True)}, False)))
+        repo.event_cutoffs.clock = lambda: NOW / 1000
+        for query in ('单档 T10', '多档', '单档 T10 历史 id7'):
+            with self.subTest(query=query):
+                answer = resolve_command('/查榜线 总榜 ' + query, repo).watch
+                self.assertEqual(answer.status, 'success')
+                self.assertIn('95,300,747', answer.text)
+                self.assertNotIn('96,000,000', answer.text)
+
+    def test_total_trend_can_start_above_song_score_limit(self):
+        repo = repository((frame(-10, 34_847_343, 1), frame(0, 135_012_224, 1)))
+        repo.event_cutoffs.clock = lambda: NOW / 1000
+        answer = resolve_command('/查榜线 总榜 单档 T1', repo).watch
+        self.assertEqual(answer.status, 'success')
+        self.assertIn('135,012,224', answer.text)
+        self.assertIn('+100,164,881', answer.text)
+
     def test_event_trend_uses_total_score_units_and_only_the_current_event_can_read_live(self):
         repo = repository((frame(0, 456),))
         source = repo.event_cutoffs

@@ -4,6 +4,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
+import hashlib
 import time
 import re
 import unicodedata
@@ -12,7 +13,7 @@ from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
 from ..query.song_analysis_intent import Deck, SongAnalysis
 from ..query.song_selection import SongSelection
 from ..structured_query import QuerySpec, resolve_query
-from .site_lookup import card_skill_fields
+from .site_lookup import _MISSION_NAMES, card_skill_fields
 
 
 CHART_FIELDS = ('notes', 'level', 'play_level')
@@ -463,9 +464,10 @@ _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION 
 _REDEMPTION = re.compile(
     r'每(?:个|位|名)?(?:账号|帐号|用户|人|玩家|角色)(?:每天|每日|每周)?(?:仅可|只可|只能|最多可?|限|限于)'
     r'(?:领(?:取)?|兑换)\s*(?:[一二两三四五六七八九十]+|\d+)\s*次')
+_USE_LIMIT = re.compile(r'(?:在|当|遇)?[\u3400-\u9fff]{1,10}(?:天|期间|状态下|时)(?:停用|禁用|不生效|不可用|无法使用)')
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
-    r'(?:在|当|遇)?[\u3400-\u9fff]{1,10}(?:天|期间|状态下|时)(?:停用|禁用|不生效|不可用|无法使用)(?=$|[,，。；;！!\n])|'
+    + _USE_LIMIT.pattern + r'(?=$|[,，。；;！!\n])|'
     r'[\u3400-\u9fff]{1,12}后(?:生效|适用)|(?:不可|不能|无法|不支持)叠加|'
     r'限(?:日服|国际服)|需要|必须|不适用|除非|除了|(?:另|还|同时)[需须]|[^，,]{1,20}除外|' + _REDEMPTION.pattern + ')')
 _QUOTED_WORK = re.compile(r'《[^》\n]{1,64}》')
@@ -1409,6 +1411,9 @@ def _with_followup(previous, sentence, label, server):
     heading, tail = _scope_parts(sentence)
     correction = _CORRECTION.match(tail)
     if not correction and not _POST_LIMIT.match(tail):
+        if _USE_LIMIT.match(tail):
+            # The end of the condition is ambiguous. Do not quote an unrestricted value.
+            return '', False
         return previous, False
     if _SUSPENDED.search(tail):
         named = re.match(r'(\w{1,16}?' + _MEASURE + ')', tail)
@@ -1514,6 +1519,27 @@ def _field_server(label, entity, server):
     return (entity or {}).get('server') or server
 
 
+def _paired_values(label, sentence, section, server):
+    """A shared subject may govern two named quantities in the same sentence."""
+    first, _, second = label.partition('与')
+    if (not re.fullmatch(r'[a-z][a-z0-9]* [\u3400-\u9fff]{2,16}', first)
+            or not re.fullmatch(r'[\u3400-\u9fff]{2,16}', second)
+            or _NAMED_LIST.search(second) or first.endswith(second) or _REGION.search(label + sentence)):
+        return False
+    left, _, rest = sentence.partition(',')
+    right, _, note = rest.strip().partition(',')
+    if note and (',' in note or not _POST_LIMIT.match(note.strip())):
+        return False
+    # Each predicate must immediately follow its own field. No subject,
+    # different mode, upper bound or other qualifier can precede the second.
+    value = r'[为是]\s*第?\s*\d+(?:\.\d+)?\s*(?:[%倍点帧次枚个]|毫?秒)?'
+    for name, clause, mode in ((first, left, r'(?:在[\u3400-\u9fff]{1,8}模式)?'), (second, right, '')):
+        if (not clause.startswith(name) or not re.fullmatch(mode + value, clause[len(name):].strip())
+                or not _label_supported(name, sentence, clause, server, set(), section)):
+            return False
+    return True
+
+
 def knowledge_passage_supports(body, label, entity=None, server=''):
     """Conservative, local test of field support. Never score generated answer text."""
     label = _normalize_label(label)
@@ -1542,6 +1568,8 @@ def knowledge_passage_supports(body, label, entity=None, server=''):
     covered = set()
     server = _field_server(label, entity, server)
     for sentence, section in _fact_sentences(body, label, server=server):
+        if not entity and not both and '与' in label and _paired_values(label, sentence, section, server):
+            return True
         for clause in _field_clauses(sentence, label):
             if entity:
                 clause = _entity_clause(clause, entity, label)
@@ -2639,6 +2667,9 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
         # A detached regional limit or denial cannot certify an unrestricted
         # default. Do not attach it to a different document or a named object.
         for scope, chunk in sources:
+            if _may_follow(match, chunk) and _USE_LIMIT.match(chunk.text.lstrip()):
+                # A separate passage cannot supply a missing part of this binding.
+                return None
             if scope.server != 'common' or not _may_follow(match, chunk):
                 continue
             first = _SENTENCE_BREAK.split(chunk.text.strip(), 1)[0]
@@ -3529,9 +3560,108 @@ def site_list_reply(task, fields, question, server):
     return text.replace('；', '。'), info
 
 
-def unplanned_quantity_reply(task, leases, question, server):
+def compact_source_quotes(task, leases, question, draft, shortened, server):
+    """Protect a plain numeric list against loss or substitution during compression."""
+    if (task.goal or task.priority_only or task.turn_knowledge_requested or task.turn_cancelled
+            or task.turn_evidence_rejected or task.input_limited
+            or not re.search(r'[各几多][类种项]', question) or re.search(r'只|仅|不|别|除|先|取消', question)):
+        return shortened
+    sources = _approved_sources(task, leases)
+    if not sources or len({(scope, chunk.key) for scope, chunk in sources}) != 1:
+        return shortened
+    field = re.compile(r'([\w ]{2,48}?)(?:为|是|：)\s*\d+(?:\.\d+)?\s*(?:[%％]|[\u3400-\u9fff]{1,6})')
+    # Accept only an ordered prefix of the same fields, without free prose.
+    labels = []
+    for part in shortened.strip().rstrip('。').split('。'):
+        if not (item := field.fullmatch(part)):
+            return shortened
+        labels.append(item[1])
+    quotes = {}
+    for part in draft.split('。'):
+        if not (item := field.fullmatch(part)):
+            if quotes and _USE_LIMIT.fullmatch(part):
+                continue
+            break
+        label = item[1]
+        if label in quotes or sum(part in chunk.text for _, chunk in sources) != 1:
+            return shortened
+        hit = _resolve_claim(sources, label, None, question, None, server=server)
+        if not hit:
+            return shortened
+        excerpt, _ = hit
+        if excerpt == part:
+            quotes[label] = part
+        elif excerpt.startswith(part + '，') and _USE_LIMIT.fullmatch(excerpt[len(part)+1:]):
+            quotes[label] = part + '。' + excerpt[len(part)+1:]
+        else:
+            return shortened
+    original = '。'.join(quotes.values()) + '。'
+    if len(quotes) >= 2 and list(quotes)[:len(labels)] == labels and draft.startswith(original):
+        return original
+    return shortened
+
+
+def restore_quote_limits(task, leases, text):
+    """A verbatim quantity followed by a use restriction is not a standalone quote."""
+    if task.input_limited or task.turn_evidence_rejected:
+        return text
+    sources = _approved_sources(task, leases)
+    for part in text.split('。'):
+        if not re.search(r'\d', part) or text.count(part) != 1:
+            continue
+        matches = [chunk for _, chunk in sources if part in chunk.text]
+        if len(matches) != 1:
+            continue
+        source = matches[0].text.strip()
+        if not source.startswith(part + '。'):
+            continue
+        following = source[len(part)+1:].strip().rstrip('。')
+        if not _USE_LIMIT.match(following) or part + '。' + following in text:
+            continue
+        if _USE_LIMIT.fullmatch(following):
+            text = text.replace(part, part + '，' + following, 1)
+        else:
+            text = text.replace(part, '这项的适用条件还不能确认', 1)
+    return text
+
+
+def _trigger_quote(sources, question, server):
+    """A single scoped paragraph can state a threshold as a predicate, without repeating its heading."""
+    if len(sources) != 1 or server not in ('jp', 'intl'):
+        return
+    area = '日服' if server == 'jp' else '国际服'
+    target = re.fullmatch(area + r'的?([\u3400-\u9fffA-Za-z]{2,20}?)的?触发条件(?:是什么|呢)?[？?。]?', question.strip())
+    if not target or _ANAPHORA.match(target[1]) or _QUESTION_LIST.search(target[1]):
+        return
+    scope, chunk = sources[0]
+    if (scope.server != server or getattr(chunk, 'servers', None) != (server,) or chunk.limitations
+            or scope.version or scope.date or chunk.applicability.mode != 'current'):
+        return
+    # Match the complete source, never a matching piece of a multi-clause rule.
+    # Neither the section nor the model draft may provide the subject or value.
+    statement = re.fullmatch(
+        r'#{1,6} +触发条件\n(' + re.escape(target[1]) +
+        r'在[\u3400-\u9fffA-Za-z]{1,8}(?:达到|超过|高于|低于|满)'
+        r'(?:[0-9]{1,8}|[一二三四五六七八九十百千万零两]{1,8})(?:次|点|层|秒|个|%)时触发。)', chunk.text.strip())
+    if not statement:
+        return
+    quote = statement[1]
+    if (_REGION.search(quote) or _BOTH.search(quote) or _UNRESOLVED.search(quote)
+            or _VOID_HEADING.search(quote) or _CORRECTION.search(quote) or _UNSAFE_EXCERPT.search(quote)
+            or re.search(r'[不未非无否仅且另限服版]|禁止|取消|假设|例如|曾经|可能|传闻', quote)):
+        return
+    return quote
+
+
+def unplanned_quantity_reply(task, leases, question, server, *, complete_lookup=False):
     """Use only current evidence, without creating a task for a direct lookup."""
-    return _quantity_from_sources(task, _approved_sources(task, leases or ()), question, server)
+    sources = _approved_sources(task, leases or ())
+    answer = _quantity_from_sources(task, sources, question, server)
+    if (complete_lookup and not answer[1]['reply_confirmed'] and not task.input_limited
+            and not (task.goal or task.turn_evidence_rejected or task.turn_cancelled or task.turn_corrected)
+            and (quote := _trigger_quote(sources, question, server))):
+        return quote, dict(reply_confirmed=1, reply_source='local')
+    return answer
 
 
 def _quantity_from_sources(task, sources, question, server):
@@ -3575,10 +3705,62 @@ def _quantity_from_sources(task, sources, question, server):
     return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
 
 
-def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
+def _unlinked_category(task, sources, question, server):
+    """Find one unanswered category in a closed, single-document list."""
+    names = task.scope_names
+    if (len(names) < 2 or task.priority_only or task.scope_detail or task.turn_corrected
+            or task.turn_quote_only_label or task.delivered or names != _listed_requirements(question)
+            or server not in ('jp', 'intl') or server != task.plan_server
+            or len(task.requirements) != len(names)
+            or {_slot_name(row['label']) for row in task.requirements} != set(names)
+            or any(not row['knowledge'] or row['entity_refs'] or row['fields']
+                   for row in task.requirements)):
+        return None
+    if not sources:
+        return None
+    scope, first = sources[0]
+    if (scope.server != server or not getattr(first, 'key', None)
+            or any(other != scope or getattr(chunk, 'key', None) != first.key for other, chunk in sources)):
+        return None
+    visible = {chunk.chunk_id for _, chunk in sources}
+    linked = {i for i, ref, cid in task.verified_knowledge if not ref and cid in visible}
+    missing = set(range(len(names))) - linked
+    if len(missing) == 1:
+        index = missing.pop()
+        row = task.requirements[index]
+        if not row.get('evidence') and _slot_name(row['label']) != row['label']:
+            return index
+    return None
+
+
+def _whole_listed_value(label, excerpt, chunk):
+    # Require the entire statement, including the terminal punctuation and
+    # any restriction. A heading carrying another scope cannot be discarded.
+    lines = chunk.text.strip().splitlines()
+    for line in lines[:-1]:
+        heading = line.lstrip('#').strip()
+        ordinal = re.fullmatch(r'[A-Za-z甲乙丙丁戊己庚辛壬癸]|[0-9一二三四五六七八九十]{1,3}', heading)
+        if not line.startswith('#') or not (ordinal or heading in (_slot_name(label), label)):
+            return False
+    if (not lines or lines[-1].strip() != excerpt + '。'
+            or not re.fullmatch(r'[A-Za-z]+(?:\s+|的)[\u3400-\u9fff]{2,20}', label)):
+        return False
+    fact, *limits = re.split(r'[，,]\s*', excerpt)
+    value = re.fullmatch(re.escape(label) + r'\s*[为是]\s*([+-]?\d+(?:\.\d+)?)\s*([%％倍点帧次]|毫?秒)', fact)
+    if not value or any(not _POST_LIMIT.match(note) for note in limits):
+        return False
+    if label.endswith(('概率', '几率')):
+        return value[2] in '%％' and 0 <= float(value[1]) <= 100
+    if label.endswith(('时间', '时长', '判定窗')):
+        return value[2] in ('毫秒', '秒', '帧')
+    return True
+
+
+def grounded_knowledge_reply(task, leases, question, text, limit, *, server='', quote_candidates=None):
     """Keep research progress independent of what can be vouched for in the answer."""
     if task.turn_cancelled:
         return '已取消原任务。', {}
+    task.quoted.clear()
     knowledge = [(i, row) for i, row in enumerate(task.requirements) if row['knowledge']]
     if not task.goal or not knowledge:
         # A rejected set has no verified slots. Do not publish its draft or
@@ -3591,7 +3773,10 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
         return text, {}
     if task.turn_first:
         knowledge.sort(key=lambda pair: pair[1]['label'] not in task.turn_first)
-    total = sum(len(row['entity_refs']) or 1 for _, row in knowledge)
+    # A delivered answer can close an old gap, never contribute a quote or a receipt token.
+    total = sum((i, ref) not in task.delivered for i, row in knowledge for ref in row['entity_refs'] or [''])
+    if not total:
+        return '这些项目之前都答过了，这轮没有重新核对原文。', {}
     confirmed = 0
     fragments = []
     tokens = set()
@@ -3599,6 +3784,11 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     sources = _approved_sources(task, leases)
     can_infer = (task.turn_planned and not task.turn_cancelled and not task.turn_evidence_rejected
                  and not task.input_limited)
+    category = _unlinked_category(task, sources, question, server) if can_infer else None
+    if (not task.turn_evidence_rejected or task.input_limited or task.turn_corrected or task.priority_only
+            or question != task.plan_question or task.delivered or task.targets
+            or {scope.server for scope, _ in sources} != {server}):
+        quote_candidates = None
     claim = (task.turn_claim_label if not task.turn_planned and not task.turn_evidence_rejected
              and not task.turn_knowledge_requested and not task.input_limited and not task.turn_corrected
              and server in ('jp', 'intl') and server == task.plan_server else None)
@@ -3610,24 +3800,31 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
     def asked(item):
         key = id(item)
         if key not in requests:
-            requests[key] = _asked_for_fact(item, question, task.requirements, server=server)
+            requests[key] = _asked_for_fact(item, task.slot_question(item, question), task.requirements, server=server)
         return requests[key]
 
     for i, row in knowledge:
         found = {}
-        for ref in row['entity_refs'] or ['']:
+        remaining = [ref for ref in row['entity_refs'] or [''] if (i, ref) not in task.delivered]
+        for ref in remaining:
             ids = {binding['chunk_id'] for binding in row.get('evidence', ())
                    if binding['entity_ref'] == ref
                    and (i, ref, binding['chunk_id']) in task.verified_knowledge}
+            listed = i == category and asked(row) is None
+            candidate = None
             if not ids:
                 if row.get('evidence') or row['entity_refs']:
                     continue
-                if not (claim and claim == row['label']) and not (can_infer and asked(row)):
+                if quote_candidates and asked(row) is not False:
+                    candidate = quote_candidates.get((server, i, task.signature(i)))
+                if not candidate and not listed and not (claim and claim == row['label']) and not (can_infer and asked(row)):
                     continue
                 if task.turn_quote_only_label and (row['label'] != task.turn_quote_only_label or len(sources) != 1
                                                 or sources[0][0].server != server or server != task.plan_server):
                     continue
-            hit = task._bound_claim(row, ref, sources, question, ids or None, server)
+            hit = task._bound_claim(row, ref, sources, question, {candidate} if candidate else ids or None, server)
+            if hit and listed and not _whole_listed_value(row['label'], *hit):
+                continue
             if hit and task.turn_quote_only_label:
                 # Do not detach a statement from a qualification or correction.
                 excerpt, chunk = hit
@@ -3637,14 +3834,14 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
                     continue
             if hit:
                 excerpt, chunk = hit
-                found[ref] = excerpt, chunk.chunk_sha256[-12:]
+                found[ref] = excerpt, chunk.chunk_sha256[-12:], bool(ids or listed)
                 inferred = inferred or not ids
         # A comparison can have one supported object and another still open.
-        for ref in row['entity_refs'] or ['']:
+        for ref in remaining:
             if ref not in found:
                 missing.append(row)
                 continue
-            excerpt, key = found[ref]
+            excerpt, key, recordable = found[ref]
             quotes = _append_excerpt(fragments, excerpt)
             if len('；'.join(quotes)) + 18 > limit:
                 missing.append(row)
@@ -3652,10 +3849,32 @@ def grounded_knowledge_reply(task, leases, question, text, limit, *, server=''):
             fragments = quotes
             confirmed += 1
             tokens.add(key)
+            # This is a pending quote, not a new model binding. Only publish()
+            # can mark it answered after a matching delivery receipt.
+            if recordable:
+                task.quoted[i, ref] = task.fingerprint(_claim_key(excerpt))
 
     def outcome(answer, confirmed, source):
         return answer, dict(reply_total=total, reply_confirmed=confirmed, reply_source=source)
 
+    if task.scope_names and missing:
+        # Missing requested properties are distinct from already answered values.
+        detail = task.scope_detail
+        primary = {_slot_name(item['label']) for item in missing
+                   if not detail or not item['label'].endswith('的'+detail)}
+        gaps = [name for name in task.scope_names if name in primary]
+        more = [name for name in task.scope_names if detail and
+                any(item['label']==name+'的'+detail for item in missing)]
+        notes = []
+        if gaps:
+            notes.append('、'.join(gaps)+('的数值' if more else ''))
+        if more:
+            notes.append(('三类' if len(more)==3 else '、'.join(more))+'的'+detail)
+        if notes:
+            prefix = ('；'.join(fragments)+'。') if fragments else ''
+            phrase = '，还有'.join(notes)+'没查到。'
+            if len(prefix)+len(phrase)<=limit:
+                return outcome(prefix+phrase,confirmed,'local' if confirmed else 'unverified')
     if not fragments:
         return outcome('没查到能确认的资料。', 0, 'unverified')
     quoted = '；'.join(fragments)
@@ -3744,6 +3963,57 @@ def _compact_text(value, limit: int) -> str:
     return text[:limit] if len(text) > limit else text
 
 
+def _listed_requirements(question):
+    """Parse only unambiguous, closed lists. The names carry no factual evidence."""
+    question = unicodedata.normalize('NFKC', question.strip()).rstrip('。?!')
+    kinds = tuple(_MISSION_NAMES.values())
+    if (re.fullmatch(r'(?:请|帮我|能不能)?(?:讲讲|讲一下|介绍一下|解释一下|说说|对比|比较)?'
+                     r'(?:几类|各类|所有|三类|不同)?激奏(?:的)?(?:类型|种类|类别)'
+                     r'(?:分别|各自)?(?:的)?(?:具体|底层|详细|数值|机制|规则|和|与|及|、|有什么区别|是什么)+', question)
+            and not any(k in question.upper() for k in kinds)):
+        return kinds
+    only = _only_names(question)
+    if only:
+        return only
+    compare = re.fullmatch(r'(?:请)?(?:对比|比较)([A-Za-z,、和与及 ]{3,50})的'
+                           r'(?:具体|底层|详细|数值|机制|规则|和|与|及|、)+', question)
+    if compare:
+        names = re.split(r'\s*[,、和与及]\s*',compare[1].strip().upper())
+        if 2 <= len(names) == len(set(names)) and set(names) <= set(kinds):
+            return tuple(names)
+    # A list of explicitly named properties may elide a repeated owner.
+    parts = re.split(r'\s*(?:[?,。]?另外[ ,]?|[、和与])\s*',question)
+    if not 2 <= len(parts) <= 6:
+        return ()
+    names = []
+    owner = ''
+    for part in parts:
+        term = re.sub(r'(?:分别|各自)?(?:是什么|在哪(?:里)?|是多少|有多少)$','',part)
+        who, sep, field = term.rpartition('的')
+        if sep:
+            if not re.fullmatch(r'[\u3400-\u9fff]{2,10}',who) or _ANAPHORA.match(who):
+                return ()
+            owner = who
+        if not owner or not _PROPERTY.fullmatch(field) or len(field) < 4:
+            return ()
+        names.append(owner+'的'+field)
+    return tuple(dict.fromkeys(names)) if len(set(names))==len(names) else ()
+
+
+def _only_names(question):
+    match = re.fullmatch(r'(?:改成)?只(?:说|讲|查|看)\s*([A-Za-z,、和与及 ]+)',question)
+    if not match:
+        return ()
+    names = re.split(r'\s*[,、和与及]\s*',match[1].strip().upper())
+    return tuple(names) if len(names)==len(set(names)) and set(names)<=set(_MISSION_NAMES.values()) else ()
+
+
+def _slot_name(label):
+    """Use a category only as a grouping key, never to prove its property."""
+    first = label.split(maxsplit=1)[0].split('的',1)[0].upper() if label.strip() else ''
+    return first if first in _MISSION_NAMES.values() else label
+
+
 @dataclass
 class ResearchTask:
     goal: str = ''
@@ -3783,6 +4053,163 @@ class ResearchTask:
     open_gaps: list[str] = field(default_factory=list)
     input_limited: bool = False
     catalog_version: str = ''
+    # In-memory only, at most one receipt per requirement/object. Never a passage or a lease.
+    delivered: dict = field(default_factory=dict)
+    quoted: dict = field(default_factory=dict)
+    reply_digest: bytes = b''
+
+    def signature(self, index):
+        row = {k:v for k,v in self.requirements[index].items() if k != 'evidence'}
+        objects = [self.entities.get(ref) for ref in self.targets + row['entity_refs']]
+        return self.fingerprint(json.dumps([self.goal, self.targets, row, objects, self.catalog_version],
+                                           sort_keys=True, ensure_ascii=False))
+
+    @staticmethod
+    def fingerprint(text):
+        return hashlib.sha256(text.encode()).digest()
+
+    def publish(self, request, message_id, text, scope, projection):
+        if self.reply_digest == self.fingerprint(text) and scope and not self.input_limited:
+            for (i, ref), value in self.quoted.items():
+                self.delivered[i, ref] = (message_id, request.message_id, projection, scope, value, self.signature(i))
+        self.quoted.clear()
+        self.reply_digest = b''
+
+    @staticmethod
+    def referenced_item(question):
+        """A bare ordinal points to a previous answer. It is not a fresh subject."""
+        text = re.sub(r'[\s，,]', '', unicodedata.normalize('NFKC', question)).rstrip('。?!')
+        match = re.fullmatch(r'(?:那(?:么)?)?请?(?:继续|接着)?(?:查|说|核对)?第([一二三四五六1-6])'
+                             r'(?:个|项|条|种)(?:问题)?(?:呢|怎么样)?', text)
+        if match:
+            return int(match[1].translate(str.maketrans('一二三四五六', '123456'))) - 1
+        return None
+
+    @staticmethod
+    def has_list_item(index, *texts):
+        """Only a visible list can anchor an ordinal outside a retained task."""
+        token = f"[{index + 1}{'一二三四五六'[index]}]"
+        for raw in texts:
+            text = unicodedata.normalize('NFKC', raw).replace('**', '')
+            # A repeated question alone is not an enumeration.
+            if ResearchTask.referenced_item(text) is not None:
+                continue
+            if (re.search(rf'(?:^|[\s:;,。；，])(?:\(?{token}[.)、:]|第{token}(?:[项条个种])?[是为:、])\s*\S', text)
+                    or re.search(rf'第{token}[项个条种](?:是|为|选|用|[:、])\s*\S', text)):
+                return True
+            if len(re.findall(r'(?m)^\s*[-*•]\s+\S', text)) > index:
+                return True
+            if index == 1 and re.search(r'一个是.{1,60}(?:另一个|一个)是|(?:二选一|两个选项|两种选择).{0,45}[、或]', text):
+                return True
+        return False
+
+    def check_receipts(self, rows, speaker, question, valid_projection):
+        # The caller already ran recovery (receipt, authority and lease checks).
+        # Require exact projected messages, owner and plan identity as well.
+        messages = {row['message_id']: row for row in rows}
+        for key, (mid, source, projection, scope, _, signature) in list(self.delivered.items()):
+            answer = messages.get(mid, {})
+            prompt = messages.get(source, {})
+            if not (answer.get('role') == 'assistant' and answer['speaker_id'] == 'Taki'
+                    and answer['reply_to'] == source and valid_projection(projection, mid)
+                    and prompt.get('role') == 'user' and prompt['speaker_id'] == speaker
+                    and prompt['timestamp_ms'] == self.source_messages.get(source)
+                    and signature == self.signature(key[0])):
+                del self.delivered[key]
+        # A direct request to revisit a slot requires fresh evidence for it.
+        text = ''.join(question.split()).rstrip('。?？')
+        pos = self.referenced_item(text)
+        if pos is not None:
+            self.delivered = {k:v for k,v in self.delivered.items() if k[0] != pos and pos < len(self.requirements)}
+        elif not re.fullmatch(r'(?:请|那)?(?:接着|继续)(?:查|查下去|说|核对|补查)?吧?', text):
+            self.delivered.clear()
+
+    scope_names: tuple = ()
+    scope_detail: str = ''
+
+    def keep_requested_scope(self, question):
+        if self.turn_cancelled or self.input_limited or self.analysis or self.targets:
+            return
+        actual = self.turn_question if self.priority_only else question
+        names = self.scope_names if self.priority_only else _listed_requirements(actual)
+        if not names or len(names)>6 or any(not r['knowledge'] or r['entity_refs'] or r['fields']
+                                          for r in self.requirements):
+            return
+        groups = set(names) <= set(_MISSION_NAMES.values())
+        if not self.requirements and (not groups or len(names)==1):
+            return
+        # A model may append an unrelated item from the same paragraph. Keep the
+        # current indices of valid receipts when that item is in the middle.
+        order = [i for i,r in enumerate(self.requirements) if _slot_name(r['label']) in names]
+        if len(order) != len(self.requirements):
+            if not groups and not order:
+                return
+            remap = {old:new for new,old in enumerate(order)}
+            self.requirements = [self.requirements[i] for i in order]
+            self.verified_knowledge = {(remap[i],ref,cid) for i,ref,cid in self.verified_knowledge if i in remap}
+            self.delivered = {(remap[i],ref):v for (i,ref),v in self.delivered.items() if i in remap}
+            self.quoted.clear()
+        seen = {_slot_name(r['label']) for r in self.requirements}
+        if len(self.requirements) + len(set(names)-seen)>6:
+            self.input_limited = True
+            return
+        self.scope_names = names
+        if not self.goal:
+            self.goal = self.plan_question = actual
+        for label in names:
+            if label not in seen:
+                self.requirements.append(dict(label=label,knowledge=True,entity_refs=[],fields=[],difficulty=''))
+
+    def slot_question(self, item, question):
+        # A requested condition supplements rather than replaces the original value.
+        if (self.scope_detail and item['label'].endswith('的'+self.scope_detail)
+                and _slot_name(item['label']) in self.scope_names):
+            return item['label']
+        return question
+
+    def explicit_subset(self, question):
+        if self.targets or self.entities or not self.scope_names:
+            return False
+        slots = set(self.scope_names)
+        if slots!={_slot_name(row['label']) for row in self.requirements} or not slots<=set(_MISSION_NAMES.values()):
+            return False
+        text = unicodedata.normalize('NFKC',question).strip().rstrip('。?!')
+        only = _only_names(text)
+        exclude = re.fullmatch(r'不(?:讲|说|查|看)\s*([A-Za-z]+)\s*,\s*保留\s*([A-Za-z,、和与及 ]+)',text)
+        keep = re.fullmatch(r'(?:那就?)?(?:(?:再)?(?:简述|概括|总结|补充)(?:一下)?'
+                            r'(?P<field>触发条件|生效条件|使用限制)?,\s*)?(两|二|三)类都(?:要|保留)'
+                            r'(?:,\s*先说\s*([A-Za-z]+),\s*再说\s*([A-Za-z,、和与及 ]+))?',text)
+        if only:
+            wanted = only
+        elif exclude:
+            wanted = re.split(r'\s*[,、和与及]\s*',exclude[2].strip().upper())
+            if exclude[1].upper() not in slots or set(wanted) != slots-{exclude[1].upper()}:
+                return False
+        elif keep and '一二三'.index(keep[2].replace('两','二'))+1==len(slots):
+            if keep[3]:
+                order = [keep[3].upper(), *re.split(r'\s*[,、和与及]\s*',keep[4].strip().upper())]
+                if len(order)!=len(slots) or set(order)!=slots:
+                    return False
+                self.scope_names = tuple(order)
+                self.requirements.sort(key=lambda r:order.index(_slot_name(r['label'])))
+                self.turn_first = tuple(r['label'] for r in self.requirements if _slot_name(r['label'])==order[0])
+            if keep['field']:
+                labels = {row['label'] for row in self.requirements}
+                new = [s+'的'+keep['field'] for s in self.scope_names if s+'的'+keep['field'] not in labels]
+                if len(new)+len(labels)>6:
+                    self.input_limited = True
+                    return False
+                self.scope_detail = keep['field']
+                self.requirements.extend(dict(label=label,knowledge=True,entity_refs=[],fields=[],difficulty='')
+                                         for label in new)
+            return True
+        else:
+            return False
+        if not set(wanted)<=slots or len(set(wanted))!=len(wanted):
+            return False
+        self.scope_names=tuple(wanted)
+        self.requirements=[row for name in wanted for row in self.requirements if _slot_name(row['label'])==name]
+        return True
 
     def has_findings(self) -> bool:
         return bool(self.discovered_entities or self.read_items or self.open_gaps)
@@ -3792,6 +4219,9 @@ class ResearchTask:
         clean_title = _compact_text(title, _MAX_LABEL_CHARS)
         clean_server = _compact_text(server, 16)
         previous = self.entities.get(ref, {})
+        if previous and (previous.get('server') != clean_server or previous.get('name') != title):
+            self.delivered = {k:v for k,v in self.delivered.items()
+                              if ref not in self.targets and ref not in self.requirements[k[0]]['entity_refs']}
         if previous and previous.get('server') != clean_server:
             self.verified_knowledge = {row for row in self.verified_knowledge if row[1] != ref}
         self.discovered_entities.pop(ref, None)
@@ -3915,6 +4345,8 @@ class ResearchTask:
         """Apply explicit scope changes to this turn's private copy of the plan."""
         if not self.plan_question or not all(row['knowledge'] for row in self.requirements):
             return '', False
+        if self.explicit_subset(question):
+            return self.plan_question, True
         pending = len(self.requirements) > 1 and self.coverage()['status'] != 'completed'
         if pending and re.fullmatch(r'(?:请)?(?:先)?(?:别|不要)取消(?:任务)?[。！!]?', question.strip()):
             return self.plan_question, True
@@ -4060,6 +4492,32 @@ class ResearchTask:
             return ''
         return row['label']
 
+    def visible_siblings(self, args, server):
+        """After an invalid batch, suggest quotes only for identical, already planned slots.
+
+        Nothing is registered. The final answer must still validate the exact
+        passage against the last visible sources and all conflicting claims.
+        """
+        if (not self.turn_planned or self.turn_evidence_rejected or self.turn_cancelled or self.turn_corrected
+                or self.priority_only or self.input_limited or self.delivered or self.targets or self.verified_knowledge
+                or server not in ('jp', 'intl') or self.plan_server not in ('', server)
+                or args['goal'] != self.goal or args['entity_refs'] or args['action'] != 'set'):
+            return {}
+        rows = args['requirements']
+        labels = {_normalize_label(item['label']) for item in rows}
+        if (len(rows) < 2 or len(labels) != len(rows) or '' in labels
+                or [{k:v for k,v in item.items() if k != 'evidence'} for item in rows] != self.requirements):
+            return {}
+        candidates = {}
+        for i, item in enumerate(rows):
+            links = item.get('evidence', ())
+            if (not item['knowledge'] or item['entity_refs'] or item['fields'] or item['difficulty']
+                    or any(link['entity_ref'] for link in links)):
+                return {}
+            if len(links) == 1 and links[0]['chunk_id'] in self.knowledge_chunks:
+                candidates[server, i, self.signature(i)] = links[0]['chunk_id']
+        return candidates
+
     def set_requirements(self, goal, targets, proposed, proofs, *, question='', server=''):
         # Only one explicit user request can identify a missing task name.
         # Existing plans and entity-bound fields keep their original slots.
@@ -4108,10 +4566,24 @@ class ResearchTask:
                         for item in items for row in item.get('evidence', ())}
             if (narrowed and not self.turn_quote_only_label) or links(self.requirements) - links(proposed):
                 self.turn_evidence_rejected = True
+        if self.delivered and not self.turn_planned and self.goal == goal and self.targets == targets:
+            # Accept a subset only when its slots have unique, identical definitions.
+            old = self.requirements
+            slots = [dict(row, evidence=[]) for row in old]
+            keys = [dict(row, evidence=[]) for row in proposed]
+            if all(slots.count(row) == keys.count(row) == 1 for row in keys):
+                updates, proposed = proposed, list(old)
+                for row, key in zip(updates, keys):
+                    proposed[slots.index(key)] = row
         if not narrowed:
             self.goal, self.targets = goal, targets
         self.turn_planned = True
         self.requirements = proposed
+        for key, receipt in list(self.delivered.items()):
+            i, ref = key
+            if (i >= len(proposed) or self.signature(i) != receipt[-1]
+                    or any(b['entity_ref'] == ref for b in proposed[i].get('evidence', ()))):
+                del self.delivered[key]
         self.verified_knowledge = set(self._verified_links(proofs, question, server))
         return narrowed
 
@@ -4125,6 +4597,19 @@ class ResearchTask:
                     if pair and pair[1].key == chunk.key and re.fullmatch(r'[\u3400-\u9fff]色资料', pair[0].title):
                         self.document_colors[chunk.key] = pair[0].title[:2]
         self.knowledge_chunks = {chunk.chunk_id for proof in proofs for chunk in proof.chunks}
+        # A different visible passage can amend a delivered fact even when the
+        # original document is still approved. Reopen only, never infer a new link.
+        for (i, ref), receipt in list(self.delivered.items()):
+            label = self.requirements[i]['label']
+            entity = self.entities.get(ref)
+            withdrawn = set()
+            changed = any(self.fingerprint(_claim_key(excerpt)) != receipt[4]
+                          for scope, chunk in _approved_sources(self, proofs)
+                          if _server_matches(scope.server, label, entity)
+                          for excerpt, _, _ in _reply_excerpts(chunk.text, label, entity, server or scope.server,
+                                                               withdrawn=withdrawn, question=question))
+            if changed or any(not other and _withdraws(item, label, '', question) for item, other, _ in withdrawn):
+                del self.delivered[i, ref]
         if self.verified_knowledge:
             kept = self._verified_links(proofs, question, server, existing=self.verified_knowledge)
             self.verified_knowledge.intersection_update(kept)
@@ -4165,6 +4650,7 @@ class ResearchTask:
 
     def _bound_claim(self, item, ref, sources, question, ids, server):
         """Check the same individual binding for task progress and the final quote."""
+        question = self.slot_question(item, question)
         label = item['label']
         entity = self.entities.get(ref) if ref else None
         if ref and not entity:
@@ -4230,7 +4716,7 @@ class ResearchTask:
             if not bindings:
                 continue
             if (not item['entity_refs'] and _asked_for_fact(
-                    item, question, self.requirements, self.last_question, server=server) is False):
+                    item, self.slot_question(item, question), self.requirements, self.last_question, server=server) is False):
                 continue
             for binding in bindings:
                 cid = binding['chunk_id']
@@ -4257,11 +4743,14 @@ class ResearchTask:
                              if binding['chunk_id'] in self.knowledge_chunks and
                              (index, binding['entity_ref'], binding['chunk_id']) in self.verified_knowledge}
                 for ref in item['entity_refs'] or ['']:
-                    if ref not in supported:
+                    if ref not in supported and (index, ref) not in self.delivered:
                         missing.append(f'{ref}/knowledge' if ref else 'knowledge')
             rows.append(dict(label=item['label'], complete=not missing, missing=missing))
+            prior = [ref for i,ref in self.delivered if i == index]
+            if prior:
+                rows[-1]['answered_before'] = prior
         status = ('completed' if self.analysis or rows and all(row['complete'] for row in rows) else
-                  'partial' if self.readings or self.knowledge_chunks else 'waiting')
+                  'partial' if self.readings or self.knowledge_chunks or self.delivered else 'waiting')
         if self.input_limited and status == 'completed':
             status = 'partial'
         return dict(status=status, items=rows)
@@ -4269,7 +4758,9 @@ class ResearchTask:
     def context(self):
         return dict(goal=self.goal, requirements=self.requirements, entities=list(self.entities.values()),
                     targets=[self.entities[ref] for ref in self.targets],
-                    coverage=self.coverage(), note='上轮任务记录；对象身份可续用，字段事实本轮重新读取，当前用户修改优先。')
+                    coverage=self.coverage(), note='上轮任务记录；对象身份可续用，字段事实本轮重新读取，当前用户修改优先。' +
+                    ('answered_before 仅表示上轮已答并送达，只补缺项。旧答不能作本轮原文或确认依据，重新引用须重新读取并绑定。'
+                     if self.delivered else ''))
 
 
 @dataclass(frozen=True)
@@ -4413,7 +4904,7 @@ class TaskContexts:
         while len(self.group_analyses) > self.capacity:
             self.group_analyses.popitem(last=False)
 
-    def begin(self, request, valid_source, *, inherit=True, transition='', catalog_version='', question=''):
+    def begin(self, request, valid_source, *, inherit=True, transition='', catalog_version='', question='', check_progress=False):
         self.sweep()
         key = self.key(request)
         source = self.paused if transition == 'resume' and key in self.paused else self.tasks
@@ -4434,16 +4925,28 @@ class TaskContexts:
         task = deepcopy(previous) if previous else ResearchTask()
         task.turn_claim_label = previous._claim_followup(question) if previous and not transition else ''
         task.turn_first = ()
+        task.scope_detail = ''
         if previous and transition == 'resume':
             question = _RESUME_PREFIX.sub('', _transition_text(question))
         task.turn_question, task.priority_only = (task.focus_question(question)
                                                   if previous and question else ('', False))
+        if not task.priority_only:
+            task.scope_names = ()
+        elif task.scope_names:
+            # A user-requested reduction may have pruned the working copy.
+            # Freeze that scope before accepting the next tool proposal.
+            kept = {_slot_name(row['label']) for row in task.requirements}
+            task.scope_names = tuple(name for name in task.scope_names if name in kept)
         task.selection = None
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
         task.document_colors.clear()
         task.verified_knowledge.clear()
+        task.quoted.clear()
+        task.reply_digest = b''
+        if task.priority_only or not check_progress or not catalog_version or task.catalog_version != catalog_version:
+            task.delivered.clear()
         task.turn_planned = task.turn_cancelled = task.turn_evidence_rejected = False
         task.turn_knowledge_requested = False
         task.turn_corrected = False

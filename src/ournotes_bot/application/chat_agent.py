@@ -37,7 +37,7 @@ from .song_scope import run_song_query, song_scope_reply
 from ..query.song_analysis import AnalysisAnswer
 from ..query.song_analysis_intent import analysis_topic, parse_analysis, tool_analysis
 from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen_episode_query
-from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms
+from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms, evidence_json
 from ..sources.errors import ChartDataError
 from ..data import DataError
 from .runtime_tasks import finish_thread, run_reads
@@ -52,7 +52,7 @@ from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, c
 from .chat_tasks import (CHART_FIELDS, FIELDS, RESOURCES, ResearchTask, TaskContexts, entity_ref, explicit_entities,
                          read_entity_fields, task_transition, cancelled_knowledge_reply, grounded_knowledge_reply,
                          requests_skill_values, requests_quantity_field, duration_question, unplanned_quantity_reply,
-                         REPLY_EVIDENCE_NOTE)
+                         compact_source_quotes, restore_quote_limits, REPLY_EVIDENCE_NOTE)
 from .chat_store import ChatStore
 from .chat_tool_trace import ToolTrace
 from .chat_recovery import ChatRecovery
@@ -254,11 +254,11 @@ def guarded_mechanic(question):
     return field.group(), subsystem
 
 
-_JUST_WINDOWS = ('两个JUST扩窗怎么叠加', ('jp110-just-window-structure', 'jp110-just-window-rounding', 'live-expansion'))
+_JUST_WINDOWS = ('两个JUST扩窗怎么叠加', None)
 _JUST_EVIDENCE = {
     'just_window': _JUST_WINDOWS,
-    'just_score': ('激奏区间怎样比较 JUST 数量 区间得分 PERFECT', ('on-09-score', 'game-gekiso-just-judgment')),
-    'just_card': ('扩大判定持续多久 JUST支援5级零秒是不是无效', ('jp110-just-support-levels',)),
+    'just_score': ('激奏区间怎样比较 JUST 数量 区间得分 PERFECT', None),
+    'just_card': ('扩大判定持续多久 JUST支援5级零秒是不是无效', None),
     'just_minimum': _JUST_WINDOWS,
 }
 _REGION_NAME = {'jp':'日服','intl':'国际服','common':'各区服'}
@@ -309,21 +309,49 @@ def just_card_question(question, named):
     return (next(iter(cards)) if len(cards)==1 else '', levels, missing)
 
 
-def just_source_matches(route, card, chunk):
-    if chunk.doc_id not in _JUST_EVIDENCE[route][1]:
+def _rule_paragraph(text):
+    """Only the body can supply facts. Keep qualifications in the checked passage."""
+    text = unicodedata.normalize('NFKC', text).strip()
+    if (text.endswith(('…', '...')) or re.search(
+            r'已?(?:撤回|撤销|作废|废止|失效)|错误示例|旧版规则|未经核实|未(?:公布|确认|核实|确定|说明|公开)|'
+            r'待(?:定|确认|核实)|尚无资料|后续会公布|有误|不再适用', text)):
+        return ''
+    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+
+
+def just_source_matches(route, card, chunk, *, levels=()):
+    # The underlying lease still supplies approval, region, validity and revision.
+    # Match what the passage says after normalizing layout, never its document ID.
+    passage = _rule_paragraph(chunk.text)
+    if not passage or '?' in passage:
         return False
+    body = re.sub(r'\s+', '', passage).upper()
     if route == 'just_score':
-        return '区间JUST数量' in chunk.text and 'PERFECT数量' in chunk.text
+        return '区间JUST数量' in body and 'PERFECT数量' in body
     if route == 'just_card':
-        # Card identity comes from the host. A similar skill or nearby card
-        # number is insufficient for an exact-level comparison.
-        return '固定持续' in chunk.text and any(
-            card in ids.split('/') for ids in re.findall(r'留影\s*(\d+(?:/\d+)*)', chunk.text))
-    return True
+        for row in re.split(r'[。；;\n]', passage):
+            ids = {i for group in re.findall(r'留影\s*(\d+(?:/\d+)*)', row) for i in group.split('/')}
+            if not card or card not in ids or '固定持续' not in row:
+                continue
+            if len(re.findall(r'留影\s*\d', row)) != 1:
+                continue
+            # Read the complete level, including numbers outside the selectable
+            # range. An unsupported 15 is neither a missing level nor level 5.
+            actual = {a or b for a,b in re.findall(
+                r'(?<![a-z])lv\.?\s*(\d+)|(\d+)\s*级', row, re.I)}
+            if actual and levels and set(levels)!=actual:
+                continue
+            return True
+        return False
+    return (route in ('just_window','just_minimum') and
+            bool(re.search(r'扩窗|判定(?:窗|范围)(?:扩大|扩张)|扩大判定(?:窗|范围)',body)) and
+            bool(re.search(r'叠加|叠用|相加|相乘|累加|独立计算|取整|同时生效|毫秒',body))
+            and not body.rstrip('。').endswith(('?', '？')))
 
 
-def just_lease(lease, route, card):
-    return replace(lease,chunks=tuple(chunk for chunk in lease.chunks if just_source_matches(route,card,chunk)))
+def just_lease(lease, route, card, *, levels=()):
+    return replace(lease,chunks=tuple(chunk for chunk in lease.chunks
+                                     if just_source_matches(route,card,chunk,levels=levels)))
 
 
 _MECHANIC_CHUNK = re.compile(r'(.+:s\d+):p([1-9]\d*):[0-9a-f]{16}')
@@ -620,14 +648,25 @@ def _mechanic_passage_covers(text, body, mechanic, question):
     if _MECHANIC_CONDITION_QUESTION.search(question) and not _MECHANIC_CONDITION.search(body):
         return False
     if field=='保底' and DRAW_GUARANTEE.search(question):
-        statements = (line for line in re.split(r'(?<=[。；;!?！？])|\n',body)
-                      if not line.strip().endswith(('?', '？')))
-        rewards = (line[match.end():] for line in statements for match in DRAW_GUARANTEE.finditer(line)
-                   if match[1] not in ('几','多少'))
-        if '留影' in question:
-            return any(re.match(r'\s*(?:[0-9一二两三]+张\s*)?(?:指定|随机|当期)?留影',reward)
-                       for reward in rewards)
-        return any(rewards)
+        # Require the same reward in the guarantee clause. A second
+        # sentence on exchanges, an example or a question is not proof.
+        reward = re.compile(r'(指定|随机|当期|自选|限定)?\s*(?:的\s*)?(留影|成员)')
+        asked = {(m[1], m[2]) for m in reward.finditer(question)}
+        if len(asked) > 1:
+            return False
+        qualifier, kind = next(iter(asked), (None, None))
+        for line in re.split(r'(?<=[。；;!?！？])|\n', body):
+            if line.strip().endswith(('?', '？')):
+                continue
+            normalized = re.sub(r'抽满\s*([0-9]+)\s*次(?=\s*(?:必[出得]|一定|保证))', r'\1抽', line)
+            for match in DRAW_GUARANTEE.finditer(normalized):
+                if match[1] in ('几','多少') or re.search(r'不(?:是|满|到)|并非|假设|举例|例如', normalized[:match.start()]):
+                    continue
+                tail = re.sub(r'^\s*(?:[0-9一二两三]+[张名]\s*)?', '', normalized[match.end():])
+                actual = reward.match(tail)
+                if kind is None or (actual and actual[2] == kind and (not qualifier or actual[1] == qualifier)):
+                    return True
+        return False
     quantity = _MECHANIC_QUANTITY.search(question)
     if quantity or field == '保底':
         asked_unit = quantity[1] if quantity else None
@@ -1165,6 +1204,40 @@ def _applicable_knowledge(work, question, proofs):
                  if proof.scope.server in (server, 'common')
                  and (not dates or dates == {proof.scope.date})
                  and (not versions or versions == {proof.scope.version})), server
+
+
+def _research_passages(output, proof, previous, keys):
+    """Never reuse more than was actually offered for this search."""
+    if output['data'] != evidence_json(proof.chunks):
+        # A truncated packet cannot stand for the full lease on a later search.
+        return output, None
+    packet = json.loads(output['data'])
+    rows = packet['passages']
+    by_id = {key[3]: key for key in keys}
+    positions = {}
+    for row in rows:
+        part = _MECHANIC_CHUNK.fullmatch(row['chunk_id'])
+        if part:
+            positions[part[1], int(part[2])] = row['text']
+    kept = []
+    for row in rows:
+        part = _MECHANIC_CHUNK.fullmatch(row['chunk_id'])
+        # Keep the opening context intact. Only deduplicate consecutive
+        # verbatim chunks after a complete sentence in this same section.
+        if (part and positions.get((part[1], int(part[2])-1)) == row['text']
+                and re.search(r'[。！？.!?\n]', positions.get((part[1], 1), ''))):
+            continue
+        kept.append(row)
+    keys = frozenset(by_id[row['chunk_id']] for row in kept)
+    if previous and keys not in previous:
+        fresh = keys.difference(*previous)
+        if fresh:
+            keys = fresh
+            kept = [row for row in kept if by_id[row['chunk_id']] in keys]
+    if len(kept) != len(rows):
+        packet['passages'] = kept
+        output = {**output, 'data': json.dumps(packet, ensure_ascii=False, separators=(',', ':'))}
+    return output, keys
 
 
 def _visible_knowledge(messages, issued):
@@ -2113,6 +2186,7 @@ class ChatAgent:
         task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
         task.document_colors.clear()
         task.verified_knowledge.clear()
+        task.delivered.clear()
         task.turn_cancelled = True
         task.input_limited=False
         self.task_event(work,'cancel')
@@ -3339,7 +3413,8 @@ class ChatAgent:
                             question=(correction_focus or user_question) if explicit_text and not has_quote else '',
                             inherit=not (cancel_now or card_correction or public_check.kind or just_evidence) and (follow or not (
                                 standalone or (quote_focus and not quoted_assistant_reply))),
-                            transition=transition,catalog_version=cat_ver)
+                            transition=transition,catalog_version=cat_ver,
+                            check_progress=not (work.knowledge_correction or has_quote or named or work.proactive is not None))
                         if retain_turn and task_enabled else ResearchTask())
         if correction_focus is not None and work.chat_task.plan_question:
             task = work.chat_task
@@ -3368,7 +3443,27 @@ class ChatAgent:
                 messages.append({'role':'user','content':json.dumps(
                     {'current_entities':list(named.values()),'note':note},ensure_ascii=False)})
         if work.chat_task.goal:
-            rows=self.store.read(work.request.scope,list(work.chat_task.source_messages)[:-1])['messages']
+            task = work.chat_task
+            ids = list(task.source_messages)[:-1]
+            if task.delivered:
+                # Resolve progress through the same scope-local, recovered history. Do not
+                # insert historical passages into issued_knowledge or the current leases.
+                ids.extend(dict.fromkeys(v[0] for v in task.delivered.values()))
+                if len(ids) > 48:
+                    task.delivered.clear()
+                    ids = list(task.source_messages)[:-1]
+            rows=self.store.read(work.request.scope,ids)['messages']
+            if task.delivered:
+                def valid_projection(key, mid):
+                    stored = self.store.projected(*key)
+                    if not stored or stored['message_id'] != mid or stored['expires'] <= self.store.clock():
+                        return False
+                    proof = json.loads(stored['proof'])
+                    return (proof.get('scope') == request.scope and proof.get('knowledge')
+                            and proof.get('binding') and self.store.history_matches(stored, proof))
+                task.check_receipts(rows, request.user_id, user_question, valid_projection)
+                keep = set(task.source_messages) | {v[0] for v in task.delivered.values()}
+                rows = [row for row in rows if row['message_id'] in keep]
             self.bind_memory(work,rows)
             messages.append({'role':'user','content':json.dumps({'research_task':work.chat_task.context()},ensure_ascii=False)})
         elif task_enabled and work.chat_task.has_findings() and not standalone:
@@ -3428,6 +3523,7 @@ class ChatAgent:
         story_handles={}
         pending_chapter_handles={}
         issued_knowledge = {}
+        quote_candidates = {}
         last_binding_coverage = None
         visible_knowledge = ()
         fact_windows=set()
@@ -3435,10 +3531,16 @@ class ChatAgent:
         story_tools_prepared=set()
         answer_server = ''
 
+        prior_revision = (runtime.backend.knowledge.approved_set_revision
+                          if work.chat_task.delivered and runtime.backend.knowledge else None)
+
         def project_knowledge(inputs):
             nonlocal visible_knowledge, answer_server
             if not issued_knowledge:
                 return
+            if work.chat_task.delivered and (not runtime.backend.knowledge
+                    or runtime.backend.knowledge.approved_set_revision != prior_revision):
+                work.chat_task.delivered.clear()
             proofs = _visible_knowledge(inputs, issued_knowledge)
             applicable, answer_server = _applicable_knowledge(work, replacement or scoped_question, proofs)
             task = work.chat_task
@@ -3590,6 +3692,20 @@ class ChatAgent:
                 content=json.dumps(data,ensure_ascii=False)
             context.append({'role':message['role'],'content':content})
         if work.proactive is None and retain_turn:
+            # A free chat completion must not guess an unresolvable ordinal after
+            # its task or receipt has disappeared. Use only the fitted exchange.
+            pending_item = None
+            if (plain_request and not (route or lookup or mechanic or transition or work.chat_additions or event_lookup
+                    or named or work.anchor or work.missing_anchor or work.analysis_anchor or work.chat_task.goal
+                    or work.chat_task.has_findings() or work.knowledge_scope_at_start or work.knowledge_context
+                    or settings_reply or local_answer or quote_focus or observed_quote or work.quote_turn_only)
+                    and chat_command(request.body) == user_question):
+                # A fresh message may itself be a numbered entry. Require either
+                # retained context or explicit follow-up wording to interrupt it.
+                if (len(context) > 1 or not re.fullmatch(
+                        r'第[一二三四五六1-6](?:个|项|条|种)[。!！?？]?',
+                        re.sub(r'\s+', '', unicodedata.normalize('NFKC',user_question)))):
+                    pending_item = ResearchTask.referenced_item(user_question)
             # Tied QQ timestamps may put older ACKs next to the newest one.
             # The last ACK must reply to the most recent fitted user turn.
             if len(context)>=3 and [m['role'] for m in context[-2:]]==['assistant','user']:
@@ -3607,6 +3723,9 @@ class ChatAgent:
                             and before.get('speaker_id')==request.user_id and not before.get('reply_to')
                             and 'image_attachments' not in before):
                         prior = before['text']
+                        if (pending_item is not None and context[-3]['role']=='user'
+                                and ResearchTask.has_list_item(pending_item, prior, answer['text'])):
+                            pending_item = None
                         task = work.chat_task
                         if previous_team_question(prior) and (not task.goal or task.delivery==answer['message_id']):
                             settings_reply = required_card_setup(user_question, prior)
@@ -3645,6 +3764,9 @@ class ChatAgent:
                 work.knowledge_scope_at_start = saved_scope
             self.bind_memory(work,[json.loads(item['content']) for item in context if 'message_id' in json.loads(item['content'])])
             self.audit(self.store.bind_sources,work.delivery,work.request.scope,list(work.memory_sources))
+            if pending_item is not None and not settings_reply:
+                trace_evidence('task_followup', 'context_expired')
+                settings_reply = '我没查到你指的是哪一项，能把原问题或清单再发一次吗？'
             if bare_cancel:
                 # Keep the cancelled task on the work so its ACK retires the saved scope.
                 settings_reply = '已取消原任务。'
@@ -3964,9 +4086,9 @@ class ChatAgent:
                         lookup = alternate
                         operations = 1 if self.story else 0
             if (not evidence_in_context and explicit_text and not proactive_evidence
-                    and route == 'just_card' and just_card and just_card not in ('31', '54')):
-                # jp110-just-support-levels only documents cards 31/54. Fall through to
-                # the autonomous tool loop so site_search/site_read can inspect this card.
+                    and route == 'just_card' and just_card):
+                # A valid question about a known card can use the catalogue
+                # when a matching approved skill passage was unavailable.
                 just_evidence = False
                 force_final = False
                 evidence_in_context = True
@@ -4276,6 +4398,10 @@ class ChatAgent:
                                               for key, _ in seen.values()))
                     marker = 'taki_evidence' in text.casefold()
                     cancelled = work.chat_task.turn_cancelled
+                    if (plain_request and retain_turn and task_enabled and not (cancelled or quote_only or work.proactive
+                            or work.chat_additions or topics or work.knowledge_correction
+                            or (visible_knowledge or work.chat_task.turn_evidence_rejected) and not work.chat_task.requirements)):
+                        work.chat_task.keep_requested_scope(user_question)
                     switch = _SHORT_SERVER.fullmatch(re.sub(r'\s+', '', work.public_question))
                     if switch and _switch_conversation(text):
                         switch = None
@@ -4404,7 +4530,10 @@ class ChatAgent:
                         # support a quantity. A direct lookup can still quote
                         # a matching, visible source without creating a task.
                         text, reply = unplanned_quantity_reply(
-                            work.chat_task, visible_knowledge, quantity_question, answer_server)
+                            work.chat_task, visible_knowledge, quantity_question, answer_server,
+                            complete_lookup=bool(not (prior or marker or work.proactive or work.quote_turn_only)
+                                                 and len(issued_knowledge) == 1
+                                                 and tuple(next(iter(issued_knowledge.values()))) == visible_knowledge))
                         if carried:
                             reply['reply_total'] = 1
                         if not reply['reply_confirmed']:
@@ -4432,7 +4561,11 @@ class ChatAgent:
                         text, reply = grounded_knowledge_reply(
                             work.chat_task, visible_knowledge,
                             work.chat_task.turn_question or work.public_question,
-                            text, work.text_limit - len(reply_prefix), server=answer_server)
+                            text, work.text_limit - len(reply_prefix), server=answer_server,
+                            quote_candidates=quote_candidates)
+                    if (explicit_text and not (reply or cancelled or work.chat_task.goal or quote_only)
+                            and visible_knowledge and not (site.source_notes or web_citations or work.quote_turn_only)):
+                        text = restore_quote_limits(work.chat_task, visible_knowledge, text)
                     if site.source_notes and not (reply or cancelled):
                         # Replace standalone model-written Haneoka labels with the verified footer.
                         text=re.sub(r'(?im)^[ \t]*(?:来源|資料來源|资料来源|source)[：:][ \t]*Haneoka'
@@ -4460,6 +4593,12 @@ class ChatAgent:
                         text = None if late_web and time.monotonic() >= deadline else await self.compact_answer(
                             work, user_question, draft, reply_prefix, attribution, sources, user, group,
                             deadline, leases, unused_final)
+                        if (text and explicit_text and visible_knowledge and work.proactive is None
+                                and not (reply_prefix or attribution or sources or work.quote_turn_only)):
+                            quoted = compact_source_quotes(work.chat_task, visible_knowledge, work.public_question,
+                                                           draft, text, answer_server)
+                            if len(chat_text(quoted)) <= work.text_limit:
+                                text = quoted
                         if work.proactive is not None:
                             revised = dict(participation='reply', text=text) if text else dict(participation='skip')
                             decision = self.proactive.parse_decision(work, json.dumps(revised, ensure_ascii=False),
@@ -4474,6 +4613,8 @@ class ChatAgent:
                                 self.task_event(work,'result',**reply)
                             return PreparedReply('', business_status='proactive_skip')
                     elif retain_turn:
+                        if reply.get('reply_confirmed') and status == 'success' and work.chat_task.quoted:
+                            work.chat_task.reply_digest = work.chat_task.fingerprint(chat_text(text))
                         if web_only and sources and status=='success':
                             work.web_urls=delivered_web_urls(text,sources)
                         self.audit(self.store.generated,work.delivery,text)
@@ -4642,8 +4783,12 @@ class ChatAgent:
                     else:
                         output,leases = await _execute_traced(call_idx, leases, _exec_kwargs())
                     executed_output = output
-                    if call.name=='research_task' and output['status']!='ok':
-                        work.chat_task.turn_evidence_rejected = True
+                    if call.name == 'research_task':
+                        quote_candidates = {}
+                        if output['status'] == 'unissued_evidence':
+                            quote_candidates = work.chat_task.visible_siblings(json.loads(call.arguments), answer_server)
+                        if output['status'] != 'ok':
+                            work.chat_task.turn_evidence_rejected = True
                     if call.name=='research_task' and output.get('data')=={'task':'cancelled'}:
                         replacement = _replacement_lookup(work.public_question)
                         work.knowledge_scope_at_start = saved_scope
@@ -4667,6 +4812,8 @@ class ChatAgent:
                         evidence_key = frozenset((proof.scope, proof.approved_set_revision, chunk.key,
                                                   chunk.chunk_id, chunk.chunk_sha256)
                                                  for proof in proofs for chunk in proof.chunks)
+                        if call.name == 'knowledge_search' and knowledge_lease and isinstance(output.get('data'), str):
+                            output, evidence_key = _research_passages(output, knowledge_lease, knowledge_results, evidence_key)
                         if evidence_key in knowledge_results:
                             output = {'status':'already_visible','previous_call':knowledge_results[evidence_key],
                                       'note':'资料范围、版本和片段均与前次相同。结合已有正文回答，或针对缺项改查。'}
@@ -4753,6 +4900,16 @@ class ChatAgent:
                                 if next_bound <= next_limit:
                                     registry = reduced
                                     break
+                        if (call_idx == len(calls)-1 and next_bound > next_limit and explicit_text
+                                and not staged and not next_lookup and not mechanic and not focus_knowledge
+                                and call.name == 'knowledge_search' and output['status'] == 'ok'
+                                and work.chat_task.goal and 'research_task' in registry
+                                and all(r['knowledge'] and not r['entity_refs'] for r in work.chat_task.requirements)):
+                            reduced = {name: registry[name] for name in ('research_task','knowledge_search','knowledge_read')
+                                       if name in registry}
+                            next_bound = runtime.input_bound(work,projected,[tool.wire() for tool in reduced.values()])
+                            if next_bound <= next_limit:
+                                registry = reduced
                         if next_bound > next_limit and call_idx == len(calls)-1:
                             force_final=True
                     if call.name in ('story_search','story_read') and output['status'] in (
@@ -4768,6 +4925,11 @@ class ChatAgent:
                             work.chat_task.last_question = user_question
                         out_status = output.get('status')
                         if out_status in ('ok','partial','already_visible'):
+                            if (out_status == 'ok' and call.name in ('knowledge_search','knowledge_read')
+                                    and any(row['knowledge'] for row in work.chat_task.requirements)):
+                                # Keep failed attempts in diagnostics. Unresolved needs stay in coverage.
+                                work.chat_task.open_gaps[:] = [gap for gap in work.chat_task.open_gaps
+                                    if gap not in (call.name + ':missing', call.name + ':no_results')]
                             if call.name in ('knowledge_search','knowledge_read'):
                                 work.chat_task.record_read(call.name, str(output.get('document_id') or call.name),
                                                            server=str((knowledge_scope.server if knowledge_scope else '') or ''))
@@ -4808,6 +4970,8 @@ class ChatAgent:
                             output['next_step']='用site_search查Haneoka的具体对象或相关公告，读详情后结合已有资料回答。'
                             tool_message['content']=json.dumps(output,ensure_ascii=False)
                     if knowledge_scope is not None and output['status']=='ok' and not work.chat_task.turn_cancelled:
+                        task = work.chat_task
+                        task.delivered = {k:v for k,v in task.delivered.items() if v[3] == knowledge_scope}
                         if work.knowledge_scope is not None and work.knowledge_scope!=knowledge_scope:
                             work.knowledge_scope_ambiguous=True
                         work.knowledge_scope=knowledge_scope
@@ -5437,11 +5601,13 @@ class ChatAgent:
                     args = {**args, 'query': meta_question}
                 if evidence_route == 'team_builder_help':
                     focus = {'document_ids': (_TEAM_BUILDER_HELP,), 'focus_query': 'Haneoka 配队工具使用'}
+                levels = ()
                 if evidence_route in _JUST_EVIDENCE:
                     focus_query, document_ids = _JUST_EVIDENCE[evidence_route]
                     if just_card:
                         focus_query = f'留影{just_card} '+focus_query
-                    focus = {'focus_query': focus_query, 'document_ids': document_ids}
+                        levels = just_card_question(source_question, {})[1]
+                    focus = {'focus_query': focus_query}
                     retrieval_query = focus_query if evidence_route in ('just_score','just_window') else scope_question
                     args = {**args, 'query': retrieval_query, 'followup': False,
                             'server': requested_server(scope_question) or 'jp'}
@@ -5571,7 +5737,7 @@ class ChatAgent:
                             return {'status':'missing','retryable':True},leases
                     if evidence_route in _JUST_EVIDENCE:
                         new_leases=tuple(narrowed for lease in new_leases
-                                         if (narrowed:=just_lease(lease,evidence_route,just_card)).chunks)
+                                         if (narrowed:=just_lease(lease,evidence_route,just_card,levels=levels)).chunks)
                         if not new_leases:
                             return {'status':'missing','retryable':False},leases
                     runtime.check(work,turn_deadline,leases)
@@ -5603,7 +5769,7 @@ class ChatAgent:
                         return {'status':retrieval.code,'data':retrieval.message,'retryable':True},leases
                     lease=retrieval.lease
                 if evidence_route in _JUST_EVIDENCE:
-                    lease=just_lease(lease,evidence_route,just_card)
+                    lease=just_lease(lease,evidence_route,just_card,levels=levels)
                     if not lease.chunks:
                         return {'status':'missing','retryable':False},leases
                 if lease not in leases:
@@ -5737,6 +5903,10 @@ class ChatAgent:
                     getattr(work,'continuation',False) and audit_ok and self.proactive.valid(work,sending=True))):
                 if work.chat_task.selection:
                     work.chat_task.selection_ack_ms = int(self.runtime.backend.clock()*1000)
+                if (not record_delivery and work.proactive is None and not work.knowledge_scope_ambiguous
+                        and len(work.prepared) == 1 and work.prepared[0].business_status == 'success'
+                        and work.prepared[0].evidence):
+                    work.chat_task.publish(work.request, message_id, text, work.knowledge_scope, (work.delivery, part_id))
                 self.tasks.commit(work.request,work.chat_task,message_id)
             # A recovered delivery projection already recorded this ACK. Either
             # path must still match the saved message and its source on reuse.

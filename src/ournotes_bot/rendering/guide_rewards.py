@@ -2,7 +2,7 @@
 import logging
 
 from ..domain.activity_guide import (
-    IMMERSIVE_HOME, ITEM, MEMBER, STAMP, SUPPORT, event_special_rewards,
+    IMMERSIVE_HOME, ITEM, MEMBER, STAMP, STICKER, SUPPORT, event_special_rewards,
     event_special_rewards_pending, guide_achievements, limited_shop,
 )
 from ..domain.activity_infographic import ITEM_LABELS, exchange_summary, source_name
@@ -66,7 +66,8 @@ def _milestones(c, cards):
                 c.text(206, cy, '消耗', 32, TEXT, True)
                 c.art(c.data.event['eventItem']['image'], 277, cy-18, 36, 36, fallback='徽章')
             elif source == 'campaign':
-                c.text(206, cy-22, '新年任务', 32, TEXT, True)
+                label = '新年任务' if c.data.event.get('id') == '10' else '特别任务'
+                c.text(206, cy-22, label, 32, TEXT, True)
                 c.text(206, cy+22, '累计完成', 32, TEXT, True)
             else:
                 c.text(206, cy, '累计 PT', 32, TEXT, True)
@@ -125,6 +126,37 @@ def _ticket(c, ticket):
     c.y += 170
 
 
+def _collectibles(c, rows):
+    stamps, scenes = {}, []
+    for item, total, levels in rows:
+        if item['resourceType'] == STAMP:
+            stamps.setdefault(levels[-1], []).append(item)
+        elif item['resourceType'] == IMMERSIVE_HOME:
+            scenes.append((levels[-1], item))
+    for goal, items in stamps.items():
+        for start in range(0, len(items), 5):
+            group = items[start:start+5]
+            c.reserve(145)
+            c.text(LEFT+10, c.y+72, '活动表情', 35, TEXT, True)
+            for n, item in enumerate(group):
+                cx = round(222+597*(n+.5)/len(group))
+                c.art(item['image'], cx-59, c.y+9, 118, 126)
+            c.text(RIGHT-10, c.y+72, _amount(goal)+' PT', 36, MINT, True, 'right')
+            c.y += 145
+            c.rule()
+    if scenes:
+        scenes.sort(key=lambda row: row[0])
+        c.section('沉浸式背景', until=650)
+        c.text(RIGHT, c.y-42, _amount(scenes[-1][0])+' PT 集齐', 36, MINT, True, 'right')
+        for start in range(0, len(scenes), 3):
+            c.reserve(239)
+            for j, (points, item) in enumerate(scenes[start:start+3]):
+                x = LEFT+339*j
+                c.art(item['image'], x, c.y, 322, 181)
+                c.text(x+161, c.y+209, _amount(points)+' PT', 34, TEXT, True, 'center')
+            c.y += 243
+
+
 def rewards(c):
     event = c.data.event
     awards, loops = guide_achievements(event)
@@ -150,7 +182,8 @@ def rewards(c):
     if cards or rows or ticket:
         c.section('活动奖励')
         _milestones(c, cards)
-        _thresholds(c, rows)
+        _thresholds(c, [r for r in rows if r[0]['resourceType'] == ITEM])
+        _collectibles(c, rows)
         if ticket:
             _ticket(c, ticket)
     return awards, loops
@@ -186,42 +219,23 @@ def _global_summary(c, rows):
         c.y += 78
 
 
-def _ranking_summary(c, ranking):
-    boards = ranking.songs+2
-    c.section('排名奖励', until=500)
-    fit(c, RIGHT, c.y-42, f'{boards} 个榜单　{ranking.stickers} 款贴纸', 520, 38, MINT, True, 'right')
-    c.reserve(140)
-    c.text(LEFT+16, c.y+31, f'{ranking.songs} 个单曲榜各取最高分', 33, TEXT, True)
-    c.text(RIGHT-16, c.y+31, f'综合榜取 {ranking.songs} 曲最高分之和', 33, TEXT, True, 'right')
-    if ranking.cutoff:
-        c.text(LEFT+16, c.y+97, f'各榜前 {ranking.cutoff:,} 名按最终名次领 1 张', 33, SOFT)
-        c.text(RIGHT-16, c.y+97, f'最多 {boards} 张', 35, MINT, True, 'right')
-        c.y += 66
-    c.y += 74
-
-
-def _prism_rewards(c, tiers):
-    if not tiers:
-        return
-    c.section('单曲榜棱晶', until=530)
-    c.text(RIGHT, c.y-42, '每首歌分别结算', 33, SOFT, align='right')
-    half = (len(tiers)+1)//2
-    c.reserve(76+half*68)
-    for start, x in ((0, LEFT), (half, LEFT+512)):
-        if start >= len(tiers):
-            break
-        c.text(x+14, c.y+31, '名次', 32, SOFT)
-        c.text(x+309, c.y+31, '希望', 32, SOFT, align='right')
-        c.text(x+473, c.y+31, '对应乐队', 32, SOFT, align='right')
-        for i, (first, last, hope, band) in enumerate(tiers[start:start+half]):
-            y = c.y+70+i*68
+def _global_rows(c, rows):
+    groups = {}
+    for points, item in rows:
+        groups.setdefault((item.resource_type, item.id, item.count), []).append((points, item))
+    for i, group in enumerate(groups.values()):
+        for start in range(0, len(group), 4):
+            part = group[start:start+4]
+            item = part[0][1]
+            c.reserve(92)
             if not i%2:
-                c.box((x, y, x+487, y+66), PANEL, 0)
-            label = f'{first:,}' if first == last else f'{first:,}–{last:,}'
-            fit(c, x+14, y+34, label, 228, 32, TEXT, True)
-            c.text(x+309, y+34, str(hope), 34, MINT, True, 'right')
-            c.text(x+473, y+34, str(band), 34, TEXT, True, 'right')
-    c.y += 76+half*68
+                c.box((LEFT, c.y, RIGHT, c.y+90), PANEL, 0)
+            for j, (goal, _) in enumerate(part):
+                fit(c, LEFT+81+156*j, c.y+46, _global_target(goal), 152, 35, TEXT, True, 'center')
+            c.text(685, c.y+46, '每档', 31, SOFT)
+            c.art(item.image, 767, c.y+10, 72, 72, fallback=_ITEMS.get(item.id, item.name))
+            c.text(861, c.y+46, f'×{item.count:,}', 37, MINT, True)
+            c.y += 92
     c.rule()
 
 
@@ -233,22 +247,8 @@ def special_rewards(c):
         return
     if global_rows:
         _global_summary(c, global_rows)
-        for i in range(0, len(global_rows), 2):
-            c.reserve(98)
-            for j, (points, item) in enumerate(global_rows[i:i+2]):
-                x = LEFT+512*j
-                if i % 4 == 0:
-                    c.box((x, c.y, x+487, c.y+96), PANEL, 0)
-                fit(c, x+20, c.y+49, _global_target(points), 190, 38, TEXT, True)
-                c.art(item.image, x+223, c.y+16, 66, 66)
-                label = _ITEMS.get(item.id, item.name)
-                fit(c, x+302, c.y+28, label, 171, 32, SOFT)
-                fit(c, x+302, c.y+70, f'×{item.count:,}', 171, 37, MINT, True)
-            c.y += 98
-        c.rule()
+        _global_rows(c, global_rows)
     ranking = getattr(getattr(c.data, 'extras', None), 'ranking', None)
-    if ranking:
-        _ranking_summary(c, ranking)
     if rank_rows:
         c.section('个人累计 PT 榜贴纸' if ranking else '活动 PT 排名贴纸')
         for i in range(0, len(rank_rows), 4):
@@ -331,8 +331,6 @@ def stickers(c, tracks):
                     c.text(cx, c.y+207, _BANDS[band-1], 34, TEXT, True, 'center')
             c.y += height
             c.rule()
-    if extra.ranking:
-        _prism_rewards(c, extra.ranking.prisms)
 
 
 def _mission_tickets(c, ticket):
@@ -341,44 +339,44 @@ def _mission_tickets(c, ticket):
     c.art(ticket.image, 527, c.y-83, 92, 82)
     c.text(RIGHT, c.y-43, f'道具招募券共 {total} 张', 37, MINT, True, 'right')
     c.reserve(338)
-    c.text(LEFT+16, c.y+32, f'卡池 #{ticket.pool_id}　各项每次 1 张', 34, TEXT, True)
-    c.text(RIGHT-16, c.y+32, '用券至 '+c.stamp(ticket.expires), 33, TEXT, True, 'right')
+    c.text(LEFT+16, c.y+32, '每完成 1 项得 1 张', 34, TEXT, True)
+    c.text(RIGHT-16, c.y+32, f'用于道具奖池 #{ticket.pool_id}', 33, SOFT, align='right')
     c.y += 74
     for i, (label, count) in enumerate(ticket.goals):
         x, y = LEFT+(i%2)*512, c.y+(i//2)*70
         if not (i//2)%2:
             c.box((x, y, x+487, y+68), PANEL, 0)
-        c.text(x+14, y+34, label, 31, SOFT)
-        c.text(x+471, y+34, f'最多 {count} 张', 34, TEXT, True, 'right')
-    c.y += 224
+        c.text(x+14, y+34, label, 32, SOFT)
+        c.text(x+471, y+34, f'上限 {count} 张', 33, MINT, True, 'right')
+    c.y += 14+70*((len(ticket.goals)+1)//2)
     c.rule()
 
 
 def _campaign(c, campaign):
-    c.section('新年特别任务', until=488)
+    c.section('新年特别任务' if c.data.event['id'] == '10' else '限时特别任务', until=488)
     c.text(RIGHT, c.y-42, '截止 '+c.stamp(campaign.closes), 33, SOFT, align='right')
-    c.reserve(672)
-    c.text(LEFT+16, c.y+32, f'分 {len(campaign.days)} 天解锁，每天 9 项', 34, TEXT, True)
-    label = f'SR {campaign.character}  #{campaign.member}　每档 1 张'
-    fit(c, RIGHT-16, c.y+32, label, 600, 34, MINT, True, 'right')
-    c.y += 78
-    for x, label in ((LEFT+16, '解锁时间'), (366, '指定乐队'), (732, '累计登录'), (895, '累计完成')):
-        c.text(x, c.y+30, label, 31, SOFT)
-    c.y += 64
+    c.reserve(840)
+    c.text(LEFT+16, c.y+55, f'{len(campaign.days)} 天解锁，每天 9 项', 35, TEXT, True)
+    card = c.data.master['members'][str(campaign.member)]
+    c.draw_card(card, 690, c.y+7, 72, 96, f'#{campaign.member}')
+    c.text(795, c.y+55, '每档 1 张', 35, MINT, True)
+    c.y += 113
+    for x, label in ((175, '解锁时间'), (465, '指定乐队'), (748, '累计登录'), (942, '累计完成')):
+        c.text(x, c.y+30, label, 32, SOFT, align='center')
+    c.y += 62
     for i, day in enumerate(campaign.days):
         if not i%2:
-            c.box((LEFT, c.y, RIGHT, c.y+67), PANEL, 0)
-        # The campaign crosses the calendar year. Use the same month/day
-        # format on both sides of midnight, in the requested game region.
-        stamp = c.date(day.unlock)[5:16].replace('-', '/')
-        c.text(LEFT+16, c.y+34, stamp, 34, TEXT, True)
-        c.text(366, c.y+34, _BANDS[day.band-1], 32, TEXT, True)
-        c.text(793, c.y+34, f'{i+1} 天', 33, TEXT, True, 'center')
-        c.text(958, c.y+34, f'{day.completed} 项', 34, MINT, True, 'center')
-        c.y += 69
-    c.text(LEFT+16, c.y+44, f'通关指定乐队歌曲 1 至 {campaign.clears} 次，每次达成 1 项', 33, TEXT)
-    c.text(LEFT+16, c.y+101, f'多人演出只编入该团成员，得分评级达到 {campaign.grade} 或以上', 33, TEXT)
-    c.y += 151
+            c.box((LEFT, c.y, RIGHT, c.y+94), PANEL, 0)
+        cy = c.y+48
+        c.text(175, cy, c.date(day.unlock)[5:16].replace('-', '/'), 35, TEXT, True, 'center')
+        logo = c.data.master['bands'][str(day.band)].get('logo')
+        c.art(logo, 336, c.y+4, 258, 88, fallback=_BANDS[day.band-1])
+        c.text(748, cy, f'{i+1} 天', 35, TEXT, True, 'center')
+        c.text(942, cy, f'{day.completed} 项', 35, MINT, True, 'center')
+        c.y += 96
+    c.text(LEFT+16, c.y+41, f'指定乐队歌曲通关 1～{campaign.clears} 次，每次完成 1 项', 33, TEXT)
+    c.text(LEFT+16, c.y+95, f'多人演出仅编入指定乐队成员，评级 {campaign.grade} 以上', 33, TEXT)
+    c.y += 139
     c.rule()
 
 
@@ -390,14 +388,81 @@ def missions(c):
         _campaign(c, extra.campaign)
     if extra.starter:
         c.section('起跑冲刺任务')
-        c.reserve(155)
+        c.reserve(160)
         for i, (goal, item, count) in enumerate(extra.starter):
-            cx = (163, 426, 798)[i]
-            c.text(cx, c.y+31, f'演出 {goal} 次', 32, SOFT, align='center')
-            name = '常规招募券' if item == 2000002 else '开服纪念 SSR 成员必得券'
-            c.text(cx, c.y+93, f'{name} ×{count}', 33, TEXT, True, 'center')
-        c.y += 144
+            cx = LEFT+166+334*i
+            c.text(cx, c.y+30, f'演出 {goal} 次', 34, SOFT, align='center')
+            c.art(extra.starter_icons.get(item), cx-103, c.y+54, 118, 95)
+            c.text(cx+26, c.y+102, f'×{count}', 40, MINT, True)
+        c.y += 158
         c.rule()
+    if extra.prizes and extra.mission_tickets:
+        _item_pool(c, extra)
+
+
+def _item_pool(c, extra):
+    ticket = extra.mission_tickets
+    key = ticket.pool_id
+    c.reserve(242)
+    banner = extra.banners.get((key, c.region.code), extra.banners[key, 'default'])
+    c.art(banner, RIGHT-464, c.y+29, 464, 199)
+    c.y += 27
+    c.section(f'道具奖池 #{key}', until=530)
+    c.text(LEFT, c.y+30, '截止 '+c.stamp(ticket.expires), 34, SOFT)
+    c.y += 105
+    groups, items = {}, {}
+    for prize in extra.prizes:
+        if prize.kind == STICKER:
+            groups.setdefault((prize.rare, prize.count), []).append(prize)
+        else:
+            items[prize.id] = prize
+    has_rare = any(rare for rare, count in groups)
+    for (rare, count), stickers in sorted(groups.items(), reverse=True):
+        title = '稀有贴纸' if rare else '普通贴纸' if has_rare else '贴纸'
+        c.reserve(60)
+        c.text(LEFT+10, c.y+31, title, 34, TEXT, True)
+        c.text(RIGHT-12, c.y+31, f'每款 ×{count:,}', 33, MINT, True, 'right')
+        c.y += 60
+        for start in range(0, len(stickers), 8):
+            row = stickers[start:start+8]
+            width = min(200, WIDTH//len(row))
+            left = LEFT+(WIDTH-len(row)*width)//2
+            c.reserve(width)
+            for n, prize in enumerate(row):
+                c.art(prize.image, left+width*n+4, c.y, width-8, width-8)
+            c.y += width
+        c.rule()
+    if not items:
+        return
+    c.reserve(68)
+    title = '养成素材' if items.keys() <= {3, 5, 6, *range(7, 22)} else '道具'
+    c.text(LEFT+10, c.y+35, title, 34, TEXT, True)
+    c.text(RIGHT-12, c.y+35, '单次获得数量', 31, SOFT, align='right')
+    c.y += 68
+    for i, size in enumerate('大中小'):
+        ids = range(9-i, 22, 3)
+        if not all(key in items and items[key].count < 1000 for key in ids):
+            continue
+        c.reserve(81)
+        if not i%2:
+            c.box((LEFT, c.y, RIGHT, c.y+79), PANEL, 0)
+        c.text(LEFT+12, c.y+40, f'{size}碎片', 33, TEXT, True)
+        for j, key in enumerate(ids):
+            prize = items.pop(key)
+            x = 224+j*163
+            c.art(prize.image, x, c.y+7, 66, 66)
+            fit(c, x+67, c.y+40, f'×{prize.count}', 94, 32, MINT, True)
+        c.y += 81
+    other = sorted(items.values(), key=lambda r: (r.id not in (5, 6), r.id))
+    for start in range(0, len(other), 3):
+        c.reserve(110)
+        for j, prize in enumerate(other[start:start+3]):
+            x = LEFT+338*j
+            c.art(prize.image, x+10, c.y+15, 78, 78)
+            fit(c, x+100, c.y+32, _ITEMS.get(prize.id, prize.name), 222, 32, TEXT, True)
+            fit(c, x+100, c.y+77, f'×{prize.count:,}', 222, 34, MINT, True)
+        c.y += 110
+    c.rule()
 
 
 def _exchange_order(row):
@@ -412,7 +477,9 @@ def shop(c, awards, loops):
     rows = sorted(exchange_summary(c.data.exchange), key=_exchange_order)
     if not rows:
         return
-    c.section('徽章兑换')
+    c.section('徽章兑换', until=535)
+    total_cost = sum(row[2] for row in rows)
+    c.text(RIGHT, c.y-42, f'搬空需 {_amount(total_cost)} 徽章', 36, MINT, True, 'right')
     currency = c.data.event['eventItem']
     image, key = currency['image'], currency['resourceId']
     for loop in loops:
@@ -430,24 +497,37 @@ def shop(c, awards, loops):
             fit(c, x+365, c.y+35, _amount(count), 128, 34, MINT, True)
         c.y += 70
     c.y += 3
-    for start in range(0, len(rows)+1, 3):
+    groups = []
+    items = {item['resourceId']: (item, count, price) for item, count, price in rows if item['resourceType'] == ITEM}
+    for label, ids, unit in [('乐队棱晶', range(28, 33), '每团'),
+                             *((size+'碎片', range(9-i, 22, 3), '每属性') for i, size in enumerate('大中小'))]:
+        if all(key in items for key in ids) and len({items[key][1:] for key in ids}) == 1:
+            groups.append((label, [items[k][0] for k in ids], unit, *items[ids[0]][1:]))
+    combined = {item['resourceId'] for _, group, *_ in groups for item in group}
+    rows = [r for r in rows if r[0]['resourceType'] != ITEM or r[0]['resourceId'] not in combined]
+    for start in range(0, len(rows), 3):
         c.reserve(107)
-        for col in range(3):
-            i = start+col
+        for col, (item, quantity, price) in enumerate(rows[start:start+3]):
             x = LEFT+338*col
-            if i == len(rows):
-                c.box((x, c.y, x+323, c.y+106), '#2e3551', 0)
-                c.text(x+162, c.y+30, '限购合计', 31, TEXT, True, 'center')
-                c.art(image, x+62, c.y+53, 39, 39, fallback='徽章')
-                fit(c, x+110, c.y+75, _amount(sum(row[2] for row in rows)), 200, 37, MINT, True)
-                break
-            if i%2:
+            if (start+col)%2:
                 c.box((x, c.y, x+323, c.y+106), PANEL, 0)
-            item, quantity, price = rows[i]
             c.art(item.get('image'), x+4, c.y+19, 68, 68)
             fit(c, x+79, c.y+29, _label(item), 242, 31, TEXT, True)
             fit(c, x+79, c.y+76, '×'+_amount(quantity), 99, 29, MINT, True)
             c.art(image, x+184, c.y+60, 32, 32, fallback='徽章')
             fit(c, x+220, c.y+76, _amount(price), 100, 30, TEXT, True)
         c.y += 107
+    for n, (label, group, unit, count, cost) in enumerate(groups):
+        c.reserve(90)
+        if not n%2:
+            c.box((LEFT, c.y, RIGHT, c.y+88), PANEL, 0)
+        cy = c.y+45
+        c.text(LEFT+10, cy, label, 33, TEXT, True)
+        for j, item in enumerate(group):
+            c.art(item['image'], 203+j*73, cy-33, 66, 66)
+        c.text(584, cy, unit, 31, SOFT)
+        c.text(819, cy, '×'+_amount(count), 33, MINT, True, 'right')
+        c.art(image, 851, cy-21, 42, 42)
+        c.text(RIGHT-12, cy, _amount(cost), 34, TEXT, True, 'right')
+        c.y += 90
     c.rule()

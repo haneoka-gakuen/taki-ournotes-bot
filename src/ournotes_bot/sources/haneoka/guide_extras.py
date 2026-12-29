@@ -7,9 +7,12 @@ import re
 
 from ...domain.activity_infographic import exact_id, source_date, source_name
 from ...domain.activity_guide import (
-    RankingRewards, challenge_base_rewards, event_special_rewards, event_special_rewards_pending, ranking_rewards,
+    ITEM, MEMBER, STICKER, SUPPORT, RankingRewards, event_special_rewards, event_special_rewards_pending,
+    positive, ranking_rewards,
 )
-from ...domain.guide_missions import Campaign, TicketMissions, event_tickets, new_year_campaign, starter_missions
+from ...domain.guide_missions import (
+    Campaign, TicketMissions, campaign_groups, event_tickets, mission_currency, new_year_campaign, starter_missions,
+)
 from ...domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..errors import ChartDataError
 from .catalog_assets import asset_url
@@ -41,10 +44,84 @@ class GuideExtras:
     mission_totals: tuple[int, int] | None = None
     pending: bool = False
     ranking: RankingRewards | None = None
-    challenge: tuple[int, tuple[tuple[int, int], ...]] | None = None
     mission_tickets: TicketMissions | None = None
     campaign: Campaign | None = None
     starter: tuple[tuple[int, int, int], ...] = ()
+    starter_icons: dict[int, str] = field(default_factory=dict)
+    acquisition: dict[tuple[int, int], str] = field(default_factory=dict)
+    prizes: tuple['PoolPrize', ...] = ()
+
+
+def _pool_banners(pool, data, banners):
+    key, base = pool['id'], pool['image']
+    data.image(base)
+    if data.identity['server'] == 'intl':
+        variants = pool.get('imageVariants', {}).get(base, {})
+        for region, language in _LANGUAGES.items():
+            path = variants.get(language)
+            if path and path == base.removesuffix('.png') + f'({language}).png':
+                data.image(path)
+                banners[key, region] = path
+
+
+@dataclass(frozen=True)
+class PoolPrize:
+    kind: int
+    id: int
+    count: int
+    image: str
+    name: str
+    rare: bool
+
+
+def _item_prizes(pool, data):
+    """Keep each catalogue identity, including equal IDs across different kinds."""
+    rows = {}
+    for group in pool['rates']:
+        for prize in group['prizes']:
+            kind, ident, count = (positive(prize[field]) for field in ('resourceType', 'resourceId', 'count'))
+            name = source_name(prize['name'])
+            if (kind not in (ITEM, STICKER) or not name or not prize['image']
+                    or (kind, ident) in rows or len(rows) >= 64):
+                raise ValueError('invalid item pool prize')
+            data.image(prize['image'])
+            rare = kind == STICKER and name.endswith(('(レア)', '（レア）'))
+            rows[kind, ident] = PoolPrize(kind, ident, count, prize['image'], name, rare)
+    if not rows:
+        raise ValueError('empty item pool')
+    if data.event['id'] == '10':
+        expected = {(STICKER, n) for n in range(302, 315)} | {(ITEM, n) for n in (3, 5, 6, *range(7, 22))}
+        if rows.keys() != expected:
+            raise ValueError('incomplete New Year prize list')
+    return tuple(rows[key] for key in sorted(rows))
+
+
+def _ticket_pool(event, currency, identity, resource, check_cancelled):
+    """An index row has no ticket ID. Resolve concurrent ticket pools before choosing one."""
+    entries = resource('gacha', identity, 8_000_000)['entries']
+    if not isinstance(entries, dict) or len(entries) > 2000:
+        raise ValueError('invalid activity gacha index')
+    start, end = source_date(event['startAt']), source_date(event['endAt'])
+    candidates = [(key, row) for key, row in entries.items() if row.get('category') == 'ticket'
+                  and source_date(row.get('startAt')) == start
+                  and (source_date(row.get('endAt')) or 0) >= end]
+    if len(candidates) > 12:
+        raise ValueError('too many matching ticket pools')
+    matches = []
+    for key, row in candidates:
+        check_cancelled()
+        if exact_id(row['id']) != key:
+            raise ValueError('mismatched ticket index')
+        pool = resource('gacha/'+key, identity)
+        if (pool['id'] != key or pool['image'] != row['image'] or pool['category'] != 'ticket'
+                or source_date(pool['startAt']) != start
+                or source_date(pool['endAt']) != source_date(row['endAt'])):
+            raise ValueError('mismatched ticket detail')
+        if (pool.get('ticketItem') or {}).get('id') == currency:
+            matches.append(pool)
+    if len(matches) > 1:
+        raise ValueError('ambiguous activity ticket pool')
+    return matches[0] if matches else None
 
 
 def _reviewed_trial(event, server, master):
@@ -174,8 +251,28 @@ def guide_extras(data, resource, check_cancelled):
         except _DATA_ERRORS as exc:
             ranking, pending = None, True
             logger.warning('Challenge ranking rewards pending type=%s', type(exc).__name__)
-    banners, ticket = {}, None
-    for link in (event.get('recruitments') or [])[:12]:
+    # Only the tenth event has a reviewed completeness contract. Discover
+    # corresponding mechanisms in later releases independently of their IDs.
+    required = event.get('id') == '10' and event.get('eventType') == CHALLENGE_EVENT
+    banners, ticket, acquisition = {}, None, {}
+    links = (event.get('recruitments') or [])[:12]
+    for kind, collection, id_key in ((MEMBER, 'cards', 'cardId'), (SUPPORT, 'support-cards', 'supportCardId')):
+        try:
+            refs = {positive(r['resourceId']) for link in links for r in link.get('featured', ())
+                    if r.get('pickup') is True and r.get('resourceType') == kind}
+            if not refs:
+                continue
+            cards = resource(collection, identity, 8_000_000)
+            for ident in sorted(refs):
+                card = cards[str(ident)]
+                if card[id_key] != ident:
+                    raise ValueError('mismatched featured card')
+                acquisition[kind, ident] = card['type']
+        except _DATA_ERRORS as exc:
+            check_cancelled()
+            logger.warning('Activity card categories pending type=%s', type(exc).__name__)
+            pending = True
+    for link in links:
         try:
             key = exact_id(link['id'])
             if server != 'intl' and not (reviewed and key == '36'):
@@ -187,12 +284,7 @@ def guide_extras(data, resource, check_cancelled):
                     or not end or source_date(pool['endAt']) != end):
                 raise ValueError('mismatched activity recruitment')
             if server == 'intl':
-                versions = pool.get('imageVariants', {}).get(base, {})
-                for region, language in _LANGUAGES.items():
-                    path = versions.get(language)
-                    if path and path == base.removesuffix('.png') + f'({language}).png':
-                        asset_url(path, identity['releaseId'])
-                        banners[key, region] = path
+                _pool_banners(pool, data, banners)
             if reviewed and key == '36' and pool['category'] == 'ticket':
                 item = pool['ticketItem']
                 if item['id'] == 2000019 and item['image'].startswith(f'/assets/{server}/'):
@@ -203,44 +295,58 @@ def guide_extras(data, resource, check_cancelled):
             pending = True
             logger.warning('Activity recruitment detail pending type=%s', type(exc).__name__)
     extra = GuideExtras(banners, premium, ranks, stickers, ticket, (300000, 300000) if reviewed else None,
-                        pending, ranking)
-    new_year = event.get('id') == '10' and event.get('eventType') == CHALLENGE_EVENT
-    if ranking or new_year:
-        try:
-            extra = replace(extra, challenge=challenge_base_rewards(event))
-        except _DATA_ERRORS as exc:
-            logger.warning('Challenge base rewards pending type=%s', type(exc).__name__)
-            extra = replace(extra, pending=True)
-    if not new_year:
+                        pending or (required and not ranking), ranking, acquisition=acquisition)
+    start, end = source_date(event.get('startAt')), source_date(event.get('endAt'))
+    if (event.get('eventType') != CHALLENGE_EVENT or type(start) is not int
+            or type(end) is not int or not 0 < start < end):
         return extra
-    if not ranking or not ranking.prisms:
-        extra = replace(extra, pending=True)
-    # These three campaigns have different counters and deadlines. Only
-    # request their public same-release data for the corresponding event.
     try:
-        pool = resource('gacha/49', identity)
-        tickets = event_tickets(event, pool)
-        if tickets.image:
-            data.image(tickets.image)
-        extra = replace(extra, mission_tickets=tickets)
+        currency = mission_currency(event, data.master)
+        pool = _ticket_pool(event, currency, identity, resource, check_cancelled) if currency else None
+        if pool and not required:
+            kinds = {p['resourceType'] for group in pool['rates'] for p in group['prizes']}
+            if kinds and kinds <= {MEMBER, SUPPORT}:
+                pool = None
+        if pool:
+            tickets = event_tickets(event, pool)
+            if tickets.image:
+                data.image(tickets.image)
+            extra = replace(extra, mission_tickets=tickets)
+            _pool_banners(pool, data, banners)
+            banners[tickets.pool_id, 'default'] = pool['image']
+            extra = replace(extra, prizes=_item_prizes(pool, data))
+        elif required:
+            raise ValueError('missing New Year ticket pool')
     except _DATA_ERRORS as exc:
         check_cancelled()
         logger.warning('Event mission tickets pending type=%s', type(exc).__name__)
         extra = replace(extra, pending=True)
     try:
         entries = resource('missions', identity, 4_000_000)['entries']
+        daily, starter = campaign_groups(entries, event)
     except _DATA_ERRORS as exc:
         check_cancelled()
         logger.warning('Limited missions pending type=%s', type(exc).__name__)
         return replace(extra, pending=True)
-    try:
-        extra = replace(extra, campaign=new_year_campaign(entries, event, data.master))
-    except _DATA_ERRORS as exc:
-        logger.warning('New Year missions pending type=%s', type(exc).__name__)
-        extra = replace(extra, pending=True)
-    try:
-        extra = replace(extra, starter=starter_missions(entries, event))
-    except _DATA_ERRORS as exc:
-        logger.warning('Start dash missions pending type=%s', type(exc).__name__)
+    if daily:
+        try:
+            campaign = new_year_campaign(entries, event, data.master, daily)
+            extra = replace(extra, campaign=campaign)
+        except _DATA_ERRORS as exc:
+            logger.warning('Staggered campaign pending type=%s', type(exc).__name__)
+            extra = replace(extra, pending=True)
+    if starter:
+        try:
+            goals = starter_missions(entries, event, starter)
+            icons = {r['resourceId']: r['image'] for row in entries.values()
+                     if row['kind'] == 'limited-mission' and row['groupId'] == starter for r in row['rewards']}
+            for path in icons.values():
+                if not data.image(path):
+                    raise ValueError('missing starter ticket icon')
+            extra = replace(extra, starter=goals, starter_icons=icons)
+        except _DATA_ERRORS as exc:
+            logger.warning('Start dash missions pending type=%s', type(exc).__name__)
+            extra = replace(extra, pending=True)
+    if required and not (extra.campaign and extra.starter):
         extra = replace(extra, pending=True)
     return extra

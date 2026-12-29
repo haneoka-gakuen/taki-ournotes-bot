@@ -190,6 +190,10 @@ class Event10BonusTests(unittest.TestCase):
         self.assertEqual(tasks.days[-1].unlock, 1000+4*86400000)
         self.assertEqual(tasks.closes, event['endAt'][0])
         self.assertEqual([r[0] for r in starter_missions(entries, event)], [1, 2, 3])
+        mixed = {k: dict(v, startAt=[100000000]) for k, v in entries.items()}
+        mixed['start-1']['startAt'] = [500]
+        with self.assertRaises(ValueError):
+            starter_missions(mixed, dict(startAt=[100000000]))
         for field in (dict(releaseDay=5), dict(goal=9), dict(staggered=False), dict(endAt=[0])):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 new_year_campaign({**entries, 'day-1-0': dict(entries['day-1-0'], **field)}, event, master)
@@ -221,6 +225,100 @@ class Event10BonusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             event_tickets(event, pool)
 
+    def test_future_item_pool_is_matched_by_ticket_and_prizes_are_not_numbered_by_event(self):
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
+        from ournotes_bot.sources.haneoka.guide_extras import guide_extras
+        from ournotes_bot.rendering.guide_rewards import _item_pool
+
+        root = '/assets/jp/Assets/AddressableResources/'
+        image = root+'Item/common/item_icon_star.png'
+        raw = dict(_id=5, _eventId=17, _missionType=76, _achievementCount=1, _missionRewardIds=[15])
+        reward = dict(sourceId=5, sourceTable='MasterEventMission', resourceType=1, resourceCount=1,
+                      resourceId=700, rewardId=15,
+                      resourceRaw=dict(_id=15, _resourceId=700, _resourceType=1, _resourceCount=1),
+                      reward=dict(resourceId=700, resourceType=1, count=1))
+        event = dict(id='17', title=['fixture'], eventType=1, startAt=[1000], endAt=[9000], rewards=[],
+                     missions=[dict(sourceId=5, sourceTable='MasterEventMission', raw=raw, rewards=[reward])])
+        identity = {'server': 'jp', 'releaseId': 'r-'+'a'*20}
+        source = dict(eventId=17, sourceId=5, missionType=76, achievementCount=1)
+        master = {'events': {'17': {'tables': {'MasterEventMission': [source]}}}}
+        data = InfographicData(event, None, (), master, identity, {})
+        pools = {key: dict(id=key, startAt=[1000], endAt=[11000], category='ticket',
+                           image=root+f'Gacha/Banner/gacha_banner_{key}.png') for key in ('61', '64')}
+        prizes = [dict(resourceType=kind, resourceId=key, count=count, image=image, name=[title])
+                  for kind, key, count, title in ((17, 7, 2, 'new(レア)'), (17, 9, 1, 'another'), (1, 7, 72, 'item'))]
+        resources = {'gacha': dict(entries=pools), 'stickers': dict(entries={}), 'missions': dict(entries={}),
+                     'gacha/61': dict(pools['61'], ticketItem={'id': 701}),
+                     'gacha/64': dict(pools['64'], ticketItem={'id': 700, 'image': image}, rates=[dict(prizes=prizes)])}
+
+        def capture():
+            def resource(path, pinned, *args):
+                self.assertEqual(pinned, identity)
+                return resources[path]
+            return guide_extras(data, resource, lambda: None)
+
+        result = capture()
+        self.assertFalse(result.pending)
+        self.assertEqual(result.mission_tickets.pool_id, '64')
+        self.assertEqual(result.mission_tickets.goals, (('通关演出', 1),))
+        self.assertEqual(len(result.prizes), 3)
+        self.assertTrue(next(r for r in result.prizes if r.kind == 17 and r.id == 7).rare)
+        canvas = Mock(y=0, region=SimpleNamespace(code='jp'))
+        canvas.stamp.return_value = '12/31 23:59'
+        with patch('ournotes_bot.rendering.guide_rewards.fit') as fit:
+            _item_pool(canvas, result)
+        self.assertIn('每款 ×2', [a.args[2] for a in canvas.text.call_args_list])
+        self.assertIn('×72', [a.args[3] for a in fit.call_args_list])
+        with patch.dict(resources['gacha/64'], rates=[dict(prizes=[dict(resourceType=2)])]):
+            card_pool = capture()
+            self.assertFalse(card_pool.pending)
+            self.assertIsNone(card_pool.mission_tickets)
+        # An incomplete list must not hide otherwise validated ticket objectives.
+        prizes.append(prizes[0])
+        bad = capture()
+        self.assertTrue(bad.pending)
+        self.assertFalse(bad.prizes)
+        self.assertEqual(bad.mission_tickets, result.mission_tickets)
+        prizes.pop()
+        resources['gacha/61']['ticketItem']['id'] = 700
+        ambiguous = capture()
+        self.assertTrue(ambiguous.pending)
+        self.assertIsNone(ambiguous.mission_tickets)
+        resources['gacha/61']['ticketItem']['id'] = 701
+        source['achievementCount'] = 2
+        self.assertTrue(capture().pending)
+        self.assertFalse(capture().prizes)
+
+    def test_only_current_staggered_tasks_and_new_starter_groups_qualify(self):
+        from ournotes_bot.domain.guide_missions import campaign_groups
+        event = dict(startAt=[500000000], endAt=[900000000])
+        rows = {'a': dict(event, kind='limited-mission', groupId=88, groupCategory=2, staggered=True, missionType=79),
+                'b': dict(kind='limited-mission', groupId=89, groupCategory=17, missionType=167,
+                          startAt=[499999999], endAt=[0])}
+        self.assertEqual(campaign_groups(rows, event), (88, 89))
+        with self.assertRaises(ValueError):
+            campaign_groups(dict(rows, c=dict(rows['a'], groupId=90)), event)
+        rows['a']['endAt'] = [900000001]
+        rows['b']['startAt'] = [1]
+        self.assertEqual(campaign_groups(rows, event), (None, None))
+
+    def test_complete_base_is_added_once_and_partial_axes_keep_the_card_bonus(self):
+        rows = effect_set()
+        for kind in (0, 2):
+            card = effect(2, 'band', 1, kind, (3000, 3500, 4000, 4500, 5000))
+            card['raw'].update(_bandId=0, _memberCardId=93)
+            card['targets'] = {'memberCard': dict(resourceId=93, resourceType=2, image='', name=['m'])}
+            rows.append(card)
+        for effects, percent in ((rows, '100%'), (rows[1:], '50%')):
+            canvas = Mock(y=0)
+            canvas.data.event = {'id': '10', 'effects': effects}
+            canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
+            with patch('ournotes_bot.rendering.activity_infographic.wash'), \
+                 patch('ournotes_bot.rendering.activity_infographic.fit') as fit, \
+                 patch('ournotes_bot.rendering.activity_infographic.band_mark'):
+                _bonus_rows(canvas)
+            self.assertEqual(next(c.args[3] for c in fit.call_args_list if c.args[1] == 967), percent)
+
     def test_universe_and_condition_guards(self):
         rows = effect_set()
         self.assertNotIn((2, 'band'), full_bonus_targets(
@@ -239,7 +337,7 @@ class Event10BonusTests(unittest.TestCase):
         groups = full_bonus_targets(changed, range(1, 6), 10)
         self.assertNotEqual(groups[2, 'band'], groups[3, 'band'])
 
-    def test_renderer_uses_two_all_labels_not_twenty_marks(self):
+    def test_renderer_shows_each_band_and_attribute_once(self):
         canvas = Mock(y=0)
         canvas.data.event = {'id': '10', 'effects': effect_set()}
         canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
@@ -248,8 +346,9 @@ class Event10BonusTests(unittest.TestCase):
              patch('ournotes_bot.rendering.activity_infographic.attribute') as attr, \
              patch('ournotes_bot.rendering.activity_infographic.band_mark') as band:
             _bonus_rows(canvas)
-        self.assertEqual([call.args[3] for call in fit.call_args_list if str(call.args[3]).endswith('ALL')],
-                         ['全部乐队 ALL', '全部属性 ALL'])
+        self.assertFalse(any(str(call.args[3]).endswith('ALL') for call in fit.call_args_list))
+        self.assertEqual(canvas.art.call_count, 5)
+        self.assertEqual(canvas.data.attribute.call_count, 5)
         attr.assert_not_called()
         band.assert_not_called()
 
@@ -556,7 +655,7 @@ class Event10BonusTests(unittest.TestCase):
         days = [SimpleNamespace(completed=n) for n in (8, 16, 24, 32, 40)]
         campaign = SimpleNamespace(member=11, days=days)
         member = dict(id=11, rarity=3, image='member-11')
-        data = SimpleNamespace(event={}, exchange=None, master={'members': {'11': member}},
+        data = SimpleNamespace(event={'id': '10'}, exchange=None, master={'members': {'11': member}},
                                extras=SimpleNamespace(ticket=None, campaign=campaign))
         canvas = Mock(data=data, y=0)
         with patch.object(rewards, 'guide_achievements', return_value=([], [])), \

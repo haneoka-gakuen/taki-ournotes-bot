@@ -8,7 +8,7 @@ from ..domain.activity_infographic import source_date, source_name
 from ..domain.info_catalog import CHALLENGE_EVENT, TRIAL_EVENT
 from ..domain.regions import REGIONS
 from ..domain.trial_route import trial_steps
-from .guide_canvas import InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
+from .guide_canvas import GOLD, InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
 from .guide_rewards import missions, rewards, shop, special_rewards, stickers
 from .haneoka_theme import font, lines
 from .image_output import encode_image, reclaim_after_render
@@ -47,25 +47,6 @@ def _track_rows(c, tracks):
             c.level(695+index*89, cy, index, value)
         c.y += h
         c.rule()
-
-
-def _challenge_yields(c):
-    if not c.data.extras.challenge:
-        return
-    cost, rewards = c.data.extras.challenge
-    c.section('挑战演出基础收益', until=704)
-    c.text(RIGHT, c.y-42, f'每 {cost:,} CP', 35, MINT, True, 'right')
-    c.reserve(210)
-    for i, title in enumerate(('评级', 'PT', '徽章')):
-        y = c.y+i*68
-        if i == 1:
-            c.box((LEFT, y, RIGHT, y+66), PANEL, 0)
-        c.text(LEFT+16, y+34, title, 33, SOFT, True)
-        for j, (label, values) in enumerate(zip(('D', 'C', 'B', 'A', 'S', 'SS'), rewards, strict=True)):
-            value = label if not i else f'{values[i-1]:,}'
-            c.text(224+j*148, y+34, value, 34, MINT if j == 5 else TEXT, True, 'center')
-    c.y += 210
-    c.rule()
 
 
 def _route(c):
@@ -153,16 +134,29 @@ def _bonus_rows(c):
     if isinstance(bands, dict) and len(bands) != len(band_ids):
         band_ids = ()
     full_targets = full_bonus_targets(effects, band_ids, c.data.event['id'])
-    for first, last in bonus_levels(effects):
+    levels = bonus_levels(effects)
+    summed = all(set(dict(full_targets.get((role, target), ()))) == {0, 2}
+                 for role in (MEMBER, SUPPORT) for target in ('band', 'attribute'))
+    for first, last in sorted(levels, key=lambda pair: (
+            {'memberCard': 0, 'supportCard': 0, 'band': 1, 'attribute': 2}[pair[0].target], pair[0].id)):
         if first.target in ('memberCard', 'supportCard'):
             target = ('cards', 0)
         elif (first.card_type, first.target) in full_targets:
             target = (first.target+'-all', full_targets[first.card_type, first.target])
         else:
             target = (first.target, first.id)
-        group = grouped.setdefault((target, _bonus_values(first), _bonus_values(last)), {MEMBER: [], SUPPORT: []})
+        start, end = _bonus_values(first), _bonus_values(last)
+        if summed and target[0] == 'cards':
+            base = [dict(full_targets[first.card_type, key]) for key in ('band', 'attribute')]
+            def total(values, index):
+                return tuple(None if value is None else value+sum(axis[channel][index]/100 for axis in base)
+                             for value, channel in zip(values, (0, 2)))
+            start, end = total(start, 0), total(end, -1)
+        group = grouped.setdefault((target, start, end), {MEMBER: [], SUPPORT: []})
         group[first.card_type].append(first)
-    c.section('活动加成')
+    c.section('活动加成', until=635)
+    if summed:
+        c.text(RIGHT, c.y-42, '单卡合计加成', 34, MINT, True, 'right')
     c.reserve(106)
     wash(c, (LEFT, c.y, WIDTH, 106), ('#303858', '#423656', '#2a314e'))
     for x, title, note in ((190, '成员卡', 'PT 与综合力'), (530, '留影卡', '徽章与综合力')):
@@ -172,8 +166,14 @@ def _bonus_rows(c):
     c.text(879, c.y+54, '→', 35, SOFT, align='center')
     c.text(967, c.y+54, '满档', 32, MINT, True, 'center')
     c.y += 106
+    base_shown = False
     for row_index, ((target, start, end), roles) in enumerate(grouped.items()):
         cards = target[0] == 'cards'
+        if summed and not cards and not base_shown:
+            base_shown = True
+            c.reserve(68)
+            c.text(LEFT+12, c.y+34, '基础加成', 34, SOFT, True)
+            c.y += 68
         h = 162*max((len(group)+1)//2 for group in roles.values()) if cards else 96
         c.reserve(h)
         cy = c.y+h//2
@@ -192,8 +192,18 @@ def _bonus_rows(c):
         else:
             center = 380 if all(roles.values()) else 190 if roles[MEMBER] else 530
             if target[0] in ('band-all', 'attribute-all'):
-                label = '全部乐队 ALL' if target[0] == 'band-all' else '全部属性 ALL'
-                fit(c, center, cy, label, 280, 36, TEXT, True, 'center')
+                for j, entry in enumerate(sorted(roles[MEMBER] or roles[SUPPORT], key=lambda row: row.id)):
+                    cx = center+(j-2)*(130 if all(roles.values()) else 56)
+                    if target[0] == 'band-all':
+                        w = 121 if all(roles.values()) else 54
+                        c.art(bands[str(entry.id)].get('logo') or entry.image, cx-w//2, cy-42, w, 84, fallback=entry.name)
+                    else:
+                        size = 68 if all(roles.values()) else 50
+                        url = c.data.attribute(entry.id)
+                        if url:
+                            c.artwork.append((url, (size, size), cx-size//2, cy-size//2, 0, ''))
+                        else:
+                            attribute(c, entry.id, cx-size//2, cy, size)
             elif target[0] == 'band':
                 entry = (roles[MEMBER] or roles[SUPPORT])[0]
                 band_mark(c, entry.name, center-92, cy, 184, 76, entry.id)
@@ -214,7 +224,10 @@ def _teams(c, tracks):
     data = c.data
     if not data.scores:
         return
-    c.section('模拟配队')
+    c.section('模拟配队', until=451)
+    total = sum(row['score'] for row in data.scores)
+    title = '理论最高分' if all(row['proven'] for row in data.scores) else '模拟最高分'
+    c.text(RIGHT, c.y-43, f'{title}  {total:,}', 42, MINT, True, 'right')
     master = data.master
     songs = {track.id: track for track in tracks}
     for n, team in enumerate(formations(data.scores, tracks)):
@@ -275,6 +288,59 @@ def _pickups(c, pool, x, y, width):
     return y+94
 
 
+def _limited_pickups(c, pool, x, y):
+    cards = [r for r in pool.get('featured', ()) if r.get('pickup') is True and r['resourceType'] in (MEMBER, SUPPORT)]
+    categories = c.data.extras.acquisition
+    if not cards or any(categories.get((r['resourceType'], r['resourceId'])) not in ('dreamfes', 'limited')
+                        for r in cards):
+        return _pickups(c, pool, x, y, 484)
+    groups = []
+    for kind, label, color in (('dreamfes', 'Fes 限定', GOLD), ('limited', '活动限定', MINT)):
+        rows = [sorted((r for r in cards if r['resourceType'] == role
+                        and categories[role, r['resourceId']] == kind), key=lambda r: r['resourceId'])
+                for role in (MEMBER, SUPPORT)]
+        if any(rows):
+            groups.append((label, color, rows, max(map(len, rows))))
+    columns = sum(group[3] for group in groups)
+    if columns > 5 or any(n*484 < columns*160 for _, _, _, n in groups):
+        return _pickups(c, pool, x, y, 484)
+    pitch = 484/columns
+    left = x
+    c.reserve(y-c.y+370)
+    bottom = y
+    for label, color, rows, n in groups:
+        width = round(n*pitch)
+        c.box((left+2, y, left+width-3, y+50), '#392e40' if color == GOLD else '#223541', 0)
+        c.text(left+width//2, y+25, label+' UP', 30, color, True, 'center')
+        top = y+64
+        for role, row in zip((MEMBER, SUPPORT), rows):
+            if not row:
+                continue
+            w = 80 if role == MEMBER else min(139, int(pitch)-12)
+            h = 107 if role == MEMBER else round(w*9/16)
+            for j, card in enumerate(row):
+                cx = left+round(width*(j+.5)/len(row))
+                c.draw_card(card, cx-w//2, top, w, h, '')
+                c.text(cx, top+h+22, f"#{card['resourceId']}", 29, TEXT, True, 'center')
+            top += h+51
+        bottom = max(bottom, top)
+        left += width
+    return bottom
+
+
+def _pool_panel(c, pool, x, path):
+    c.reserve(650)
+    top = c.y
+    c.text(x, top+27, '#'+str(pool['id']), 38, MINT, True)
+
+    def short_date(key):
+        return c.date(source_date(pool[key]))[5:16].replace('-', '/')
+    stamp = short_date('startAt')+' – '+short_date('endAt')
+    fit(c, x+484, top+27, stamp, 403, 32, SOFT, True, 'right')
+    c.art(path, x, top+61, 484, 207, fallback=source_name(pool.get('title')))
+    return _limited_pickups(c, pool, x, top+280)
+
+
 def _pools(c):
     pools = c.data.event.get('recruitments') or []
     if not pools:
@@ -290,6 +356,9 @@ def _pools(c):
             x = LEFT+516*i
             key = str(pool['id'])
             path = c.data.extras.banners.get((key, c.region.code), pool.get('image'))
+            if source_date(pool.get('startAt')) and source_date(pool.get('endAt')):
+                bottom = max(bottom, _pool_panel(c, pool, x, path))
+                continue
             w, h = (420, 180) if single else (484, 207)
             c.art(path, x, c.y if single else c.y+56, w, h, fallback=source_name(pool.get('title')))
             if single:
@@ -315,7 +384,6 @@ def render_infographic(period, data, *, load):
         tracks = guide_tracks(data.master, data.event) if data.master else ()
         stickers(canvas, tracks)
         _track_rows(canvas, tracks)
-        _challenge_yields(canvas)
         _route(canvas)
         _bonus_rows(canvas)
         _teams(canvas, tracks)

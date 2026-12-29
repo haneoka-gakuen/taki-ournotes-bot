@@ -590,7 +590,7 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap,
     status = "success" if len(nets) == len(rows) and not shortened else "partial" if partial else "no_history"
     return replace(result, rows=ranked, status=status, trends=tuple(trends),
                    blocks=(_chase(ranked, trends, target, end),),
-                   start_ms=begin if any(s.score is not None for s in timeline.get(begin, {}).values()) else None,
+                   start_ms=begin if any(row.start_ap is not None for row in ranked) else None,
                    end_ms=end)
 
 

@@ -33,6 +33,12 @@ class PointBoard:
             for line in self.lines:
                 now = '—' if line.score is None else f'{line.score:,} PT'
                 fields = [f'T{line.position}　{now}']
+                if line.score is None:
+                    for stamp, value in reversed(line.samples):
+                        if value is not None:
+                            at = datetime.fromtimestamp(stamp/1000, region.tz).strftime('%m/%d %H:%M:%S')
+                            fields.append(f'历史观测 {at}　{value:,} PT')
+                            break
                 if line.forecast is not None:
                     fields.append(f'预计终榜约 {line.forecast:,} PT')
                 if line.gain is not None:

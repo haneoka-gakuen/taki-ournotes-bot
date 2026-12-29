@@ -135,12 +135,13 @@ def _timeline(event, position, before, snapshot, data):
     _require(isinstance(rows, list) and len(rows) <= 256 and "nextBefore" in data)
     result = []
     previous = before
+    through = min(event.end_ms, int(snapshot.fetched_at * 1000) + 1000)
     for row in rows:
         _require(isinstance(row, dict) and "score" in row)
         at = row.get("atMs")
         _require(type(at) is int and at > 0 and (previous is None or at < previous))
         previous = at
-        if event.start_ms <= at <= event.end_ms:
+        if event.start_ms <= at <= through:
             result.append((at, _number(row["score"])))
     cursor = data["nextBefore"]
     _require(cursor is None or rows and type(cursor) is int and cursor == previous)

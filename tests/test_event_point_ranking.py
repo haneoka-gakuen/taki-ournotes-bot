@@ -595,9 +595,12 @@ class CombinedPointsTests(unittest.TestCase):
         import time
 
         def fetch(url, limit, timeout):
-            if '/points/ranking?' in url and 'start=9901' not in url:
-                time.sleep(timeout)
-                raise TimeoutError()
+            if '/points/ranking?' in url:
+                if 'start=9901' not in url:
+                    time.sleep(timeout)
+                    raise TimeoutError()
+                if timeout < .075:
+                    raise TimeoutError()
             return self.fetch(url, limit, timeout)
 
         self.source.deadline = lambda: time.monotonic() + 1.2

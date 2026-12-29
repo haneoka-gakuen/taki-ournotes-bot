@@ -512,7 +512,8 @@ def paint(sheet, card_face):
         groups.append((y, group))
         count = max(len(board['rows']) for board in group)
         if page.get('grouped'):
-            y += (220 if spread else 157) + max(b.get('insightHeight', 0) for b in group)
+            y += 220 if spread else 157
+        y += max(b.get('insightHeight', 0) for b in group)
         y += (0 if page['arena'] else 141) + row_height * count
     note_size, line_height = (46, 62) if page['arena'] else (31, 45)
     notes = [line for note in page.get('notes', ()) for line in wrap(note, sheet.width - 94, note_size)]

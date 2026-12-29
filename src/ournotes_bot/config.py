@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .domain.ranking_scores import DEFAULT_SONG_SCORE_LIMIT
+
 
 _SOURCE_CANDIDATE = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = _SOURCE_CANDIDATE if (_SOURCE_CANDIDATE / "pyproject.toml").is_file() else None
@@ -118,7 +120,7 @@ class Settings:
     cutoff_sampling_servers: tuple[str, ...] = ("jp", "tw", "kr", "en")
     cutoff_sampling_interval: int = 300
     cutoff_history_min_free_mb: int = 512
-    cutoff_score_display_limit: int = 30_000_000
+    cutoff_score_display_limit: int = DEFAULT_SONG_SCORE_LIMIT
     cutoff_source: str = "tracker"
     moenotes_open_secret: str = field(default="", repr=False)
     moenotes_open_history_file: Path | None = None
@@ -178,7 +180,7 @@ class Settings:
         if arena_sampling and not arena_history:
             raise ValueError("OURNOTES_ARENA_SAMPLING requires OURNOTES_ARENA_HISTORY")
         cutoff_source = os.getenv("OURNOTES_CUTOFF_SOURCE", "haneoka").strip()
-        cutoff_score_display_limit = int(os.getenv("OURNOTES_CUTOFF_SCORE_DISPLAY_LIMIT", "30000000"))
+        cutoff_score_display_limit = int(os.getenv("OURNOTES_CUTOFF_SCORE_DISPLAY_LIMIT", str(DEFAULT_SONG_SCORE_LIMIT)))
         if cutoff_score_display_limit <= 0:
             raise ValueError("OURNOTES_CUTOFF_SCORE_DISPLAY_LIMIT must be positive")
         chart_source = os.getenv("OURNOTES_CHART_SOURCE", "haneoka").strip()

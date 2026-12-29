@@ -14,6 +14,7 @@ from .haneoka_theme import ATTRIBUTE_MARK, RARITY
 from .html_sheet import HtmlSheet
 from .night_board import rank_suffix
 from .ranking_header import decorate_event
+from .ranking_insights import artwork
 from .ranking_profiles import profile_budget, roster_profiles
 from .ranking_html_assets import attach, region_hours, resolve
 
@@ -190,6 +191,12 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
                     "cover": attach(files, assets.get(jacket)) if jacket else None}
         observed = getattr(board, "observed_ms", None) or board.fetched_ms
         rows = []
+        saved = answer.missing_history(board)
+        history = artwork((saved,), files) if saved else {}
+        if saved and not any(board.score(p) is not None for p in ranks):
+            model["boards"].append(dict(title=song["title"] if song else "总榜", song=song, rows=[],
+                                        status="", **_clock(None, None), **history))
+            continue
         if reason := answer.unavailable_song(board):
             label = "数据已过期" if reason == "stale" else "暂未获取"
             model["boards"].append(dict(title=f"{label}　{song['title']}", song=song, rows=[],
@@ -200,12 +207,11 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
             rank = board.display_ranks[p - 1] if p <= len(board.display_ranks) else None
             rows.append(dict(position=p, rank=rank, suffix=rank_suffix(rank),
                              profileId=board.player_id(p), name=board.player_name(p) or "",
-                             score=_exact(score), abnormal=bool(not total and score is not None
-                                                                and score > answer.score_display_limit),
+                             score=_exact(score), abnormal=answer.abnormal_score(board, score),
                              gap=_exact(answer.gap(board, p)), thumbnail=profiles.get((board.player_id(p), _thumbnails(detail))),
                              **_changes(stats, p), **_identity(detail, catalogs, art)))
         model["boards"].append(dict(title="活动积分榜" if points else song["title"] if song else "总榜", song=song, rows=rows,
-                                    status="", **_clock(stats, observed)))
+                                    status="", **_clock(stats, observed), **history))
     model["notes"] = []
     return _sheet(model, files)
 
@@ -218,7 +224,7 @@ def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, time
             return
     boards = ((answer.total,) if answer.total else ()) + answer.boards
     visible = [b for b in boards if any(b.score(i) is not None for i in answer.ranks)
-               or answer.unavailable_song(b)]
+               or answer.unavailable_song(b) or answer.missing_history(b)]
     # Standard challenges fit on one sheet, including four full top-100 tables.
     per_page = 4 if len(answer.ranks) > 40 else max(4, 204 // len(answer.ranks))
     count = (len(visible) + per_page - 1) // per_page

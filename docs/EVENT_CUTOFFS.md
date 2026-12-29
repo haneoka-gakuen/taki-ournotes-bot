@@ -26,7 +26,7 @@
 
 `domain/total_rankings.py::TotalRankingSnapshot` 是内部归一化结果，合同 `taki:total-ranking/1`。`tracker` 适配器通过现有有界请求读取公开综合榜，要求 `X-Position-Source: responseOrder` 和有效来源时间；Haneoka 适配器以 `observedAtMs` 为观测时间，另存 `fetchedAtMs` 和快照 ID。`open` 暂不安装综合榜适配器。`EventSnapshot.total_ranking_enabled` 只接受综合榜自身的明确声明。
 
-每条综合榜绑定服务器、活动 ID、起止时间和完整挑战／歌曲集合，以及来源和独立合同。结果保持来源原位、缺值与真实零值；数字 ID、用户名同位，不递补重排。综合分数不套用单曲的三千万临时展示阈值。
+每条综合榜绑定服务器、活动 ID、起止时间和完整挑战／歌曲集合，以及来源和独立合同。结果保持来源原位、缺值与真实零值，数字 ID、用户名同位，不递补重排。仅单曲榜对超过 50,000,000 分的成绩默认标注异常，等于该值时保留。综合榜和 PT 榜不设分数异常上限。
 
 `configure_sources` 只组装惰性仓库。`tracker-total-rankings-v2.sqlite3` 与 `haneoka-total-rankings-v2.sqlite3` 分源使用 schema 2，压缩当前快照与采样正文，记录玩家资料、编队和经来源域名校验的名片引用；旧综合榜 v1 库不被改写。查询只写当前缓存，历史和缺口由周期采样写入；各榜有独立的有界请求预算。低磁盘停止写入，旧代码不读取 v2 库。
 

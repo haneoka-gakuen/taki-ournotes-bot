@@ -261,6 +261,62 @@ class RankingInsightsTests(TestCase):
             self.assertEqual(answer.status, 'success')
             self.assertNotIn('11000000001', answer.text)
 
+    def test_relative_race_uses_the_same_observed_interval_as_the_group(self):
+        from ournotes_bot.rendering.arena_rank_html import build_arena_rank
+
+        first = replace(frame(-51, 169, 1), stamp=NOW-51*MINUTE+1576)
+        players = {PLAYER: Entry(1, 1, 180, '甲'), '11000000011': Entry(2, 2, 170, '乙')}
+        repo = arena_repository((frame(-65, 150, 1), first, Frame(NOW-8*MINUTE, players, False),
+                                 Frame(NOW, players, False)))
+        for action in ('竞速', 'MyGO 时速表'):
+            block = resolve_command('/查激奏榜线 '+action, repo).watch.sections[0].measurement.blocks[0]
+            self.assertEqual([r[3] for r in block.rows], ['+11', '—'])
+        self.assertEqual(resolve_command('/查激奏榜线 时速表', repo).watch.status, 'no_history')
+        detail = resolve_command('/查激奏榜线 MyGO 前十竞速', repo).info
+        view, = detail.views
+        race = view.arena.standings
+        self.assertEqual((race.start_ms, race.end_ms), (first.stamp, NOW))
+        self.assertEqual([(r.start_ap, r.net, r.net_rank) for r in race.rows],
+                         [(169, 11, 1), (None, None, None)])
+        self.assertEqual(build_arena_rank(view, None, None).model['times'][0],
+                         ('竞速时段', '12/24 11:09:01–12:00:00'))
+        self.assertIn('11:09:01 至 2026-12-24 12:00:00', detail.text)
+
+    def test_relative_race_rejects_too_short_or_disputed_starts_and_respects_fixed_times(self):
+        from ournotes_bot.query.arena_history import read_arena
+
+        def race(*frames, **kwargs):
+            repo = arena_repository((*frames, frame(0, 180, 1)))
+            src = repo.public_queries
+            season = json.loads(src.arena('jp').body)['entries']['2']
+            return read_arena(src, view='race', region='jp', band=1, season=season,
+                              store=repo.arena_history, **kwargs)
+
+        short = race(frame(-1, 172, 1), duration_ms=360*MINUTE)
+        self.assertEqual(short.rows[0].net, 8)
+        self.assertEqual(short.status, 'partial')
+        self.assertEqual(race(frame(-1, 172, 1)).rows[0].net, 8)
+        late = replace(frame(-1, 172, 1), stamp=NOW-MINUTE+1)
+        for result in (race(), race(late), race(frame(-51, 165, 1), frame(-51, 168, 1), frame(-4, 170, 1)),
+                       race(frame(-51, 165, 1), start_ms=NOW-60*MINUTE, end_ms=NOW, minute_window=True)):
+            self.assertIsNone(result.start_ms)
+            self.assertIsNone(result.rows[0].net)
+
+    def test_unrelated_first_score_does_not_hide_intermediate_race_scores(self):
+        from ournotes_bot.rendering.arena_rank_html import build_arena_rank
+
+        def first(score):
+            return Frame(NOW-51*MINUTE, {PLAYER: Entry(1, 1, score, '甲'),
+                                        '11000000011': Entry(11, 11, 100, '乙')}, False)
+
+        repo = arena_repository((first(165), first(168), frame(-4, 170, 1), frame(0, 180, 1)))
+        detail = resolve_command('/查激奏榜线 MyGO 前十竞速', repo).info
+        view, = detail.views
+        self.assertIsNone(view.arena.standings.start_ms)
+        panel = build_arena_rank(view, None, None).model
+        self.assertIn('170', [c['text'] for c in panel['rows'][0]['cells']])
+        self.assertNotIn('净增排名', [c[0] for c in panel['columns']])
+
     def test_daily_net_and_elapsed_comparisons_do_not_extrapolate(self):
         from ournotes_bot.domain.ranking_insights import compare_periods, daily_scores
         from ournotes_bot.domain.ranking_changes import HOUR, DAY
@@ -479,6 +535,15 @@ class RankingOptionsTests(TestCase):
                             self.assertIn(BANDS[band], result.text)
                 self.assertEqual(resolve_command(prefix+' 第4天', repo).watch.status, 'invalid_arguments')
 
+    def test_fixed_hourly_preserves_the_requested_stop_when_observations_end_early(self):
+        for delay, status in ((5*MINUTE, 'success'), (5*MINUTE+1, 'no_history')):
+            endpoint = replace(frame(-65, 155, 1), stamp=NOW-60*MINUTE-delay)
+            repo = arena_repository((frame(-120, 100, 1), endpoint, frame(0, 240, 1)))
+            hourly = resolve_command('/查激奏榜线 时速表 10:00-11:00', repo).watch
+            self.assertEqual(hourly.status, status)
+            if status == 'success':
+                self.assertEqual(hourly.sections[0].measurement.blocks[0].rows[0][1], '+60')
+
     def test_speed_absent_endpoint_is_not_a_zero_or_a_shorter_hour(self):
         from ournotes_bot.domain.ranking_tables import cutoff_rates
         a = NOW - 60*MINUTE
@@ -526,6 +591,26 @@ class RankingOptionsTests(TestCase):
         for block in (population, final):
             self.assertEqual(block.ticks, ('第1季', '第2季', '第3季'))
             self.assertEqual(block.curves[0], ((0, 9, True), (2, 10, True)))
+
+    def test_total_trends_keep_high_scores_but_exclude_disputed_and_source_zero_rows(self):
+        repo = repository((frame(-60, 6_834_296), frame(-5, 95_300_747),
+                           frame(-4, 96_000_000, unreliable=True),
+                           Frame(NOW, {PLAYER: Entry(10, 10, 0, '星灯', source_zero=True)}, False)))
+        repo.event_cutoffs.clock = lambda: NOW / 1000
+        for query in ('单档 T10', '多档', '单档 T10 历史 id7'):
+            with self.subTest(query=query):
+                answer = resolve_command('/查榜线 总榜 ' + query, repo).watch
+                self.assertEqual(answer.status, 'success')
+                self.assertIn('95,300,747', answer.text)
+                self.assertNotIn('96,000,000', answer.text)
+
+    def test_total_trend_can_start_above_song_score_limit(self):
+        repo = repository((frame(-10, 34_847_343, 1), frame(0, 135_012_224, 1)))
+        repo.event_cutoffs.clock = lambda: NOW / 1000
+        answer = resolve_command('/查榜线 总榜 单档 T1', repo).watch
+        self.assertEqual(answer.status, 'success')
+        self.assertIn('135,012,224', answer.text)
+        self.assertIn('+100,164,881', answer.text)
 
     def test_event_trend_uses_total_score_units_and_only_the_current_event_can_read_live(self):
         repo = repository((frame(0, 456),))

@@ -42,27 +42,29 @@ def cutoff_rates(scores, start, end):
     return tuple(_rate(*_pair(series, start, end)) for series in scores.values())
 
 
-def _interval(a, b, region, dates):
-    fmt = '%H:%M:%S' if b-a < MINUTE else '%H:%M'
+def _interval(a, b, region, dates, *, seconds=False):
+    fmt = '%H:%M:%S' if seconds or b-a < MINUTE else '%H:%M'
     return (clock(a, region, '%m/%d ') if dates else '') + clock(a, region, fmt) + '–' + clock(b, region, fmt)
 
 
 def cutoff_changes(scores, start, end, region):
-    times = sorted({t for series in scores.values() for t in series if start <= t <= end})
-    rows = []
-    dates = clock(start, region, '%m/%d') != clock(end, region, '%m/%d')
-    for a, b in pairwise(times[-MAX_INTERVALS-1:]):
-        cells = []
-        for series in scores.values():
-            left, right = series.get(a), series.get(b)
-            cells.append(signed(right-left if None not in (left, right) and b-a <= MAX_PAIR else None))
-        rows.append((_interval(a, b, region, dates), *cells))
-    if not any(any(v != '—' for v in row[1:]) for row in rows):
+    changes = {}
+    for rank, series in scores.items():
+        times = sorted(t for t in series if start <= t <= end)
+        for a, b in pairwise(times):
+            if b-a <= MAX_PAIR and series[a] is not None and series[b] is not None:
+                changes.setdefault((b, a), {})[rank] = signed(series[b]-series[a])
+    if not changes:
         return ()
+    intervals = sorted(changes, reverse=True)[:MAX_INTERVALS]
+    seconds = len({(a//MINUTE, b//MINUTE) for b, a in intervals}) < len(intervals)
+    dates = clock(start, region, '%m/%d') != clock(end, region, '%m/%d')
+    rows = tuple((_interval(a, b, region, dates, seconds=seconds),
+                  *(changes[b, a].get(p, '—') for p in scores)) for b, a in intervals)
     title = '相邻观测 · AP 变化'
-    if len(times) > MAX_INTERVALS+1:
+    if len(changes) > MAX_INTERVALS:
         title += f' · 最近 {MAX_INTERVALS} 段'
-    return (Block(title, ('观测区间', *(f'T{p}' for p in scores)), tuple(reversed(rows))),)
+    return (Block(title, ('观测区间', *(f'T{p}' for p in scores)), rows),)
 
 
 def player_keys(frames, selected, include_all):

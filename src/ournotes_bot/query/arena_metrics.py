@@ -125,7 +125,7 @@ def _fixed(reader, answer, data, period, boards, pages, explicit):
             continue
         stamps.append(end)
         if r.mode == 'hourly':
-            rows.append((board.title, *cutoff_rates(scores, start, end)))
+            rows.append((board.title, *cutoff_rates(scores, start, stop)))
         else:
             blocks = cutoff_changes(scores, start, end, r.region)
             if blocks:

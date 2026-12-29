@@ -67,6 +67,32 @@ class Fixture:
 
 
 class HaneokaCutoffTests(unittest.TestCase):
+    def test_exhausted_query_does_not_block_next_song_request(self):
+        event = self.source.event("jp", self.source.deadline())
+        missed = self.source.board(event, event.songs[0], self.fixture.now)
+        self.assertEqual(missed.error_code, "budget")
+        self.assertEqual(self.board()[1].score(1), 100)
+
+    def test_song_timeout_on_a_short_deadline_does_not_suppress_a_full_request(self):
+        event = self.source.event("kr", self.source.deadline())
+
+        def timeout(url, remaining):
+            self.fixture.now += remaining
+            raise SourceError("timeout")
+
+        with patch.object(self.source, 'transport', timeout):
+            missed = self.source.board(event, event.songs[0], self.fixture.now + .2)
+        self.assertEqual(missed.error_code, "timeout")
+        self.assertEqual(self.board(region="kr")[1].score(1), 100)
+
+    def test_song_refresh_when_snapshot_expires_inside_cache_ttl(self):
+        self.fixture.fetched -= 590_000
+        self.assertEqual(self.board()[1].score(1), 100)
+        self.fixture.now += 15
+        self.fixture.fetched = int(self.fixture.now * 1000)
+        self.fixture.rows[0]["score"] = 150
+        self.assertEqual(self.board()[1].score(1), 150)
+
     def test_jp_rankings_give_slow_headers_more_time_within_one_deadline(self):
         import asyncio
 
@@ -86,8 +112,18 @@ class HaneokaCutoffTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in wait.await_args_list],
                                  [timeout, timeout * share, None])
 
-    def test_jp_foreground_song_borrows_only_remaining_query_time(self):
-        for region, remaining, expected in (('jp', 8, 6), ('jp', 4.5, 4.5), ('tw', 8, 4)):
+    def test_expired_on_arrival_song_can_recover_on_next_query(self):
+        self.fixture.fetched -= 630_000
+        self.assertIsNone(self.board()[1].score(1))
+        self.assertIsNone(self.board()[1].score(1))
+        self.assertEqual(len(self.fixture.calls), 2)
+        self.fixture.now += 18
+        self.fixture.fetched = int(self.fixture.now * 1000)
+        self.assertEqual(self.board()[1].score(1), 100)
+
+    def test_foreground_song_borrows_only_remaining_query_time(self):
+        for region, remaining, expected in (('jp', 8, 6), ('jp', 4.5, 4.5), ('tw', 8, 6),
+                                            ('kr', 9, 6), ('en', 4.5, 4.5)):
             with self.subTest(region=region, remaining=remaining):
                 source = self.repository()
                 source.cache_dir = self.path / f'{region}-{remaining}'

@@ -42,14 +42,20 @@ def _number(value):
     return value
 
 
-def _window(event, first, clock, snapshot, data):
+class _CachedWindowExpired(PublicQueryError):
+    pass
+
+
+def _window(event, first, clock, started, snapshot, data):
     _require(data.get("region") == event.server and data.get("eventId") == event.event_id
              and data.get("provider") == "official" and "challengeId" not in data
              and type(data.get("start")) is int and data["start"] == first
              and type(data.get("end")) is int and data["end"] == first + 99 and type(data.get("stale")) is bool)
     rows = data.get("rows")
     _require(isinstance(rows, list) and len(rows) <= 100)
-    if not rows:
+    if not rows and data.get("observedAtMs") is None:
+        if data["stale"] and event.point_ranking_status != "archived":
+            raise PublicQueryError("data_unavailable", "活动 PT 榜暂无近期观测。")
         return ()
     observation = observed_snapshot(snapshot, data, event.server, clock(), 600)
     at = observation.observed_ms
@@ -62,7 +68,9 @@ def _window(event, first, clock, snapshot, data):
     else:
         _require(observation.server_ms >= event.end_ms)
     if observation.freshness != "fresh" and event.point_ranking_status != "archived":
-        raise PublicQueryError("data_unavailable", "活动 PT 榜暂无近期观测。")
+        expired = snapshot.fetched_at < started and not data["stale"] and observation.server_ms - at <= 600_000
+        error = _CachedWindowExpired if expired else PublicQueryError
+        raise error("data_unavailable", "活动 PT 榜暂无近期观测。")
     maximum = data.get('maxRank')
     _require(maximum is None or type(maximum) is int and 0 < maximum <= 999_999_999)
     result, previous = [], 0
@@ -79,11 +87,16 @@ def _window(event, first, clock, snapshot, data):
     return tuple(result)
 
 
-def page(client, event, first, deadline, *, background=False):
+def page(client, event, first, deadline, *, background=False, limited=None):
     _require(type(first) is int and 1 <= first <= 999_999_999 and first % 100 == 1)
     path = _path(event, "v1") + f"/ranking?start={first}"
-    return client.read(path, deadline=deadline, background=background,
-                       project=partial(_window, event, first, client.clock))
+    read = partial(client.read, path, deadline=deadline, background=background, limited=limited,
+                   cache_key=(path, event.point_ranking_status),
+                   project=partial(_window, event, first, client.clock, client.clock()))
+    try:
+        return read()
+    except _CachedWindowExpired:
+        return read(ttl=0)
 
 
 def player(client, event, profile, deadline):
@@ -122,26 +135,28 @@ def _timeline(event, position, before, snapshot, data):
     _require(isinstance(rows, list) and len(rows) <= 256 and "nextBefore" in data)
     result = []
     previous = before
+    through = min(event.end_ms, int(snapshot.fetched_at * 1000) + 1000)
     for row in rows:
         _require(isinstance(row, dict) and "score" in row)
         at = row.get("atMs")
         _require(type(at) is int and at > 0 and (previous is None or at < previous))
         previous = at
-        if event.start_ms <= at <= event.end_ms:
+        if event.start_ms <= at <= through:
             result.append((at, _number(row["score"])))
     cursor = data["nextBefore"]
     _require(cursor is None or rows and type(cursor) is int and cursor == previous)
     return result, cursor
 
 
-def timeline(client, event, position, deadline, *, pages=4):
+def timeline(client, event, position, deadline, *, pages=4, limited=None):
     _require(type(position) is int and 1 <= position <= 999_999_999)
     path = _path(event, "v2") + f"/timeline?rank={position}"
     cursor = None
     # Keep the newest measured points even when an older page isn't available.
     for _ in range(min(pages, 4)):
         url = path + (f"&before={cursor}" if cursor else "")
-        rows, cursor = client.read(url, deadline=deadline, project=partial(_timeline, event, position, cursor))
+        rows, cursor = client.read(url, deadline=deadline, background=True, limited=limited,
+                                   project=partial(_timeline, event, position, cursor))
         yield from rows
         if not cursor or cursor <= event.start_ms:
             break

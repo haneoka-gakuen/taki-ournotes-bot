@@ -21,6 +21,7 @@ def _columns(block):
     # Keep the same rank columns aligned across leagues, regardless of digit count.
     if block.columns[0] == '观测区间' and len(columns) > 1:
         lead = 470 if any('/' in value for value in columns[0]) else 340
+        lead = max(lead, ceil(max(measure(value, _SIZE, True) for value in columns[0])) + 48)
         return (lead,) + ((_BODY-lead)/(len(columns)-1),)*(len(columns)-1)
     if block.columns == ('位置', '昵称', '当前 AP', '净增 AP', '时速 AP/h'):
         return 190, 512, 296, 281, 321

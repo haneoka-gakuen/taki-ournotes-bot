@@ -42,7 +42,7 @@ def _event_scores(reader, data, positions):
         for item in f.rows.values():
             p = item.position
             if p in scores:
-                values[p] = None if p in values or f.unreliable else item.comparison_score(getattr(reader.source, 'score_display_limit', 30_000_000))
+                values[p] = None if p in values or f.unreliable else item.comparison_score()
         for p in positions:
             scores[p][f.stamp] = values.get(p)
     return scores

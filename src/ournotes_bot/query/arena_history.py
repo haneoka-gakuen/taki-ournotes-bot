@@ -17,6 +17,7 @@ from ..domain.player_watch import player_detail
 from ..domain.public_queries import ArenaRequest, PublicQueryError, PublicSnapshot
 from ..domain.query_cancellation import thread_cancel_event
 from ..domain.regions import REGIONS
+from ..domain.watch_activity import MINUTE
 from .ranking_positions import ARENA_POSITIONS
 
 
@@ -522,7 +523,7 @@ def _chase(rows, trends, target, end):
     return Block('追分变化 · 双方净增之差', ('位置', '参照', '追分 AP', '变分次数', '距上次变分'), tuple(cells))
 
 
-def _race(result, season, timeline, live, begin, end, duration, target, max_gap):
+def _race(result, season, timeline, live, begin, end, duration, target, max_gap, *, relative):
     historical_only = False
     if end is None:
         if 1 not in live:
@@ -552,6 +553,12 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap)
     if not any(p <= 10 and slot.row.state != "conflict" for p, slot in finish.items()):
         return replace(result, status="no_history")
     frames = {t: _players(f) for t, f in timeline.items() if begin <= t <= end}
+    shortened = False
+    if relative and not historical_only:
+        first = min(frames)
+        if end - first >= MINUTE:
+            shortened = first > begin
+            begin = first
     rows, trends = [], []
     for p in range(1, 11):
         slot = finish.get(p)
@@ -580,10 +587,10 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap)
     ranked = tuple(replace(r, net_rank=1 + sum(n > r.net for n in nets)) if r.net is not None else r
                    for r in rows)
     partial = nets or result.errors or any(t.has_history for t in trends)
-    status = "success" if len(nets) == len(rows) else "partial" if partial else "no_history"
+    status = "success" if len(nets) == len(rows) and not shortened else "partial" if partial else "no_history"
     return replace(result, rows=ranked, status=status, trends=tuple(trends),
                    blocks=(_chase(ranked, trends, target, end),),
-                   start_ms=begin if any(s.score is not None for s in timeline.get(begin, {}).values()) else None,
+                   start_ms=begin if any(row.start_ap is not None for row in ranked) else None,
                    end_ms=end)
 
 
@@ -643,7 +650,8 @@ def read_arena(source, *, region, band, season, view="overview", positions=(), t
         if explicit and minute_window:
             start_ms = _in_minute(timelines[sid], start_ms)
             end_ms = _in_minute(timelines[sid], end_ms)
-        return _race(result, season, timelines[sid], live, start_ms, end_ms, duration_ms, target, max_gap_ms)
+        return _race(result, season, timelines[sid], live, start_ms, end_ms, duration_ms, target, max_gap_ms,
+                     relative=not explicit)
     rows, trends = _fixed(selected, live, season, scores[sid], view, target, max_gap_ms, region)
     if view in ("near", "board"):
         rows = _near_rows(rows, live, season, region, band, store, view == "near")

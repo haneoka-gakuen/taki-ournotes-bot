@@ -161,6 +161,7 @@ def arena_document(value):
 
 
 _CONCURRENCY = 3
+_PT_HISTORY_CONCURRENCY = _CONCURRENCY - 1
 _TIMEOUT = 25
 _OVERVIEW_TIMELINE_TIMEOUT = 6
 _OVERVIEW_HISTORY_BUDGET = 12
@@ -198,6 +199,8 @@ def _time_left(deadline):
 
 
 class PublicQueries:
+    query_scope = staticmethod(public_http_scope)
+
     def __init__(self, *, fetch=None, clock=time.time):
         self.fetch, self.clock = fetch if fetch is not None else partial(public_response, header_retry=False, error_body=True), clock
         self.cache, self.lock = OrderedDict(), RLock()
@@ -206,23 +209,43 @@ class PublicQueries:
         self.network = BoundedSemaphore(_CONCURRENCY)
         self._capacity = Condition(self.lock)
         self._foreground_waiters = 0
+        self._active_pt_histories = 0
         self._history_turn = Condition()
         self._history_reads = {}
         self.on_arena_release = None
 
     def event_point_page(self, event, first, deadline, *, background=False):
         from .event_points import page
-        return page(self, event, first, deadline, background=background)
+        limit = deadline if background else _reply_limit(deadline, required=True)
+        return page(self, event, first, limit, background=background)
+
+    def event_point_pages(self, event, starts, deadline):
+        from .event_points import page
+
+        def read_page(first, limited, end):
+            return page(self, event, first, end, limited=limited)
+
+        return self._ranking_batch(((first, first) for first in starts), read_page,
+                                   'pt-page', _reply_limit(deadline, required=True))
+
+    def event_point_timelines(self, event, positions, deadline, *, rate_limited=False):
+        from .event_points import timeline
+
+        def read_history(position, limited, end):
+            return tuple(timeline(self, event, position, end, pages=1, limited=limited))
+
+        return self._ranking_batch(((p, p) for p in positions), read_history, 'pt-history', _reply_limit(deadline),
+                                   workers=_PT_HISTORY_CONCURRENCY, rate_limited=rate_limited)
 
     def event_point_player(self, event, profile, deadline):
         from .event_points import player
-        return player(self, event, profile, deadline)
+        return player(self, event, profile, _reply_limit(deadline, required=True))
 
     def event_point_timeline(self, event, position, deadline, *, pages=4):
         from .event_points import timeline
-        return timeline(self, event, position, deadline, pages=pages)
+        return timeline(self, event, position, _reply_limit(deadline), pages=pages)
 
-    def _acquire(self, deadline, limited, background):
+    def _acquire(self, deadline, limited, background, pt_history):
         with self._capacity:
             if not background:
                 self._foreground_waiters += 1
@@ -235,7 +258,11 @@ class PublicQueries:
                     # cache hits, but don't dispatch another HTTP request on that tail.
                     if background and remaining < _MIN_HISTORY_TRANSFER:
                         raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
-                    if not (background and self._foreground_waiters) and self.network.acquire(False):
+                    defer = background and self._foreground_waiters
+                    full = pt_history and self._active_pt_histories >= _PT_HISTORY_CONCURRENCY
+                    if not (defer or full) and self.network.acquire(False):
+                        if pt_history:
+                            self._active_pt_histories += 1
                         return
                     self._capacity.wait(min(.1, remaining))
             finally:
@@ -282,7 +309,8 @@ class PublicQueries:
         return result
 
     def _download(self, path, project, deadline, limited, background):
-        self._acquire(deadline, limited, background)
+        pt_history = '/points/timeline?' in path
+        self._acquire(deadline, limited, background, pt_history)
         try:
             if limited is not None and limited.is_set():
                 raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
@@ -295,6 +323,8 @@ class PublicQueries:
             raise
         finally:
             with self._capacity:
+                if pt_history:
+                    self._active_pt_histories -= 1
                 self.network.release()
                 self._capacity.notify_all()
 
@@ -327,6 +357,7 @@ class PublicQueries:
         try:
             status, body, headers = self.fetch(ORIGIN + path, 4_000_000, _remaining(deadline))
         except (ChartDataError, OSError) as exc:
+            _remaining(deadline)
             raise PublicQueryError('data_unavailable', '公开资料读取失败，请稍后重试。') from exc
         if status != 200:
             code, retry = response_failure(status, body, headers)
@@ -509,7 +540,7 @@ class PublicQueries:
             return self.arena_population(region, season, band, deadline=end, limited=limited)
 
         items = (((season, band), band) for band in bands)
-        return self._arena_batch(items, read_band, 'arena-population', deadline, history_region=region)
+        return self._ranking_batch(items, read_band, 'arena-population', deadline, history_region=region)
 
     def arena_population(self, region, season, band, *, deadline, limited=None):
         """Convert Haneoka's cumulative threshold counts into disjoint bins for this league."""
@@ -613,7 +644,7 @@ class PublicQueries:
             return self.arena_timeline(region, season, band, deadline=end, limited=limited, extended=True)
 
         items = (((season, band), band) for band in bands)
-        return self._arena_batch(items, read_band, 'arena-history', deadline,
+        return self._ranking_batch(items, read_band, 'arena-history', deadline,
                                  history_region=region, rate_limited=rate_limited)
 
     def board(self, request, season, thresholds=(), *, deadline=None, limited=None):
@@ -644,7 +675,7 @@ class PublicQueries:
             return self.board(request, season, deadline=end, limited=limited)
 
         items = (((r.band, r.first), r) for r in requests)
-        return self._arena_batch(items, read_page, 'arena-page', deadline)
+        return self._ranking_batch(items, read_page, 'arena-page', deadline)
 
     def _history_delay(self, resource):
         # Stagger the last lane across batches. Aim to leave a standalone read
@@ -655,7 +686,8 @@ class PublicQueries:
         earliest = min(end for _, end in self._history_reads.values())
         return earliest - time.monotonic() - (_SINGLE_HISTORY_TIMEOUT - .5)
 
-    def _arena_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False):
+    def _ranking_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False,
+                       workers=_CONCURRENCY):
         limited = Event()
         if rate_limited:
             limited.set()
@@ -706,10 +738,10 @@ class PublicQueries:
                     with changed:
                         results[key] = value
 
-        pool = ThreadPoolExecutor(max_workers=_CONCURRENCY, thread_name_prefix=thread_name)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_name)
         pending = set()
         try:
-            pending = {pool.submit(copy_context().run, worker) for _ in range(min(len(items), _CONCURRENCY))}
+            pending = {pool.submit(copy_context().run, worker) for _ in range(min(len(items), workers))}
             while pending:
                 with changed:
                     limit = deadline if queue else last_end

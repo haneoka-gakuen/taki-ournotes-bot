@@ -924,7 +924,8 @@ class TotalRankingRepository:
                     self.last_errors.pop(key, None)
                 except SourceError as exc:
                     now = int(self.clock() * 1000)
-                    self.retry[key] = now + max(60000, exc.retry_after * 1000)
+                    if not exc.exhausted(deadline, time.monotonic()):
+                        self.retry[key] = now + max(60000, exc.retry_after * 1000)
                     self.last_errors[key] = exc.code
             failure = self.last_errors.get(key)
             rejected = self._rejected.get(key)

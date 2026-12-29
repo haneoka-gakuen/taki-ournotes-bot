@@ -10,7 +10,9 @@ import json
 import unicodedata
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from datetime import datetime
 from dataclasses import dataclass, replace
 from ..data import regional_catalog
@@ -1093,32 +1095,34 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
                             status=exc.code if exc.code in {'not_found', 'pending', 'rate_limited'} else 'data_unavailable')
     explicit_pt = request.board_scope == 'points'
     include_pt = explicit_pt or (request.board_scope == 'all' and event.point_ranking_enabled is True)
-    points = None
+    if request.board_scope == 'music':
+        request = replace(request, board_scope='all')
+
+    def capture_scores():
+        answer = _cutoff_for_event(request, source, event, deadline, historical, saved_song_ids, allow_total, archive)
+        captured = replace(answer, historical_result=historical,
+                           score_display_limit=getattr(source, 'score_display_limit', 30_000_000))
+        return _with_movements(captured, source, deadline)
+
     if include_pt:
         if event.server != request.server or request.event_id and request.event_id != event.event_id:
             return CutoffAnswer(request, message='活动身份不一致，请稍后重试。', status='data_unavailable')
         mixed = not explicit_pt and (event.total_ranking_enabled is True or any(s.enabled for s in event.songs))
-        pt_deadline = (source.monotonic() + deadline) / 2 if mixed else deadline
         pt_request = replace(request, board_scope='points') if request.mode == 'near' else request
-        pt = _read_pt(pt_request, repository, event, pt_deadline)
         if not mixed:
+            pt = _read_pt(pt_request, repository, event, deadline)
             return replace(pt, historical_result=historical)
-        points = pt.point_board
-    if request.board_scope == 'music':
-        request = replace(request, board_scope='all')
-    answer = _cutoff_for_event(request, source, event, deadline, historical, saved_song_ids, allow_total, archive)
-    if include_pt:
-        if points and (answer.message or not (answer.total or answer.boards)):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(copy_context().run, _read_pt, pt_request, repository, event, deadline)
+            answer = capture_scores()
+            pt = pending.result()
+        if pt.point_board and (answer.message or not (answer.total or answer.boards)):
             return replace(pt, status='partial', historical_result=historical)
         if not answer.message:
-            answer = replace(answer, point_board=points,
+            answer = replace(answer, point_board=pt.point_board,
                              status=answer.status if pt.status == 'success' else 'partial')
-    captured = replace(answer, historical_result=historical,
-                       score_display_limit=getattr(source, 'score_display_limit', 30_000_000))
-    captured = _with_movements(captured, source, deadline)
-    if points and captured.message:
-        return replace(pt, status='partial', historical_result=historical)
-    return captured
+        return answer
+    return capture_scores()
 
 
 def _read_pt(request, repository, event, deadline):
@@ -1130,9 +1134,10 @@ def _read_pt(request, repository, event, deadline):
             or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
             or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status='data_unavailable')
-    board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
+    with getattr(client, 'query_scope', nullcontext)():
+        board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
     values = sum(row.ap is not None for row in board.rows)
-    if not values and not any(t.points for t in board.trends):
+    if not values and not any(sum(v is not None for _, v in line.samples) >= 2 for line in board.lines):
         code = next((s for s in board.errors if s in ('rate_limited', 'pending')), 'data_unavailable')
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status=code)
     partial = board.errors or values < len(board.rows)

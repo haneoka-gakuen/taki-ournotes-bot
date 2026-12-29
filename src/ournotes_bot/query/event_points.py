@@ -33,6 +33,12 @@ class PointBoard:
             for line in self.lines:
                 now = '—' if line.score is None else f'{line.score:,} PT'
                 fields = [f'T{line.position}　{now}']
+                if line.score is None:
+                    for stamp, value in reversed(line.samples):
+                        if value is not None:
+                            at = datetime.fromtimestamp(stamp/1000, region.tz).strftime('%m/%d %H:%M:%S')
+                            fields.append(f'历史观测 {at}　{value:,} PT')
+                            break
                 if line.forecast is not None:
                     fields.append(f'预计终榜约 {line.forecast:,} PT')
                 if line.gain is not None:
@@ -52,19 +58,59 @@ class PointBoard:
         return "\n".join(labels)
 
 
+def _pages(client, event, positions, deadline):
+    starts = sorted({_page(p) for p in positions})
+    batch = getattr(client, "event_point_pages", None)
+    if len(starts) > 1 and batch:
+        pages = batch(event, starts, deadline)
+        for first in starts:
+            yield first, pages[first]
+        return
+    for first in starts:
+        try:
+            yield first, client.event_point_page(event, first, deadline)
+        except PublicQueryError as exc:
+            yield first, exc
+            if exc.status == "rate_limited":
+                return
+
+
+def _read_history(client, event, targets, deadline, history, errors):
+    if not targets or time.monotonic() >= deadline:
+        return
+    single = len(history) == 1
+    stop = deadline if single else min(deadline, time.monotonic() + 8)
+    batch = getattr(client, "event_point_timelines", None)
+    limited = 'rate_limited' in errors
+    results = (batch(event, targets, stop, rate_limited=limited)
+               if batch and (not single or limited) else None)
+    for p in targets:
+        try:
+            if results is None:
+                if 'rate_limited' in errors or time.monotonic() >= stop:
+                    break
+                history[p].update(client.event_point_timeline(event, p, stop, pages=4 if single else 1))
+            elif isinstance(results[p], PublicQueryError):
+                raise results[p]
+            else:
+                history[p].update(results[p])
+        except PublicQueryError as exc:
+            errors.append(exc.status)
+            if exc.status == 'invalid_source':
+                history[p].clear()
+
+
 def read_points(event, request, client, deadline, *, experiment=None):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
     slots, profiles, errors = {}, [], []
     history = {p: {} for p in positions}
     live = event.point_ranking_status == 'collecting' and event.status not in {'end', 'result', 'aggregation', 'historical'}
-    for first in sorted({_page(p) for p in positions}):
-        try:
-            page = client.event_point_page(event, first, deadline)
-        except PublicQueryError as exc:
-            errors.append(exc.status)
-            if exc.status == "rate_limited":
-                break
+    failed_pages = set()
+    for first, page in _pages(client, event, positions, deadline):
+        if isinstance(page, PublicQueryError):
+            errors.append(page.status)
+            failed_pages.add(first)
             continue
         for entry in page:
             if entry.server_ms >= event.end_ms:
@@ -82,27 +128,23 @@ def read_points(event, request, client, deadline, *, experiment=None):
     # Current windows take priority. All optional histories share one deadline.
     line_view = view in ('overview', 'lines')
     recorded = {}
-    if experiment is not None and line_view and live:
-        through = {p: slot.row.observed_ms for p, slot in slots.items() if slot.score is not None}
-        for p, (samples, decisions) in experiment.history(event, through).items():
-            history[p] = samples
-            recorded[p] = decisions
-    stop = min(deadline, time.monotonic() + 3)
-    for p in positions if line_view else ():
-        if p in recorded:
-            continue
-        if 'rate_limited' in errors or time.monotonic() >= stop:
-            break
-        if len(positions) > 1 and (p not in slots or slots[p].score is None):
-            continue
-        try:
-            history[p].update(client.event_point_timeline(event, p, stop, pages=4 if len(positions) == 1 else 1))
-        except PublicQueryError as exc:
-            errors.append(exc.status)
-            if exc.status == 'invalid_source':
-                history[p].clear()
-        if p not in slots and any(v is not None for v in history[p].values()):
-            slots[p] = ArenaSlot(ArenaRow(p, observed_ms=max(history[p]), state="historical"), None)
+    if line_view:
+        current = {p: slot.row.observed_ms for p, slot in slots.items() if slot.score is not None}
+        missing = [p for p in positions if p not in current and
+                   (len(positions) == 1 or p in slots or _page(p) in failed_pages)]
+        if experiment is not None and live:
+            now = min(int(client.clock() * 1000), event.end_ms)
+            through = {**current, **dict.fromkeys(missing, now)}
+            for p, (samples, decisions) in experiment.history(event, through).items():
+                history[p] = samples
+                if p in current or sum(v is not None for v in samples.values()) >= 2:
+                    recorded[p] = decisions
+        targets = [p for p in (*current, *missing) if p not in recorded]
+        _read_history(client, event, targets, deadline, history, errors)
+        for p in missing:
+            latest = max((t for t, v in history[p].items() if v is not None), default=None)
+            if p not in slots and latest is not None:
+                slots[p] = ArenaSlot(ArenaRow(p, observed_ms=latest, state="historical"), None)
     for p, slot in slots.items():
         if slot.row.state == "value":
             at = slot.row.observed_ms

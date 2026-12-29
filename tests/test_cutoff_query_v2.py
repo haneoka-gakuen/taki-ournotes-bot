@@ -1447,6 +1447,14 @@ class TotalRankingOfflineTests(unittest.TestCase):
         self.assertNotEqual(base.event_key,__import__('ournotes_bot.sources.total_rankings',fromlist=['event_key']).event_key(
             replace(self.event,songs=self.event.songs[:3])))
 
+    def test_expired_total_read_does_not_delay_the_next_query(self):
+        from ournotes_bot.sources.moenotes_events import SourceError
+
+        self.totals.fetch = Mock(side_effect=[SourceError('budget'), SourceError('timeout'), self.snapshot()])
+        self.assertIsNone(self.totals.capture(self.event, 0))
+        self.assertIsNone(self.totals.capture(self.event, 0))
+        self.assertEqual(self.totals.capture(self.event, 12).score(1), 60_000_000)
+
     def test_restart_cache_fallback_expiry_conflict_and_recovery(self):
         from ournotes_bot.sources.total_rankings import TotalRankingRepository
         from ournotes_bot.sources.moenotes_events import SourceError

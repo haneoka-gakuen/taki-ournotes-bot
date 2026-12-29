@@ -43,6 +43,9 @@ class SourceError(Exception):
         super().__init__(code)
         self.code, self.retry_after = code, max(1, retry_after)
 
+    def exhausted(self, deadline, now):
+        return self.code == "budget" or (self.code == "timeout" and now >= deadline)
+
 
 def _retry_after(value: str, now: float) -> float:
     try:
@@ -607,7 +610,7 @@ class EventCutoffRepository:
                 pass
 
     def _cached(self, key: str, ttl: float, max_age: float, loader: Callable,
-                deadline: float, *, ranking_profiles: Callable | None = None) -> _Entry:
+                deadline: float, *, ranking_profiles: Callable | None = None, live_board=False) -> _Entry:
         fresh_board = self.scheduled_history_only and key.startswith('board:')
         before_wait = self._refresh_revisions.get(key, 0)
         if fresh_board:
@@ -621,6 +624,12 @@ class EventCutoffRepository:
                 return self._entries[key]
             old = self._load(key)
             age = self.monotonic() - old.tick if old else float("inf")
+            if live_board and old and age < ttl:
+                fetched = _ms(old.headers.get("x-fetched-at"))
+                server = _ms(old.headers.get("x-server-time"))
+                if fetched and server and server >= fetched:
+                    remaining = max_age - (server - fetched) / 1000
+                    ttl = min(ttl, remaining if remaining >= 0 else 10)
             if old and age < ttl:
                 self._note_retrieval(key,'cache')
                 return old
@@ -648,7 +657,7 @@ class EventCutoffRepository:
                 self._note_retrieval(key,'upstream')
                 return entry
             except SourceError as exc:
-                if not negative or negative[0] <= self.monotonic():
+                if not exc.exhausted(deadline, self.monotonic()) and (not negative or negative[0] <= self.monotonic()):
                     self._negative[key] = (self.monotonic() + (60 if exc.code == "not_found" else exc.retry_after), exc)
                 # A confirmed absence must not resurrect an old event/board.
                 if old and age <= max_age and exc.code != "not_found":

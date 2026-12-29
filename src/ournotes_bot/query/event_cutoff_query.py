@@ -1134,7 +1134,8 @@ def _read_pt(request, repository, event, deadline):
             or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
             or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status='data_unavailable')
-    board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
+    with getattr(client, 'query_scope', nullcontext)():
+        board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
     values = sum(row.ap is not None for row in board.rows)
     if not values and not any(t.points for t in board.trends):
         code = next((s for s in board.errors if s in ('rate_limited', 'pending')), 'data_unavailable')

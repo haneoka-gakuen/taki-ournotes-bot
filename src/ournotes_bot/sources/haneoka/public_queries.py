@@ -198,6 +198,8 @@ def _time_left(deadline):
 
 
 class PublicQueries:
+    query_scope = staticmethod(public_http_scope)
+
     def __init__(self, *, fetch=None, clock=time.time):
         self.fetch, self.clock = fetch if fetch is not None else partial(public_response, header_retry=False, error_body=True), clock
         self.cache, self.lock = OrderedDict(), RLock()

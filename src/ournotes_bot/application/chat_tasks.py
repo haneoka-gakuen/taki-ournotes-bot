@@ -492,7 +492,7 @@ _SENTENCE_BREAK = re.compile(
     r'|[,，]\s*(?=' + _GROUP_LIMIT.pattern + ')'
     # Separate a date change from a calendar list, keeping both the
     # paired region name and an accompanying 国际服不变 on the same side.
-    r'|(?<!日服)(?<!国际服)、\s*(?=(?:(?:双服|两服)(?:共用|通用)?\s*[:：]\s*)?'
+    r'|(?<!日服)(?<!国际服)[、，,]\s*(?=(?:(?:双服|两服)(?:共用|通用)?\s*[:：]\s*)?'
     r'(?:[\w《》]{2,36}?)?(?:日服|国际服)\s*[:：]?\s*'
     r'[\w《》]{0,36}?' + _REPLACEMENT + r'\s*' + _DAY + ')'
     r'|[,，]\s*(?=(?:日服|国际服)\s*[:：]?\s*(?:'
@@ -920,12 +920,30 @@ def _other_deadline(part, previous, region):
             and (name := _date_owner(part)) and _date_key(name) != _date_key(_date_owner(previous)))
 
 
+def _calendar_aside(line):
+    # A reminder carries no date or new subject. A different schedule,
+    # server or heading must still interrupt the calendar.
+    return bool(line and not line.startswith('#') and not _WHEN.search(line)
+                and not _REGION.search(line) and not _NOTICE_OWNER.search(line)
+                and not _schedule_name(line) and not _SCOPE_LINE.fullmatch(line))
+
+
 def _conflicting_deadline(current, section, region, previous):
-    # A maintenance note between two deadlines does not make the last
-    # event the only possible owner of a region-only amendment.
+    # A reminder may separate an event calendar from a bare correction.
+    # Look through it only to detect ambiguity, never to attach a new date.
+    start = len(current) - 2
     if not _DATE_SLOT.search(previous):
-        return False
-    for index in range(len(current) - 2, -1, -1):
+        while start >= 0 and _calendar_aside(previous):
+            previous, area = current[start]
+            if area != section:
+                return False
+            start -= 1
+        # A task/commission notice is not an event calendar.
+        owner = _date_owner(previous)
+        if (not owner or set(_REGION.findall(_BOTH.sub('', previous))) - {region}
+                or (_NOTICE_OWNER.fullmatch(owner) and not owner.removesuffix('的').endswith('活动'))):
+            return False
+    for index in range(start, -1, -1):
         earlier, area = current[index]
         if area != section or not earlier:
             break
@@ -1032,9 +1050,10 @@ def _current_statements(statements, server, withdrawn, question, label=''):
     for sentence, section in values:
         last_update, amended = amended, None
         # An event name may precede its server in a correction.
-        if _REGION.search(sentence) and not _REGION.match(sentence) and (named := re.fullmatch(
+        body = _scope_parts(sentence)[1] if _BOTH.match(sentence) else sentence
+        if _REGION.search(body) and not _REGION.match(body) and (named := re.fullmatch(
                 r'([\w《》]{2,36}?)\s*(日服|国际服)\s*[:：]?\s*'
-                r'((?:(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r').+)', sentence)):
+                r'((?:(?:截止|结束)(?:时间|日期)?)?(?:' + _REPLACEMENT + r').+)', body)):
             if not _REGION.search(named[1]) and _REGIONAL_DATE.fullmatch(named[2] + named[1] + named[3]):
                 sentence = named[2] + named[1] + named[3]
         if date := _REGIONAL_DATE.fullmatch(sentence):
@@ -1776,8 +1795,9 @@ _REQUEST_FIELD = re.compile(
 _QUESTION_LIST = re.compile(
     r'[,，/;；]|还有|另外|顺便|同时|然后|或者|跟|'
     r'再(?=问|查)|(?:还|也)(?:想|请|要)(?=知道|看|查|问)|' + _NAMED_LIST.pattern)
+_DIRECT_ITEM = r'[\w·・ -]{2,32}'
 _ASK_PREFIX = re.compile(
-    r'^(?:请问|想问(?:一下)?|问一下|问(?=[\w -]{2,32}(?:' + _JOIN + r')[\w -]{2,32})|'
+    r'^(?:请问|想问(?:一下)?|问一下|问(?=' + _DIRECT_ITEM + '(?:' + _JOIN + ')' + _DIRECT_ITEM + ')|'
     r'请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
     r'知道|看看?|是不是有|是否有|分别(?=问|查|核|确认))+')
 
@@ -1852,6 +1872,17 @@ def _matches_owner(question, label, claim, context, section):
         if (requested_claim[2] == '上限' and _adjacent_cap_owner(query)
                 and (not candidate or candidate[2] != '上限')):
             return False
+        # A conjunction may be part of one name. Only distribute a cap
+        # when the question asks for separate values and the quote gives
+        # a single shared count for exactly the same owners.
+        if (candidate and candidate[2] == requested_claim[2] == '上限'
+                and re.search(r'领取上限(?:分别|各)', query)
+                and re.fullmatch(r'\s*(?:均|都|各)[为是]\s*\d+\s*次', source[candidate.end():])):
+            names = _NAMED_LIST.split(_normalize_label(candidate[1]))
+            fields = _direct_fields(_DIRECT_ASK.sub('', _normalize_label(query)))
+            if len(names) > 1 and len(set(names)) == len(names) == len(fields):
+                if {name + '领取上限' for name in names} == {key for key, _ in fields}:
+                    return _normalize_label(requested_claim[1]) in names
         if (candidate and candidate[2] == requested_claim[2]
                 and _normalize_label(requested_claim[1]) != _normalize_label(candidate[1])):
             return False
@@ -1888,9 +1919,11 @@ def _matches_owner(question, label, claim, context, section):
     if effect_label.endswith('兑换上限'):
         target = effect_label.removesuffix('兑换上限').removesuffix('的')
         asked = _DIRECT_ASK.sub('', _EXCHANGE_REGION.sub('', query))
-        fields = _direct_fields(asked) or [(asked, asked)]
+        # An independent question before a comma is not part of the ticket name.
+        fields = [item for clause in re.split(r'[,，;；。?!？！]', asked)
+                  for item in (_direct_fields(clause.strip()) or [(clause.strip(), clause.strip())])]
         names = {key.removesuffix('兑换上限').removesuffix('的') for key, _ in fields if key.endswith('兑换上限')}
-        if target and (target in names or len(names) > 1):
+        if target and names:
             clause = _EXCHANGE_REGION.sub('', _exclusive_clause(claim))
             prefix, present, _ = clause.partition('兑换上限')
             if present and prefix:
@@ -1982,8 +2015,13 @@ def _matches_owner(question, label, claim, context, section):
         # For a standalone measure, require the full name even when it
         # comes first. A demonstrative is not a different named owner.
         edge = _DIRECT_RULE_FIELD.search(field)
-        if present and edge and edge.start() >= 2 and not _EFFECT_HEAD.fullmatch(effect_label):
-            if not _measure_lead_in(prefix) and re.fullmatch(r'[\w-]+', prefix.removesuffix('的').strip()):
+        if present and edge and not _EFFECT_HEAD.fullmatch(effect_label):
+            # A shared value may list complete measures or name several
+            # different owners. Only the last member abuts this field.
+            parts = _NAMED_LIST.split(prefix)
+            lead = parts[-1].strip()
+            named = edge.start() >= 2 and re.fullmatch(r'[\w·・-]+', lead.removesuffix('的').strip())
+            if (named or len(parts) > 1) and not _measure_lead_in(lead):
                 return False
         return True
     if requested and requested[1] in candidates:
@@ -2243,6 +2281,8 @@ def _calendar_amendments(match, sources):
                 dates.add((page.chunk_id, _date_key(name)))
                 qualifiers.clear()
                 continue
+            elif dates and _calendar_aside(line):
+                continue
             dates.clear()
             qualifiers.clear()
 
@@ -2454,15 +2494,24 @@ def _append_excerpt(fragments, excerpt):
     return [other for other in fragments if not includes(excerpt, other)] + [excerpt]
 
 
+def _literal_dotted_owner(name, question):
+    # The CJK runs on either side of a middle dot cannot be checked
+    # independently. Keep the complete owner verbatim in the question.
+    field = _REQUEST_FIELD.search(name)
+    return field and name[:field.start()].rstrip('的 ') in question
+
+
 def _missing_names(rows, question):
     # Name missing subjects only when the original question supplies them.
     names = []
     question = _normalize_label(question)
     for row in rows:
         name = row['label'].strip()
-        if not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
+        if not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff·・ \-]{1,32}', name) or re.search(r'\d{5}', name):
             return ''
         normalized = _normalize_label(name)
+        if re.search('[·・]', normalized) and not _literal_dotted_owner(normalized, question):
+            return ''
         if not all(_ascii_match(word, question) for word in _LATIN.findall(normalized)):
             return ''
         if not all(_cjk_covered(word, question) for word in _CJK.findall(normalized)):
@@ -2733,9 +2782,11 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
     if not question:
         return None
     name = _normalize_label(row['label'])
-    if not re.fullmatch(r'[a-z0-9\u3400-\u9fff \-]{1,32}', name) or re.search(r'\d{5}', name):
+    if not re.fullmatch(r'[a-z0-9\u3400-\u9fff·・ \-]{1,32}', name) or re.search(r'\d{5}', name):
         return None
     query = _comparison_query(question).replace('通用', '共用')
+    if re.search('[·・]', name) and not _literal_dotted_owner(name, query):
+        return None
     name = _BOTH.sub('双服', name).replace('底层机制', '机制')
     for left, right in re.findall(r'([\u3400-\u9fff]{2})与([\u3400-\u9fff]{2})', name):
         query = re.sub(left + '[与和]' + right, left + right, query)
@@ -3007,7 +3058,7 @@ def _direct_fields(label):
     """Expand adjacent names or fields, never infer a requirement from the draft."""
     items = [part.strip() for part in _NAMED_LIST.split(label)]
     if (not 2 <= len(items) <= _MAX_OPEN_GAPS or _BOTH.search(label) or _REGION.search(label)
-            or any(not re.fullmatch(r'[\w -]{2,32}', item) or _QUESTION_LIST.search(item)
+            or any(not re.fullmatch(_DIRECT_ITEM, item) or _QUESTION_LIST.search(item)
                    or _ANAPHORA.match(item) for item in items)):
         return []
     # "A and B's bonus" has two owners of one field. In "A's bonus and
@@ -3074,12 +3125,23 @@ def requests_skill_effects(question):
 _DEADLINE_LABELS = ('截止时间', '截止日期', '结束时间', '结束日期')
 
 
+_MEASURE_CONFIRMATION = re.compile(
+    r'(冷却(?:时间|时长)?|补给间隔|(?:领取|兑换|叠加)上限)\s*(?:是|为)?\s*'
+    r'\d+(?:\.\d+)?\s*(?:秒钟?|分钟|次|层)(?:对吗|吗|么|对不对|(?=\?))[\s?。!]*$')
+
+
+def _measure_question(question):
+    # A suggested number asks for verification. Look up the named field
+    # without making the suggestion part of the subject or evidence.
+    return _MEASURE_CONFIRMATION.sub(r'\1', question)
+
+
 def requests_quantity_field(question):
     # The user can name a measure without asking "how much". Use the
     # same field boundaries as the direct lookup, never the draft.
     if re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
         return False
-    query = _DIRECT_ASK.sub('', unicodedata.normalize('NFKC', question).strip())
+    query = _DIRECT_ASK.sub('', _measure_question(unicodedata.normalize('NFKC', question).strip()))
     if query.endswith(_DEADLINE_LABELS):
         subject = _ASK_PREFIX.sub('', query)
         subject = re.sub(r'^(?:日服|国际服)[:：\s]*的?', '', subject)
@@ -3203,7 +3265,7 @@ def _quantity_from_sources(task, sources, question, server):
                 return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
         query = re.sub(r'^[\u3400-\u9fff]色资料[里中]', '', query).strip()
         query = re.sub(r'^(?:我)?(?:只说|只要|只看|只问)', '', query).strip()
-        query = duration_question(query)
+        query = _measure_question(duration_question(query))
         # The server can sit between the subject and its duration. Resolve
         # scope from the original question; keep the complete skill name.
         if not _BOTH.search(question) and len(_REGION.findall(question)) == 1:

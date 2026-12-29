@@ -899,11 +899,13 @@ def _duration_consistent(fields, skill, amount):
             continue
         for description in entry.get('levels', {}).values():
             # Levels can describe independent quantities such as activation probability.
-            description = _compact_duration(description or '')
-            if not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅限|只(?:有|在)|非队长', description):
-                if (re.search(r'翻倍|加倍|倍增|变为|失效|无效', description)
-                        and not re.search(r'概率|伤害|倍率|分数|得分|加成|冷却', description)):
-                    return False
+            raw = description or ''
+            description = _compact_duration(raw)
+            if not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅|只(?:有|在|限|对|能)|限定|非队长|方可|才(?:能|生效)', description):
+                for clause in re.split(r'[。!、,;\n]', unicodedata.normalize('NFKC', raw)):
+                    if (re.search(r'翻倍|加倍|倍增|变为|失效|无效', clause)
+                            and not re.search(r'概率|伤害|倍率|分数|得分|加成|冷却', clause)):
+                        return False
                 continue
             if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
                                 + re.escape(amount), description):
@@ -955,6 +957,8 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     values = {}
     names = set()
     notices = []
+    skill_rows = []
+    skill_views = {}
     for message in messages:
         call_id = message.get('tool_call_id')
         if message['role'] != 'tool' or call_id not in seen:
@@ -970,6 +974,12 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
             if row.get('server') != server:
                 continue
             fields = row.get('fields', {})
+            # Text and mechanics can be separate reads. A skill kind alone
+            # cannot identify the card, even within the same publication.
+            identity = row.get('entity_ref') or row.get('handle') or object()
+            view_key = (identity, row.get('release'), row.get('text_release'))
+            if 'skill_levels' in fields or 'skill_mechanics' in fields:
+                skill_views.setdefault(view_key, []).append(fields)
             for skill in fields.get('skills', ()):
                 # In typed rows “技能” may be a category following the exact name.
                 title = skill.get('name') or ''
@@ -989,27 +999,31 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
                     if not matched:
                         return ''
                     description = title + '：' + description
-                if not _duration_consistent(fields, skill, matched[1]):
-                    return ''
+                skill_rows.append((view_key, skill, matched[1]))
                 values[matched[1]] = description
             for key in ('body', 'text', 'description'):
                 body = fields.get(key)
                 if isinstance(body, str):
                     notices.append((body, fields.get(key + '_truncated')))
+    for view_key, skill, value in skill_rows:
+        for view in skill_views.get(view_key, ()):
+            if view.get('skills_complete') is False or not _duration_consistent(view, skill, value):
+                return ''
     # A typed skill may provide a shorter, exact name for a conflicting
     # notice, regardless of which source the model read first.
     subjects = '|'.join(re.escape(name) for name in sorted(names | {owner}, key=len, reverse=True))
     # Look for complete names before removing line breaks. The issuer,
     # a heading or a condition can precede the name, in either read order.
-    related = re.compile(r'(?:^|[。!，,；;:、\n【】()「」\[\]《》]|(?:队长|生效|触发)时|条件下|日服|国际服)'
-                         r'(?:' + subjects + r')(?=的|[:(【\[]|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|'
-                         r'缩短|延长|不|触发|有效|失效|无效)')
+    boundary = r'[^\w·-]'
+    related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到)'
+                         r'(?:' + subjects + r')(?:技能)?(?=$|' + boundary +
+                         r'|的|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|加倍|队长|缩短|延长|不|触发|有效|失效|无效)')
     for body, truncated in notices:
         value = compact(body)
         separated = '\n'.join(compact(line) for line in body.splitlines())
         if not truncated and (found := re.fullmatch(prefix + label + duration, value)):
             values[found[1]] = body
-        elif related.search(separated) or owner in value and '持续' in value:
+        elif related.search(separated):
             found = re.fullmatch(prefix + '(?:' + subjects + r')(?:的|:)?' + duration, value)
             if truncated or not found or found[1] not in values:
                 return ''
@@ -4204,6 +4218,7 @@ class ChatAgent:
                                      or check_duration)
                                 and (field_only or marker or _MECHANIC_VALUE.search(text)
                                      or rule_claim or web_rule or '领取上限' in quantity_question
+                                     or explicit_field and _MECHANIC_VALUE.search(quantity_question)
                                      or visible_knowledge and _UNKNOWN_RULE.fullmatch(text.strip())))
                                or _unplanned_factor_missing(text, work.public_question,
                                     _visible_factor_sources(messages, seen, work.public_question)))):

@@ -542,8 +542,51 @@ class Event10BonusTests(unittest.TestCase):
                             'image': prefix+str(n)+'.png', 'name': ['春/総合ランキング TOP10' if n == 1 else '春'],
                             'description': ['' if n == 1 else 'プレミアムミッションパス']}
                    for n in range(1, 5)}
-        self.assertEqual(_stickers(entries, data, False), ('', {(0, 10): prefix+'1.png'}, ()))
-        self.assertEqual(_stickers({'2': entries['2']}, data, False)[0], prefix+'2.png')
+        data.master = {'bands': {'3': {'bandId': 3, 'bandName': ['夢限大みゅーたいぷ']}}}
+        entries['2']['name'] = ['[ステッカー]春 夢限大みゅーたいぷ ver.']
+        entries['4']['name'] = ['[ステッカー]春 別のバンド ver.']
+        passes = ((3, prefix+'2.png'), (None, prefix+'3.png'), (None, prefix+'4.png'))
+        self.assertEqual(_stickers(dict(reversed(entries.items())), data, False),
+                         (passes, {(0, 10): prefix+'1.png'}, ()))
+        self.assertEqual(_stickers({'2': entries['2']}, data, False)[0], passes[:1])
+        self.assertEqual(_stickers({'1': entries['1']}, data, False)[0], ())
+
+    def test_campaign_member_and_task_counts_share_the_card_table(self):
+        from ournotes_bot.rendering import guide_rewards as rewards
+        days = [SimpleNamespace(completed=n) for n in (8, 16, 24, 32, 40)]
+        campaign = SimpleNamespace(member=11, days=days)
+        member = dict(id=11, rarity=3, image='member-11')
+        data = SimpleNamespace(event={}, exchange=None, master={'members': {'11': member}},
+                               extras=SimpleNamespace(ticket=None, campaign=campaign))
+        canvas = Mock(data=data, y=0)
+        with patch.object(rewards, 'guide_achievements', return_value=([], [])), \
+                patch.object(rewards, 'wash'), patch.object(rewards, 'fit') as fit:
+            rewards.rewards(canvas)
+        canvas.section.assert_called_once_with('活动奖励')
+        self.assertEqual(canvas.draw_card.call_args.args[0]['image'], 'member-11')
+        self.assertEqual(canvas.draw_card.call_args.args[-1], '#11')
+        self.assertIn('新年任务', [call.args[2] for call in canvas.text.call_args_list])
+        self.assertEqual([call.args[3] for call in fit.call_args_list], ['8 项', '16 项', '24 项', '32 项', '40 项'])
+
+    def test_pass_images_are_separate_from_ranks_and_single_pass_keeps_its_slot(self):
+        from ournotes_bot.rendering.guide_rewards import stickers
+        from ournotes_bot.sources.haneoka.guide_extras import GuideExtras
+        passes = ((3, 'mew'), (4, 'millsage'), (5, 'dumb'))
+        for count in (0, 1, 3):
+            extra = GuideExtras(pass_stickers=passes[:count], ranks={(0, 1): 'first'})
+            canvas = Mock(data=SimpleNamespace(extras=extra), y=0)
+            with self.subTest(count=count), patch('ournotes_bot.rendering.guide_rewards.fit'):
+                stickers(canvas, ())
+                art = {call.args[0]: call.args[1:] for call in canvas.art.call_args_list}
+                self.assertEqual(set(art), {'first'} | {path for _, path in passes[:count]})
+                self.assertEqual(canvas.section.call_count, 2 if count == 3 else 1)
+                if count == 1:
+                    self.assertLess(art['mew'][1], art['first'][1])
+                    self.assertEqual(art['mew'][2:], (86, 86))
+                elif count == 3:
+                    self.assertGreater(art['mew'][1], art['first'][1])
+                    self.assertEqual([row.args[2] for row in canvas.text.call_args_list][-3:],
+                                     ['梦限大MewType', 'millsage', '一家Dumb Rock!'])
 
     def test_event_header_prefers_original_and_skips_preview_cards(self):
         from ournotes_bot.rendering.guide_canvas import InfographicCanvas, _NEW_YEAR

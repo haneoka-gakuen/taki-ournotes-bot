@@ -33,7 +33,7 @@ class Ticket:
 @dataclass(frozen=True)
 class GuideExtras:
     banners: dict[tuple[str, str], str] = field(default_factory=dict)
-    pass_image: str = ''
+    pass_stickers: tuple[tuple[int | None, str], ...] = ()
     # The key is (music ID or 0 for overall, rank). A value of 0 is never a song.
     ranks: dict[tuple[int, int], str] = field(default_factory=dict)
     stickers: tuple[tuple[str, str], ...] = ()
@@ -62,12 +62,26 @@ def _reviewed_trial(event, server, master):
     return sha256(raw.encode()).hexdigest() == '013a752300d202ddc0d07e011ea7e2bdfc682d2bdc570ffe9eec299ebff08ca8'
 
 
+def _pass_band(master, suffix):
+    # Keep the sticker even if its version cannot be matched to one of the five bands.
+    bands = (master or {}).get('bands')
+    if not isinstance(bands, dict):
+        return None
+    for n in range(1, 6):
+        row = bands.get(str(n))
+        if isinstance(row, dict) and row.get('bandId') == n:
+            label = source_name(row.get('bandName'))
+            if label and suffix == label+' ver.':
+                return n
+    return None
+
+
 def _stickers(entries, data, reviewed):
     event, identity = data.event, data.identity
     title = source_name(event['title'])
     prefix = (f"/assets/{identity['server']}/Assets/AddressableResources/Image/Degree/Event/"
               f"01_{int(event['id']):05d}/degree_event_")
-    ranks, stickers, passes = {}, {}, []
+    ranks, stickers, passes = {}, {}, {}
     terms = {20000217: '试炼 Lv.10', 20000218: 'EX 3', 20000219: 'EX 5', 20000220: '三曲总分 4,500 万'}
     if not title or not isinstance(entries, dict) or len(entries) > 20_000:
         raise ValueError('invalid activity sticker catalog')
@@ -81,7 +95,8 @@ def _stickers(entries, data, reviewed):
             raise ValueError('inconsistent activity sticker ID')
         asset_url(path, identity['releaseId'])
         if 'プレミアムミッションパス' in source_name(row.get('description')):
-            passes.append(path)
+            band = _pass_band(data.master, name.partition(title)[2].strip())
+            passes[int(ident)] = (band, path)
         elif event['eventType'] == TRIAL_EVENT and path.startswith(prefix + 'try_'):
             label = terms.get(ident) if reviewed else None
             if not label:
@@ -106,10 +121,9 @@ def _stickers(entries, data, reviewed):
             if slot in ranks:
                 raise ValueError('ambiguous activity sticker rank')
             ranks[slot] = path
-    if len(stickers) > 40 or len(ranks) > 120:
+    if len(stickers) > 40 or len(ranks) > 120 or len(passes) > 12:
         raise ValueError('activity sticker count limit')
-    # The single pass slot cannot represent multiple band variants.
-    premium = passes[0] if len(passes) == 1 else ''
+    premium = tuple(passes[k] for k in sorted(passes))
     return premium, ranks, tuple(stickers[k] for k in sorted(stickers))
 
 
@@ -139,7 +153,7 @@ def guide_extras(data, resource, check_cancelled):
     except _DATA_ERRORS as exc:
         check_cancelled()
         pending = True
-        premium, ranks, stickers = '', {}, ()
+        premium, ranks, stickers = (), {}, ()
         logger.warning('Activity stickers pending type=%s', type(exc).__name__)
     ranking = None
     if data.master and event.get('eventType') == CHALLENGE_EVENT:

@@ -50,7 +50,7 @@ def _milestones(c, cards):
             c.text(x, c.y+27, f'{i} 张', 30, MINT if i == count else SOFT, False, 'center')
         c.y += 58
         c.rule()
-        for item, levels, exchange in cards:
+        for item, levels, source in cards:
             if start >= len(levels):
                 continue
             member = item['resourceType'] == MEMBER
@@ -62,13 +62,17 @@ def _milestones(c, cards):
                 c.box((RIGHT-round(width), c.y+1, RIGHT, c.y+h-1), PANEL, 0)
             w, height = (86, 116) if member else (134, 75)
             c.draw_card(item, 117-w//2, cy-height//2, w, height, f"#{item['resourceId']}")
-            if not exchange:
-                c.text(206, cy, '累计 PT', 32, TEXT, True)
-            else:
+            if source == 'exchange':
                 c.text(206, cy, '消耗', 32, TEXT, True)
                 c.art(c.data.event['eventItem']['image'], 277, cy-18, 36, 36, fallback='徽章')
+            elif source == 'campaign':
+                c.text(206, cy-22, '新年任务', 32, TEXT, True)
+                c.text(206, cy+22, '累计完成', 32, TEXT, True)
+            else:
+                c.text(206, cy, '累计 PT', 32, TEXT, True)
             for i, (x, amount) in enumerate(zip(centers, levels[start:start+5]), start+1):
-                fit(c, x, cy, _amount(amount), width-7, 38, MINT if i == len(levels) else TEXT, True, 'center')
+                value = f'{amount} 项' if source == 'campaign' else _amount(amount)
+                fit(c, x, cy, value, width-7, 38, MINT if i == len(levels) else TEXT, True, 'center')
             c.y += h
             c.rule()
 
@@ -128,7 +132,7 @@ def rewards(c):
     for item, total, levels in awards:
         kind, key = item['resourceType'], item['resourceId']
         if kind in (MEMBER, SUPPORT):
-            cards.append((item, levels, False))
+            cards.append((item, levels, 'pt'))
         elif kind in (STAMP, IMMERSIVE_HOME) or (kind == ITEM and (key in (1, 57) or 22 <= key <= 33)):
             rows.append((item, total, levels))
     if c.data.exchange:
@@ -136,10 +140,15 @@ def rewards(c):
         for target in shop.support_targets:
             card = next(row['reward'] for row in c.data.exchange['products']
                         if row['reward']['resourceType'] == SUPPORT and row['reward']['resourceId'] == target.reward.id)
-            cards.append((card, target.thresholds, True))
+            cards.append((card, target.thresholds, 'exchange'))
+    campaign = getattr(c.data.extras, 'campaign', None)
+    if campaign:
+        member = c.data.master['members'][str(campaign.member)]
+        card = dict(member, resourceType=MEMBER, resourceId=campaign.member)
+        cards.append((card, tuple(day.completed for day in campaign.days), 'campaign'))
     ticket = c.data.extras.ticket
     if cards or rows or ticket:
-        c.section('个人累计 PT' if getattr(c.data.extras, 'ranking', None) else '活动奖励')
+        c.section('活动奖励')
         _milestones(c, cards)
         _thresholds(c, rows)
         if ticket:
@@ -264,14 +273,16 @@ def special_rewards(c):
 
 def stickers(c, tracks):
     extra = c.data.extras
-    if not (extra.ranks or extra.stickers or extra.pass_image):
+    if not (extra.ranks or extra.stickers or extra.pass_stickers):
         return
     c.y += 16
-    c.section('综合榜和单曲榜贴纸' if extra.ranking else '奖励贴纸', until=684 if extra.pass_image else RIGHT)
-    if extra.pass_image:
+    single = len(extra.pass_stickers) == 1
+    if extra.ranks or extra.stickers or single:
+        c.section('综合榜和单曲榜贴纸' if extra.ranking else '奖励贴纸', until=684 if single else RIGHT)
+    if single:
         c.reserve(8)
         c.text(927, c.y-43, '高级任务通行证', 31, TEXT, align='right')
-        c.art(extra.pass_image, 947, c.y-88, 86, 86, fallback='—')
+        c.art(extra.pass_stickers[0][1], 947, c.y-88, 86, 86, fallback='—')
     c.y += 9
     for start in range(0, len(extra.stickers), 4):
         section = extra.stickers[start:start+4]
@@ -306,6 +317,19 @@ def stickers(c, tracks):
             for cx, rank in zip(centers, columns):
                 c.art(extra.ranks.get((ident, rank)), cx-51, c.y+9, 102, 102, fallback='—')
             c.y += 120
+            c.rule()
+    if len(extra.pass_stickers) > 1:
+        c.section('高级任务通行证贴纸')
+        for start in range(0, len(extra.pass_stickers), 3):
+            row = extra.pass_stickers[start:start+3]
+            height = 240 if any(band for band, _ in row) else 184
+            c.reserve(height)
+            for i, (band, path) in enumerate(row):
+                cx = round(LEFT+(i+.5)*WIDTH/len(row))
+                c.art(path, cx-89, c.y+3, 178, 178, fallback='—')
+                if band:
+                    c.text(cx, c.y+207, _BANDS[band-1], 34, TEXT, True, 'center')
+            c.y += height
             c.rule()
     if extra.ranking:
         _prism_rewards(c, extra.ranking.prisms)

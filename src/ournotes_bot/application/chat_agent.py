@@ -1108,6 +1108,44 @@ def _carried_rule(task, question):
     return bool(label and re.fullmatch(re.escape(label) + r'(?:(?:是|为|有)?多少|几次|多久|呢)?[?。!]*', target))
 
 
+def _redundant_search(task, cache, key, args):
+    """Stop rephrasing solved fields after two identical, still-visible reads."""
+    if (not cache or len(cache) != 2 or key in cache or args.get('followup') or args.get('mode')
+            or not task.turn_planned or not task.verified_knowledge or task.delivered or task.targets
+            or task.turn_cancelled or task.turn_corrected or task.turn_evidence_rejected
+            or task.priority_only or task.input_limited or not task.plan_server
+            or any(not r['knowledge'] or r['entity_refs'] or r['fields'] for r in task.requirements)):
+        return False
+    # The key suffix includes scope, version, approval revision and retrieval options.
+    first, second = cache
+    if first[1:] != key[1:] or second[1:] != key[1:] or cache[first] != cache[second]:
+        return False
+    proofs = cache[first] if isinstance(cache[first], tuple) else (cache[first],)
+    if any(p.scope.server != task.plan_server for p in proofs):
+        return False
+    chunks = {c.chunk_id for p in proofs for c in p.chunks}
+    if not chunks or not chunks <= task.knowledge_chunks or any(
+            cid not in chunks for _, _, cid in task.verified_knowledge):
+        return False
+    done, missing = [], []
+    for item in task.coverage()['items']:
+        (done if item['complete'] else missing).append(item['label'].casefold())
+    if not done or not missing:
+        return False
+    # Every word in all three requests must name only a solved field.
+    # A new qualifier or an ambiguous shared word warrants a fresh search.
+    def mentions(word, label):
+        return re.search(r'(?<![a-z0-9])' + re.escape(word) + r'(?![a-z0-9])', label) if word.isascii() else word in label
+
+    for query in (first[0], second[0], key[0]):
+        words = query.casefold().split()
+        if not words or any(not re.fullmatch(r'[a-z]{2,}|[\u3400-\u9fff]{2,}', word)
+                            or not any(mentions(word, label) for label in done)
+                            or any(word in label for label in missing) for word in words):
+            return False
+    return True
+
+
 def _applicable_knowledge(work, question, proofs):
     """Apply the current question and the scope actually accepted on a follow-up."""
     try:
@@ -3271,8 +3309,15 @@ class ChatAgent:
                              '音符数只说明物量，手感和游戏等级须另看。')
                 messages.append({'role':'user','content':json.dumps(
                     {'current_entities':list(named.values()),'note':note},ensure_ascii=False)})
+        def check_progress_revision():
+            task = work.chat_task
+            if task.delivered and (not task.delivered_revision or not runtime.has_knowledge
+                    or runtime.knowledge_revision() != task.delivered_revision):
+                task.delivered.clear()
+
         if work.chat_task.goal:
             task = work.chat_task
+            check_progress_revision()
             ids = list(task.source_messages)[:-1]
             if task.delivered:
                 # Resolve progress through the same scope-local, recovered history. Do not
@@ -3360,15 +3405,11 @@ class ChatAgent:
         story_tools_prepared=set()
         answer_server = ''
 
-        prior_revision = runtime.knowledge_revision() if work.chat_task.delivered else None
-
         def project_knowledge(inputs):
             nonlocal visible_knowledge, answer_server
+            check_progress_revision()
             if not issued_knowledge:
                 return
-            if work.chat_task.delivered and (not runtime.has_knowledge
-                    or runtime.knowledge_revision() != prior_revision):
-                work.chat_task.delivered.clear()
             proofs = _visible_knowledge(inputs, issued_knowledge)
             applicable, answer_server = _applicable_knowledge(work, replacement or scoped_question, proofs)
             task = work.chat_task
@@ -4371,9 +4412,14 @@ class ChatAgent:
                             work.chat_task.turn_question or work.public_question,
                             text, work.text_limit - len(reply_prefix), server=answer_server,
                             quote_candidates=quote_candidates)
+                    # Keep the field requests for verification after compression.
+                    # Restoring a failed field already removes its numeric draft.
+                    numeric_draft = None
                     if (explicit_text and not (reply or cancelled or work.chat_task.goal or quote_only)
                             and visible_knowledge and not (site.source_notes or web_citations or work.quote_turn_only)):
-                        text = restore_quote_limits(work.chat_task, visible_knowledge, text)
+                        numeric_draft = text
+                        text = restore_quote_limits(work.chat_task, visible_knowledge, text,
+                                                    work.public_question, answer_server)
                     assembled = assemble_reply(
                         text, reply_prefix, web_citations.values(), protected=bool(reply or cancelled),
                         site_quote=site_quote, attribution=site.attribution if site.source_notes else None)
@@ -4397,9 +4443,8 @@ class ChatAgent:
                         if (text and explicit_text and visible_knowledge and work.proactive is None
                                 and not (reply_prefix or assembled.attribution or sources or work.quote_turn_only)):
                             quoted = compact_source_quotes(work.chat_task, visible_knowledge, work.public_question,
-                                                           assembled.draft, text, answer_server)
-                            if len(chat_text(quoted)) <= work.text_limit:
-                                text = quoted
+                                                           numeric_draft or assembled.draft, text, answer_server)
+                            text = quoted if len(chat_text(quoted)) <= work.text_limit else None
                         if work.proactive is not None:
                             revised = dict(participation='reply', text=text) if text else dict(participation='skip')
                             decision = work.hooks.parse_decision(work, json.dumps(revised, ensure_ascii=False),
@@ -4603,12 +4648,11 @@ class ChatAgent:
                             work.chat_task.last_question = user_question
                         out_status = output.get('status')
                         if out_status in ('ok','partial','already_visible'):
-                            if (out_status == 'ok' and call.name in ('knowledge_search','knowledge_read')
-                                    and any(row['knowledge'] for row in work.chat_task.requirements)):
-                                # Keep failed attempts in diagnostics. Unresolved needs stay in coverage.
-                                work.chat_task.open_gaps[:] = [gap for gap in work.chat_task.open_gaps
-                                    if gap not in (call.name + ':missing', call.name + ':no_results')]
                             if call.name in ('knowledge_search','knowledge_read'):
+                                # A document read can recover a failed search and vice versa.
+                                # Keep failed attempts in diagnostics, not as open requirements.
+                                if out_status == 'ok':
+                                    work.chat_task.recovered_knowledge_read(user_question)
                                 work.chat_task.record_read(call.name, str(output.get('document_id') or call.name),
                                                            server=str((knowledge_scope.server if knowledge_scope else '') or ''))
                             elif call.name == 'calculate':
@@ -5401,6 +5445,9 @@ class ChatAgent:
                         cache.pop(key,None)
                         new_leases=None
                     if new_leases is None:
+                        if _redundant_search(work.chat_task, knowledge_cache, key, args):
+                            return rejected({'status':'already_visible', 'retryable':False,
+                                             'note':'已核实的项目重复命中。只查仍缺的项目，或按现有证据回答。'})
                         results=await finish_thread(partial(knowledge.retrieve_scopes,key[0],scopes,
                             knowledge.approved_set_revision,rank_scopes=True,regional_versions=versions,**retrieval_options))
                         if results[0].code!='ok':
@@ -5439,6 +5486,9 @@ class ChatAgent:
                     cache.pop(key,None)
                     lease=None
                 if lease is None:
+                    if _redundant_search(work.chat_task, knowledge_cache, key, args):
+                        return rejected({'status':'already_visible', 'retryable':False,
+                                         'note':'已核实的项目重复命中。只查仍缺的项目，或按现有证据回答。'})
                     retrieval=await finish_thread(partial(knowledge.retrieve,key[0],scope,knowledge.approved_set_revision,**retrieval_options))
                     if retrieval.code!='ok':
                         return {'status':retrieval.code,'data':retrieval.message,'retryable':True},leases
@@ -5583,7 +5633,8 @@ class ChatAgent:
                 if (not record_delivery and work.proactive is None and not work.knowledge_scope_ambiguous
                         and len(work.prepared) == 1 and work.prepared[0].business_status == 'success'
                         and work.prepared[0].evidence):
-                    work.chat_task.publish(work.request, message_id, text, work.knowledge_scope, (work.delivery, part_id))
+                    work.chat_task.publish(work.request, message_id, text, work.knowledge_scope,
+                                           (work.delivery, part_id), work.prepared[0].evidence)
                 self.tasks.commit(work.request,work.chat_task,message_id)
             # A recovered delivery projection already recorded this ACK. Either
             # path must still match the saved message and its source on reuse.

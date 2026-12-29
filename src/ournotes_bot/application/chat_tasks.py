@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import Decimal
 import json
 import hashlib
 import time
@@ -62,6 +63,7 @@ _JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
 _NAMED_LIST = re.compile(r'(?<!日服)(?<!国际服)(?:' + _JOIN + ')')
 _SHARED = re.compile(r'分别|(?<!平)均|[各都](?=[为是])')
 _MEASURES = ('加成', '倍率', '数值')
+_AMOUNT_PREFIX = re.compile(r'^(?:(?:\w{1,12}模式|日服|国际服)\s*[：:]\s*)+')
 
 
 _REGION = re.compile('日服|国际服')
@@ -155,6 +157,10 @@ def _has_amount(label, clause):
             if names and names[-1] != markers[-1]:
                 return False
     if re.search(r'为零|无加成', clause):
+        return True
+    if _category_value(label) and re.fullmatch(
+            re.escape(label) + r'\s*[为是:]\s*[+-]?\d+(?:\.\d+)?\s*(?:毫秒|[%倍点帧次秒])',
+            _AMOUNT_PREFIX.sub('', clause)):
         return True
     # A points bonus is a quantity only when it is the whole value of
     # this property. A clock time such as "22点后开启" is not a bonus.
@@ -464,7 +470,8 @@ _CORRECTION = re.compile(r'(?:以上有误|此说法有误|并非|' + _REVISION 
 _REDEMPTION = re.compile(
     r'每(?:个|位|名)?(?:账号|帐号|用户|人|玩家|角色)(?:每天|每日|每周)?(?:仅可|只可|只能|最多可?|限|限于)'
     r'(?:领(?:取)?|兑换)\s*(?:[一二两三四五六七八九十]+|\d+)\s*次')
-_USE_LIMIT = re.compile(r'(?:在|当|遇)?[\u3400-\u9fff]{1,10}(?:天|期间|状态下|时)(?:停用|禁用|不生效|不可用|无法使用)')
+_LIMIT_CONTEXT = r'[\u3400-\u9fffA-Za-z0-9 \t]{1,24}(?:天|期间|状态下|时)'
+_USE_LIMIT = re.compile(_LIMIT_CONTEXT + r'(?:停用|禁用|不生效|不可用|无法使用)')
 _POST_LIMIT = re.compile(
     r'(?:但(?:是)?)?(?:只有|只能|只在|只限|只对|只适用|仅限|仅在|仅对|仅当|仅适用|'
     + _USE_LIMIT.pattern + r'(?=$|[,，。；;！!\n])|'
@@ -477,7 +484,7 @@ _VOID = r'(?:废止|废弃|撤销|作废|失效|撤回|无效|未经核实|不�
 _VOID_HEADING = re.compile(_VOID + '|错误示例|过期规则')
 _RETRACTION = r'(?:已经|现已|已|现)?(?:有误|错误|不实|' + _VOID + ')'
 _PREVIOUS_FACT = re.compile(
-    r'^(?:(?P<group>前述|上述|以上|前文|上文|(?:本|该|此|这份)?(?=公告|通知))(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?[条项]|此[条项]|该[条项]|这一?[条项]|该|此)'
+    r'^(?:(?P<group>前述|上述|以上|前文|上文|(?:本|该|此|这份)?(?=公告|通知))(?:[一二两三四五六七八九十\d]+[条项])?|上(?:一)?[条项]|此[条项]|该[条项]|这一?[条项]|该|此|(?:但(?:是)?|不过)(?:目前|现在)?)'
     r'(?:的?(?:规则|说法|信息|内容|数据|说明|数值|结论|公告|通知|安排))?(?:均|全部|都)?' + _RETRACTION + r'(?=$|[,，])')
 _REVOKES_FACT = re.compile(
     r'(?:^|(?<=，)|(?<=,))\s*(?:《[^》\n]{1,64}》\s*)?'
@@ -1411,7 +1418,8 @@ def _with_followup(previous, sentence, label, server):
     heading, tail = _scope_parts(sentence)
     correction = _CORRECTION.match(tail)
     if not correction and not _POST_LIMIT.match(tail):
-        if _USE_LIMIT.match(tail):
+        if _USE_LIMIT.match(tail) or (tail.endswith(('…', '...'))
+                and re.match(_LIMIT_CONTEXT, tail)):
             # The end of the condition is ambiguous. Do not quote an unrestricted value.
             return '', False
         return previous, False
@@ -2082,6 +2090,11 @@ def _matches_owner(question, label, claim, context, section, *, bound=False):
             return False
     if bound:
         return True
+    if _category_value(label) and '数值' in question and _slot_name(label) in _listed_requirements(question):
+        # In a closed overview the group is the owner, not the phrase
+        # describing all types. Still require its literal property here.
+        return bool(re.match(re.escape(_normalize_label(label)) + r'\s*[为是:]\s*[+-]?\d',
+                             _AMOUNT_PREFIX.sub('', _normalize_label(claim))))
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
     effect_label = _REGION.sub('', _BOTH.sub('', label))
     if pair := _BOTH.match(query):
@@ -2602,6 +2615,89 @@ def _shared_deadline_notice(match, update, sources):
     return len(candidates) == 1 and next(iter(candidates))[0] == original.chunk_id
 
 
+_SCALAR_NUMBER = r'第?\s*([+-]?\d+(?:\.\d+)?)\s*(毫秒|分钟|小时|[%倍点帧次秒层枚个张份件])?'
+_SCALAR_VALUE = re.compile(_SCALAR_NUMBER + r'(?:\s*[-~至到—–]\s*' + _SCALAR_NUMBER + r')?')
+_SCALAR_FIELD = (r'概率|几率|时长|持续时间|判定窗|次数|计分帧|(?:计数|数量|连击|得分|点数)增量|'
+                 r'触发时间|生效时间|(?:领取|兑换)上限')
+_IN_MODE = r'在\s*[\u3400-\u9fffA-Za-z0-9]{1,12}\s*模式'
+_SCALAR_PREDICATE = re.compile(r'(' + _SCALAR_FIELD + r')\s*(?:' + _IN_MODE + r')?\s*(?:[为是:]|固定为?|约为?)\s*')
+_TIME_UNITS = ('毫秒', '秒', '帧', '分钟', '小时')
+_UNCERTAIN_AMOUNT = re.compile(
+    r'假设|假如|据说|猜测|传闻|推测|可能|未(?:经)?(?:核实|证实|确认)|(?:仅限|只限|只在|仅在)(?:其他|其它|别的)')
+
+
+def _compatible_measure(field, value, unit, *, overview=False):
+    """A visible number cannot stand in for a different dimension."""
+    amount = Decimal(value)
+    if field.endswith(('概率', '几率')):
+        return unit == '%' and 0 <= amount <= 100
+    if field.endswith(('时长', '持续时间', '判定窗')) or overview and field.endswith(('触发时间', '生效时间')):
+        return unit in _TIME_UNITS and amount >= 0
+    if field.endswith(('次数', '计分帧')):
+        counter = '次' if field.endswith('次数') else '帧'
+        return unit in ('', counter) and amount >= 0 and amount == amount.to_integral_value()
+    if field.endswith(('计数增量', '数量增量', '连击增量', '得分增量', '点数增量')):
+        return unit in ('', '点', '次', '枚', '个', '层')
+    if overview and field.endswith(('领取上限', '兑换上限')):
+        return unit in ('次', '张', '份', '件', '个', '枚', '点') and amount >= 0 and amount == amount.to_integral_value()
+    return True
+
+
+def _valid_scalar(field, value, overview):
+    low, unit, high, last_unit = value.groups()
+    if high is not None:
+        if unit and unit != last_unit or Decimal(high) < Decimal(low):
+            return False
+        if not _compatible_measure(field, high, last_unit or '', overview=overview):
+            return False
+    return _compatible_measure(field, low, unit or last_unit or '', overview=overview)
+
+
+def _consistent_measures(label, excerpt, question):
+    # Validate after resolving contradictions. Discarding an invalid row
+    # earlier might make a conflicting, older statement look unanimous.
+    overview = '数值' in question and _slot_name(label) in _listed_requirements(question)
+    text = _normalize_label(excerpt)
+    fields = _normalize_label(label).split('与')
+    # A shared predicate gives values in field order. Otherwise each
+    # field needs its own predicate. Do not count a number in the condition.
+    checked = set()
+    if re.search('(?:' + _SCALAR_FIELD + ')$', fields[0]) and len(fields)==1:
+        # A standalone "概率 12%" has no copula. Only read that form
+        # when the entire assertion belongs to the requested field.
+        clause = _AMOUNT_PREFIX.sub('', text).partition(',')[0]
+        if clause.startswith(fields[0]) and (value := _SCALAR_VALUE.fullmatch(clause[len(fields[0]):].strip())):
+            if not _valid_scalar(fields[0], value, overview):
+                return False
+            checked.add(fields[0])
+    if len(fields) == 2 and '分别' in text and any(re.search(_SCALAR_FIELD, field) for field in fields):
+        parts = re.split(_JOIN, text.partition('分别')[2].lstrip('为是: ').partition(',')[0])
+        if len(parts) != len(fields):
+            return False
+        for field, part in zip(fields, parts):
+            value = _SCALAR_VALUE.fullmatch(part.strip())
+            if not value or not _valid_scalar(field.strip(), value, overview):
+                return False
+            checked.add(field.strip())
+    for predicate in _SCALAR_PREDICATE.finditer(text):
+        if not overview and predicate[1] in ('触发时间', '生效时间', '领取上限', '兑换上限'):
+            continue  # Outside a numeric overview a time can also be a clock reading.
+        value = _SCALAR_VALUE.match(text, predicate.end())
+        if not value:
+            continue
+        tail = text[value.end():].lstrip()
+        # An unrecognised unit is not a bare count. Reject partial ranges
+        # and truncated measurements instead of accepting the numeric prefix.
+        if tail and tail[0] not in ',。;!、)':
+            if not (value[2] or value[4]) or not re.match(r'时|后|内|起|以上|以下|以内|以外|左右|为止',tail):
+                return False
+        if not _valid_scalar(predicate[1], value, overview):
+            return False
+        checked.add(predicate[1])
+    return not overview or all(any(field.strip().endswith(name) for name in checked)
+                               for field in fields if field.strip().endswith(('触发时间', '生效时间')))
+
+
 def _scope_claim(sources, label, entity, question, ids, server, *, projection=False, bound=False):
     automatic = ids is None
     match = None
@@ -2630,6 +2726,9 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 document = lead[1]
         for excerpt, sentence, section in _reply_excerpts(body, label, entity, effective,
                                                           withdrawn=withdrawn, question=question):
+            if (_slot_name(label) in _MISSION_NAMES.values()
+                    and _UNCERTAIN_AMOUNT.search(section + '\n' + sentence)):
+                continue
             # A correction need not repeat the work's title. Only positive
             # evidence must independently identify the requested document.
             if any(title not in section and title not in sentence for title in titles):
@@ -2748,6 +2847,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             and (_REGION.search(label) or _REGIONAL_LIMIT.search(match[1].text) or _INLINE_BOTH.search(match[0]))
             and _REGION.search(_BOTH.sub('', match[1].text))):
         match = _region_quote(match[0], match_server), match[1]
+    if match and not _consistent_measures(label, match[0], question):
+        return None
     return match
 
 
@@ -3074,6 +3175,11 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
     name = _normalize_label(row['label'])
     if not re.fullmatch(r'[a-z0-9\u3400-\u9fff·・ \-]{1,32}', name) or re.search(r'\d{5}', name):
         return None
+    if row.get('evidence') and '数值' in question and _category_value(name):
+        # An overview requests values for its named categories. A shared
+        # property name cannot identify or disqualify a particular category.
+        if _slot_name(name) in _listed_requirements(question):
+            return None
     query = _comparison_query(question).replace('通用', '共用')
     if re.search('[·・]', name) and not _literal_dotted_owner(name, query):
         return None
@@ -3195,7 +3301,8 @@ def _asked_for_fact(row, question, requirements, previous='', *, server='') -> b
             # as "加成数值" still excludes an unrelated probability.
             if (wanted and wanted[0] == '数值' and not _REQUEST_FIELD.search(item[:wanted.start()])
                     and re.search(r'几[类种]|各[类种项]|不同|类型|所有', item)
-                    and slot[0].endswith(('概率', '数量', '加成', '倍率', '上限', '下限', '阈值'))):
+                    and (slot[0].endswith(('概率', '数量', '加成', '倍率', '上限', '下限', '阈值'))
+                         or slot[0] in ('触发时间', '生效时间') and _slot_name(name) in _listed_requirements(question))):
                 continue
             if wanted and wanted.start() >= 2 and wanted[0] not in name:
                 conflict = True
@@ -3560,69 +3667,143 @@ def site_list_reply(task, fields, question, server):
     return text.replace('；', '。'), info
 
 
+_PLAIN_AMOUNT = re.compile(
+    r'(?P<label>[\w ]{2,48}?)(?:' + _IN_MODE + r')?\s*(?P<pair>分别)?[为是:：]\s*'
+    r'(?=第?\s*[+-]?\d)')
+_BARE_AMOUNT = re.compile(r'(?P<label>[\w ]{1,36}?(?:' + _SCALAR_FIELD + r'))\s+(?=[+-]?\d)')
+_OVERVIEW_FIELD = re.compile(r'(?:' + _SCALAR_FIELD + r'|加成|倍率|上限|下限|阈值)$')
+_SCOPE_CHANGE = re.compile(r'只|仅|不|别|除|先|取消')
+_DRAFT_BREAK = r'[。；\n]'
+
+
+def _amount_label(part):
+    """Locate a candidate field only. Its draft value is never evidence."""
+    body = _AMOUNT_PREFIX.sub('', part.strip())
+    amount = _PLAIN_AMOUNT.match(body) or _BARE_AMOUNT.match(body)
+    if not amount:
+        return ''
+    label = amount['label'].strip()
+    if amount.groupdict().get('pair'):
+        parts = re.split(_JOIN, re.split('[，,]', body[amount.end():], 1)[0])
+        if '与' not in label or len(parts)!=2 or not all(_SCALAR_VALUE.fullmatch(s.strip()) for s in parts):
+            return ''
+    elif '与' in label and _slot_name(label) in _MISSION_NAMES.values():
+        return ''
+    return label
+
+
+def _checked_quantities(sources, question, text, server):
+    """Use a draft only to locate fields. Keep the source's own scope and restrictions."""
+    names = _listed_requirements(question)
+    groups = names if set(names) <= set(_MISSION_NAMES.values()) else ()
+    checked = {}
+    parts = re.split(_DRAFT_BREAK, text)
+    end = 0
+    for i, part in enumerate(parts):
+        if i < end:
+            continue
+        label = _amount_label(part)
+        if not label:
+            continue
+        if groups and _slot_name(label) not in groups:
+            continue
+        if (not groups and not any(label in chunk.text for _, chunk in sources)
+                and not (_slot_name(label) in _MISSION_NAMES.values() and _OVERVIEW_FIELD.search(label))):
+            continue
+        if label not in checked:
+            if len(checked) >= _MAX_READ_ITEMS:
+                continue
+            hit = _resolve_claim(sources, label, None, question, None, server=server)
+            checked[label] = hit[0] if hit else ''
+        # Remove separate draft restrictions, including an altered or
+        # partial one. The full validated excerpt already carries them.
+        end = i + 1
+        while end < len(parts) and _POST_LIMIT.match(parts[end].strip()):
+            end += 1
+        yield i, end, label, checked[label]
+
+
+def _group_amounts(sources, question, server):
+    """Reconstruct a closed numeric overview directly from visible statements."""
+    names = _listed_requirements(question)
+    if (not names or '数值' not in question or _SCOPE_CHANGE.search(question)
+            or not set(names) <= set(_MISSION_NAMES.values())):
+        return None
+    fields = {}
+    for _, chunk in sources:
+        for part in re.split(r'[。；\n]', chunk.text):
+            label = _amount_label(part)
+            if not label or len(fields) >= _MAX_READ_ITEMS:
+                continue
+            name = _slot_name(label)
+            properties = label.split('与')
+            if (name in names and name != label and not _RANKING.search(label)
+                    and (_category_value(label) or len(properties)<=2
+                         and all(_OVERVIEW_FIELD.search(field.strip()) for field in properties))):
+                fields[label] = name
+    quotes, covered = [], set()
+    for label, name in fields.items():
+        hit = _resolve_claim(sources, label, None, question, None, server=server)
+        if hit:
+            quotes = _append_excerpt(quotes, hit[0])
+            covered.add(name)
+    if not quotes:
+        return '没查到能确认的资料。'
+    missing = [name for name in names if name not in covered]
+    if missing:
+        quotes.append('、'.join(missing) + '没查到')
+    return '。'.join(quotes) + '。'
+
+
 def compact_source_quotes(task, leases, question, draft, shortened, server):
     """Protect a plain numeric list against loss or substitution during compression."""
     if (task.goal or task.priority_only or task.turn_knowledge_requested or task.turn_cancelled
             or task.turn_evidence_rejected or task.input_limited
-            or not re.search(r'[各几多][类种项]', question) or re.search(r'只|仅|不|别|除|先|取消', question)):
+            or not re.search(r'[各几多][类种项]', question) or _SCOPE_CHANGE.search(question)):
         return shortened
     sources = _approved_sources(task, leases)
+    overview = _group_amounts(sources, question, server)
+    if overview:
+        return overview
     if not sources or len({(scope, chunk.key) for scope, chunk in sources}) != 1:
-        return shortened
-    field = re.compile(r'([\w ]{2,48}?)(?:为|是|：)\s*\d+(?:\.\d+)?\s*(?:[%％]|[\u3400-\u9fff]{1,6})')
-    # Accept only an ordered prefix of the same fields, without free prose.
-    labels = []
-    for part in shortened.strip().rstrip('。').split('。'):
-        if not (item := field.fullmatch(part)):
-            return shortened
-        labels.append(item[1])
-    quotes = {}
-    for part in draft.split('。'):
-        if not (item := field.fullmatch(part)):
-            if quotes and _USE_LIMIT.fullmatch(part):
-                continue
-            break
-        label = item[1]
-        if label in quotes or sum(part in chunk.text for _, chunk in sources) != 1:
-            return shortened
-        hit = _resolve_claim(sources, label, None, question, None, server=server)
-        if not hit:
-            return shortened
-        excerpt, _ = hit
-        if excerpt == part:
-            quotes[label] = part
-        elif excerpt.startswith(part + '，') and _USE_LIMIT.fullmatch(excerpt[len(part)+1:]):
-            quotes[label] = part + '。' + excerpt[len(part)+1:]
-        else:
-            return shortened
-    original = '。'.join(quotes.values()) + '。'
-    if len(quotes) >= 2 and list(quotes)[:len(labels)] == labels and draft.startswith(original):
-        return original
-    return shortened
+        return restore_quote_limits(task, leases, shortened, question, server)
+    quotes, missing = [], []
+    for _, _, label, excerpt in _checked_quantities(sources, question, draft, server):
+        if excerpt:
+            quotes = _append_excerpt(quotes, excerpt)
+        elif label not in missing:
+            missing.append(label)
+    if len(quotes) + len(missing) >= 2:
+        if not quotes:
+            return '没查到能确认的资料。'
+        if missing:
+            quotes.append('、'.join(missing) + '没查到')
+        return '。'.join(quotes) + '。'
+    return restore_quote_limits(task, leases, shortened, question, server)
 
 
-def restore_quote_limits(task, leases, text):
+def restore_quote_limits(task, leases, text, question, server):
     """A verbatim quantity followed by a use restriction is not a standalone quote."""
-    if task.input_limited or task.turn_evidence_rejected:
+    if (task.input_limited or task.turn_evidence_rejected or task.turn_cancelled
+            or task.turn_corrected or task.priority_only or _SCOPE_CHANGE.search(question)):
         return text
     sources = _approved_sources(task, leases)
-    for part in text.split('。'):
-        if not re.search(r'\d', part) or text.count(part) != 1:
-            continue
-        matches = [chunk for _, chunk in sources if part in chunk.text]
-        if len(matches) != 1:
-            continue
-        source = matches[0].text.strip()
-        if not source.startswith(part + '。'):
-            continue
-        following = source[len(part)+1:].strip().rstrip('。')
-        if not _USE_LIMIT.match(following) or part + '。' + following in text:
-            continue
-        if _USE_LIMIT.fullmatch(following):
-            text = text.replace(part, part + '，' + following, 1)
-        else:
-            text = text.replace(part, '这项的适用条件还不能确认', 1)
-    return text
+    if not task.goal and any(gap.startswith('knowledge_') for gap in task.open_gaps):
+        names = _listed_requirements(question)
+        if len(names) >= 2 and all('的' in name for name in names):
+            # Preserve a missing item even if the draft only answered a
+            # different part. Do not treat the lookup itself as a receipt.
+            result = _direct_list_reply(sources, question, server, [(name, name) for name in names])
+            return result[0] if result else '没查到能确认的资料。'
+    overview = _group_amounts(sources, question, server)
+    if overview:
+        return overview
+    parts = re.split('(' + _DRAFT_BREAK + ')', text)
+    for i, end, label, excerpt in reversed(list(_checked_quantities(sources, question, text, server))):
+        name = _slot_name(label)
+        prefix = name if name in _MISSION_NAMES.values() else ''
+        parts[2*i:2*end-1] = [excerpt or prefix + '没查到能确认的资料']
+    return ''.join(parts)
 
 
 def _trigger_quote(sources, question, server):
@@ -3659,7 +3840,7 @@ def unplanned_quantity_reply(task, leases, question, server, *, complete_lookup=
     answer = _quantity_from_sources(task, sources, question, server)
     if (complete_lookup and not answer[1]['reply_confirmed'] and not task.input_limited
             and not (task.goal or task.turn_evidence_rejected or task.turn_cancelled or task.turn_corrected)
-            and (quote := _trigger_quote(sources, question, server))):
+            and (quote := _trigger_quote(sources, _transition_text(question), server))):
         return quote, dict(reply_confirmed=1, reply_source='local')
     return answer
 
@@ -3749,11 +3930,9 @@ def _whole_listed_value(label, excerpt, chunk):
     value = re.fullmatch(re.escape(label) + r'\s*[为是]\s*([+-]?\d+(?:\.\d+)?)\s*([%％倍点帧次]|毫?秒)', fact)
     if not value or any(not _POST_LIMIT.match(note) for note in limits):
         return False
-    if label.endswith(('概率', '几率')):
-        return value[2] in '%％' and 0 <= float(value[1]) <= 100
-    if label.endswith(('时间', '时长', '判定窗')):
-        return value[2] in ('毫秒', '秒', '帧')
-    return True
+    if label.endswith('时间'):
+        return value[2] in ('毫秒', '秒', '帧') and Decimal(value[1]) >= 0
+    return _compatible_measure(label, value[1], value[2].replace('％', '%'))
 
 
 def grounded_knowledge_reply(task, leases, question, text, limit, *, server='', quote_candidates=None):
@@ -4010,8 +4189,14 @@ def _only_names(question):
 
 def _slot_name(label):
     """Use a category only as a grouping key, never to prove its property."""
-    first = label.split(maxsplit=1)[0].split('的',1)[0].upper() if label.strip() else ''
-    return first if first in _MISSION_NAMES.values() else label
+    name = re.match(r'(?:激奏\s*)?([a-zA-Z]+)(?=$|\s|[\u3400-\u9fff])',
+                    unicodedata.normalize('NFKC', label).strip())
+    return name[1].upper() if name and name[1].upper() in _MISSION_NAMES.values() else label
+
+
+def _category_value(label):
+    return (label.endswith('数值') and _slot_name(label) in _MISSION_NAMES.values()
+            and re.fullmatch(r'(?:激奏\s*)?[a-zA-Z]+\s*的?\s*数值', label))
 
 
 @dataclass
@@ -4055,6 +4240,7 @@ class ResearchTask:
     catalog_version: str = ''
     # In-memory only, at most one receipt per requirement/object. Never a passage or a lease.
     delivered: dict = field(default_factory=dict)
+    delivered_revision: str = ''
     quoted: dict = field(default_factory=dict)
     reply_digest: bytes = b''
 
@@ -4068,8 +4254,15 @@ class ResearchTask:
     def fingerprint(text):
         return hashlib.sha256(text.encode()).digest()
 
-    def publish(self, request, message_id, text, scope, projection):
-        if self.reply_digest == self.fingerprint(text) and scope and not self.input_limited:
+    def publish(self, request, message_id, text, scope, projection, proofs):
+        # A new approval may amend a still-valid document. History can
+        # remain valid even when derived task progress must be reconsidered.
+        versions = {proof.approved_set_revision for proof in proofs}
+        revision = versions.pop() if len(versions) == 1 else ''
+        if revision != self.delivered_revision:
+            self.delivered.clear()
+        if revision and self.reply_digest == self.fingerprint(text) and scope and not self.input_limited:
+            self.delivered_revision = revision
             for (i, ref), value in self.quoted.items():
                 self.delivered[i, ref] = (message_id, request.message_id, projection, scope, value, self.signature(i))
         self.quoted.clear()
@@ -4190,18 +4383,25 @@ class ResearchTask:
                 order = [keep[3].upper(), *re.split(r'\s*[,、和与及]\s*',keep[4].strip().upper())]
                 if len(order)!=len(slots) or set(order)!=slots:
                     return False
-                self.scope_names = tuple(order)
-                self.requirements.sort(key=lambda r:order.index(_slot_name(r['label'])))
-                self.turn_first = tuple(r['label'] for r in self.requirements if _slot_name(r['label'])==order[0])
             if keep['field']:
-                labels = {row['label'] for row in self.requirements}
+                # A different requested detail replaces the supplementary
+                # column, never the original per-category measurements.
+                prior = ({s+'的'+self.scope_detail for s in slots}
+                         if self.scope_detail and self.scope_detail != keep['field'] else set())
+                rows = [row for row in self.requirements if row['label'] not in prior]
+                labels = {row['label'] for row in rows}
                 new = [s+'的'+keep['field'] for s in self.scope_names if s+'的'+keep['field'] not in labels]
-                if len(new)+len(labels)>6:
+                if len(new)+len(rows)>6:
                     self.input_limited = True
                     return False
                 self.scope_detail = keep['field']
+                self.requirements = rows
                 self.requirements.extend(dict(label=label,knowledge=True,entity_refs=[],fields=[],difficulty='')
                                          for label in new)
+            if keep[3]:
+                self.scope_names = tuple(order)
+                self.requirements.sort(key=lambda r:order.index(_slot_name(r['label'])))
+                self.turn_first = tuple(r['label'] for r in self.requirements if _slot_name(r['label'])==order[0])
             return True
         else:
             return False
@@ -4261,6 +4461,18 @@ class ResearchTask:
         self.read_items.append(entry)
         if len(self.read_items) > _MAX_READ_ITEMS:
             self.read_items = self.read_items[-_MAX_READ_ITEMS:]
+
+    def recovered_knowledge_read(self, question):
+        """A successful lookup is not proof that every part of a question was found."""
+        if not any(row['knowledge'] for row in self.requirements):
+            single = _transition_text(question).rstrip('？?。！!')
+            if (self.last_question != question or not single or _QUESTION_LIST.search(single)
+                    or re.search(r'[。？?！!\n]|各[类种项]|[几多][类种项]|分别', single)
+                    or _listed_requirements(single)):
+                return
+        self.open_gaps[:] = [gap for gap in self.open_gaps
+                             if gap not in ('knowledge_read:missing', 'knowledge_search:no_results',
+                                            'knowledge_search:missing', 'knowledge_read:no_results')]
 
     def record_gap(self, gap: str) -> None:
         text = _compact_text(gap, _MAX_GAP_CHARS)
@@ -4506,7 +4718,8 @@ class ResearchTask:
         rows = args['requirements']
         labels = {_normalize_label(item['label']) for item in rows}
         if (len(rows) < 2 or len(labels) != len(rows) or '' in labels
-                or [{k:v for k,v in item.items() if k != 'evidence'} for item in rows] != self.requirements):
+                or any(item.get('evidence') for item in self.requirements)
+                or [dict(item, evidence=[]) for item in rows] != [dict(item, evidence=[]) for item in self.requirements]):
             return {}
         candidates = {}
         for i, item in enumerate(rows):
@@ -4925,13 +5138,13 @@ class TaskContexts:
         task = deepcopy(previous) if previous else ResearchTask()
         task.turn_claim_label = previous._claim_followup(question) if previous and not transition else ''
         task.turn_first = ()
-        task.scope_detail = ''
         if previous and transition == 'resume':
             question = _RESUME_PREFIX.sub('', _transition_text(question))
         task.turn_question, task.priority_only = (task.focus_question(question)
                                                   if previous and question else ('', False))
         if not task.priority_only:
             task.scope_names = ()
+            task.scope_detail = ''
         elif task.scope_names:
             # A user-requested reduction may have pruned the working copy.
             # Freeze that scope before accepting the next tool proposal.

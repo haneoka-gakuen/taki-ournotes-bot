@@ -12094,6 +12094,92 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((confirmed, complete), (1, 1))
 
 
+    def test_quantity_bindings_check_each_unit_even_after_a_shared_predicate(self):
+        question = '讲讲几类激奏类型的具体底层数值和机制'
+        for field, value, ok in [
+            ('激奏JUST的数值', '17 点', True), ('JUST数值', '17%', True),
+            ('LUCK 续抽概率', '0%', True), ('LUCK 续抽概率', '120%', False),
+            ('LUCK 续抽概率', '10-20%', True), ('LUCK 续抽概率', '10-120%', False),
+            ('LUCK 续抽概率', '90%-20%', False), ('LUCK 续抽概率', '12秒至19%', False),
+            ('LUCK 续抽概率', '12 点', False), ('JUST 触发时间', '19 毫秒', True),
+            ('JUST 触发时间', '19 点', False), ('COMBO 计分帧', '7%', False),
+            ('LUCK 保底次数', '2 次', True), ('LUCK 保底次数', '2 秒', False),
+            ('LUCK 保底次数', '2 天', False), ('LUCK 保底次数', '2 次方', False),
+            ('JUST 判定窗与触发时间', '17 毫秒和 19 点', False),
+            ('JUST 判定窗与触发时间', '17 毫秒和 19 毫秒', True),
+            ('COMBO 连击增量与计分帧', '13 点和第 21 帧', True),
+            ('COMBO 连击增量与计分帧', '13 帧和第 21 点', False),
+        ]:
+            with self.subTest(field=field, value=value):
+                source = field + ('分别为' if '与' in field else '为') + value + '。'
+                answer, count, done = self._known_reply(question, [field], [source], link=0)
+                self.assertEqual((count, done), (int(ok), int(ok)))
+                self.assertEqual(value in answer, ok)
+
+    def test_numeric_overview_keeps_multiple_restrictions_and_reports_missing_fields(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_tasks import ResearchTask, compact_source_quotes, restore_quote_limits
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        question = '讲讲几类激奏类型的具体底层数值和机制'
+        facts = 'JUST 基础判定窗为 17 毫秒。COMBO 连击增量为 23 点。'
+        third = 'LUCK 续抽概率为 31%'
+        source = '## 如何生效？\n' + facts + third + '。雨天停用。维护期间不可用。'
+        task = ResearchTask(knowledge_chunks={'seen'})
+        chunk = SimpleNamespace(key=('fixture', 'digest', 1), chunk_id='seen', text=source)
+        sources = [SimpleNamespace(scope=KnowledgeScope(server='jp'), chunks=(chunk,))]
+        draft = facts + third.replace('31%', '96%') + '。'
+        expected = facts + third + '，雨天停用，维护期间不可用。'
+        self.assertEqual(restore_quote_limits(task, sources, draft, question, 'jp'), expected)
+        self.assertEqual(compact_source_quotes(task, sources, question, draft, facts, 'jp'), expected)
+        chunk.text = ('日服：JUST数值为 +17%。COMBO 连击增量与计分帧分别为 13 点和第 21 帧。'
+                      'LUCK 续抽概率为 10-20%。LIVE期间不可用。')
+        checked = restore_quote_limits(task, sources, draft, question, 'jp')
+        self.assertEqual(checked, chunk.text.replace('。LIVE', '，LIVE'))
+        chunk.text = 'JUST 加成为 12%。LUCK 续抽概率在 EX 模式为 120%。'
+        checked = restore_quote_limits(task, sources, draft, question, 'jp')
+        self.assertIn('JUST 加成为 12%', checked)
+        self.assertNotIn('120%', checked)
+        self.assertIn('没查到', checked)
+        chunk.text = '## 假设\nJUST 加成为 12%。'
+        self.assertEqual(restore_quote_limits(task, sources, draft, question, 'jp'), '没查到能确认的资料。')
+        chunk.text = facts
+        shorter = compact_source_quotes(task, sources, '介绍各项数据', draft, facts, 'jp')
+        self.assertIn(facts, shorter)
+        self.assertIn('LUCK', shorter)
+        self.assertIn('没查到', shorter)
+        self.assertNotIn('96%', shorter)
+        chunk.text = source.replace('维护期间不可用。', '维护期间不可…')
+        self.assertEqual(restore_quote_limits(task, sources, draft, question, 'jp'), facts + 'LUCK没查到。')
+        task.knowledge_chunks.clear()
+        self.assertEqual(restore_quote_limits(task, sources, draft, question, 'jp'), '没查到能确认的资料。')
+
+    def test_knowledge_lookup_does_not_clear_other_unplanned_questions(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask
+        for question, kept in [('青券的领取条件是什么？', False),
+                               ('青券和红券的领取条件是什么？', True),
+                               ('青券的领取条件是什么？另外，红券的领取条件是什么？', True)]:
+            with self.subTest(question=question):
+                task = ResearchTask(last_question=question)
+                task.record_gap('knowledge_read:missing')
+                task.record_gap('knowledge_search:tool_timeout')
+                task.recovered_knowledge_read(question)
+                self.assertEqual('knowledge_read:missing' in task.open_gaps, kept)
+                self.assertIn('knowledge_search:tool_timeout',task.open_gaps)
+
+    def test_category_detail_switch_retains_requested_numeric_fields(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask
+        labels = ['JUST 判定窗', 'COMBO 计分帧', 'LUCK 续抽概率']
+        rows = [dict(label=field, knowledge=True, entity_refs=[], fields=[], difficulty='') for field in labels]
+        task = ResearchTask(requirements=rows, scope_names=('JUST','COMBO','LUCK'))
+        for detail in ('触发条件', '使用限制'):
+            self.assertTrue(task.explicit_subset(f'再补充{detail}，三类都要'))
+            expected = labels + [name+'的'+detail for name in task.scope_names]
+            self.assertEqual([row['label'] for row in task.requirements], expected)
+            self.assertFalse(task.input_limited)
+        self.assertTrue(task.explicit_subset('只说 LUCK'))
+        self.assertEqual([row['label'] for row in task.requirements], ['LUCK 续抽概率', 'LUCK的使用限制'])
+
     def test_mixed_skill_fields_do_not_borrow_the_next_owner_or_its_property(self):
         source = '焰环伤害倍率为2.4倍。潮汐持续时间为17秒。潮汐触发概率为31%。流萤触发概率为29%。'
         labels = ['焰环伤害倍率', '潮汐持续时间', '潮汐触发概率', '流萤触发概率']

@@ -25,7 +25,7 @@ main {position:relative;display:grid;grid-template-columns:1fr 1fr;width:1160px;
 .wordmark {width:108px;height:45px;object-fit:contain}
 .names {flex:1;min-width:0;font-size:24px;line-height:1.25}
 .names span {display:inline-block}
-.card-id,.relation-id,.grade,.skill-range,td,.reading {font-family:"MyGO Figures","MyGO Lyrics","AlbumPen","Noto Sans SC Variable",sans-serif;font-variant-numeric:tabular-nums}
+.card-id,.skill-id,.relation-id,.grade,.skill-range,td,.reading {font-family:"MyGO Figures","MyGO Lyrics","AlbumPen","Noto Sans SC Variable",sans-serif;font-variant-numeric:tabular-nums}
 .card-id {align-self:center;font-size:21px;white-space:nowrap;color:var(--secondary)}
 .photo-mount {padding:5px;background:#fbfbf3;box-shadow:.8px 1.3px 1px #43595d66,1.5px 3px 5px #5a6d6e52}
 .art {position:relative;aspect-ratio:16/9}

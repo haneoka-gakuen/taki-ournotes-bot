@@ -2392,6 +2392,13 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             continue
         withdrawn = set()
         body = _deadline_rows(chunk.text, uncertain_dates)
+        document = getattr(scope, 'document_color', '')
+        if not document and '色资料' in question:
+            # A source label can introduce several sentences in this
+            # passage. Never inherit across chunks or conflicting labels.
+            lead = re.match(r'\s*([\u3400-\u9fff]色)资料\s*[,，:：]', chunk.text)
+            if lead and set(_COLOR.findall(chunk.text)) == {lead[1]}:
+                document = lead[1]
         for excerpt, sentence, section in _reply_excerpts(body, label, entity, effective,
                                                           withdrawn=withdrawn, question=question):
             # A correction need not repeat the work's title. Only positive
@@ -2404,7 +2411,7 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if restrictions:
                 excerpt = '：'.join([*restrictions, excerpt])
             if not _matches_question(question, label, excerpt, sentence, section, automatic, bound=bound,
-                                     document=getattr(scope, 'document_color', '')):
+                                     document=document):
                 continue
             if (not projection and _BOTH.search(question) and not _REGION.search(label) and _schedule_name(label)
                     and not _BOTH.match(excerpt)):

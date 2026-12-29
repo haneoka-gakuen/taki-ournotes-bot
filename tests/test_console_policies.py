@@ -11431,6 +11431,36 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(attempts), 1)
                 self.assertEqual(plan['parts'][0]['text'].rstrip('。？'), expected)
 
+    def test_source_label_covers_related_sentences_without_crossing_documents(self):
+        question = '请说明红色资料里的角色技能冷却、道具冷却。'
+        labels = ['角色技能冷却', '道具冷却']
+        for sources, expected in (
+                (['红色资料，角色技能冷却未公布。该道具冷却为5秒。'], 1),
+                (['红色资料：规则已更新。\n该道具冷却为5秒。'], 1),
+                (['蓝色资料，角色技能冷却未公布。该道具冷却为5秒。'], 0),
+                (['红色资料，技能冷却未公布。', '该道具冷却为5秒。'], 0),
+                (['红色资料，角色技能冷却未公布。蓝色资料：该道具冷却为5秒。'], 0),
+                (['红色资料，角色技能冷却未公布。\n## 蓝色资料\n该道具冷却为5秒。'], 0),
+                (['请参考红色资料。该道具冷却为5秒。'], 0)):
+            for link in (None, len(sources) - 1):
+                with self.subTest(sources=sources, link=link):
+                    reply, n, done = self._known_reply(question, labels, sources, link=link)
+                    self.assertEqual((n, done), (expected, expected if link is not None else 0), reply)
+                    self.assertEqual('5秒' in reply, bool(expected), reply)
+                    self.assertNotIn('角色技能冷却为5秒', reply)
+
+    def test_one_document_label_can_qualify_several_verified_values(self):
+        question = '请说明红色资料里的 JUST、COMBO 和 LUCK 加成。'
+        labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
+        source = '红色资料，本期曲榜为12000。JUST 加成12%，COMBO 加成9%，LUCK 加成6%。'
+        for link in (None, 0):
+            with self.subTest(link=link):
+                reply, n, done = self._known_reply(question, labels, [source], link=link)
+                self.assertEqual((n, done), (3, 0 if link is None else 3), reply)
+                for value in ('12%', '9%', '6%'):
+                    self.assertIn(value, reply)
+                self.assertNotIn('12000', reply)
+
     async def test_cooldown_uses_only_the_same_approved_document_title(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('red', '红色资料', '角色技能冷却未公布，该道具冷却为5秒。', ('jp',)),

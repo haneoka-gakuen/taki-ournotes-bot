@@ -9262,6 +9262,41 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertIn(key, agent.tasks.tasks)
                 self.now += .05
 
+    async def test_gameplay_rule_check_does_not_depend_on_a_draft_evidence_marker(self):
+        self.catalog()
+        agent = self.backend.model_runtime.agent
+        marker = '\n[TAKI_EVIDENCE:0123456789ab]'
+        other = '其他演出中只有 JUST 加成为 12%。'
+        for index, (body, suffix, cancel) in enumerate((
+                (other, '', False), (other, marker, False), (other, '\nTAKI_EVIDENCE', False),
+                (other, marker, True), ('取消任务会退还体力。', marker, False))):
+            with self.subTest(body=body, suffix=suffix, cancel=cancel):
+                self.current_user = 'user' + str(index + 100)
+                self.backend.knowledge = ChatAgentTests._autonomy_knowledge(
+                    self, [('doc', '红色资料', body, ('jp',))])[0]
+                self.client.request.side_effect = [
+                    self.result(calls=(self.task_call(['song:100001'], ['notes'], 'EXPERT'),)),
+                    *([self.result('合成回复。')] * 3)]
+                seed, _ = await self.prepare_native('/聊 合成曲100001 的 EXPERT Note', seq=index * 2 + 1)
+                key = agent.tasks.key(self.backend.works[seed['delivery_id']].request)
+                self.assertEqual(self.event(seed, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(seed, 'ack')['recorded'])
+                self.assertIn(key, agent.tasks.tasks)
+                self.now += .05
+                calls = [self.call('knowledge_search', query='红色资料', server='jp', version=None, date=None)]
+                if cancel:
+                    calls.append(self.call('research_task', action='cancel', goal='', entity_refs=[], requirements=[]))
+                self.client.request.side_effect = [
+                    *(self.result(calls=(call,)) for call in calls),
+                    *([self.result('加成为99%' + suffix)] * 3)]
+                plan, _ = await self.prepare_native('/聊 取消任务会退还体力吗？', seq=index * 2 + 2)
+                expected = '没查到能确认的资料' if body == other else '取消任务会退还体力'
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertIn(key, agent.tasks.tasks)
+                self.now += .05
+
     async def test_reported_cancellation_and_a_new_request_are_separate(self):
         self.catalog()
         agent = self.backend.model_runtime.agent

@@ -4290,7 +4290,7 @@ class ChatAgent:
                         reply = dict(reply_confirmed=1, reply_source='local')
                     elif cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
-                    elif (lookup_attempted and not check_quantity and not marker
+                    elif (lookup_attempted and not check_quantity
                           and not (work.proactive or work.quote_turn_only or has_local_answer or activity_result)
                           and not any(row['knowledge'] for row in task.requirements)
                           and _resource_rule_question(work.public_question)

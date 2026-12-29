@@ -240,10 +240,8 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
         if (parts.scheme != "https" or parts.netloc != "haneoka.org" or parts.query or parts.fragment
                 or not re.fullmatch(r"/api/v1/game/records/(jp|tw|kr|en)/events/(?:current|[1-9][0-9]{0,18}/(?:challenges/[1-9][0-9]{0,18}/ranking|total/latest|points/ranking))", parts.path)):
             raise SourceError("invalid_url")
-        # Only foreground JP challenge reads may borrow spare time from the
-        # original query deadline. Leave discovery, total and sampling budgets alone.
         extra = (getattr(self._diagnostic_local, 'foreground_board', False)
-                 and url.startswith(f"{API}/jp/events/") and url.endswith("/ranking"))
+                 and "/challenges/" in parts.path)
         raw, headers = super()._get(url, deadline, request_limit=6 if extra else 4)
         if len(raw) > MAX_BYTES:
             raise SourceError("oversize")

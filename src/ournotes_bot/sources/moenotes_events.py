@@ -624,8 +624,9 @@ class EventCutoffRepository:
             if live_board and old and age < ttl:
                 fetched = _ms(old.headers.get("x-fetched-at"))
                 server = _ms(old.headers.get("x-server-time"))
-                if fetched and server and 0 <= server - fetched <= max_age * 1000:
-                    ttl = min(ttl, max_age - (server - fetched) / 1000)
+                if fetched and server and server >= fetched:
+                    remaining = max_age - (server - fetched) / 1000
+                    ttl = min(ttl, remaining if remaining > 0 else 10)
             if old and age < ttl:
                 self._note_retrieval(key,'cache')
                 return old

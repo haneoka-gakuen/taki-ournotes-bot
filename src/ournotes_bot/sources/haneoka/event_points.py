@@ -42,6 +42,10 @@ def _number(value):
     return value
 
 
+class _CachedWindowExpired(PublicQueryError):
+    pass
+
+
 def _window(event, first, clock, snapshot, data):
     _require(data.get("region") == event.server and data.get("eventId") == event.event_id
              and data.get("provider") == "official" and "challengeId" not in data
@@ -62,7 +66,9 @@ def _window(event, first, clock, snapshot, data):
     else:
         _require(observation.server_ms >= event.end_ms)
     if observation.freshness != "fresh" and event.point_ranking_status != "archived":
-        raise PublicQueryError("data_unavailable", "活动 PT 榜暂无近期观测。")
+        expired = not data["stale"] and observation.server_ms - at <= 600_000
+        error = _CachedWindowExpired if expired else PublicQueryError
+        raise error("data_unavailable", "活动 PT 榜暂无近期观测。")
     maximum = data.get('maxRank')
     _require(maximum is None or type(maximum) is int and 0 < maximum <= 999_999_999)
     result, previous = [], 0
@@ -82,8 +88,12 @@ def _window(event, first, clock, snapshot, data):
 def page(client, event, first, deadline, *, background=False):
     _require(type(first) is int and 1 <= first <= 999_999_999 and first % 100 == 1)
     path = _path(event, "v1") + f"/ranking?start={first}"
-    return client.read(path, deadline=deadline, background=background,
-                       project=partial(_window, event, first, client.clock))
+    read = partial(client.read, path, deadline=deadline, background=background,
+                   project=partial(_window, event, first, client.clock))
+    try:
+        return read()
+    except _CachedWindowExpired:
+        return read(ttl=0)
 
 
 def player(client, event, profile, deadline):

@@ -648,6 +648,26 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(answer.status, 'partial')
         self.assertEqual({l.position for l in answer.point_board.lines if l.samples}, set(PT_POSITIONS) - blocked)
 
+    def test_expiring_last_rank_must_not_jump_ahead_of_the_first_history(self):
+        self.point_history({1: [(-3600000, 17999)], 10000: 429})
+        self.missing.add(9901)
+        client = self.repo.public_queries
+        serve = client.fetch
+        self.now = NOW - 60_050
+        client.fetch = lambda *_: (200, b'{"samples":[], "nextBefore":null}', {})
+        list(client.event_point_timeline(self.current, 10000, self.source.deadline()))
+        self.now = NOW - 100
+
+        def fetch(url, limit, timeout):
+            if '/points/ranking?' in url:
+                self.now = NOW
+            return serve(url, limit, timeout)
+
+        client.fetch = fetch
+        result = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertEqual(result.status, 'partial')
+        self.assertIn('+2,000', result.text)
+
     def test_pt_rate_limit_stops_queued_pages_and_optional_history(self):
         def limited(url, limit, timeout):
             self.calls.append(url)

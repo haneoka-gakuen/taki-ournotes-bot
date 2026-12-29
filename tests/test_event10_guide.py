@@ -228,7 +228,7 @@ class Event10BonusTests(unittest.TestCase):
     def test_future_item_pool_is_matched_by_ticket_and_prizes_are_not_numbered_by_event(self):
         from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
         from ournotes_bot.sources.haneoka.guide_extras import guide_extras
-        from ournotes_bot.rendering.guide_rewards import _item_pool
+        from ournotes_bot.rendering.guide_rewards import _item_pool, missions
 
         root = '/assets/jp/Assets/AddressableResources/'
         image = root+'Item/common/item_icon_star.png'
@@ -273,12 +273,20 @@ class Event10BonusTests(unittest.TestCase):
             card_pool = capture()
             self.assertFalse(card_pool.pending)
             self.assertIsNone(card_pool.mission_tickets)
-        # An incomplete list must not hide otherwise validated ticket objectives.
         prizes.append(prizes[0])
         bad = capture()
         self.assertTrue(bad.pending)
         self.assertFalse(bad.prizes)
         self.assertEqual(bad.mission_tickets, result.mission_tickets)
+        for extra in (result, bad):
+            preview = Mock(y=0, region=canvas.region, data=SimpleNamespace(extras=extra))
+            preview.stamp.return_value = '12/31 23:59'
+            with patch('ournotes_bot.rendering.guide_rewards.fit'):
+                missions(preview)
+            preview.stamp.assert_called_once_with(11000)
+            labels = [call.args[2] for call in preview.text.call_args_list]
+            self.assertEqual(sum('12/31 23:59' in label for label in labels), 1)
+            self.assertTrue(any('#64' in label for label in labels))
         prizes.pop()
         resources['gacha/61']['ticketItem']['id'] = 700
         ambiguous = capture()

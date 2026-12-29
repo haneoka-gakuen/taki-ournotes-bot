@@ -333,14 +333,19 @@ def stickers(c, tracks):
             c.rule()
 
 
-def _mission_tickets(c, ticket):
+def _mission_tickets(c, extra):
+    ticket = extra.mission_tickets
     c.section('活动任务', until=448)
     total = sum(n for _, n in ticket.goals)
     c.art(ticket.image, 527, c.y-83, 92, 82)
     c.text(RIGHT, c.y-43, f'道具招募券共 {total} 张', 37, MINT, True, 'right')
     c.reserve(338)
-    c.text(LEFT+16, c.y+32, '每完成 1 项得 1 张', 34, TEXT, True)
-    c.text(RIGHT-16, c.y+32, f'用于道具奖池 #{ticket.pool_id}', 33, SOFT, align='right')
+    if extra.prizes:
+        source, usage = '每完成 1 项得 1 张', f'用于道具奖池 #{ticket.pool_id}'
+    else:
+        source, usage = f'奖池 #{ticket.pool_id}　每项 1 张', '用券至 '+c.stamp(ticket.expires)
+    c.text(LEFT+16, c.y+32, source, 34, TEXT, True)
+    c.text(RIGHT-16, c.y+32, usage, 33, SOFT, align='right')
     c.y += 74
     for i, (label, count) in enumerate(ticket.goals):
         x, y = LEFT+(i%2)*512, c.y+(i//2)*70
@@ -383,7 +388,7 @@ def _campaign(c, campaign):
 def missions(c):
     extra = c.data.extras
     if extra.mission_tickets:
-        _mission_tickets(c, extra.mission_tickets)
+        _mission_tickets(c, extra)
     if extra.campaign:
         _campaign(c, extra.campaign)
     if extra.starter:

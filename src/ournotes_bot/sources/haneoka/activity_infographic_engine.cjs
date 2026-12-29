@@ -36,8 +36,6 @@ async function main() {
       constraints: { requiredMembers: [], excludedMembers: [], requiredSnaps: [], excludedSnaps: [], bindings: [] },
       timeLimitMs: 40_000,
     };
-    // Reuse the first layout only when the engine confirms the same score
-    // and skill sequence with every member still paired to the same snapshot.
     const layouts = new Map();
     function layout(hit, chart) {
       const current = { members: hit.members, snaps: hit.snaps };

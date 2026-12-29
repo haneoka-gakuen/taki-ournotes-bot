@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 
 
 def _song_lines(title, width, size):
-    # Keep a cover version together in both the chart list and team rows.
     name, sep, version = title.rpartition('(')
     if name and sep and version.endswith('ver.)') and len(lines(title, 367, 36)) > 1:
         title = name.rstrip() + '\n(' + version

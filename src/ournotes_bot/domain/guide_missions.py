@@ -74,7 +74,6 @@ def event_tickets(event, pool):
 
 
 def mission_currency(event, master):
-    """Only consider repeated single-ticket goals. Other events can award CP tickets."""
     missions = event.get('missions') or ()
     if not missions or not all(row['raw']['_missionType'] in (1, 76, 137, 139) for row in missions):
         return None

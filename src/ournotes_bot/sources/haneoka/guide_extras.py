@@ -75,7 +75,6 @@ class PoolPrize:
 
 
 def _item_prizes(pool, data):
-    """Keep each catalogue identity, including equal IDs across different kinds."""
     rows = {}
     for group in pool['rates']:
         for prize in group['prizes']:
@@ -140,7 +139,6 @@ def _reviewed_trial(event, server, master):
 
 
 def _pass_band(master, suffix):
-    # Keep the sticker even if its version cannot be matched to one of the five bands.
     bands = (master or {}).get('bands')
     if not isinstance(bands, dict):
         return None
@@ -251,8 +249,6 @@ def guide_extras(data, resource, check_cancelled):
         except _DATA_ERRORS as exc:
             ranking, pending = None, True
             logger.warning('Challenge ranking rewards pending type=%s', type(exc).__name__)
-    # Only the tenth event has a reviewed completeness contract. Discover
-    # corresponding mechanisms in later releases independently of their IDs.
     required = event.get('id') == '10' and event.get('eventType') == CHALLENGE_EVENT
     banners, ticket, acquisition = {}, None, {}
     links = (event.get('recruitments') or [])[:12]

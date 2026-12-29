@@ -161,7 +161,6 @@ def _scoring_cards(rows, prefix, start):
 
 
 def _max_account(master, characters):
-    # Same release caps as Haneoka's maxAccountPlayer. No personal memory inventory.
     try:
         rank = positive(max(row['rank'] for row in master['progression']['characterRanks']))
         bonuses = master['runtimeRules']['tables']['vipRankBonuses']['rows']

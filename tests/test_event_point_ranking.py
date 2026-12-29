@@ -607,6 +607,12 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(answer.point_board.lines[-1].score, 10000)
 
     def test_expired_pt_history_cache_cannot_starve_other_ranks(self):
+        self._check_expired_history(61_000)
+
+    def test_pt_history_cache_expiring_while_fetching_current_pages(self):
+        self._check_expired_history(59_000)
+
+    def _check_expired_history(self, initial_age):
         import time
         from threading import Lock
         from ournotes_bot.query.ranking_positions import PT_POSITIONS
@@ -616,12 +622,13 @@ class CombinedPointsTests(unittest.TestCase):
         self.now -= 61000
         for p in PT_POSITIONS:
             list(client.event_point_timeline(self.current, p, self.source.deadline()))
-        self.now = NOW
+        self.now += initial_age
         serve = client.fetch
         blocked, lock = set(), Lock()
 
         def fetch(url, limit, timeout):
             if '/points/ranking?' in url:
+                self.now = NOW
                 return 503, b'{}', {}
             with lock:
                 stall = len(blocked) < 2
@@ -637,6 +644,7 @@ class CombinedPointsTests(unittest.TestCase):
         answer = resolve_command('/查榜线 PT', self.repo).cutoff
         self.assertEqual(answer.status, 'partial')
         self.assertEqual({l.position for l in answer.point_board.lines if l.samples}, set(PT_POSITIONS) - blocked)
+
     def test_pt_rate_limit_stops_queued_pages_and_optional_history(self):
         def limited(url, limit, timeout):
             self.calls.append(url)

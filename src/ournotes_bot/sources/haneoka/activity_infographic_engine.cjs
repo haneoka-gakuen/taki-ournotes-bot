@@ -36,6 +36,26 @@ async function main() {
       constraints: { requiredMembers: [], excludedMembers: [], requiredSnaps: [], excludedSnaps: [], bindings: [] },
       timeLimitMs: 40_000,
     };
+    const layouts = new Map();
+    function layout(hit, chart) {
+      const current = { members: hit.members, snaps: hit.snaps };
+      const pairs = hit.members.map((member, i) => [member, hit.snaps[i]]);
+      const key = JSON.stringify([hit.members[0], pairs.sort()]);
+      const first = layouts.get(key);
+      if (!first) {
+        layouts.set(key, current);
+        return current;
+      }
+      if (first.members.every((m, i) => m === hit.members[i])) return current;
+      const team = { ...first, leader: first.members[0] };
+      const result = call({ op: 'evaluateAll', handle, charts: [chart], request: {
+        ...base, team, songs: [chart.song], challengeEventId: input.eventId, play: {}, event: null,
+      } });
+      const evaluation = result.evaluations?.[0];
+      return evaluation?.score?.max === hit.score.max &&
+        JSON.stringify(evaluation.score.bestOrder) === JSON.stringify(hit.score.bestOrder)
+        ? first : current;
+    }
     const scores = input.charts.map(chart => {
       const goal = { kind: 'score', criterion: 'max', play: {}, challengeEventId: input.eventId, songs: [chart.song] };
       const response = call({ op: 'run', handle, charts: [chart], request: { ...base, goal } });
@@ -49,7 +69,7 @@ async function main() {
         throw new Error('inconsistent activity score result');
       }
       return { songId: hit.song.songId, score: hit.score.max, order: hit.score.bestOrder,
-        members: hit.members, snaps: hit.snaps, proven: row.proven };
+        ...layout(hit, chart), proven: row.proven };
     });
     process.stdout.write(JSON.stringify(scores));
   } finally {

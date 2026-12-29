@@ -36,13 +36,14 @@ from .schedule_notices import notice_period
 
 logger = logging.getLogger(__name__)
 
-ENGINE_PATH = '/_astro/team-engine.D5KEJH_M.wasm'
-ENGINE_SHA256 = 'ab04ab93e1bcb0ccfa2a8871c5b18b4fbbb0f287628bb82e2ed21c3f667de32e'
-PREVIOUS_ENGINE_SHA256 = '8b4e442f534b61f930f79c36ebf0b68ae03fedb71db9d332fb491f9cb03fba38'
+ENGINE_PATH = '/_astro/team-engine.DDWAF2tU.wasm'
+ENGINE_SHA256 = '166f07a67a661ceddc4b41aa7d5d3b896d2d2eaa9084d3b3816c73a9be353128'
+PREVIOUS_ENGINE_SHA256 = 'ab04ab93e1bcb0ccfa2a8871c5b18b4fbbb0f287628bb82e2ed21c3f667de32e'
 ENGINE_LIMIT = 16_000_000
 # Add an exact SHA only after the corresponding published native build has
 # independently passed contextual ordinary live/support proof acceptance.
 CONTEXTUAL_ORDINARY_ENGINE_SHA256 = frozenset({
+    '166f07a67a661ceddc4b41aa7d5d3b896d2d2eaa9084d3b3816c73a9be353128',
     'ab04ab93e1bcb0ccfa2a8871c5b18b4fbbb0f287628bb82e2ed21c3f667de32e',
 })
 
@@ -157,6 +158,23 @@ def _scoring_cards(rows, prefix, start):
             ident = int(exact_id(card['id']))
             result.append({'key': prefix + str(ident), 'cardId': ident})
     return result
+
+
+def _max_account(master, characters):
+    try:
+        rank = positive(max(row['rank'] for row in master['progression']['characterRanks']))
+        bonuses = master['runtimeRules']['tables']['vipRankBonuses']['rows']
+        vip = positive(max(row['vipRank'] for row in bonuses if row['vipBonusType'] == 7))
+        items = {}
+        for key, item in master['bandItems'].items():
+            if str(item['bandItemId']) != key:
+                raise ChartDataError('mismatched activity instrument')
+            items[key] = positive(max(row['level'] for row in item['levels']))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ChartDataError('activity account caps pending') from exc
+    return {'characterRanks': {str(row['id']): rank for row in characters},
+            'characterTotalRank': rank * len(characters), 'bandItems': items, 'vipRank': vip,
+            'musicMemory': {}, 'characterMemory': {}}
 
 
 def _engine_file(directory, fetch):
@@ -579,19 +597,10 @@ class InfographicSource:
                 or not all(isinstance(master.get(key), dict) for key in ('members', 'snapshots', 'bandItems'))):
             raise ChartDataError('activity account data pending')
         characters = [row for row in roster['rows'] if isinstance(row, dict) and row.get('isNonPlayable') is False]
-        instruments = list(master['bandItems'].values())
         if (len(characters) != 25 or any(type(row.get('id')) is not int for row in characters)
-                or len({row['id'] for row in characters}) != 25 or not instruments):
+                or len({row['id'] for row in characters}) != 25 or not master['bandItems']):
             raise ChartDataError('activity account baseline no longer matches the roster')
-        rank, instrument_level = 30, 15
-        for key, item in master['bandItems'].items():
-            if (not isinstance(item, dict) or str(item.get('bandItemId')) != key
-                    or not isinstance(item.get('levels'), list)
-                    or not any(isinstance(r, dict) and r.get('level') == instrument_level for r in item['levels'])):
-                raise ChartDataError('activity instrument data pending')
-        player = {'characterRanks': {str(row['id']): rank for row in characters}, 'characterTotalRank': rank * len(characters),
-                  'bandItems': {str(row['bandItemId']): instrument_level for row in instruments}, 'vipRank': 16,
-                  'musicMemory': {}, 'characterMemory': {}}
+        player = _max_account(master, characters)
 
         payload = {'master': master, 'charts': charts, 'eventId': int(period.event_id), 'player': player,
                    'members': _scoring_cards(master['members'], 'm', period.start),
@@ -627,7 +636,8 @@ class InfographicSource:
                         or any(not isinstance(people.get(str(card.get('characterId'))), dict) for card in members)):
                     raise ChartDataError('trial team details pending')
         inventory = len(member_ids), len(snap_ids)
-        simulation = Simulation(*inventory, len(characters), rank, instrument_level, player['vipRank'],
+        simulation = Simulation(*inventory, len(characters), max(player['characterRanks'].values()),
+                                max(player['bandItems'].values()), player['vipRank'],
                                 len(player['musicMemory']), len(player['characterMemory']))
         return InfographicData(event, exchange, tuple(scores), master, identity, marks,
                                inventory, trial_tracks, simulation)

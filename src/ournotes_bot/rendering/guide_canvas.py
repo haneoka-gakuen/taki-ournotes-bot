@@ -17,7 +17,9 @@ STRIPE = '#282742'
 GOLD = '#f4d594'
 _LEVELS = (('#70d9f3', '#4678ae'), ('#71daa5', '#4090a9'),
            ('#e6c76d', '#b57e54'), ('#e9807f', '#ad3c46'))
-_TITLES = {'聖なる灯の下、迷い子たちは': '圣夜华灯下，迷途的孩子们', '光、ゆびのすきまから。': '光，自指缝间洒落。'}
+_NEW_YEAR = '初茜さす、めいめいの祈りと白息'
+_TITLES = {_NEW_YEAR: '初茜映照，各自的祈愿与白息',
+           '聖なる灯の下、迷い子たちは': '圣夜华灯下，迷途的孩子们', '光、ゆびのすきまから。': '光，自指缝间洒落。'}
 
 
 def _shade(image, box, opacity, *, vertical=False, color=NIGHT):
@@ -147,6 +149,18 @@ class InfographicCanvas(Canvas):
         path = event.get('backgroundImage')
         if path:
             image = self.load(self.data.image(path), (1440, 1080))
+        elif event.get('id') == '10' and source_name(event.get('title')) == _NEW_YEAR:
+            # The banner uses this snapshot. There is no separate event top art.
+            snapshots = (self.data.master or {}).get('snapshots') or {}
+            card = snapshots.get('99') if isinstance(snapshots, dict) else None
+            path = card.get('image') if isinstance(card, dict) and not card.get('__contentPreview') else None
+            if isinstance(path, str) and path.endswith('/SupportCard/99/snap_thumbnail.png'):
+                path = path.removesuffix('snap_thumbnail.png') + 'snap_full.png'
+                original = self.load(self.data.image(path), (1920, 1080))
+                if original is not None:
+                    with original:
+                        left = round(original.width * 606 / 1920)
+                        image = original.crop((left, 0, original.width, original.height))
         if image is None:
             if event.get('image'):
                 self.art(event['image'], 636, (height-174)//2, 412, 174)
@@ -165,6 +179,8 @@ class InfographicCanvas(Canvas):
         titles = event.get('title') or []
         localized = source_name(titles[3]) if isinstance(titles, list) and len(titles) > 3 else ''
         name = localized or _TITLES.get(source_name(titles)) or period.title or source_name(titles)
+        if name == _TITLES[_NEW_YEAR]:
+            name = name.replace('，', '，\n')
         size = 73 if len(name) > 9 else 62
         while len(lines(name, 562, size, True)) > 2 and size > 40:
             size -= 3

@@ -547,6 +547,22 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual(result.boards[2].score(1), 123)
         self.assertIsNone(result.missing_history(result.boards[0]))
 
+    def test_unreadable_archived_song_does_not_hide_other_songs(self):
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot, SourceError
+
+        event = self.halloween_event()
+        def latest(edition, song):
+            if song == event.songs[0]:
+                raise SourceError('history_unavailable')
+            return BoardSnapshot(song, (23_456,), fetched_ms=edition.start_ms+1_000)
+
+        with patch.object(self.source.history, 'events', return_value=(event,)), \
+             patch.object(self.source.history, 'latest', side_effect=latest):
+            answer = self.ask('id4 单曲')
+        self.assertEqual(answer.status, 'partial')
+        self.assertEqual([b.score(1) for b in answer.boards], [None, 23_456, 23_456, 23_456])
+        self.assertIn('23456', answer.text)
+
     def _official_fixture(self):
         from ournotes_bot.sources.cutoff_history import HaneokaCutoffHistory, OpenCutoffHistory, SourceHistory
         from ournotes_bot.sources.haneoka.event_cutoffs import HaneokaEventCutoffRepository

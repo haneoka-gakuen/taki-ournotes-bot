@@ -100,8 +100,18 @@ class HaneokaCutoffTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in wait.await_args_list],
                                  [timeout, timeout * share, None])
 
-    def test_jp_foreground_song_borrows_only_remaining_query_time(self):
-        for region, remaining, expected in (('jp', 8, 6), ('jp', 4.5, 4.5), ('tw', 8, 4)):
+    def test_expired_on_arrival_song_can_recover_on_next_query(self):
+        self.fixture.fetched -= 630_000
+        self.assertIsNone(self.board()[1].score(1))
+        self.assertIsNone(self.board()[1].score(1))
+        self.assertEqual(len(self.fixture.calls), 2)
+        self.fixture.now += 18
+        self.fixture.fetched = int(self.fixture.now * 1000)
+        self.assertEqual(self.board()[1].score(1), 100)
+
+    def test_foreground_song_borrows_only_remaining_query_time(self):
+        for region, remaining, expected in (('jp', 8, 6), ('jp', 4.5, 4.5), ('tw', 8, 6),
+                                            ('kr', 9, 6), ('en', 4.5, 4.5)):
             with self.subTest(region=region, remaining=remaining):
                 source = self.repository()
                 source.cache_dir = self.path / f'{region}-{remaining}'

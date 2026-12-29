@@ -219,6 +219,29 @@ class CombinedPointsTests(unittest.TestCase):
             page = dict(samples=[], nextBefore=None)
         return 200, json.dumps(page).encode(), {}
 
+    def test_refresh_expired_pt_page_even_within_local_cache_lifetime(self):
+        client = self.repo.public_queries
+        self.now += 600_000
+        start = self.now
+
+        def serve(url, limit, timeout):
+            status, body, headers = self.fetch(url, limit, timeout)
+            page = json.loads(body)
+            if self.now == start:
+                page.update(observedAtMs=start-590_000, fetchedAtMs=start-590_000)
+            return status, json.dumps(page).encode(), headers
+
+        client.fetch = serve
+        def current():
+            return client.event_point_page(self.current, 1, self.source.deadline())[0].observed_ms
+
+        self.assertEqual(current(), start-590_000)
+        self.now += 5000
+        self.assertEqual(current(), start-590_000)
+        self.now += 10000
+        self.assertEqual(current(), self.now)
+        self.assertEqual(len(self.calls), 2)
+
     def test_slow_points_do_not_hold_up_song_requests(self):
         from threading import Event
 

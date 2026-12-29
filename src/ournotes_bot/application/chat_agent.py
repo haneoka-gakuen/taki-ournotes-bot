@@ -1020,9 +1020,13 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     # Look for complete names before removing line breaks. The issuer,
     # a heading or a condition can precede the name, in either read order.
     boundary = r'[^\w·-]'
+    # A change predicate or a time field can follow the exact name
+    # without punctuation. Keep longer names outside this boundary.
+    revision = (r'(?:现已|已经|已|将|现)?(?:调整|变更|更正|修改|修正|更新|改|变)(?:为|至|成|后)'
+                r'|(?:说明|时间)(?=[:：]|持续|为|是|\d|$)')
     related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到'
                          r'|关于|有关|针对|修正|更正|调整|变更|修改|修复)'
-                         r'(?:' + subjects + r')(?:技能)?(?=$|' + boundary +
+                         r'(?:' + subjects + r')(?:技能)?(?=$|' + boundary + '|' + revision +
                          r'|的|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|加倍|队长|缩短|延长|不|触发|有效|失效|无效)')
     for body, truncated in notices:
         value = compact(body)

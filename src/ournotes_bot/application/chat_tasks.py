@@ -215,7 +215,12 @@ def _effect_notice_only(clause):
     compact = re.sub(r'\s+', '', tail)
     if re.search(_HOUR + r'\((?:' + _CLOCK.pattern + r')\)\Z', compact, re.I):
         return True
-    parts = [part for item in _NOTICE_STAMP.split(compact) for part in _EFFECT_CLOCK.split(item)]
+    stamps = _NOTICE_STAMP.split(compact)
+    if len(stamps) > 1 or _PUBLICATION.search(tail):
+        # In publication context, a clock can have arbitrary qualifiers.
+        # Keep points only with their own effect predicate or stat.
+        stamps = [_NOTICE_CLOCK.sub(lambda m: m['amount'] or ' ', part) for part in stamps]
+    parts = [part for item in stamps for part in _EFFECT_CLOCK.split(item)]
     if len(parts) == 1 and _NOTICE_ACTION.search(tail):
         parts = re.split(_HOUR + _ZONE + _CLOCK_END, compact, flags=re.I)
     if len(parts) == 1 and not _PUBLICATION.search(tail):
@@ -1027,7 +1032,12 @@ def _regional_date(change, section, current, withdrawn, server):
                     candidates.append((index, i, parts))
                 elif (not owner and not field and _WHEN.search(part)
                       and (_NOTICE_OWNER.match(part) or _schedule_name(part))):
-                    return ''
+                    # A different schedule ends the backward scan. Deadlines
+                    # already collected after it still need to be retired.
+                    break
+            else:
+                continue
+            break
         # An intervening schedule can make a bare correction ambiguous.
         # Its title cannot select one event out of a shared calendar.
         subjects = {_date_owner(parts[i]) for _, i, parts in candidates}
@@ -1925,7 +1935,7 @@ def _matches_owner(question, label, claim, context, section):
     # An infix or suffix can distinguish two items even with the same label words.
     if effect_label.endswith('兑换上限'):
         target = effect_label.removesuffix('兑换上限').removesuffix('的')
-        asked = _DIRECT_ASK.sub('', _EXCHANGE_REGION.sub('', query))
+        asked = _direct_measure_label(_EXCHANGE_REGION.sub('', query))
         # An independent question before a comma is not part of the ticket name.
         fields = [item for clause in re.split(r'[,，;；。?!？！]', asked)
                   for item in (_direct_fields(clause.strip()) or [(clause.strip(), clause.strip())])]
@@ -2028,7 +2038,13 @@ def _matches_owner(question, label, claim, context, section):
             parts = _NAMED_LIST.split(prefix)
             lead = parts[-1].strip()
             named = edge.start() >= 2 and re.fullmatch(r'[\w·・-]+', lead.removesuffix('的').strip())
-            if (named or len(parts) > 1) and not _measure_lead_in(lead):
+            # A bare measure cannot borrow a named owner from the quote.
+            # Keep the explicit subject when the task label omitted it.
+            subject = lead.removesuffix('的').strip()
+            document = subject.endswith('资料') and subject in question
+            bare = edge.start() == 0 and not document and not any(
+                part.strip().startswith(subject + field) for part in _NAMED_LIST.split(query))
+            if (bare or named or len(parts) > 1) and not _measure_lead_in(lead):
                 return False
         return True
     if requested and requested[1] in candidates:
@@ -2694,6 +2710,9 @@ _EFFECT_FIELD = r'(伤害倍率|持续时间|触发概率|触发条件|倍率|�
 _EFFECT_LABEL = re.compile(r'([\w-]{2,24}?)的?\s*' + _EFFECT_FIELD)
 _EFFECT_SEPARATOR = r'\s*(?:的|[:：])?\s*'
 _RECOVERY_AMOUNT = r'恢复\s*(?:生命值?\s*)?\d+(?:\.\d+)?\s*点(?:生命值?)?'
+_NOTICE_CLOCK = re.compile(
+    r'(?P<amount>' + _RECOVERY_AMOUNT + r'|(?:提升|提高|增加|减少|降低|回复|治疗|造成)[^\W\d_]{0,12}\d+(?:\.\d+)?点)'
+    r'|(?<![\d.])' + _HOUR + _ZONE + _CLOCK_END, re.I)
 _RECOVERY_EFFECT = re.compile(r'(?:(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*)?([\w-]{2,24}?)'
                               + _EFFECT_SEPARATOR + r'(?:效果(?:为|是)?)?' + _RECOVERY_AMOUNT)
 _EFFECT_HEAD = re.compile(r'([\w-]{2,32}?)' + _EFFECT_SEPARATOR + _EFFECT_FIELD)
@@ -3096,7 +3115,14 @@ _DIRECT_RULE_FIELD = re.compile(
     r'(?:(?:每[日周月年次])?(?:领取|购买|兑换|叠加|使用)上限|伤害倍率|触发概率|触发条件|持续时间|持续时长|'
     r'冷却(?:时间|时长)?|加成|倍率|概率|上限|下限|阈值|消耗|间隔|数量|价格|次数|时长)$')
 _DIRECT_ASK = re.compile(
-    r'(?:(?:分别|各自|各|都)?(?:是|有|为)?(?:多少秒|几秒|多久|多少|多高|多大|几倍|几点|几次|几抽|什么|呢))?[？?。！!\s]*$')
+    r'(?:(?:分别|各自|各|都)?(?:是|有|为)?(?:多少秒|几秒|多久|多少次|多少|多高|多大|几倍|几点|几次|几抽|什么|呢))?[？?。！!\s]*$')
+
+
+def _direct_measure_label(query):
+    # Strip the trailing scope only for field parsing. The original
+    # question still determines which server can supply evidence.
+    label = _DIRECT_ASK.sub('', query).strip()
+    return re.sub(r'(?<=上限)\s*(?:（(?:日服|国际服)）|\((?:日服|国际服)\))$', '', label)
 
 
 def _direct_fields(label):
@@ -3145,7 +3171,7 @@ def _direct_fields(label):
     return names if len(set(name for name, _ in names)) == len(names) else []
 
 
-_CLAIM_CAP = re.compile(r'领取上限(?:分别|各自|各|都)?(?:是|有|为)?(?:多少|几次|吗|呢)?[?!。]*$')
+_CLAIM_CAP = re.compile(r'领取上限(?:分别|各自|各|都)?(?:是|有|为)?(?:多少次?|几次|吗|呢)?[?!。]*$')
 
 
 def _adjacent_cap_owner(query):
@@ -3186,7 +3212,7 @@ def requests_quantity_field(question):
     # same field boundaries as the direct lookup, never the draft.
     if re.search(r'翻译|改写|复述|假设|如果|已知|设定|举例', question):
         return False
-    query = _DIRECT_ASK.sub('', _measure_question(unicodedata.normalize('NFKC', question).strip()))
+    query = _direct_measure_label(_measure_question(unicodedata.normalize('NFKC', question).strip()))
     if query.endswith(_DEADLINE_LABELS):
         subject = _ASK_PREFIX.sub('', query)
         subject = re.sub(r'^(?:日服|国际服)[:：\s]*的?', '', subject)
@@ -3318,7 +3344,7 @@ def _quantity_from_sources(task, sources, question, server):
         if not _BOTH.search(question) and len(_REGION.findall(question)) == 1:
             query = re.sub(r'在?(?:日服|国际服)的?[:：\s]*(?=持续时间)', '', query, count=1)
         query = re.sub(r'(?:是否有|有没有|有(?=领取上限吗))领取上限吗?[?。!]*$', '领取上限', query)
-        label = _DIRECT_ASK.sub('', query).strip()
+        label = _direct_measure_label(query)
         if label and _QUESTION_LIST.search(label) and not task.turn_evidence_rejected:
             if requests := _effect_requests(area[0] + label if area else label):
                 result = _effect_reply(sources, question, server, requests)

@@ -751,9 +751,14 @@ def _task_cancel_instruction(question):
             continue
         if quoted:
             continue
+        clauses = re.split('[,，]', sentence)
+        # Only an explicit second lookup can own the final question mark.
+        if (len(clauses) == 2 and _CANCEL_TASK.fullmatch(clauses[0])
+                and re.fullmatch(r'再(?:查(?:询|一下)?|核对|确认)[^?？]+多少[？?]', clauses[1])
+                and _NEW_LOOKUP.fullmatch(clauses[1])):
+            sentence = sentence[:-1]
         if re.search(r'[?？]|[吗么呢](?:[,，]|$)|(\w)不\1|是否', sentence):
             continue
-        clauses = re.split('[,，]', sentence)
         for i, part in enumerate(clauses):
             if not (_CANCEL_TASK.fullmatch(part) or (
                     _STOP_LOOKUP.fullmatch(part) and i+1 < len(clauses)
@@ -1022,7 +1027,7 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     boundary = r'[^\w·-]'
     # A change predicate or a time field can follow the exact name
     # without punctuation. Keep longer names outside this boundary.
-    revision = (r'(?:现已|已经|已|将|现)?(?:调整|变更|更正|修改|修正|更新|改|变)(?:为|至|成|后)'
+    revision = (r'(?:说明|时间)?(?:现已|已经|已|将|现)?(?:调整|变更|更正|修改|修正|更新|改|变)(?:为|至|成|后)'
                 r'|(?:说明|时间)(?=[:：]|持续|为|是|\d|$)')
     related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到'
                          r'|关于|有关|针对|修正|更正|调整|变更|修改|修复)'

@@ -180,6 +180,12 @@ def _cjk_covered(span, text, *, heading=False):
     # like “补给每次消耗” for “补给消耗” without a bag-of-characters match.
     if span in text:
         return True
+    # A one-character name has no internal pair to anchor it when
+    # separated from its field by 的. Compare full owners in _matches_owner.
+    if 3 <= len(span) <= 8 and (field := _DIRECT_RULE_FIELD.search(span)) and field.start() in (1, 2):
+        if span[:field.start()].removesuffix('的') == span[0] and re.search(
+                re.escape(span[0]) + '的?' + field[0], text):
+            return True
     # Keep field and subject in order even when separated by modifiers.
     ordered = iter(text)
     if not heading and not all(c in '的与及' or c in ordered for c in span):
@@ -305,7 +311,7 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
     # never an unrelated value from a heading, metadata or another sentence.
     if text.endswith('持续时间') and re.fullmatch(
             r'(?:(?:日服|国际服)[:： ]*)?' + re.escape(text[:-4].rstrip(':： ').removesuffix('的')) +
-            _EFFECT_SEPARATOR + r'持续\s*(?:为)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)', clause):
+            _EFFECT_SEPARATOR + _SHORT_DURATION, clause):
         text = text[:-2]
     for suffix, cue in _QUALIFIERS:
         if text.endswith(suffix) and suffix not in clause and re.search(cue, clause):
@@ -925,6 +931,10 @@ def _other_deadline(part, previous, region):
             and (name := _date_owner(part)) and _date_key(name) != _date_key(_date_owner(previous)))
 
 
+def _calendar_schedule(line):
+    return _WHEN.search(line) and (_NOTICE_OWNER.match(line) or _schedule_name(line))
+
+
 def _calendar_aside(line):
     # A reminder carries no date or new subject. A different schedule,
     # server or heading must still interrupt the calendar.
@@ -1030,14 +1040,10 @@ def _regional_date(change, section, current, withdrawn, server):
                 due = _DATE_SLOT.search(part)
                 if due and due['name'][:2] in terms:
                     candidates.append((index, i, parts))
-                elif (not owner and not field and _WHEN.search(part)
-                      and (_NOTICE_OWNER.match(part) or _schedule_name(part))):
-                    # A different schedule ends the backward scan. Deadlines
-                    # already collected after it still need to be retired.
-                    break
-            else:
-                continue
-            break
+                elif not candidates and not owner and not field and _calendar_schedule(part):
+                    # A bare change immediately after a start may refer to
+                    # that start. A start between two deadlines selects neither.
+                    return ''
         # An intervening schedule can make a bare correction ambiguous.
         # Its title cannot select one event out of a shared calendar.
         subjects = {_date_owner(parts[i]) for _, i, parts in candidates}
@@ -1703,10 +1709,16 @@ _LISTED_MEASURE = re.compile(
 def _listed_excerpts(fragment, label):
     # Keep shared values, scopes and conditions intact. With two independently
     # named amounts, a match on one must not quote a look-alike neighbour.
-    if (label.endswith((*_MEASURES, '持续时间', '触发概率')) and not _REGION.search(fragment) and not _BOTH.search(fragment)
+    if (label.endswith((*_MEASURES, '持续时间', '触发概率', '效果'))
+            and not _REGION.search(fragment) and not _BOTH.search(fragment)
             and not _RESTRICTION.search(fragment) and not _shared_value(fragment)):
         parts = [part.strip() for part in _NAMED_LIST.split(fragment)]
-        if len(parts) > 1 and all(_LISTED_MEASURE.fullmatch(part) for part in parts):
+        # A dated announcement in another skill's clause is not its effect.
+        # Only split independent named values. Each still needs its own proof.
+        if len(parts) > 1 and all(_LISTED_MEASURE.fullmatch(part) or _RECOVERY_EFFECT.fullmatch(part)
+                                  or _LISTED_DURATION.fullmatch(part)
+                                  or (_EFFECT_HEAD.match(part) and _PUBLICATION.search(part)
+                                      and _effect_notice_only(part)) for part in parts):
             return parts
     return (fragment,)
 
@@ -1874,6 +1886,21 @@ def _list_owner(claim, section, field, expected):
 _CLAIM_OWNER = re.compile(r'([\w-]{2,32}?)\s*(?:的|[:：])?\s*领取(条件|上限|次数|方式|地点|时间)')
 
 
+def _requested_measure_owners(query, field):
+    # Each independent clause can have its own question ending and scope.
+    # Strip those only for matching owners, never for resolving the server.
+    for part in re.split(r'[,，;；。?!？！]', query):
+        clause = re.sub(r'^(?:日服|国际服)[:：\s]*的?', '', _ASK_PREFIX.sub('', part.strip()))
+        if field not in clause:
+            continue
+        label = _direct_measure_label(clause)
+        if not label.endswith(field) and not _NAMED_LIST.search(label.partition(field)[2]):
+            label = label.partition(field)[0] + field
+        for key, _ in _direct_fields(label) or [(item.strip(), item) for item in _NAMED_LIST.split(label)]:
+            if key.endswith(field):
+                yield key.removesuffix(field).rstrip('的 ')
+
+
 def _matches_owner(question, label, claim, context, section):
     """Bind this field to its own subject, including a shared subject in a list."""
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
@@ -1933,20 +1960,20 @@ def _matches_owner(question, label, claim, context, section):
     query = re.sub(r'^(?:我)?只(?:说|要|问|查|看)', '', query)
     # Compare complete names for a single item and for a shared predicate.
     # An infix or suffix can distinguish two items even with the same label words.
-    if effect_label.endswith('兑换上限'):
-        target = effect_label.removesuffix('兑换上限').removesuffix('的')
-        asked = _direct_measure_label(_EXCHANGE_REGION.sub('', query))
-        # An independent question before a comma is not part of the ticket name.
-        fields = [item for clause in re.split(r'[,，;；。?!？！]', asked)
-                  for item in (_direct_fields(clause.strip()) or [(clause.strip(), clause.strip())])]
-        names = {key.removesuffix('兑换上限').removesuffix('的') for key, _ in fields if key.endswith('兑换上限')}
-        if target and names:
-            clause = _EXCHANGE_REGION.sub('', _exclusive_clause(claim))
-            prefix, present, _ = clause.partition('兑换上限')
-            if present and prefix:
-                return target in names and any(
-                    name.endswith(target) and _measure_lead_in(name.removesuffix(target))
-                    for name in _NAMED_LIST.split(prefix.removesuffix('的').strip()))
+    if measure := _DIRECT_RULE_FIELD.search(effect_label):
+        field = measure[0]
+        target = effect_label[:measure.start()].rstrip('的 ')
+        if field == '兑换上限' or len(target) <= 1:
+            names = set(_requested_measure_owners(query, field))
+            if target and names and target not in names:
+                return False
+            if names and (target or any(len(name) == 1 for name in names)):
+                clause = _EXCHANGE_REGION.sub('', _exclusive_clause(claim))
+                prefix, present, _ = clause.partition(field)
+                if present:
+                    return any(name and owner.endswith(name) and _measure_lead_in(owner.removesuffix(name))
+                               for name in ([target] if target else names)
+                               for owner in _NAMED_LIST.split(prefix.removesuffix('的').strip()))
     if slot := _EFFECT_HEAD.fullmatch(effect_label):
         # Compare each named effect, including later members of a qualified
         # list. Scope and lead-in verbs are not part of the modifier.
@@ -1971,6 +1998,14 @@ def _matches_owner(question, label, claim, context, section):
         if not region or not earlier or earlier[-1] == region[0]:
             # A statement shared by both servers still has its own subject.
             owner = _SUBJECT.match(_SHARED_PREFIX.sub('', _scope_parts(context)[1]))
+    if (owner and re.fullmatch(r'[\u3400-\u9fff]色演出', owner[1])
+            and re.fullmatch(r'(?:JUST|COMBO|LUCK)\s*加成', field, re.I)):
+        # A performance in the named document must match both color and modifier.
+        asked = _direct_measure_label(_ASK_PREFIX.sub('', question))
+        if (re.fullmatch(r'(?:日服|国际服)?' + owner[1][:2] + r'资料[里中]?的?\s*'
+                         + re.escape(field), asked, re.I)
+                and claim[owner.end():].lstrip().startswith(field)):
+            return True
     if owner and owner[1] not in question:
         hint = owner.string[owner.end():].strip()[:2]
         if hint and '的' in question and hint in question:
@@ -2303,6 +2338,7 @@ def _calendar_amendments(match, sources):
     while index - 1 in pages:
         index -= 1
     dates, qualifiers = set(), set()
+    interrupted = False
     while index in pages:
         page = pages[index]
         index += 1
@@ -2318,7 +2354,8 @@ def _calendar_amendments(match, sources):
                 qualifiers.add(auxiliary['title'])
                 continue
             if change := _REGIONAL_DATE.fullmatch(line):
-                if (not change['owner'] and (not change['field'] or change['field'][:2] == field)
+                if (not interrupted and not change['owner']
+                        and (not change['field'] or change['field'][:2] == field)
                         and (origin.chunk_id, _date_key(owner)) in dates):
                     if (len({name for _, name in dates}) > 1
                             or any(_auxiliary_for(title, owner) for title in qualifiers)):
@@ -2329,10 +2366,15 @@ def _calendar_amendments(match, sources):
                         yield change['region'], page.chunk_id
             elif ((due := _DATE_SLOT.search(line)) and due['name'][:2] == field
                   and not _REGION.search(_BOTH.sub('', line)) and (name := _date_owner(line))):
+                interrupted = False
                 dates.add((page.chunk_id, _date_key(name)))
                 qualifiers.clear()
                 continue
             elif dates and _calendar_aside(line):
+                continue
+            elif dates and not _REGION.search(_BOTH.sub('', line)) and _calendar_schedule(line):
+                # Keep earlier rows only if the calendar resumes with a deadline.
+                interrupted = True
                 continue
             dates.clear()
             qualifiers.clear()
@@ -2635,6 +2677,11 @@ def _question_parts(question, name, requirements):
             field = _REQUEST_FIELD.search(item)
             if not field:
                 owner = item.rstrip('的 ')
+                # A single leading server scopes the list; it is not
+                # part of the first owner's name in an unscoped label.
+                if (_REGION.match(owner) and not _REGION.match(name)
+                        and len(_REGION.findall(question)) == 1 and _DIRECT_RULE_FIELD.search(name)):
+                    owner = _EXCHANGE_REGION.sub('', owner).removeprefix('的').strip()
                 latin = re.search(r'(?<![a-z0-9])([a-z0-9]+)$', owner)
                 if latin and name.startswith(latin[1]):
                     owner = latin[1]
@@ -2716,6 +2763,8 @@ _DIRECT_PROPERTY = re.compile(r'(?:奖励|报酬|奖品|步骤|' + _REQUEST_FIEL
 _EFFECT_FIELD = r'(伤害倍率|持续时间|触发概率|触发条件|倍率|概率|加成|效果)'
 _EFFECT_LABEL = re.compile(r'([\w-]{2,24}?)的?\s*' + _EFFECT_FIELD)
 _EFFECT_SEPARATOR = r'\s*(?:的|[:：])?\s*'
+_SHORT_DURATION = r'持续\s*(?:为)?\s*\d+(?:\.\d+)?\s*(?:秒钟?|分钟)'
+_LISTED_DURATION = re.compile(r'[\w-]{2,24}?' + _EFFECT_SEPARATOR + _SHORT_DURATION)
 _RECOVERY_AMOUNT = r'恢复\s*(?:生命值?\s*)?\d+(?:\.\d+)?\s*点(?:生命值?)?'
 _NOTICE_CLOCK = re.compile(
     r'(?P<amount>' + _RECOVERY_AMOUNT + r'|(?:提升|提高|增加|减少|降低|回复|治疗|造成)[^\W\d_]{0,12}\d+(?:\.\d+)?点)'
@@ -3093,7 +3142,7 @@ def cancelled_knowledge_reply(task, leases, replacement, server):
     if not replacement:
         return text
     sources = [] if task.input_limited else _approved_sources(task, leases)
-    items = list(_asked_items(_document_field(replacement)))
+    items = list(_asked_items(_document_field(_direct_measure_label(replacement))))
     quotes = []
     owner = ''
     missing = []
@@ -3128,6 +3177,9 @@ _DIRECT_ASK = re.compile(
 def _direct_measure_label(query):
     # Strip the trailing scope only for field parsing. The original
     # question still determines which server can supply evidence.
+    first, *rest = re.split(r'[？?。！!]', query, maxsplit=1)
+    if rest and _DIRECT_ASK.sub('', first).strip().endswith('上限') and not _REQUEST_FIELD.search(rest[0]):
+        query = first
     label = _DIRECT_ASK.sub('', query).strip()
     return re.sub(r'(?<=上限)\s*(?:（(?:日服|国际服)）|\((?:日服|国际服)\))$', '', label)
 
@@ -3136,7 +3188,7 @@ def _direct_fields(label):
     """Expand adjacent names or fields, never infer a requirement from the draft."""
     items = [part.strip() for part in _NAMED_LIST.split(label)]
     if (not 2 <= len(items) <= _MAX_OPEN_GAPS or _BOTH.search(label) or _REGION.search(label)
-            or any(not re.fullmatch(_DIRECT_ITEM, item) or _QUESTION_LIST.search(item)
+            or any(not re.fullmatch(_DIRECT_ITEM + r'|\w', item) or _QUESTION_LIST.search(item)
                    or _ANAPHORA.match(item) for item in items)):
         return []
     # "A and B's bonus" has two owners of one field. In "A's bonus and
@@ -3147,7 +3199,7 @@ def _direct_fields(label):
         # A shared skill descriptor belongs to the list, not the last name.
         if re.fullmatch(_EFFECT_FIELD, fields[-1][0]):
             last = re.sub(r'这[几两二三四五六\d][个种项类]技能$', '', last)
-        if len(last) < 2:
+        if not last:
             return []
         # A value with its own predicate should never become a name.
         if any(_PREDICATE.search(x) for x in items[:-1]):
@@ -3256,6 +3308,9 @@ def _effect_fields(sources, owner, field):
     pattern = re.compile(re.escape(owner) + _EFFECT_SEPARATOR + _EFFECT_FIELD)
     fields = dict.fromkeys(m[1] for _, chunk in sources for m in pattern.finditer(chunk.text)
                            if field == '效果' or m[1].endswith(field))
+    if field in ('效果', '持续时间') and any(re.search(re.escape(owner) + _EFFECT_SEPARATOR + _SHORT_DURATION,
+                                                  chunk.text) for _, chunk in sources):
+        fields['持续时间'] = None
     if field == '效果' and any(re.search(re.escape(owner) + _EFFECT_SEPARATOR + _RECOVERY_AMOUNT, chunk.text)
                              for _, chunk in sources):
         fields['效果'] = None

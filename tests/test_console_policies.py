@@ -9377,6 +9377,22 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.now += .05
                 self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务。' + answer)
 
+        for seq, (doc, field, result) in enumerate([
+                ('modifier', '加成', '红色演出的 JUST 加成为 12%'),
+                ('modifier', 'JUST 加成', '红色演出的 JUST 加成为 12%'),
+                ('modifier', 'COMBO 加成', missing),
+                ('foreign', '加成', missing),
+                ('mismatch', 'JUST 加成', missing)], 10):
+            with self.subTest(doc=doc, field=field):
+                read = self.call('knowledge_read', document_id=doc, server='jp')
+                self.client.request.side_effect = [self.result(calls=(read,)), self.result('加成为99%。')]
+                query = f'/聊 取消任务，再确认红色资料里的 {field}是多少？'
+                plan, _ = await self.prepare_native(query, seq=seq)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.now += .05
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务。' + result)
+
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('jp-red', '红券', '红券的领取条件为完成登记。', ('jp',)),
@@ -10236,6 +10252,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         note = '请留意时区。'
         change = '国际服改为4月12日、日服不变。'
         for lines, keep in (((first, second, note, change), (False, False)),
+                            ((first, '星辉祭活动开始时间为4月2日。' + second, change), (False, False)),
+                            ((first + '月影祭活动开始时间为4月1日。', second, note, change), (False, False)),
                             ((first, second + note, change), (False, False)),
                             ((first, second, note + change), (False, False)),
                             ((first, second, note, '两服通用：星辉祭' + change), (True, False)),
@@ -11570,6 +11588,30 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 '领取上限是多少？', ['领取上限'], [prefix + '领取上限为6次。'], link=0)
             self.assertEqual((count, done), (1, 1), text)
 
+    def test_short_owner_requires_a_match_in_both_question_and_quote(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        for owner in ('乙', '丙'):
+            label = owner + '领取上限'
+            for question in ('领取上限是多少？', '消耗和领取上限是多少？', '领取上限和消耗是多少？',
+                             '甲的领取上限是多少？'):
+                text, count, done = self._known_reply(question, [label], [label + '为3次。'], link=0)
+                self.assertEqual((count, done), (0, 0), text)
+            question = owner + '的领取上限是多少？'
+            for prefix in (owner, owner + '的', '', '甲', '甲' + owner):
+                source = prefix + '领取上限为6次。'
+                expected = int(prefix in (owner, owner + '的'))
+                reply, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+                self.assertEqual(info['reply_confirmed'], expected, reply)
+                for name in (label, '领取上限'):
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(question, [name], [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+        question = '甲和乙的领取上限分别是多少？'
+        source = '甲的领取上限为1次。乙领取上限为2次。'
+        reply, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+        self.assertEqual(info['reply_confirmed'], 2, reply)
+
     def test_bare_measure_and_named_measure_require_different_evidence(self):
         for field, value in (('消耗', '4枚'), ('持续时间', '3秒'), ('间隔', '5秒'), ('冷却时间', '7秒'),
                              ('购买上限', '2次'), ('触发概率', '20%'), ('伤害倍率', '2倍')):
@@ -11585,9 +11627,11 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
     def test_exchange_question_suffix_cannot_shorten_a_compound_item(self):
         from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
 
-        for ending in ('是多少次？', '分别是多少次？', '（日服）是多少？', '(日服)是多少次？'):
+        for prefix, ending in (('', '是多少次？'), ('', '分别是多少次？'), ('', '（日服）是多少？'),
+                               ('', '(日服)是多少次？'), ('', '是多少次？（日服）'),
+                               ('', '是多少次？顺便问下别的'), ('日服的', '是多少？')):
             for join in ('', '的'):
-                question = '金券和铜·银券' + join + '兑换上限' + ending
+                question = prefix + '金券和铜·银券' + join + '兑换上限' + ending
                 with self.subTest(question=question):
                     for source in ('银券兑换上限为3次。', '金券和银券中只有银券兑换上限为3次。'):
                         for link in (None, 0):
@@ -11595,6 +11639,10 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((count, done), (0, 0), text)
                             self.assertNotIn('3次', text)
                     source = '金券兑换上限为1次。铜·银券兑换上限为3次。'
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(
+                            question, ['金券兑换上限', '铜·银券兑换上限'], [source], link=link)
+                        self.assertEqual((count, done), (2, 2 if link == 0 else 0), text)
                     text, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
                     self.assertEqual(info['reply_confirmed'], 2, text)
 
@@ -12846,7 +12894,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         skills = dict(skills_complete=True, skills=[dict(name='星辉', description='持续14秒')])
         for body, valid in (('星辉调整为20秒', False), ('星辉已变更为20秒', False), ('星辉说明：持续20秒', False),
-                            ('星辉时间20秒', False), ('星辉强化版改为20秒', True), ('强化星辉时间20秒', True)):
+                            ('星辉时间20秒', False), ('星辉时间改为20秒', False), ('星辉时间强化版改为20秒', True),
+                            ('星辉强化版改为20秒', True), ('强化星辉时间20秒', True)):
             for pair in ((skills, dict(text=body)), (dict(text=body), skills)):
                 with self.subTest(body=body, skill_first=pair[0] == skills):
                     rows = [dict(role='tool', tool_call_id=str(i),
@@ -12867,6 +12916,21 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((info['reply_confirmed'], n, done), (2 + bool(effect), int(bool(effect)), int(bool(effect))))
                     for text in (reply, planned):
                         self.assertIn(effect or '没查到', text)
+
+        question = '焰环、潮汐、流萤这三种技能的效果是什么？'
+        labels = ['焰环效果', '潮汐效果', '流萤效果']
+        for sep in ('、', '。'):
+            for recovery in ('', sep + '流萤恢复12点'):
+                with self.subTest(sep=sep, recovery=recovery):
+                    body = sep.join(('焰环伤害倍率2.4倍', '潮汐持续17秒', '流萤效果为官方公告日期2026年4月10日约15点')) + recovery
+                    site, info = site_list_reply(ResearchTask(), [('jp', body)], question, 'jp')
+                    planned, n, done = self._known_reply(question, labels, [body], link=0)
+                    self.assertEqual((info['reply_confirmed'], n, done), (2 + bool(recovery),) * 3)
+                    for reply in (site, planned):
+                        self.assertIn('焰环伤害倍率2.4倍', reply)
+                        self.assertIn('潮汐持续17秒', reply)
+                        self.assertIn('流萤恢复12点' if recovery else '没查到', reply)
+                        self.assertNotIn('15点', reply)
 
     def test_duration_checks_related_notice_text_in_either_read_order(self):
         from ournotes_bot.application.chat_agent import _site_duration_quote
@@ -13143,7 +13207,18 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         pair = '月影祭活动截止日期为4月10日\n星辉祭活动截止日期为4月11日'
         table = '活动：月影祭；截止日期：4月10日\n活动：星辉祭；截止日期：4月11日'
         change = '日服改为4月12日，国际服不变'
+        starts = start + '\n' + pair.replace('\n', '\n星辉祭活动开始时间为4月2日\n')
+        reverse = '国际服改为4月12日，日服不变'
+        rows = table.replace('\n', '\n' + start + '\n')
         cases = (
+            (starts + '\n' + change, 'jp', '月影祭', ''),
+            (starts + '\n' + change, 'jp', '星辉祭', ''),
+            (starts + '\n' + change, 'intl', '月影祭', '4月10日'),
+            (starts + '\n' + reverse, 'intl', '月影祭', ''),
+            (starts + '\n' + reverse, 'jp', '星辉祭', '4月11日'),
+            (rows + '\n' + reverse, 'intl', '月影祭', ''),
+            (rows + '\n' + reverse, 'jp', '月影祭', '4月10日'),
+            (rows + '\n' + change, 'jp', '月影祭', ''),
             (start + '\n' + pair + '\n' + change, 'jp', '月影祭', ''),
             (start + '\n' + pair + '\n' + change, 'jp', '星辉祭', ''),
             (start + '\n' + pair + '\n' + change, 'intl', '月影祭', '4月10日'),

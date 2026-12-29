@@ -148,7 +148,7 @@ class ModelAdmin:
                     recent_users=list(people.values())[-120:],tasks=tasks,
                     recent_events=self.backend.diagnostics.group_events(group_id))
 
-    def save_chat_settings(self,group_id,value):
+    def save_chat_settings(self,group_id,value,*,route_changed=None):
         require(isinstance(value,dict) and set(value)=={'operation_id','guard','settings'},'model_admin_shape')
         current=self.chat_settings(group_id)
         settings=value['settings']
@@ -179,13 +179,18 @@ class ModelAdmin:
                     self.db.execute('DELETE FROM chat_hermes_routes WHERE group_id=?',(group_id,))
                 self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
             if route!=previous_route:
+                if route_changed is not None:
+                    route_changed()
+                if not route and group_id==self.runtime.hermes.pilot_group:
+                    self.runtime.hermes.freeze_pilot()
                 for work in tuple(self.backend.works.values()):
                     if (work.chat and work.request.platform=='qq' and work.request.kind=='group'
                             and work.request.conversation_id==group_id):
                         self.backend.finish(work,'aborted',reason='chat_route_changed')
             if self.runtime.agent:self.runtime.agent.proactive.settings_changed(group_id,current['settings'],settings)
             self.backend.diagnostics.conversation_event(value['operation_id'],group_id,'control',self.backend.clock(),
-                status='settings_saved',window_seconds=settings['followup_window_seconds'],continuation=settings['followup_enabled'])
+                status='settings_saved',window_seconds=settings['followup_window_seconds'],continuation=settings['followup_enabled'],
+                **({'reason':'hermes_enabled' if route else 'hermes_disabled'} if route!=previous_route else {}))
         except (ModelError,sqlite3.Error) as exc:
             self.finish(value['operation_id'],'failed' if isinstance(exc,ModelError) else 'unknown',{'code':str(exc) if isinstance(exc,ModelError) else 'model_save_unconfirmed'})
             raise

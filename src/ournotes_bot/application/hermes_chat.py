@@ -117,15 +117,18 @@ class StepWorker:
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         with (self.directory / 'worker.log').open('wb') as log:
-            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                str(self.python), '-B', '-I', str(WORKER), cwd=self.directory,
-                stdin=asyncio.subprocess.PIPE, stdout=log, stderr=log, env=worker_environment(self.directory)))
+            spawn = asyncio.create_task(self.spawn(log))
             try:
                 self.process = await asyncio.shield(spawn)
             except asyncio.CancelledError:
                 self.process = await spawn
                 raise
         await self.write(dict(boot, port=self.runner.addresses[0][1], key=self.key))
+
+    async def spawn(self, log):
+        return await asyncio.create_subprocess_exec(
+            str(self.python), '-B', '-I', str(WORKER), cwd=self.directory,
+            stdin=asyncio.subprocess.PIPE, stdout=log, stderr=log, env=worker_environment(self.directory))
 
     async def write(self, data):
         self.process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b'\n')
@@ -163,6 +166,12 @@ class StandbyWorker(StepWorker):
     def __init__(self, owner):
         super().__init__(owner.python, owner.directory(uuid4().hex), uuid4().hex)
         self.owner = owner
+
+    async def spawn(self, log):
+        # The pilot may have stopped while the local relay was opening.
+        if not (self.owner.dialogue.enabled or self.owner.proactive.enabled):
+            raise OSError('Hermes pilot stopped')
+        return await super().spawn(log)
 
     def record_stages(self, work):
         for name in ('assigned', 'agent_ready'):
@@ -224,7 +233,12 @@ class HermesChat:
             self.dialogue.start()
             self.proactive.start()
 
+    def freeze_pilot(self):
+        # Loop-thread only. Close admission before cancellation releases a slot.
+        self.dialogue.enabled = self.proactive.enabled = False
+
     async def stop_pilot(self):
+        self.freeze_pilot()
         await asyncio.gather(self.dialogue.stop(), self.proactive.stop())
 
     def directory(self, key):

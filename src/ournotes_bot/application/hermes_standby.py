@@ -36,10 +36,13 @@ class StandbyLane:
             task.add_done_callback(self.initializing.discard)
 
     async def prewarm(self):
+        if not self.enabled:  # Refill queued before the switch, not yet started.
+            return
         try:
             worker = await self.prepare()
         except (OSError, asyncio.TimeoutError):
-            logger.warning('Hermes standby initialization failed')
+            if self.enabled:
+                logger.warning('Hermes standby initialization failed')
             return
         async with self.changed:
             if self.enabled:

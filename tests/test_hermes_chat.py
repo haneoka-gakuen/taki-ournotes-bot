@@ -225,6 +225,84 @@ class HermesRouteTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
         plan, attempts = await self.wait_for_plan(raw['request_id'], lambda _: True)
         return plan, attempts, candidate
 
+    async def test_disable_cancels_pending_step_without_refill(self):
+        await self.check_disable_in_flight(False)
+
+    async def test_disable_cancels_running_step_without_refill(self):
+        await self.check_disable_in_flight(True)
+
+    async def check_disable_in_flight(self, started):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        self.runtime.hermes.close()
+        owner = self.runtime.hermes = HermesChat(Path(sys.executable), self.scratch, 'g1', compact=True)
+        closing, release, called = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        self.addCleanup(release.set)
+
+        async def wait(run, deadline):
+            run.provider = asyncio.create_task(worker.assignment[-1]())
+            await run.work.ended.wait()
+
+        async def close():
+            closing.set()
+            await release.wait()
+
+        async def model(*args, **kwargs):
+            called.set()
+            await release.wait()
+            return self.result('旧答')
+
+        worker = SimpleNamespace(alive=True, write=AsyncMock(), wait=wait, close=close)
+        idle = SimpleNamespace(alive=True, close=AsyncMock())
+        owner.dialogue.prepare = AsyncMock(return_value=worker)
+        owner.proactive.prepare = AsyncMock(return_value=idle)
+        self.client.request.side_effect = model
+        self.assertEqual((await self.select(True))[0], 200)
+        raw = dict(self.request('old', 1), body='/聊 先练哪段')
+        plan = await self.backend.submit(raw)
+        self.backend.works[plan['delivery_id']].chat_coalesce_until = 0
+
+        async def reach_switch_point():
+            while not (permit := self.backend.lookup(raw['request_id'], 'e1').get('pending_model_permission')):
+                await asyncio.sleep(.01)
+            if started:
+                self.decide(raw['request_id'], permit, True)
+                await called.wait()
+
+        await asyncio.wait_for(reach_switch_point(), 5)
+        current = await self.group_settings()
+        change = dict(operation_id=uuid4().hex, guard=current['guard'],
+                      settings={**current['settings'], 'hermes_enabled': False})
+        # Cancel the handler itself. A client disconnect need not cancel it.
+        disable = asyncio.create_task(self.backend.change_chat_settings('g1', change, 'e1'))
+        try:
+            await asyncio.wait_for(closing.wait(), 3)
+            disable.cancel()
+            self.current_user = 'u2'
+            new = dict(self.request('new', 2), body='/聊 继续')
+            admission = asyncio.create_task(self.backend.submit(new))
+            await asyncio.sleep(0)
+            self.assertFalse(admission.done())
+            self.assertIsNone(self.backend.ledger.request(new['request_id']))
+            self.assertFalse(self.backend.lookup(raw['request_id'], 'e1')['send_allowed'])
+        finally:
+            release.set()
+            self.current_user = 'u1'
+        with self.assertRaises(asyncio.CancelledError):
+            await disable
+        work = self.backend.works[(await admission)['delivery_id']]
+        self.assertFalse(work.hermes_chat)
+        self.backend.finish(work, 'aborted')
+        await asyncio.gather(*tuple(self.backend.models.tasks), return_exceptions=True)
+        owner.dialogue.prepare.assert_awaited_once()
+        idle.close.assert_awaited_once()
+        self.assertEqual(self.client.request.await_count, int(started))
+        bills = self.runtime.usage.db.execute('SELECT state FROM attempts WHERE request_id=?',
+                                              (raw['request_id'],)).fetchall()
+        self.assertEqual([r['state'] for r in bills], ['settled' if started else 'released'])
+
     async def test_disabled_default_and_reject_enable_without_runtime(self):
         self.runtime.hermes.close()
         current = await self.group_settings()

@@ -12,7 +12,7 @@ import sqlite3
 import time
 import uuid
 import hashlib
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from copy import copy
 from functools import partial
 from concurrent.futures import TimeoutError as FutureTimeout, CancelledError as FutureCancelled
@@ -212,6 +212,7 @@ class Backend:
         self.ready = False
         self.closing = False
         self.admission = asyncio.Lock()
+        self.chat_switches = {}
         self.runtime_tasks = None
         self.knowledge = None
         self.model_runtime = None
@@ -408,13 +409,57 @@ class Backend:
                 self.finish(work, 'aborted', reason='policy_changed')
         self.conversations.revoke_catalog(scope)
 
+    @asynccontextmanager
+    async def request_admission(self, request, proactive):
+        while True:
+            async with self.admission:
+                pending = self.chat_switches.get(request.conversation_id)
+                if (pending is None or request.kind != 'group' or request.platform != 'qq'
+                        or self.ledger.request(request.request_id) is not None
+                        or not (proactive is not None or self.model_runtime.is_chat(request.body)
+                                or not request.body.strip() and request.attachments)):
+                    yield
+                    return
+            # Other groups, direct queries and replay lookups remain available.
+            await pending.wait()
+
+    async def change_chat_settings(self, group_id, value, epoch):
+        while pending := self.chat_switches.get(group_id):
+            await pending.wait()
+        require(self.ready and not self.closing, 'backend_not_ready', 503)
+        require(self.ledger.active(epoch), 'ops_gateway_epoch', 409)
+        runtime = self.model_runtime
+        changed = asyncio.Event()
+        try:
+            return runtime.admin.save_chat_settings(group_id, value, route_changed=changed.set)
+        finally:
+            # A committed change may be followed by a failed settings readback.
+            # Cancellation of the HTTP caller cannot abandon cleanup.
+            if changed.is_set():
+                self.chat_switches[group_id] = asyncio.Event()
+                scope = dict(instance_id=self.instance_id, app_id=self.app_id, platform='qq',
+                             kind='group', conversation_id=group_id)
+
+                async def finish_change():
+                    try:
+                        await runtime.hermes.await_cleanup(scope=scope)
+                    finally:
+                        if group_id == runtime.hermes.pilot_group:
+                            await runtime.refresh_hermes_pilot()
+
+                try:
+                    await drain_task(asyncio.create_task(finish_change()))
+                finally:
+                    self.chat_switches.pop(group_id).set()
+
     async def submit(self, payload, *, proactive=None):
         require(not self.recovery_revoked, 'recovery_session_revoked', 503)
         started = time.perf_counter()
         request = Request.parse(payload, self.instance_id, self.app_id, self.clock(), reference_profiles=self.reference_profiles)
         require(request.trigger!='observation','request_trigger')
         require((request.trigger=='proactive')==(proactive is not None),'proactive_admission')
-        async with self.admission:
+        async with self.request_admission(request, proactive):
+            require(not self.recovery_revoked, 'recovery_session_revoked', 503)
             self.expire()
             existing = self.ledger.request(request.request_id)
             if existing:
@@ -1161,6 +1206,8 @@ class Backend:
 
     async def quiesce_business(self):
         if self._business_drain_task is None:
+            if self.model_runtime is not None:
+                self.model_runtime.request_stop()
             self._business_drain_task = asyncio.create_task(self._quiesce_business())
         await drain_task(self._business_drain_task)
 
@@ -1441,15 +1488,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
             require(backend.ready and not backend.closing,'backend_not_ready',503)
             require(backend.ledger.active(request.headers.get('X-Taki-Epoch')),'ops_gateway_epoch',409)
             value=await read_json(request.clone(client_max_size=131072))
-            previous=owner.hermes_route(gid)
-            saved=owner.save_chat_settings(gid,value)
-            if saved['settings']['hermes_enabled']!=previous:
-                scope=dict(instance_id=backend.instance_id,app_id=backend.app_id,platform='qq',
-                           kind='group',conversation_id=gid)
-                await backend.model_runtime.hermes.await_cleanup(scope=scope)
-                if gid==backend.model_runtime.hermes.pilot_group:
-                    await backend.model_runtime.refresh_hermes_pilot()
-            return json(saved)
+            return json(await backend.change_chat_settings(gid, value, request.headers.get('X-Taki-Epoch')))
         except ModelError as exc:raise ProtocolError(str(exc),409) from None
         except (OSError,sqlite3.Error):raise ProtocolError('model_admin_unavailable',503) from None
     async def chat_memory(request):

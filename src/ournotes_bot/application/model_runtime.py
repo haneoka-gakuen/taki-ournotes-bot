@@ -200,6 +200,7 @@ class ModelRuntime:
                                getattr(backend.settings,'hermes_pilot_group',''),
                                compact=getattr(backend.settings,'hermes_compact_standby',False))
         self.hermes_switch=asyncio.Lock()
+        self.stopping=False
         self.task=None
         self.config=ModelConfiguration(getattr(backend.settings,'ai_profile_file',None),getattr(backend.settings,'query_ai_api_key',''),
                                        backend.instance_id,backend.app_id)
@@ -374,12 +375,16 @@ class ModelRuntime:
 
     async def refresh_hermes_pilot(self):
         async with self.hermes_switch:
+            if self.stopping:
+                return
             if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
                 self.hermes.start_pilot()
             else:
                 await self.hermes.stop_pilot()
 
     def request_stop(self):
+        self.stopping=True
+        self.hermes.freeze_pilot()
         if self.task: self.task.cancel()
         self.admin.request_stop()
 

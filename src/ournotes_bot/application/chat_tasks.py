@@ -932,21 +932,26 @@ def _conflicting_deadline(current, section, region, previous):
     # A reminder may separate an event calendar from a bare correction.
     # Look through it only to detect ambiguity, never to attach a new date.
     start = len(current) - 2
-    if not _DATE_SLOT.search(previous):
+    detached = not _DATE_SLOT.search(previous)
+    if detached:
         while start >= 0 and _calendar_aside(previous):
             previous, area = current[start]
             if area != section:
                 return False
             start -= 1
-        # A task/commission notice is not an event calendar.
-        owner = _date_owner(previous)
-        if (not owner or set(_REGION.findall(_BOTH.sub('', previous))) - {region}
-                or (_NOTICE_OWNER.fullmatch(owner) and not owner.removesuffix('的').endswith('活动'))):
+        if not _date_owner(previous) or set(_REGION.findall(_BOTH.sub('', previous))) - {region}:
             return False
     for index in range(start, -1, -1):
         earlier, area = current[index]
         if area != section or not earlier:
             break
+        # _notice_fields also splits a reward and its deadline into two
+        # statements. Across a gap, that deadline belongs to its own notice.
+        if detached and index and current[index - 1][1] == section:
+            award = current[index - 1][0]
+            owner = _date_owner(earlier)
+            if owner and award.startswith(owner) and _AWARD_SLOT.fullmatch(award, len(owner)):
+                break
         if any(_other_deadline(part, previous, region) for part in re.split(r'[,，]\s*', earlier)):
             return True
     return False
@@ -1219,6 +1224,8 @@ def _deadline_rows(text, uncertain=None):
     def statement(line):
         cells = [re.sub(r'^(活动|(?:截止|结束)(?:日期|时间))\s+([:：])', r'\1\2', cell.strip())
                  for cell in re.split('[；;]', line)]
+        while cells and not cells[-1]:
+            cells.pop()
         events = [cell[3:].strip() for cell in cells if cell.startswith(('活动：', '活动:'))]
         dates = [cell for cell in cells if re.match(r'(?:截止|结束)(?:日期|时间)[:：]', cell)]
         if not events or not dates:
@@ -1798,7 +1805,7 @@ _QUESTION_LIST = re.compile(
 _DIRECT_ITEM = r'[\w·・ -]{2,32}'
 _ASK_PREFIX = re.compile(
     r'^(?:请问|想问(?:一下)?|问一下|问(?=' + _DIRECT_ITEM + '(?:' + _JOIN + ')' + _DIRECT_ITEM + ')|'
-    r'请|帮我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
+    r'请|帮我|告诉我|把|查(?:询|一下)?|核对|核实|确认|关于|说明|'
     r'知道|看看?|是不是有|是否有|分别(?=问|查|核|确认))+')
 
 
@@ -2041,7 +2048,7 @@ def _matches_owner(question, label, claim, context, section):
     return expected in section.splitlines() or claim.startswith(expected)
 
 
-def _matches_question(question, label, excerpt, sentence, section, automatic, *, bound=False):
+def _matches_question(question, label, excerpt, sentence, section, automatic, *, bound=False, document=''):
     """A field-only label must not erase a subject, source or restriction."""
     if not question:
         return True
@@ -2060,6 +2067,14 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
         named = set(_COLOR.findall(excerpt) or _COLOR.findall(context) or _COLOR.findall(section))
         if not named <= colors:
             return False
+        if any(color + '资料' in question for color in colors):
+            # A link identifies a passage, not its document. An explicit
+            # conflicting section still overrides a matching catalogue title.
+            if (document and document not in colors) or not set(_COLOR.findall(section)) <= colors:
+                return False
+            if not named and not document:
+                return False
+            named = named or {document}
         if automatic and not named:
             # A color can itself name the subject ("红色加成为…").
             owner, field = _focus_parts(label)
@@ -2082,10 +2097,23 @@ def _matches_question(question, label, excerpt, sentence, section, automatic, *,
     return bound or _matches_owner(question, label, claim, context, owners)
 
 
+@dataclass(frozen=True)
+class _DocumentScope:
+    server: str
+    document_color: str
+
+
 def _approved_sources(task, leases):
     """A passage may be returned twice, but only the last input confers visibility."""
-    return [(lease.scope, chunk) for lease in leases for chunk in lease.chunks
-            if chunk.chunk_id in task.knowledge_chunks]
+    sources = []
+    for lease in leases:
+        for chunk in lease.chunks:
+            if chunk.chunk_id not in task.knowledge_chunks:
+                continue
+            color = task.document_colors.get(getattr(chunk, 'key', None))
+            scope = _DocumentScope(lease.scope.server, color) if color else lease.scope
+            sources.append((scope, chunk))
+    return sources
 
 
 def _comparison_query(question):
@@ -2375,7 +2403,8 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 continue
             if restrictions:
                 excerpt = '：'.join([*restrictions, excerpt])
-            if not _matches_question(question, label, excerpt, sentence, section, automatic, bound=bound):
+            if not _matches_question(question, label, excerpt, sentence, section, automatic, bound=bound,
+                                     document=getattr(scope, 'document_color', '')):
                 continue
             if (not projection and _BOTH.search(question) and not _REGION.search(label) and _schedule_name(label)
                     and not _BOTH.match(excerpt)):
@@ -2690,15 +2719,24 @@ def _effect_requests(query):
     # still receives the original question with its region intact.
     if len(_REGION.findall(query)) == 1:
         query = re.sub(r'^(?:在\s*)?(?:日服|国际服)\s*(?:[:：,，]\s*)?的?|在\s*(?:日服|国际服)\s*(?:中|里)?'
-                       r'(?=的?(?:分别|都)?(?:是|有)?(?:什么|哪些)?效果)', '', query, count=1)
+                       r'(?=(?:这[几两二三四五六\d][个种项类]技能)?的?(?:分别|都)?(?:是|有)?(?:什么|哪些)?效果)', '', query, count=1)
     if _REGION.search(query):
         return []
     query = re.sub(r'^(?:请)?(?:给我|帮我)?(?:对比|比较|介绍|讲讲|说说)?(?:一下)?', '', query)
     query = _DIRECT_ASK.sub('', query)
     query = re.sub(r'[,，]\s*具体数值$', '', query)
-    selected = re.search(r'[,，]\s*只(?:说|要|问|查|看)' + _EFFECT_FIELD + r'$', query)
-    if selected:
-        query = re.sub(r'[,，]\s*具体数值$', '', query[:selected.start()])
+    # A restriction may precede the list or follow a question mark.
+    # Conflicting selections cannot define one shared predicate.
+    selector = r'只(?:说|要|问|查|看)' + _EFFECT_FIELD
+    leading = re.match(selector + r'\s*[,，]\s*', query)
+    trailing = re.search(r'[,，?？]\s*' + selector + r'$', query)
+    if leading and trailing:
+        return []
+    if leading:
+        query = query[leading.end():]
+    elif trailing:
+        query = re.sub(r'[,，]\s*具体数值$', '', query[:trailing.start()])
+    selected = leading or trailing
     parts = [part.strip() for part in _NAMED_LIST.split(query)]
     if not 2 <= len(parts) <= _MAX_OPEN_GAPS:
         return []
@@ -3264,7 +3302,9 @@ def _quantity_from_sources(task, sources, question, server):
             if _DIRECT_ASK.sub('', query).strip() in _DEADLINE_LABELS:
                 return '没查到能确认的资料。', dict(reply_confirmed=0, reply_source='unverified')
         query = re.sub(r'^[\u3400-\u9fff]色资料[里中]', '', query).strip()
-        query = re.sub(r'^(?:我)?(?:只说|只要|只看|只问)', '', query).strip()
+        # Keep a shared selector until the list parser has used it.
+        if '效果' not in query or not re.match(r'只(?:说|要|问|查|看)' + _EFFECT_FIELD + r'\s*[,，]', query):
+            query = re.sub(r'^(?:我)?(?:只说|只要|只看|只问)', '', query).strip()
         query = _measure_question(duration_question(query))
         # The server can sit between the subject and its duration. Resolve
         # scope from the original question; keep the complete skill name.
@@ -3470,6 +3510,7 @@ class ResearchTask:
     # Chunk IDs actually present in this turn's model transcript. Each binding
     # in a requirement identifies the object the model says the passage supports.
     knowledge_chunks: set = field(default_factory=set)
+    document_colors: dict = field(default_factory=dict)
     verified_knowledge: set = field(default_factory=set)
     plan_question: str = ''
     plan_server: str = ''
@@ -3823,8 +3864,15 @@ class ResearchTask:
         self.verified_knowledge = set(self._verified_links(proofs, question, server))
         return narrowed
 
-    def refresh_knowledge(self, proofs, question, *, server=''):
+    def refresh_knowledge(self, proofs, question, *, server='', approved=None):
         """Lost visibility or later contradictions may retire, never create a binding."""
+        self.document_colors.clear()
+        if approved and '色资料' in question:
+            for proof in proofs:
+                for chunk in proof.chunks:
+                    pair = approved.get(chunk.doc_id)
+                    if pair and pair[1].key == chunk.key and re.fullmatch(r'[\u3400-\u9fff]色资料', pair[0].title):
+                        self.document_colors[chunk.key] = pair[0].title[:2]
         self.knowledge_chunks = {chunk.chunk_id for proof in proofs for chunk in proof.chunks}
         if self.verified_knowledge:
             kept = self._verified_links(proofs, question, server, existing=self.verified_knowledge)
@@ -4137,6 +4185,7 @@ class TaskContexts:
         task.revision = generation
         task.transition = transition
         task.readings = {}; task.knowledge_chunks.clear()
+        task.document_colors.clear()
         task.verified_knowledge.clear()
         task.turn_planned = task.turn_cancelled = task.turn_evidence_rejected = False
         task.turn_knowledge_requested = False

@@ -449,9 +449,11 @@ def _visible_factor_sources(messages, seen, question, *, site_only=False):
                             continue
                         # A bare field belongs to the name in this same structured row.
                         # Never attach that name to a sentence naming another owner.
-                        from .chat_tasks import _EFFECT_FIELD
+                        from .chat_tasks import _EFFECT_FIELD, _RECOVERY_AMOUNT
                         title = (skill.get('name') or '').strip()
-                        if re.fullmatch(r'[\w-]{2,32}', title) and re.match(_EFFECT_FIELD, description.lstrip()):
+                        bare = description.strip()
+                        if re.fullmatch(r'[\w-]{2,32}', title) and (
+                                re.match(_EFFECT_FIELD, bare) or re.fullmatch(_RECOVERY_AMOUNT + r'[。.]?', bare)):
                             description = title + ' ' + description
                     yield row.get('server'), description
                 for key in ('body', 'text', 'description'):
@@ -902,9 +904,12 @@ def _duration_consistent(fields, skill, amount):
             raw = description or ''
             description = _compact_duration(raw)
             if not re.search(r'持续|时长|秒|分钟|减半|延长|缩短|仅|只(?:有|在|限|对|能)|限定|非队长|方可|才(?:能|生效)', description):
-                for clause in re.split(r'[。!、,;\n]', unicodedata.normalize('NFKC', raw)):
-                    if (re.search(r'翻倍|加倍|倍增|变为|失效|无效', clause)
-                            and not re.search(r'概率|伤害|倍率|分数|得分|加成|冷却', clause)):
+                # An unrelated metric exempts only its own modifier, not the whole clause.
+                metric = r'(?:概率|伤害|倍率|分数|得分|加成|冷却)'
+                for change in re.finditer(r'翻倍|加倍|倍增|变为|失效|无效', description):
+                    subject = description[:change.start()]
+                    if (not re.search(metric + r'$', subject)
+                            or re.search(r'效果(?:和|与|及|、)' + metric + r'$', subject)):
                         return False
                 continue
             if not re.fullmatch(r'(?:' + re.escape(owner) + r'(?:技能)?[:的]?)?持续(?:时间)?(?:为|是)?'
@@ -1015,7 +1020,8 @@ def _site_duration_quote(messages, seen, question, text, *, followup):
     # Look for complete names before removing line breaks. The issuer,
     # a heading or a condition can precede the name, in either read order.
     boundary = r'[^\w·-]'
-    related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到)'
+    related = re.compile(r'(?:^|' + boundary + r'|(?:队长|生效|触发)时|条件下|日服|国际服|技能|公告|说明|显示|提到'
+                         r'|关于|有关|针对|修正|更正|调整|变更|修改|修复)'
                          r'(?:' + subjects + r')(?:技能)?(?=$|' + boundary +
                          r'|的|持续|时长|非|只|仅|在|若|当|需|限|减半|翻倍|加倍|队长|缩短|延长|不|触发|有效|失效|无效)')
     for body, truncated in notices:
@@ -1980,6 +1986,7 @@ class ChatAgent:
             self.tasks.clear(work.request.scope,work.request.user_id,clear_topic=False)
             task.revision=self.tasks.generations.get(self.tasks.key(work.request),task.revision)
         task.goal='';task.requirements=[];task.targets=[];task.readings={};task.knowledge_chunks.clear()
+        task.document_colors.clear()
         task.verified_knowledge.clear()
         task.turn_cancelled = True
         task.input_limited=False
@@ -3296,7 +3303,8 @@ class ChatAgent:
             if applicable != visible_knowledge:
                 visible_knowledge = applicable
                 task.refresh_knowledge(applicable, task.turn_question or work.public_question,
-                                       server=answer_server)
+                                       server=answer_server,
+                                       approved=getattr(runtime.backend.knowledge, 'allowed', None))
 
         def evidence_reply(text,status='success'):
             decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')

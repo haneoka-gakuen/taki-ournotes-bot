@@ -9356,6 +9356,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('heading', '合成一', '# 红色资料\n加成为12%。', ('jp',)),
             ('inline', '合成二', '红色资料的加成为12%。', ('jp',)),
             ('plain', '合成三', '红色资料加成为12%。', ('jp',)),
+            ('modifier', '合成红', '红色演出的 JUST 加成为 12%。', ('jp',)),
+            ('mismatch', '合成蓝', '蓝色演出的 JUST 加成为 12%。', ('jp',)),
+            ('foreign', '其他项', '红色演出的乙加成为12%。', ('jp',)),
             ('wrong', '合成四', '蓝色资料加成为12%。', ('jp',)),
             ('conflict', '红色资料', '# 红色资料\n蓝色资料加成为12%。', ('jp',)),
             ('other', '合成六', '加成为12%。', ('jp',))])
@@ -9363,6 +9366,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         for seq, (doc, answer) in enumerate([
                 ('heading', '加成为12%'), ('inline', '红色资料的加成为12%'),
                 ('plain', '红色资料加成为12%'), ('wrong', missing),
+                ('modifier', '红色演出的 JUST 加成为 12%'), ('mismatch', missing), ('foreign', missing),
                 ('conflict', missing), ('other', missing)], 1):
             with self.subTest(doc=doc):
                 read = self.call('knowledge_read', document_id=doc, server='jp')

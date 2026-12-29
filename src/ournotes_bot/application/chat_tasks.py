@@ -2042,6 +2042,13 @@ def _matches_owner(question, label, claim, context, section):
             # Keep the explicit subject when the task label omitted it.
             subject = lead.removesuffix('的').strip()
             document = subject.endswith('资料') and subject in question
+            # A named bonus is part of a request for the same document's
+            # bonuses. An unrelated item or a different modifier is not.
+            if field == '加成' and (bonus := re.fullmatch(
+                    r'([\u3400-\u9fff]色)(?:演出|资料)(?:的)?\s*(JUST|COMBO|LUCK)', subject, re.I)):
+                asked = _direct_measure_label(_ASK_PREFIX.sub('', question))
+                document = re.fullmatch(r'(?:日服|国际服)?' + bonus[1] + r'资料[里中]?的?\s*'
+                                        + r'(?:' + bonus[2] + r'\s*)?加成', asked, re.I)
             bare = edge.start() == 0 and not document and not any(
                 part.strip().startswith(subject + field) for part in _NAMED_LIST.split(query))
             if (bare or named or len(parts) > 1) and not _measure_lead_in(lead):

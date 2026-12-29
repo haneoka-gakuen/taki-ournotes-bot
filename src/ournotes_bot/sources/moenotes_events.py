@@ -626,7 +626,7 @@ class EventCutoffRepository:
                 server = _ms(old.headers.get("x-server-time"))
                 if fetched and server and server >= fetched:
                     remaining = max_age - (server - fetched) / 1000
-                    ttl = min(ttl, remaining if remaining > 0 else 10)
+                    ttl = min(ttl, remaining if remaining >= 0 else 10)
             if old and age < ttl:
                 self._note_retrieval(key,'cache')
                 return old
@@ -654,7 +654,8 @@ class EventCutoffRepository:
                 self._note_retrieval(key,'upstream')
                 return entry
             except SourceError as exc:
-                if exc.code != "budget" and (not negative or negative[0] <= self.monotonic()):
+                exhausted = exc.code == "budget" or (exc.code == "timeout" and self.monotonic() >= deadline)
+                if not exhausted and (not negative or negative[0] <= self.monotonic()):
                     self._negative[key] = (self.monotonic() + (60 if exc.code == "not_found" else exc.retry_after), exc)
                 # A confirmed absence must not resurrect an old event/board.
                 if old and age <= max_age and exc.code != "not_found":

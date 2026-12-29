@@ -1137,7 +1137,7 @@ def _read_pt(request, repository, event, deadline):
     with getattr(client, 'query_scope', nullcontext)():
         board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
     values = sum(row.ap is not None for row in board.rows)
-    if not values and not any(t.points for t in board.trends):
+    if not values and not any(sum(v is not None for _, v in line.samples) >= 2 for line in board.lines):
         code = next((s for s in board.errors if s in ('rate_limited', 'pending')), 'data_unavailable')
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status=code)
     partial = board.errors or values < len(board.rows)

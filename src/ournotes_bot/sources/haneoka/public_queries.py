@@ -346,6 +346,7 @@ class PublicQueries:
         try:
             status, body, headers = self.fetch(ORIGIN + path, 4_000_000, _remaining(deadline))
         except (ChartDataError, OSError) as exc:
+            _remaining(deadline)
             raise PublicQueryError('data_unavailable', '公开资料读取失败，请稍后重试。') from exc
         if status != 200:
             code, retry = response_failure(status, body, headers)

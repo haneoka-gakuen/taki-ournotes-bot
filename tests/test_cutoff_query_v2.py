@@ -509,7 +509,45 @@ class CutoffQueryV2Tests(unittest.TestCase):
             self.assertEqual([r['score'] for r in second['rows']], [] if boards is unavailable else [75, 40])
             self.assertFalse(any(b.get('insights') for b in rest))
 
-    def test_haneoka_outage_reads_only_a_matching_local_song_partition(self):
+    def test_missing_song_uses_the_season_without_extending_the_daily_plot(self):
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot, display_time
+        from test_cutoff_history import NOW, board, event
+
+        for ident, last in (('97', (None,)*6 + (123,)), ('98', (50_000_001,))):
+            edition = event(ident=ident)
+            for stamp, values in ((NOW, (49_999_999,)), (NOW + 25*3_600_000, last)):
+                self.assertEqual(self.source.history.record(edition, board(edition, stamp, scores=values)), 'valid')
+            empty = BoardSnapshot(edition.songs[0], error_code='timeout')
+            with patch.object(self.source, 'event', return_value=edition), patch.object(self.source, 'boards', return_value=(empty,)):
+                live = self.ask('单曲')
+            answers = [live]
+            if ident == '97':
+                answers.extend((self.ask('id97 单曲'), self.ask('id97 单曲 T1 T2')))
+            for answer in answers:
+                with self.subTest(event=ident, mode=answer.request.mode, archived=answer.historical):
+                    self.assertIn('49,999,999', answer.text)
+                    self.assertIn(display_time(NOW, 'jp'), answer.text)
+                    self.assertIsNone(answer.boards[0].score(1))
+                    daily = answer.timeline(answer.boards[0])[1][-1]
+                    self.assertIn('近 24 小时', daily.title)
+                    self.assertFalse(daily.lines[0].points)
+
+    def test_song_history_error_leaves_peer_scores_and_other_history_available(self):
+        from ournotes_bot.sources.cutoff_history import HistoryPoint, HistoryView
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot, SourceError
+
+        event = self.halloween_event()
+        boards = tuple(BoardSnapshot(song, (123,) if i == 2 else ()) for i, song in enumerate(event.songs))
+        point = HistoryPoint(event.start_ms+1_000, (444_555,), event.start_ms+1_000)
+        reads = [SourceError('storage_error'), HistoryView((point,)), HistoryView(), HistoryView()]
+        with patch.object(self.source, 'event', return_value=event), patch.object(self.source, 'boards', return_value=boards), \
+             patch.object(self.source.history, 'read', side_effect=reads):
+            result = self.ask('单曲')
+        self.assertIn('444,555', result.text)
+        self.assertEqual(result.boards[2].score(1), 123)
+        self.assertIsNone(result.missing_history(result.boards[0]))
+
+    def _official_fixture(self):
         from ournotes_bot.sources.cutoff_history import HaneokaCutoffHistory, OpenCutoffHistory, SourceHistory
         from ournotes_bot.sources.haneoka.event_cutoffs import HaneokaEventCutoffRepository
         from ournotes_bot.sources.history_partitions import ProviderHistory
@@ -529,6 +567,18 @@ class CutoffQueryV2Tests(unittest.TestCase):
         song, = event.songs
         recorded = source.board(event, song, source.deadline())
         self.assertEqual(store.read_board(event, recorded, (1,)).points[0].scores, (40_123_456,))
+        return fixture, source, store, event, recorded
+
+    def test_haneoka_outage_reads_only_a_matching_local_song_partition(self):
+        from ournotes_bot.sources.history_partitions import TIMES
+
+        fixture, source, store, event, recorded = self._official_fixture()
+        later = recorded.fetched_ms + 1_000
+        bridge = replace(recorded, provider='moenotes', time_kind=TIMES['moenotes'],
+                         fetched_ms=later, server_ms=later, received_ms=later,
+                         scores=(38_123_456, None, 0), observed_scores=None)
+        self.assertEqual(store.record(replace(event, provider='moenotes'), bridge), 'valid')
+        self.assertEqual(store.latest(event, recorded.song).provider, 'moenotes')
         fixture.now += 900
         fixture.failure = True
         with patch.object(source, 'event', return_value=event):
@@ -541,6 +591,42 @@ class CutoffQueryV2Tests(unittest.TestCase):
         with patch.object(source, 'event', return_value=replace(event, provider='moenotes')):
             other = execute_cutoff(parse_cutoff('/查榜线 单曲'), SimpleNamespace(event_cutoffs=source))
         self.assertNotIn('40,123,456', other.text)
+
+    def test_expired_song_can_still_show_the_same_verified_historical_observation(self):
+        from ournotes_bot.sources.moenotes_events import display_time
+
+        fixture, source, store, event, recorded = self._official_fixture()
+        for offset in (0, 120_000):
+            with self.subTest(offset=offset):
+                fetched = recorded.fetched_ms + offset
+                stamp = fetched + offset
+                if offset:
+                    adjusted = replace(recorded, fetched_ms=fetched, server_ms=fetched, received_ms=stamp, http_date_ms=stamp)
+                    self.assertEqual(store.record(event, adjusted), 'valid')
+                stale = replace(recorded, scores=(), fetched_ms=fetched, server_ms=fetched+900_000,
+                                received_ms=stamp+900_000, quality='stale', freshness='stale')
+                with patch.object(source, 'event', return_value=event), patch.object(source, 'boards', return_value=(stale,)):
+                    result = execute_cutoff(parse_cutoff('/查榜线 单曲'), SimpleNamespace(event_cutoffs=source))
+                self.assertEqual(result.status, 'partial')
+                self.assertIn(display_time(stamp, 'jp'), result.text)
+                self.assertNotIn('synthetic user', result.text)
+                self.assertIsNone(result.boards[0].score(1))
+
+    def test_song_text_uses_explicit_gaps_without_internal_history_diagnostics(self):
+        _, source, store, event, recorded = self._official_fixture()
+        stamp = recorded.fetched_ms + 60_000
+        anomalous = replace(recorded, scores=(50_000_001, None, 0), observed_scores=None,
+                            fetched_ms=stamp, received_ms=stamp, server_ms=stamp)
+        self.assertEqual(store.record(event, anomalous), 'valid')
+        current = replace(recorded, scores=(None, 49_000_000), fetched_ms=stamp+60_000, player_ids=())
+        with patch.object(source, 'event', return_value=event), patch.object(source, 'boards', return_value=(current,)):
+            result = execute_cutoff(parse_cutoff('/查榜线 单曲 T1 T2'), SimpleNamespace(event_cutoffs=source))
+        self.assertIn('40,123,456', result.text)
+        self.assertIn('49000000', result.text)
+        self.assertIn('异常分数', result.text)
+        self.assertNotIn('official', result.text)
+        self.assertNotIn('分区', result.text)
+        self.assertEqual(result.text.count('近1小时 —　近24小时 —'), 2)
 
     def test_song_score_limit_keeps_boundary_and_breaks_only_the_outlier(self):
         from ournotes_bot.rendering.cutoff_html import build_cutoff

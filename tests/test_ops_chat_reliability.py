@@ -78,22 +78,52 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 case.event(plan,'intent')
                 case.event(plan,'ack')
 
+    @staticmethod
+    def parallel_calls():
+        # Only valid, independent reads may start together.
+        return (
+            ToolCall('site', 'site_search', json.dumps(dict(resource='songs', server='jp', query='合成曲'))),
+            ToolCall('knowledge', 'knowledge_search', json.dumps(dict(server='jp', version=None, date=None, query='规则'))),
+        )
+
+    async def test_malformed_read_rechecks_cancellation_before_sibling(self):
+        case = await self.fixture()
+        agent = case.backend.model_runtime.agent
+        original = agent.execute
+        seen = []
+
+        async def execute(state, call, *args, **kwargs):
+            seen.append(call.id)
+            # Yield so a wrongly parallel sibling has a chance to start.
+            await asyncio.sleep(0)
+            result = await original(state, call, *args, **kwargs)
+            self.assertEqual(result[0]['status'], 'tool_arguments_invalid')
+            owner, = (item for item in case.backend.works.values() if item.chat_state is state)
+            case.backend.finish(owner, 'aborted')
+            return result
+
+        _, second = self.parallel_calls()
+        case.client.request.return_value = case.result(calls=(ToolCall('bad', 'site_search', '{}'), second))
+        with patch.object(agent, 'execute', side_effect=execute):
+            with self.assertRaisesRegex(AssertionError, 'native stopped: aborted'):
+                await case.prepare_native('/聊 请查日服规则和帮助')
+        self.assertEqual(seen, ['bad'])
+        case.client.request.assert_awaited_once()
+
     async def test_parallel_abort_drains_sibling_before_returning(self):
         case = await self.fixture()
         agent = case.backend.model_runtime.agent
         started, closed = asyncio.Event(), asyncio.Event()
         async def execute(work, call, *args, **kwargs):
-            if call.id == 'fail':
-                await started.wait()
+            if call.id == 'site':
+                await asyncio.wait_for(started.wait(), timeout=5)
                 raise ModelError('story_revoked')
             started.set()
             try:
                 await asyncio.sleep(2)
             finally:
                 closed.set()
-        case.client.request.return_value = case.result(calls=tuple(
-            ToolCall(key, 'site_search' if key=='fail' else 'knowledge_search', '{}')
-            for key in ('fail', 'pending')))
+        case.client.request.return_value = case.result(calls=self.parallel_calls())
         with patch.object(agent,'execute',side_effect=execute):
             plan, attempts = await case.prepare_native('/聊 请查日服规则和帮助')
         self.assertTrue(started.is_set())
@@ -141,8 +171,7 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(5)
             finally:
                 active.remove(call.id)
-        case.client.request.return_value = case.result(calls=(
-            ToolCall('a','site_search','{}'), ToolCall('b','knowledge_search','{}')))
+        case.client.request.return_value = case.result(calls=self.parallel_calls())
         with patch.object(agent,'execute',side_effect=waiting):
             prepare = asyncio.create_task(case.prepare_native('/聊 请查日服规则和帮助'))
             await asyncio.wait_for(ready.wait(), 5)

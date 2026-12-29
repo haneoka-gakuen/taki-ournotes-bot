@@ -5260,8 +5260,10 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         async def execute(work,call,*args,**kwargs):
             executed.append(call.name)
             result=await original(work,call,*args,**kwargs)
-            cancelled.append(work)
-            self.backend.finish(work,'aborted')
+            # Tool code sees only the draft. Cancel its owning delivery at the host boundary.
+            owner, = (item for item in self.backend.works.values() if item.chat_state is work)
+            cancelled.append(owner)
+            self.backend.finish(owner,'aborted')
             return result
         self.client.request.return_value=self.result(calls=(ToolCall('bad','unknown','{}'),
             ToolCall('good','catalog_info','{"kind":"help","query":""}')))

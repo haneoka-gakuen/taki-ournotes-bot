@@ -32,6 +32,25 @@ def frame(region):
 
 
 class EventPointRankingTests(unittest.TestCase):
+    def test_pt_does_not_use_song_score_limit(self):
+        from ournotes_bot.query.event_cutoff_query import CutoffAnswer
+        from ournotes_bot.sources.cutoff_history import HistoryPoint, HistoryView
+
+        event = decode_event(event_row(), 'jp')
+        data = frame('jp')
+        data['rows'][0]['point'] = 95_300_747
+        board = decode_point_board(data, event)
+        query = parse_cutoff('/查榜线 jp 积分榜 T1 T3')
+        history = HistoryView((HistoryPoint(NOW, board.scores, NOW),))
+        answer = CutoffAnswer(query, event, (board,), score_display_limit=1,
+                              histories=((board.song.challenge_id, history),))
+        self.assertIn('95300747 PT', answer.text)
+        self.assertEqual(answer.table_cells(board, 1, {})[1], '95300747')
+        self.assertEqual(answer.history_for(board), history)
+        self.assertEqual(answer.comparable(board, 1), 95_300_747)
+        sheet = build_cutoff(answer, assets={}, load=lambda *_: None, server_label='jp')
+        self.assertFalse(sheet.model['boards'][0]['rows'][0]['abnormal'])
+
     def test_independent_point_parser(self):
         for region in ('jp','tw','en','kr'):
             req=parse_cutoff(f'/查榜线 {region} 积分榜 id10 T3')
@@ -75,6 +94,7 @@ class EventPointRankingTests(unittest.TestCase):
                 answer=execute_cutoff(parse_cutoff(f'/查榜线 {region} 积分榜 id10 T1 T3'),repo)
                 self.assertFalse(answer.message)
                 self.assertEqual(answer.boards[0].score(1),48_000_000)
+                self.assertEqual(answer.score_display_limit, 50_000_000)
                 self.assertIn('48000000 PT',answer.text)
                 self.assertIn('0 PT',answer.text)
                 self.assertNotIn('123 PT',answer.text)
@@ -86,6 +106,11 @@ class EventPointRankingTests(unittest.TestCase):
                     from io import BytesIO
                     from PIL import Image
                     from ournotes_bot.rendering.ranking_layout import render_sheet
+                    from ournotes_bot.rendering.ranking_pillow import _board_head, measure
+                    canvas = Mock()
+                    _board_head(canvas, sheet.model, sheet.model['boards'][0], None, 0, 0, sheet.width)
+                    title, scope = canvas.text.call_args_list[:2]
+                    self.assertGreater(scope.args[0], title.args[0] + measure(title.args[2], title.args[3], True))
                     with Image.open(BytesIO(render_sheet(sheet))) as image:
                         self.assertGreater(image.width, 100)
             self.assertEqual(sum(url.endswith('/points/ranking') for url in urls),4)
@@ -324,6 +349,213 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual([row.ap for row in answer.point_board.rows],
                          [19999, 19998, 19997, 19990, 19900, 19000, 15000, 10000])
         self.assertEqual(sum(path.endswith('/points/ranking') for path in self.calls), 4)
+
+    def test_pt_overview_does_not_serialize_all_history_behind_one_late_window(self):
+        from threading import Event
+
+        history_started = Event()
+        self.missing.update((1, 4901, 9901))
+        self.point_history({1: [(-60000, 18000), (-120000, 17000)]})
+        serve = self.repo.public_queries.fetch
+
+        def delayed(url, limit, timeout):
+            if url.endswith('/points/ranking?start=901') and not history_started.wait(1):
+                raise TimeoutError()
+            if url.endswith('/points/timeline?rank=1'):
+                history_started.set()
+            return serve(url, limit, timeout)
+
+        self.repo.public_queries.fetch = delayed
+        answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        self.assertEqual(answer.status, 'partial')
+        lines = {line.position: line for line in answer.point_board.lines}
+        self.assertEqual(lines[1000].score, 19000)
+        self.assertEqual(lines[1].samples, ((NOW-120000, 17000), (NOW-60000, 18000)))
+        self.assertEqual((lines[1].score, lines[1].observed, lines[1].forecast), (None, None, None))
+
+    def test_empty_window_or_missing_score_never_masks_newer_pt_history(self):
+        self.point_history({1: [(-30000, 2000), (-60000, 0)]})
+        client = self.repo.public_queries
+        serve = client.fetch
+
+        def missing_score(url, limit, timeout):
+            status, body, headers = serve(url, limit, timeout)
+            if '/points/ranking?' in url:
+                page = json.loads(body)
+                page.update(observedAtMs=NOW-120000, fetchedAtMs=NOW-120000,
+                            rows=[] if empty else [dict(page['rows'][0], point=None)])
+                body = json.dumps(page).encode()
+            return status, body, headers
+
+        client.fetch = missing_score
+        for empty in (False, True):
+            for suffix in ('', ' 单档 T1', ' 多档 T1 T2', ' 多档 T1 T1000'):
+                with self.subTest(empty=empty, suffix=suffix):
+                    client.cache.clear()
+                    answer = resolve_command('/查榜线 PT' + suffix, self.repo).cutoff
+                    self.assertEqual(answer.status, 'partial')
+                    first = answer.point_board.lines[0]
+                    self.assertEqual(first.samples, ((NOW-60000, 0), (NOW-30000, 2000)))
+                    self.assertEqual((first.score, first.observed, first.forecast), (None, None, None))
+                    self.assertIn('历史观测', answer.text)
+
+    def test_pt_unbound_experiment_does_not_block_public_history(self):
+        from threading import Event
+
+        self.repo.point_experiment = SimpleNamespace(history=lambda event, through: {})
+        self.point_history({1: [(-60000, 19000), (-120000, 18000)]})
+        client = self.repo.public_queries
+        serve = client.fetch
+        history_started = Event()
+
+        def delayed(url, limit, timeout):
+            if 'start=901' in url and not history_started.wait(1):
+                raise TimeoutError()
+            if '/timeline?' in url:
+                history_started.set()
+            return serve(url, limit, timeout)
+
+        client.fetch = delayed
+        answer = resolve_command('/查榜线 PT 多档 T1 T1000', self.repo).cutoff
+        self.assertEqual([line.score for line in answer.point_board.lines], [19999, 19000])
+        self.assertEqual(len(answer.point_board.lines[0].samples), 3)
+
+    def test_slow_but_usable_pt_window_and_timeline_have_time_to_arrive(self):
+        import time
+
+        self.point_history({1: [(-60000, 19000), (-120000, 18000)]})
+        client = self.repo.public_queries
+        serve = client.fetch
+
+        def delayed(url, limit, timeout):
+            if timeout < 4.2 or (current != ('/points/ranking?' in url)):
+                raise TimeoutError()
+            return serve(url, limit, timeout)
+
+        client.fetch = delayed
+        for current in (True, False):
+            self.source.deadline = lambda: time.monotonic() + (5 if current else 12)
+            for suffix in ('', ' 单档 T1', ' 多档 T1 T2', ' 多档 T1 T1000'):
+                with self.subTest(current=current, suffix=suffix):
+                    client.cache.clear()
+                    answer = resolve_command('/查榜线 PT' + suffix, self.repo).cutoff
+                    self.assertIsNotNone(answer.point_board)
+                    line = answer.point_board.lines[0]
+                    self.assertEqual(line.score, 19999 if current else None)
+                    self.assertEqual(len(line.samples), 1 if current else 2)
+
+    def test_pt_batch_bounds_blocked_pages_and_history_without_retrying(self):
+        from urllib.parse import urlsplit
+
+        calls = {}
+        self.point_history({1000: [(-60000, 16000), (-120000, 15000)]})
+        serve = self.repo.public_queries.fetch
+
+        def delayed(url, limit, timeout):
+            key = urlsplit(url).query
+            calls.setdefault(key, []).append(timeout)
+            if 'start=' in key or key in ('rank=1', 'rank=2'):
+                raise TimeoutError()
+            return serve(url, limit, timeout)
+
+        self.repo.public_queries.fetch = delayed
+        for label, ranks in (('PT', (1, 2, 3, 10, 100, 1000, 5000, 10000)),
+                             ('PT 多档 T100 T1000', (100, 1000))):
+            with self.subTest(label=label):
+                calls.clear()
+                self.repo.public_queries.cache.clear()
+                answer = resolve_command('/查榜线 ' + label, self.repo).cutoff
+                self.assertEqual(answer.status, 'partial')
+                self.assertEqual(tuple(line.position for line in answer.point_board.lines), ranks)
+                self.assertTrue(all(line.score is None for line in answer.point_board.lines))
+                self.assertEqual(len(next(line for line in answer.point_board.lines if line.position == 1000).samples), 2)
+                self.assertEqual(set(calls), {f'rank={p}' for p in ranks}
+                                 | {f'start={(p-1)//100*100+1}' for p in ranks})
+                for key, times in calls.items():
+                    self.assertEqual(len(times), 1)
+                    self.assertLessEqual(times[0], 12 if key.startswith('start=') else 8)
+                if len(ranks) == 8:
+                    for rank in (1, 2):
+                        self.assertLessEqual(calls[f'rank={rank}'][0], 6)
+
+    def test_current_only_pt_and_short_replies_keep_the_original_budget(self):
+        import time
+        from ournotes_bot.domain.query_policy import CURRENT_CONTENT_DEADLINE
+
+        times = []
+        def fetch(url, limit, timeout):
+            if '/points/ranking?' in url:
+                times.append(timeout)
+            return self.fetch(url, limit, timeout)
+
+        self.repo.public_queries.fetch = fetch
+        for query in ('T100', '90-110'):
+            with self.subTest(query=query):
+                self.repo.public_queries.cache.clear()
+                times.clear()
+                resolve_command('/查榜线 PT ' + query, self.repo)
+                self.assertTrue(times)
+                self.assertGreater(min(times), 10)
+        self.repo.public_queries.cache.clear()
+        times.clear()
+        token = CURRENT_CONTENT_DEADLINE.set(time.monotonic() + 1.5)
+        try:
+            answer = resolve_command('/查榜线 PT', self.repo).cutoff
+        finally:
+            CURRENT_CONTENT_DEADLINE.reset(token)
+        self.assertEqual(answer.point_board.lines[0].score, 19999)
+        self.assertTrue(0 < max(times) <= .75)
+
+    def test_pt_single_window_can_still_read_history_if_the_page_times_out(self):
+        from threading import Event
+
+        self.point_history({1: [(-60000, 19000), (-120000, 18000)]})
+        serve = self.repo.public_queries.fetch
+        history_started = Event()
+
+        def delayed(url, limit, timeout):
+            if '/points/ranking?' in url:
+                self.assertTrue(history_started.wait(1))
+                raise TimeoutError()
+            history_started.set()
+            return serve(url, limit, timeout)
+
+        self.repo.public_queries.fetch = delayed
+        for query in ('单档 T1', '多档 T1 T2'):
+            with self.subTest(query=query):
+                self.repo.public_queries.cache.clear()
+                history_started.clear()
+                answer = resolve_command('/查榜线 PT ' + query, self.repo).cutoff
+                self.assertEqual(answer.status, 'partial')
+                self.assertIsNone(answer.point_board.lines[0].score)
+                self.assertEqual(len(answer.point_board.lines[0].samples), 2)
+
+    def test_pt_single_keeps_newer_page_when_older_transfer_fails_only(self):
+        self.point_history({})
+        self.missing.add(1)
+        calls = []
+
+        def fetch(url, limit, timeout):
+            if '/timeline?' not in url:
+                return self.fetch(url, limit, timeout)
+            calls.append(url)
+            if 'before=' in url:
+                return failure, b'{}', {}
+            samples = [dict(atMs=NOW-offset, score=score) for offset, score in ((30000, 2000), (60000, 0))]
+            return 200, json.dumps(dict(samples=samples, nextBefore=NOW-60000)).encode(), {}
+
+        self.repo.public_queries.fetch = fetch
+        for failure in (503, 200):
+            with self.subTest(failure=failure):
+                calls.clear()
+                self.repo.public_queries.cache.clear()
+                answer = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff
+                self.assertEqual(len(calls), 2)
+                if failure == 503:
+                    self.assertEqual(answer.status, 'partial')
+                    self.assertEqual(answer.point_board.lines[0].samples, ((NOW-60000, 0), (NOW-30000, 2000)))
+                else:
+                    self.assertEqual(answer.status, 'data_unavailable')
 
     def test_pt_rate_limit_stops_queued_pages_and_optional_history(self):
         def limited(url, limit, timeout):

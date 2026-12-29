@@ -416,6 +416,162 @@ class CutoffQueryV2Tests(unittest.TestCase):
     def ask(self, text=''):
         return execute_cutoff(parse_cutoff('/查榜线 ' + text), self.repo)
 
+    def test_song_score_limit_defaults_and_environment_override(self):
+        import os
+        from ournotes_bot.config import Settings
+
+        self.assertEqual(Settings('', '', '', Path(self.tmp.name), 1).cutoff_score_display_limit, 50_000_000)
+        with patch('ournotes_bot.config.load_dotenv'), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(Settings.from_env().cutoff_score_display_limit, 50_000_000)
+            os.environ['OURNOTES_CUTOFF_SCORE_DISPLAY_LIMIT'] = '30000000'
+            self.assertEqual(Settings.from_env().cutoff_score_display_limit, 30_000_000)
+            os.environ['OURNOTES_CUTOFF_SCORE_DISPLAY_LIMIT'] = '0'
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+
+    def test_historical_song_without_latest_rank_uses_configured_score_limit(self):
+        from test_cutoff_history import NOW, board, event
+
+        for score, limit, visible in ((60_000_000, 100_000_000, True), (40_000_000, 30_000_000, False),
+                                      (40_000_000, 40_000_000, True)):
+            with self.subTest(score=score, limit=limit):
+                edition = event(ident=str(limit // 1_000_000))
+                self.source.score_display_limit = limit
+                for i, scores in enumerate(((score,), (None, None, 120))):
+                    sample = board(edition, NOW + i * 60_000, scores=scores)
+                    self.assertEqual(self.source.history.record(edition, sample), 'valid')
+                answer = self.ask(f'id{edition.event_id} 单曲 T1 T2')
+                if visible:
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertIsNone(answer.boards[0].score(1))
+                    line = answer.timeline(answer.boards[0])[1][0].lines[0]
+                    self.assertEqual(line.points, ((NOW, score, True),))
+                else:
+                    self.assertEqual(answer.status, 'data_unavailable')
+                    self.assertIn('所选排名暂无有效历史分数', answer.message)
+                raw = self.source.history.read(edition, edition.songs[0], (1,))
+                self.assertEqual(raw.points[0].scores, (score,))
+
+    def test_missing_latest_song_rank_reaches_the_actual_reply_as_a_dated_observation(self):
+        from ournotes_bot.application.replies import prepare_reply
+        from ournotes_bot.rendering.cutoff_html import build_cutoff
+        from ournotes_bot.sources.moenotes_events import display_time
+        from test_cutoff_history import NOW, board, event
+
+        edition = event(ident='97')
+        for i, values in enumerate(((49_999_999,), (50_000_000,), (None, None, 123))):
+            self.assertEqual(self.source.history.record(edition, board(edition, NOW+i*60_000, scores=values)), 'valid')
+        query = 'id97 单曲 T1 T2'
+        result = self.ask(query)
+        self.assertEqual(len(result.boards), 1)
+        self.assertIsNone(result.boards[0].score(1))
+        self.assertIn('50,000,000', result.text)
+        self.assertIn(display_time(NOW+60_000, 'jp'), result.text)
+        model = build_cutoff(result, assets={}, load=None, server_label='日服').model
+        song, = model['boards']
+        self.assertFalse(song['rows'])
+        self.assertTrue(song['insights'])
+        self.assertIsNone(song['observed'])
+        with patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False), \
+             patch('ournotes_bot.rendering.event_cutoff_visuals.load_artwork', return_value={}):
+            reply = prepare_reply('/查榜线 ' + query, self.repo, None)
+        self.assertIn('历史观测', reply.text)
+        self.assertNotIn('T1：暂无数据', reply.text)
+        with Image.open(io.BytesIO(reply.image)) as image:
+            self.assertGreater(image.height, song['insightHeight'])
+
+    def test_live_missing_song_recovers_only_valid_history_and_keeps_other_boards_current(self):
+        from ournotes_bot.rendering.cutoff_html import build_cutoff
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot, display_time
+        from test_cutoff_history import board
+
+        event = self.halloween_event()
+        stamp = event.start_ms + 5_000
+        for i, values in enumerate(((50_000_000, 42), (50_000_001, 43))):
+            self.assertEqual(self.source.history.record(event, board(event, stamp+i*5000, scores=values)), 'valid')
+        unavailable = tuple(BoardSnapshot(s, error_code='timeout') for s in event.songs)
+        current = replace(unavailable[1], scores=(75, 40), error_code=None, fetched_ms=stamp+7000)
+        for boards in (unavailable, (unavailable[0], current, *unavailable[2:])):
+            with patch.object(self.source, 'event', return_value=event), patch.object(self.source, 'boards', return_value=boards):
+                result = self.ask('单曲 T1 T2')
+            self.assertEqual(result.status, 'partial')
+            self.assertFalse(result.message)
+            self.assertIn(display_time(stamp, 'jp'), result.text)
+            self.assertIn('50,000,000', result.text)
+            self.assertNotIn('50,000,001', result.text)
+            self.assertIsNone(result.boards[0].score(1))
+            model = build_cutoff(result, assets={}, load=None, server_label='日服').model
+            first, second, *rest = model['boards']
+            self.assertTrue(first['insights'])
+            self.assertEqual(first['rows'], [])
+            self.assertIsNone(first['observed'])
+            self.assertEqual([r['score'] for r in second['rows']], [] if boards is unavailable else [75, 40])
+            self.assertFalse(any(b.get('insights') for b in rest))
+
+    def test_haneoka_outage_reads_only_a_matching_local_song_partition(self):
+        from ournotes_bot.sources.cutoff_history import HaneokaCutoffHistory, OpenCutoffHistory, SourceHistory
+        from ournotes_bot.sources.haneoka.event_cutoffs import HaneokaEventCutoffRepository
+        from ournotes_bot.sources.history_partitions import ProviderHistory
+        from test_haneoka_cutoffs import Fixture
+
+        path = Path(self.tmp.name)
+        fixture = Fixture()
+        fixture.provider = 'official'
+        fixture.rows[0]['score'] = 40_123_456
+        source = HaneokaEventCutoffRepository(path/'live', transport=fixture,
+                                              clock=lambda: fixture.now, monotonic=lambda: fixture.now)
+        store = ProviderHistory(HaneokaCutoffHistory(path/'official.db', min_free_mb=0))
+        source.history = SourceHistory(self.source.history, OpenCutoffHistory(path/'open.db'),
+                                       active='haneoka', haneoka=store)
+        source.player_observations = Mock()
+        event = source.event('jp', source.deadline())
+        song, = event.songs
+        recorded = source.board(event, song, source.deadline())
+        self.assertEqual(store.read_board(event, recorded, (1,)).points[0].scores, (40_123_456,))
+        fixture.now += 900
+        fixture.failure = True
+        with patch.object(source, 'event', return_value=event):
+            result = execute_cutoff(parse_cutoff('/查榜线 单曲'), SimpleNamespace(event_cutoffs=source))
+        self.assertEqual(result.status, 'partial')
+        self.assertFalse(result.boards[0].has_values)
+        self.assertIn('40,123,456', result.text)
+        self.assertNotIn('synthetic user', result.text)
+        source.player_observations.read.assert_not_called()
+        with patch.object(source, 'event', return_value=replace(event, provider='moenotes')):
+            other = execute_cutoff(parse_cutoff('/查榜线 单曲'), SimpleNamespace(event_cutoffs=source))
+        self.assertNotIn('40,123,456', other.text)
+
+    def test_song_score_limit_keeps_boundary_and_breaks_only_the_outlier(self):
+        from ournotes_bot.rendering.cutoff_html import build_cutoff
+        from ournotes_bot.sources.cutoff_history import HistoryPoint, HistoryView
+        from ournotes_bot.sources.moenotes_events import BoardSnapshot
+
+        event = self.halloween_event()
+        boards = tuple(BoardSnapshot(song, (50_000_001, 50_000_000, 30_000_001)) for song in event.songs)
+        board = boards[0]
+        with patch.object(self.source, 'event', return_value=event), patch.object(self.source, 'boards', return_value=boards):
+            answer = self.ask('单曲 T1 T2 T3')
+            self.source.score_display_limit = 30_000_000
+            custom = self.ask('单曲 T1 T2 T3')
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(custom.score_label(board, 3), '异常分数 30000001')
+        self.assertEqual(answer.score_label(board, 2), '50000000')
+        self.assertEqual(answer.gap(board, 3), -19_999_999)
+        self.assertIsNone(answer.gap(board, 2))
+        self.assertIn('异常分数 50000001', answer.text)
+        self.assertEqual([answer.table_cells(board, p, {})[1] for p in answer.ranks],
+                         ['异常 50000001', '50000000', '30000001'])
+        rows = build_cutoff(answer, assets={}, load=lambda *_: None, server_label='jp').model['boards'][0]['rows']
+        self.assertEqual([(row['score'], row['abnormal']) for row in rows],
+                         [(50_000_001, True), (50_000_000, False), (30_000_001, False)])
+        points = tuple(HistoryPoint(event.start_ms + 60_000 * i, (score,), event.start_ms + 60_000 * i)
+                       for i, score in enumerate((30_000_001, 50_000_001, 50_000_000)))
+        answer = replace(answer, histories=((board.song.challenge_id, HistoryView(points)),))
+        self.assertIn('50,000,000', answer.history_for(board).warning)
+        line = answer.timeline(board)[1][0].lines[0]
+        self.assertEqual([(v, gap) for _, v, gap in line.points], [(30_000_001, True), (50_000_000, True)])
+        self.assertEqual(points[1].scores, (50_000_001,))
+
     def test_server_scope_rank_all_six_orders_and_dedup(self):  # A11/A14/A17
         requests = []
         for groups in itertools.permutations(('hk', '单曲', '100')):
@@ -1391,6 +1547,7 @@ class TotalRankingOfflineTests(unittest.TestCase):
         answer=self.ask()
         self.assertIn('60000000',answer.text)
         self.assertNotIn('异常分数',answer.text)
+        self.assertEqual(answer.score_label(answer.total, 1), '60000000')
         self.assertFalse(answer.boards)
         self.assertEqual(answer.total.player_id(1),'11000000001')
         with sqlite3.connect(self.history.path) as db:

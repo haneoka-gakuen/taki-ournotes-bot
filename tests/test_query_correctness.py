@@ -141,6 +141,44 @@ class CorrectnessTests(unittest.TestCase):
             self.assertEqual(result.songs, tuple(self.repo.songs))
             self.assertEqual(result.chart_coverage, (5, 6.5, 8, 5, 5))
 
+    def test_chart_score_ids_select_the_song_and_difficulty(self):
+        song = replace(self.repo.songs[0], id=100024)
+        self.repo.songs = [song]
+        for suffix, difficulty in enumerate(("EASY", "NORMAL", "HARD", "EXPERT")):
+            with self.subTest(difficulty=difficulty):
+                result = resolve_command(f"/查谱面 1000240{suffix}", self.repo)
+                self.assertEqual(result.parsed, ("chart", "100024", difficulty))
+                self.assertEqual(result.songs, (song,))
+        result = resolve_command("/查谱面 HD 镜像 ＩＤ＝１０００２４０２ 6.5", self.repo)
+        self.assertEqual(result.parsed, ("chart", "100024", "HARD"))
+        self.assertTrue(result.chart_mirror)
+        self.assertEqual(result.chart_coverage, (6.5,) * 5)
+        self.assertEqual(resolve_command("/查谱面 10002402 EX", self.repo).status, "invalid_arguments")
+        self.assertEqual(resolve_command("/查谱面 10002404", self.repo).status, "unknown_entity")
+        self.assertEqual(resolve_command("/查谱面 10002503", self.repo).status, "unknown_entity")
+        self.assertFalse(resolve_command("/查曲 10002403", self.repo).songs)
+
+    def test_multiple_ids_prompt_for_one_chart_even_for_the_same_song(self):
+        for ids in ("10002403 10002401", "10002403 10003803", "100001/100002"):
+            with self.subTest(ids=ids):
+                command = "/查谱面 " + ids
+                result = resolve_command(command, self.repo)
+                self.assertEqual(result.status, "invalid_arguments")
+                self.assertEqual(handle_command(command, self.repo, result), "一次只能查一张谱面。")
+
+    def test_chart_score_id_respects_catalog_identity(self):
+        song = self.repo.songs[0]
+        entries = [{"scoreId": 10000102, "difficulty": 2}, {"scoreId": 99999903, "difficulty": 3}]
+        captured = replace(song, catalog={"chart_source": {"song": {"difficulty": entries}}})
+        self.repo.songs = [captured]
+        self.assertEqual(resolve_command("/查谱面 #10000102", self.repo).songs, (captured,))
+        self.assertEqual(resolve_command("/查谱面 10000103", self.repo).status, "unknown_entity")
+        other = replace(song, id=10000102)
+        self.repo.songs.append(other)
+        result = resolve_command("/查谱面 10000102", self.repo)
+        self.assertEqual(result.songs, (other,))
+        self.assertEqual(result.parsed, ("chart", "10000102", "EXPERT"))
+
     def test_chart_id_and_duration_requirements(self):
         for query in ("1", "5", "10.5 EX", "覆盖=6", "5/5/5/5/5", "HD 镜像"):
             result = resolve_command("/查谱面 " + query, self.repo)

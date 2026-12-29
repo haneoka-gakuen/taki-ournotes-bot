@@ -134,6 +134,7 @@ class ReplyPipelineTests(unittest.TestCase):
         charts = (easy, normal, hard, expert)
         cases = (
             ("100001", charts, "EXPERT", False, ()),
+            ("10000102 镜像 5", charts, "HARD", True, (5,) * 5),
             ("100001 hd 反转", charts, "HARD", True, ()),
             ("100001 镜像 ＨＤ 5/6.5/8/5/5", charts, "HARD", True, (5, 6.5, 8, 5, 5)),
             ("100001 ＥＸ", charts, "EXPERT", False, ()),

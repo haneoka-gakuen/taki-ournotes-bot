@@ -1953,7 +1953,7 @@ def _requested_bonus(question):
     query = re.sub(r'^(?:taki(?![a-z0-9_])|立希)[\s,、:]*', '', query, flags=re.I)
     document = re.search(r'([\u3400-\u9fff]色)资料[里中]?的?', query)
     if document:
-        asked = query[document.end():].strip()
+        asked = re.sub(r'^(?:我)?只(?:说|看|要|问|查)', '', query[document.end():].strip())
     else:
         asked = _direct_measure_label(_measure_question(_ASK_PREFIX.sub('', query)))
         asked = re.sub(r'^(?:日服|国际服)的?', '', asked)
@@ -1963,11 +1963,26 @@ def _requested_bonus(question):
     metrics = {}
     if fields.strip():
         for item in _NAMED_LIST.split(fields):
-            metric = item.strip().removesuffix('加成').strip().removesuffix('的').strip()
+            metric = _EXCHANGE_REGION.sub('', item.strip()).removesuffix('加成').strip().removesuffix('的').strip()
             if not re.fullmatch('[A-Za-z0-9]+', metric):
                 return None
             metrics.setdefault(metric.casefold(), metric)
     return _BonusRequest(document[1] if document else '', tuple(metrics.values()))
+
+
+def _bonus_names(fragment, request):
+    """A list of named fields is not a new subject."""
+    names = _NAMED_LIST.split(re.sub(r'[一二三四五六\d]+[种项]加成$', '', fragment.strip()))
+    return len(names) > 1 and all(name.strip() in request.metrics for name in names)
+
+
+def _bonus_prefix(text):
+    """Return the object before the modifiers, retaining any unknown qualifier."""
+    text = _EXCHANGE_REGION.sub('', text.strip())
+    text = re.sub(r'^\d+(?:\.\d+)?\s*[%倍]\s*[是为]\s*', '', text)
+    text = re.sub(r'(?:在|当)\s*[a-z0-9]+\s*(?:满连|触发|生效|激活)(?:时|后|期间)$'
+                  r'|的\s*[a-z0-9]+\s*触发$', '', text.strip())
+    return text.removesuffix('仅').rstrip('的: ').removesuffix('里').removesuffix('中')
 
 
 def _bonus_owner(request, label, claim, context, section):
@@ -1980,33 +1995,50 @@ def _bonus_owner(request, label, claim, context, section):
         if title and title not in allowed and title != '加成' and request.field(title) not in request.metrics:
             return False
     *scopes, clause = _EXCLUSIVE_SCOPE.split(_normalize_label(claim))
-    if any(_EXCHANGE_REGION.sub('', part.strip(' ,')) not in allowed for part in scopes):
-        return False
-    prefix, present, _ = clause.lstrip(' ,').partition('加成')
-    modifier = re.search(r'([a-z0-9]+)\s*的?\s*$', prefix)
-    if not present or not modifier:
-        # A bare metric is not evidence of a bonus. Leave non-English
-        # fields of a generic request to the ordinary owner check.
-        return None if not request.metrics and label.endswith('加成') else False
-    # Compare normalized keys only. Preserve the source's spelling in the reply.
-    metric = modifier[1]
-    if request.metrics and metric not in request.metrics:
+    if any(_EXCHANGE_REGION.sub('', part.strip(' ,')) not in allowed
+           and not _bonus_names(part, request) for part in scopes):
         return False
     planned = request.field(label)
-    if planned and planned != metric:
+    if request.metrics and planned and planned not in request.metrics:
         return False
-    owner = _EXCHANGE_REGION.sub('', prefix[:modifier.start()]).strip().rstrip('的: ').removesuffix('里').removesuffix('中')
+    # Use the same measured clause as the quantity check. A slash or
+    # conjunction may separate several amounts within one quotation.
+    clause = clause.lstrip(' ,')
+    if not planned and len(request.metrics) == 1:
+        planned = request.metrics[0]
+    inferred = not planned
+    if not request.metrics and not planned:
+        # A generic question needs an explicit owner and a named bonus.
+        if modifier := re.search(r'([a-z0-9]+)\s*的?\s*加成', clause):
+            planned = modifier[1]
+    if not planned or not re.fullmatch(r'[a-z0-9]+', planned):
+        return None if not request.metrics and label.endswith('加成') else False
+    field = planned + ' 加成'
+    for part in _field_clauses(clause, field):
+        if not _ascii_match(planned, part) or not _has_amount(field, part):
+            continue
+        marker = re.search(r'(?<![a-z0-9])' + planned + r'(?![a-z0-9])', part)
+        prefix = part[:marker.start()]
+        if _shared_value(part) and _NAMED_LIST.search(prefix):
+            prefix = re.sub(r'[a-z0-9]+\s*$', '', _NAMED_LIST.split(prefix)[0])
+        owner = _bonus_prefix(prefix)
+        if owner and owner not in allowed:
+            return False
+        break
+    else:
+        return False
     if not owner and not scopes and context.endswith(claim):
-        # A bare modifier after a comma can inherit its owner's scope.
-        # A new explicitly named statement binds its own value instead.
-        for part in reversed(_normalize_label(context[:-len(claim)]).strip(' ,').split(',')):
-            lead = re.split(r'[a-z0-9]+\s*的?\s*加成', part, maxsplit=1)[0]
-            owner = _EXCHANGE_REGION.sub('', lead.strip()).rstrip('的: ')
+        # Bare fields can inherit an owner even when clause selection
+        # removed its words from the quotation.
+        preceding = context[:-len(claim)] + clause.partition(part)[0]
+        for prior in reversed(re.split(r'[,/、]', _normalize_label(preceding).strip(' ,/、'))):
+            lead = re.split(r'[a-z][a-z0-9]*', prior, maxsplit=1)[0]
+            owner = _bonus_prefix(lead)
             if owner:
                 break
     if not owner or _SCOPE_LINE.fullmatch(owner):
-        return bool(request.metrics or planned)
-    return owner in allowed and metric in ('just', 'combo', 'luck')
+        return not inferred
+    return owner in allowed and (planned in request.metrics or planned in ('just', 'combo', 'luck'))
 
 
 def _matches_owner(question, label, claim, context, section, *, bound=False):

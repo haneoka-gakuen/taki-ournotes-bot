@@ -883,6 +883,14 @@ def _switch_conversation(text):
                         rf'(?:玩|打|试)过\s*{_MECHANIC_NUMBER}\s*(?:次|局|把)[。！!]*', text.strip())
 
 
+def _resource_rule_question(question):
+    """A gameplay yes/no question can be independent of the current field lookup."""
+    return (re.search(r'任务|关卡|挑战|演出|抽卡|副本', question)
+            and re.search(r'体力|奖励|道具|入场券|代币|抽卡券', question)
+            and re.search(r'会不会|能不能|是否|能否|[吗么]|[会能].*[?？]', question)
+            and not re.search(r'翻译|改写|复述|假设|已知|给定|你觉得|你认为', question))
+
+
 def _rule_claim_requires_evidence(text, question, switch, scoped):
     # A rule lookup is determined by the request. Its answer can assert
     # equivalence to the previous server without ever repeating a number.
@@ -4282,6 +4290,22 @@ class ChatAgent:
                         reply = dict(reply_confirmed=1, reply_source='local')
                     elif cancelled:
                         text = cancelled_knowledge_reply(work.chat_task, visible_knowledge, replacement, answer_server)
+                    elif (lookup_attempted and not check_quantity and not marker
+                          and not (work.proactive or work.quote_turn_only or has_local_answer or activity_result)
+                          and not any(row['knowledge'] for row in task.requirements)
+                          and _resource_rule_question(work.public_question)
+                          and not _clarifying_subject(text, work.public_question)):
+                        # An unrelated field-only plan cannot vouch for a new rule.
+                        # Only repeat a complete, scoped statement of the proposition.
+                        proposition = re.sub(r'[吗么]?[?？]?$', '', work.public_question.strip())
+                        originals = {chunk.text.strip().rstrip('。') for proof in visible_knowledge
+                                     for chunk in proof.chunks if chunk.chunk_id in task.knowledge_chunks}
+                        if not task.input_limited and originals == {proposition}:
+                            text = originals.pop() + '。'
+                            reply = dict(reply_confirmed=1, reply_source='local')
+                        else:
+                            text = '没查到能确认的资料。'
+                            reply = dict(reply_confirmed=0, reply_source='unverified')
                     elif ((direct or carried)
                           and (check_quantity or (work.proactive is None
                                and _factor_request(work.public_question, preview, text)))

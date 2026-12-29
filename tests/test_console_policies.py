@@ -9231,6 +9231,37 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.event(plan, 'ack')['recorded'])
             self.now += .05
 
+    async def test_field_task_cannot_confirm_an_unrelated_gameplay_rule(self):
+        self.catalog()
+        self.backend.knowledge = ChatAgentTests._autonomy_knowledge(
+            self, [('doc', '红色资料', '取消任务会退还体力。', ('jp',))])[0]
+        agent = self.backend.model_runtime.agent
+        for index, (question, draft, expected) in enumerate((
+                ('取消任务会退还体力吗？', '加成为99%。', '取消任务会退还体力'),
+                ('放弃挑战会返还体力吗？', '会，全额返还。', '没查到能确认的资料'),
+                ('完成任务奖励能翻倍吗？', '加成为80%。', '没查到能确认的资料'),
+                ('今天玩了几把？', '我打了3把。', '我打了3把'))):
+            with self.subTest(question=question):
+                self.current_user = 'user' + str(index + 100)
+                self.client.request.side_effect = [
+                    self.result(calls=(self.task_call(['song:100001'], ['notes'], 'EXPERT'),)),
+                    *([self.result('合成回复。')] * 3)]
+                seed, _ = await self.prepare_native('/聊 合成曲100001 的 EXPERT Note', seq=index * 2 + 1)
+                key = agent.tasks.key(self.backend.works[seed['delivery_id']].request)
+                self.assertEqual(self.event(seed, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(seed, 'ack')['recorded'])
+                self.assertIn(key, agent.tasks.tasks)
+                self.now += .05
+                self.client.request.side_effect = [
+                    self.result(calls=(self.call('knowledge_read', document_id='doc', server='jp'),)),
+                    *([self.result(draft)] * 3)]
+                plan, _ = await self.prepare_native('/聊 ' + question, seq=index * 2 + 2)
+                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
+                self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+                self.assertTrue(self.event(plan, 'ack')['recorded'])
+                self.assertIn(key, agent.tasks.tasks)
+                self.now += .05
+
     async def test_reported_cancellation_and_a_new_request_are_separate(self):
         self.catalog()
         agent = self.backend.model_runtime.agent
@@ -9508,6 +9539,47 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual((count, done), (1, 1), text)
             self.assertIn('12%', text)
             self.assertNotIn('13%', text)
+
+    def test_bonus_conditions_do_not_lend_their_value_to_the_trigger(self):
+        question = '红色资料里的 JUST、COMBO 和 LUCK 加成分别是多少？'
+        labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
+        for clause, field in (('在 COMBO 满连时 JUST 加成为 12%', 'JUST'),
+                              ('的 JUST 触发 COMBO 加成为 7%', 'COMBO')):
+            for subject in ('红色演出', '其他演出', '甲'):
+                source = '# 红色资料\n' + subject + clause + '。'
+                expected = int(subject == '红色演出')
+                with self.subTest(source=source):
+                    for link in (None, 0):
+                        text, count, done = self._known_reply(question, labels, [source], link=link)
+                        self.assertEqual((count, done), (expected, expected if link == 0 else 0), text)
+                        self.assertEqual(clause in text, bool(expected), text)
+                    for label in labels:
+                        text, count, done = self._known_reply(question, [label], [source], link=0)
+                        match = int(expected and label.startswith(field))
+                        self.assertEqual((count, done), (match, match), text)
+
+    def test_bonus_lists_keep_their_own_measurements_and_requested_subset(self):
+        from ournotes_bot.application.chat_tasks import ResearchTask, site_list_reply
+
+        question = '红色资料里的 JUST、COMBO 和 LUCK 加成分别是多少？'
+        labels = ['JUST 加成', 'COMBO 加成', 'LUCK 加成']
+        for source in ('JUST 与 COMBO 的加成均为 9%，LUCK 加成 6%',
+                       'JUST 提升 12%，COMBO 增加 9%，LUCK 加成为零',
+                       'JUST +12%、COMBO +9%、LUCK +6%',
+                       'JUST 加成：12% / COMBO 加成：9% / LUCK 加成：6%'):
+            for owner in ('红色演出', '其他演出'):
+                body = f'# 红色资料\n## {owner}\n{source}。'
+                expected = 3 if owner == '红色演出' else 0
+                with self.subTest(source=body):
+                    reply, count, done = self._known_reply(question, labels, [body], link=0)
+                    self.assertEqual((count, done), (expected, expected), reply)
+        source = '红色演出的 JUST 加成为 12%，COMBO 加成为 9%，LUCK 加成为 6%。'
+        for verb in ('只说', '只看'):
+            question = f'红色资料中{verb} COMBO 加成是多少？'
+            reply, info = site_list_reply(ResearchTask(), [('jp', source)], question, 'jp')
+            self.assertEqual(info['reply_confirmed'], 1, reply)
+            self.assertEqual(reply, 'COMBO 加成为 9%。')
+            self.assertEqual(self._known_reply(question, [labels[1]], [source], link=0), (reply, 1, 1))
 
     async def test_cancel_recheck_reports_only_new_visible_evidence(self):
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [

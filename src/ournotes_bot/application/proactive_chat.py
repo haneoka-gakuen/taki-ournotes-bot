@@ -112,6 +112,20 @@ def select_topic_context(rows, *, limit=6):
 
 
 @dataclass(frozen=True)
+class ParticipationStrategy:
+    """Capabilities fixed at observation, before the opportunity has a cost."""
+    lightweight: bool = False
+    single_pass: bool = False
+    public_lookup: bool = False
+    native_pilot: bool = False
+    configuration: tuple = ()
+
+    def permits_lookup(self, route):
+        return self.public_lookup and route in (
+            'public_lookup', 'just_window', 'just_score', 'just_card', 'activity_time', 'story_fact')
+
+
+@dataclass(frozen=True)
 class ProactivePolicy:
     enabled: bool = False
     service_subject_id: str = ''
@@ -120,6 +134,7 @@ class ProactivePolicy:
     max_replies_per_hour: int = 3
     max_cost_micro_per_hour: int = 0
     cooldown_seconds: int = 60
+    strategy: ParticipationStrategy = ParticipationStrategy()
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -167,6 +182,15 @@ class ProactiveCandidate:
     addressed_message_ids: tuple[str, ...] = ()
     refill_recheck: bool = False
     image_only: bool = False
+    strategy: ParticipationStrategy = ParticipationStrategy()
+
+    @property
+    def one_pass(self):
+        return self.lightweight and self.strategy.single_pass
+
+    @property
+    def public_lookup(self):
+        return self.strategy.permits_lookup(self.evidence_route)
 
 
 @dataclass
@@ -178,6 +202,7 @@ class _Observed:
     context_generation: int
     image: bool
     addressed: bool
+    observation: bytes
 
 
 @dataclass
@@ -379,6 +404,14 @@ class ProactiveController:
             return next((row.message for row in reversed(group.rows)
                          if row.message.message_id==group.target_id),None)
 
+    def matches_target(self, scope, message_id, observation):
+        """Reject changed ingress before allocating an evaluation or cancelling the real target."""
+        group = self.groups.get(scope)
+        return bool(group and (group.active or group.dirty or group.deferred_at is not None)
+                    and message_id == group.target_id and any(
+                        row.message.message_id == message_id and row.observation == observation
+                        for row in reversed(group.rows)))
+
     def addressed_quote(self, scope, message_id):
         group = self.groups.get(scope)
         if group is None or not group.policy.available:
@@ -418,7 +451,7 @@ class ProactiveController:
         return None
 
     def observe(self, scope, message, *, addressed=False, is_bot=False, turn='advance',
-                plain_text=True, image=False):
+                plain_text=True, image=False, observation=b''):
         if turn not in ('advance','supplement','interjection','closed','answered','waiting'):
             raise ValueError('proactive_turn_invalid')
         self.sweep()
@@ -438,7 +471,7 @@ class ProactiveController:
         group.seen[message.message_id] = now
         while len(group.seen) > self.max_messages * 4:
             group.seen.popitem(last=False)
-        size = len(json.dumps(asdict(message), ensure_ascii=False).encode('utf-8'))
+        size = len(json.dumps(asdict(message), ensure_ascii=False).encode('utf-8')) + len(observation)
         if size > self.group_bytes:
             # An omitted new message must invalidate the old answer, not wake a
             # model with a misleadingly complete older scene.
@@ -447,7 +480,7 @@ class ProactiveController:
             return False
         group.rows.append(_Observed(message, now, size,
                                     plain_text and not addressed and turn not in ('closed','answered','waiting'),
-                                    group.context_generation, image, addressed))
+                                    group.context_generation, image, addressed, observation))
         while (len(group.rows) > self.max_messages
                or sum(row.size for row in group.rows) > self.group_bytes):
             group.rows.pop(0)
@@ -576,7 +609,7 @@ class ProactiveController:
         return ProactiveCandidate(ticket.candidate_id, scope, ticket.version, ticket.policy_version,
                                   ticket.service_subject_id, messages,
                                   now, ticket.expires_at, reserve_cost_micro, deferred, group.evaluation,
-                                  opportunity_id=opportunity.id, context_gap_ms=context_gap_ms,
+                                  strategy=group.policy.strategy, opportunity_id=opportunity.id, context_gap_ms=context_gap_ms,
                                   refill_recheck=deferred and opportunity.evaluations == opportunity.refill_recheck_evaluation,
                                   image_boundary_id=image_boundary_id,
                                   addressed_message_ids=tuple(row.message.message_id for row in rows if row.addressed))

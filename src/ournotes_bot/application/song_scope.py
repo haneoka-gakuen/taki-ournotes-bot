@@ -50,14 +50,13 @@ async def song_scope_reply(agent, work, question, history, preview, valid_source
         agent.audit(agent.store.begin, work, [item for item, _ in selected])
         agent.bind_memory(work, [row for _, row in selected])
     stats = {}
-    runtime = agent.runtime
+    runtime = work.hooks
     if plan.clarification():
         text = answer_selection(plan, None, stats)
     else:
         token = CURRENT_REGION.set(REGIONS[plan.region])
         try:
-            text = await run_song_query(runtime, work, deadline, (), answer_selection, plan,
-                                        catalog=plan.goal == 'latest', extra=(stats,))
+            text = await runtime.select_songs(work, deadline, plan, stats)
             if isinstance(text, PreparedReply):
                 return text
         finally:

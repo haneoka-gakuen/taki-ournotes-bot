@@ -276,6 +276,10 @@ class IndexRow:
     vector: tuple[float, ...] | None = None
 
     @cached_property
+    def comparison_terms(self):
+        return _comparison_terms(self)
+
+    @cached_property
     def lexical(self) -> tuple[Counter[str], int, tuple[str, ...]]:
         bag = tokens(self.search_text)
         return bag, sum(bag.values()), tuple(normalized(term) for term in self.terms)
@@ -563,10 +567,18 @@ _COMPARISONS = tuple((re.compile(rx), title) for rx, title in (
     (_GBP_TITLE + r'|老邦邦', 'Garupa'), (_SEKAI, 'PJSK'), (_ARCAEA, 'Arcaea'),
     (_MAIMAI, 'maimai'), (_CHUNITHM, 'CHUNITHM')))
 _GBP = r'邦邦|' + _GBP_TITLE
-_RHYTHM = {
-    'arcaea': _ARCAEA + r'|pure (?:late|early)|full recall',
-    'maimai': _MAIMAI + r'|dx[ 分谱譜]',
-    'chunithm': _CHUNITHM + r'|(?<![a-z])ajc(?![a-z])',
+_GAME_TERMS = (
+    (_ARCAEA, r'pure (?:late|early)|full recall'),
+    (_MAIMAI, r'dx[ 分谱譜]'),
+    (_CHUNITHM, r'(?<![a-z])ajc(?![a-z])'),
+    (_GBP_TITLE, '老邦邦'), (_SEKAI, ''),
+    (r'(?<![a-z])phigros(?![a-z])', ''), (r'音[击擊]', ''),
+)
+_GAMES = tuple((re.compile(title), re.compile(title + ('|' + extra if extra else '')))
+               for title, extra in _GAME_TERMS)
+# Existing comparison notes that do not name a game in their title still need
+# their original opt-in rules. A declaration on the note takes precedence.
+_LEGACY_COMPARISONS = {key: re.compile(pattern) for key, pattern in {
     'good-combo': _GBP + '|' + _SEKAI,
     'offset-sign': _GBP,
     'trace-slide': _GBP + r'|trace|slide|跟随节奏图示',
@@ -574,8 +586,40 @@ _RHYTHM = {
     'rank-match': _SEKAI,
     'skill-encore': _GBP + '|' + _SEKAI + r'|第[六6]次安可',
     'auto-skip': _SEKAI + r'|[辅輔]助.{0,8}(?:自[动動]|auto)',
-}
-_RHYTHM = {'game-rhythm-' + key: re.compile(pattern) for key, pattern in _RHYTHM.items()}
+}.items()}
+_COMPARISON = re.compile(r'对照游戏\s*:\s*(.*)')
+
+
+def _comparison_terms(row):
+    """Opt in by declared topic. Shared abbreviations alone never select another game."""
+    patterns = []
+    for term in row.terms[:-1]:
+        tag = _COMPARISON.fullmatch(normalized(term).strip())
+        if not tag:
+            continue
+        label = tag[1].strip()
+        if not label or label in ('ap', 'fr', 'fc', 'just', 'on', 'aj', 'ssr'):
+            return ()
+        known = [query for title, query in _GAMES if title.fullmatch(label)]
+        if known:
+            patterns.extend(known)
+        else:
+            patterns.append(re.compile(r'(?<![a-z0-9])' + re.escape(label) + r'(?![a-z0-9])'))
+    if patterns:
+        return tuple(patterns)
+    key = row.chunk.doc_id
+    legacy = key.startswith('game-rhythm-')
+    if legacy:
+        suffix = key.removeprefix('game-rhythm-')
+        if suffix in _LEGACY_COMPARISONS:
+            return (_LEGACY_COMPARISONS[suffix],)
+    title = normalized(row.terms[-1]).strip() if row.terms else ''
+    for game, query in _GAMES:
+        if game.match(title) or legacy and (game.search(title) or game.fullmatch(suffix)):
+            patterns.append(query)
+    if patterns or legacy:
+        return tuple(patterns)
+    return None
 
 
 def rank(query, rows, query_vector, *, distinct_documents=False):
@@ -584,7 +628,7 @@ def rank(query, rows, query_vector, *, distinct_documents=False):
         note_titles = timing_titles(text) if not OTHER_RHYTHM_GAME.search(text) else set()
         excluded = TIMING_TITLES - note_titles if note_titles else set()
         rows = tuple(row for row in rows
-                     if (row.chunk.doc_id not in _RHYTHM or _RHYTHM[row.chunk.doc_id].search(text))
+                     if (row.comparison_terms is None or any(p.search(text) for p in row.comparison_terms))
                      and (not excluded or not row.terms or row.terms[-1] not in excluded))
     if not rows:
         return ()

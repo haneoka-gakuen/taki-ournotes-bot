@@ -442,6 +442,25 @@ class KnowledgeApplicabilityTests(unittest.TestCase):
             self.assertEqual(chat_search_terms(rewritten, question=question), rewritten)
         self.assertEqual(chat_search_terms('PJSK 技能', question='从 Garupa 转来 ON'), 'PJSK 技能')
 
+    def test_comparison_tags_and_shared_note_names_are_independent_of_article_ids(self):
+        from ournotes_bot.domain.knowledge import Applicability, EvidenceChunkV1
+        from ournotes_bot.query.knowledge_retrieval import IndexRow, rank
+        from ournotes_bot.query.live_notes import NOTES, timing_title, timing_titles
+
+        for key, labels, yes, no in (
+                ('renamed', ('对照游戏：maimai', '异作判定'), '舞萌 AP', 'ON 的 AP'),
+                ('other', ('对照游戏:ExampleGame', '判定'), 'ExampleGame AP', 'OtherExampleGame AP'),
+                ('new-edition', ('Arcaea 的 FR',), 'Arcaea FR', 'ON FR')):
+            chunk = EvidenceChunkV1(key, '0'*64, 1, key, '1'*64, labels[-1], (),
+                                    Applicability('current', None, None, None, ''), 'official', ())
+            row = IndexRow(chunk, labels[-1], labels, (1.0,))
+            self.assertTrue(rank(yes, (row,), (1.0,), distinct_documents=True))
+            self.assertFalse(rank(no, (row,), (1.0,), distinct_documents=True))
+        for query, notes in (
+                ('普通和特殊长按起点判定窗', ('10', '15')), ('普通长条起点 vs Critical 判定窗', ('10', '15')),
+                ('普通单点对比长条起点的判定窗', ('1', '10')), ('长按起点与终点判定窗', ('10', '11'))):
+            self.assertEqual(timing_titles(query, joined_only=True), {timing_title(NOTES[n][0]) for n in notes})
+
     def test_agent_knowledge_gaps_check_actual_passages_and_separate_deadlines(self):
         from types import SimpleNamespace
         from ournotes_bot.query.knowledge_retrieval import chat_evidence_gaps

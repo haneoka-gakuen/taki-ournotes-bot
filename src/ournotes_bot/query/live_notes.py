@@ -36,13 +36,13 @@ _ALIAS = re.compile('|'.join(
     for alias in sorted(_ALIASES, key=len, reverse=True)))
 
 
-_JOIN = r'\s*(?:和|跟|与|及|、|/|vs)\s*'
+_JOIN = r'\s*(?:和|跟|与|及|对比|對比|、|/|vs)\s*'
 _PART = '|'.join(_HEAD + _TAIL)
 _ENDS = re.compile(rf"({'|'.join(_LONG)})({_PART})(?:{_JOIN})?({_PART})")
-_VARIANTS = re.compile(
-    rf'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?{_JOIN}'
-    r'(普通|critical|特殊)\s*(长按头|长条头|单点|tap)?'
-)
+_PAIR_NAMES = tuple(sorted((*_long_aliases(_HEAD), '单点', 'tap'), key=len, reverse=True))
+_SHARED = '|'.join(map(re.escape, _PAIR_NAMES))
+_KIND = r'(普通|critical|特殊)'
+_VARIANTS = re.compile(rf'{_KIND}\s*({_SHARED})?{_JOIN}{_KIND}\s*({_SHARED})?')
 
 
 def _shared_note(match):
@@ -56,6 +56,7 @@ def _shared_note(match):
 
 def timing_titles(text, *, joined_only=False):
     """Use the longest name at each position so Critical Tap does not also select Tap."""
+    text = text.casefold()
     if not re.search(r'毫秒|(?<![a-z])ms(?![a-z])|窗|判定(?:区间|范围|时间)|'
                      r'(?<![a-z])(?:(?:tap|flick|trace)\s*判定|just(?![a-z])|p\s*判(?!断))', text):
         return set()

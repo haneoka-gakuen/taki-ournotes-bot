@@ -4228,8 +4228,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from ournotes_bot.domain.knowledge import Applicability, EvidenceChunkV1, EvidenceLease, KnowledgeScope
         scope = KnowledgeScope(server='intl')
-        chunk = EvidenceChunkV1('on-09-score','0'*64,1,'score#1','1'*64,
-            '区间JUST数量、区间得分、PERFECT数量',(),
+        chunk = EvidenceChunkV1('fixture-renumbered-score','0'*64,1,'score#1','1'*64,
+            '区间 JUST 数量、区间得分、PERFECT 数量',(),
             Applicability('current',None,None,None,'夹具'),'reviewed_analysis',(),('intl',))
         lease = EvidenceLease('fixture',scope,(chunk,))
         knowledge = Mock()
@@ -4242,7 +4242,10 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         plan, attempts = await self.prepare_native('/聊 日服 Haneoka配队工具怎么选曲？国际服激奏JUST区间怎么计分？')
         self.assertEqual(len(attempts), 1, plan['parts'])
         self.assertEqual(knowledge.retrieve.call_args.args[1], scope)
-        self.assertEqual(knowledge.retrieve.call_args.kwargs['document_ids'], ('on-09-score', 'game-gekiso-just-judgment'))
+        self.assertIsNone(knowledge.retrieve.call_args.kwargs.get('document_ids'))
+        focus = knowledge.retrieve.call_args.kwargs['focus_query']
+        self.assertIn('JUST', focus)
+        self.assertIn('PERFECT', focus)
         self.assertFalse(bodies[0].get('tools'))
         pending = json.loads(bodies[0]['messages'][-2]['content'])['pending_questions']
         self.assertEqual(len(pending), 1)
@@ -4498,6 +4501,44 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([doc['doc_id'] for doc in data['documents']],[doc_id])
                 self.assertEqual([chunk['text'].rstrip() for chunk in data['passages']],[passage])
 
+    async def test_just_new_source_keeps_qualifiers_without_faq_questions_or_other_cards(self):
+        from test_platform_boundary import KnowledgeAuthorityTests
+        from ournotes_bot.application.knowledge_service import atomic_text
+
+        fixture = KnowledgeAuthorityTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        cases = (
+            ('revision-a', '日服 JUST 扩窗怎么叠？', '扩窗叠加吗？同类扩窗相加。仅限多人。对战适用范围未确认。',
+             '同类扩窗相加。仅限多人。对战适用范围未确认。'),
+            ('revision-b', '激奏 JUST 区间怎么计分？', '区间怎么比？先比区间 JUST 数量。相等再看 PERFECT 数量。',
+             '先比区间 JUST 数量。相等再看 PERFECT 数量。'),
+            ('revision-c', '留影62 判定窗扩大，从技能Lv4到Lv5变久还是变宽？',
+             '留影62 Lv.4-5 固定持续分别为8秒、9秒。仅限同色。留影63 Lv.5 固定持续为4秒。仅限其他颜色。',
+             '留影62 Lv.4-5 固定持续分别为8秒、9秒。仅限同色。'),
+        )
+        approved = []
+        for name, _, text, _ in cases:
+            _, approvals = fixture.write_fixture(doc_id=name, text=text)
+            approved.extend(approvals['approved'])
+        service = self.backend.knowledge = fixture.service
+        atomic_text(service.root/'approvals.json', json.dumps({**approvals, 'approved': approved}))
+        self.assertEqual(service.refresh()['code'], 'ready')
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('我按资料回答。')
+        for seq, (name, question, original, wanted) in enumerate(cases, 1):
+            with self.subTest(name=name):
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertEqual(plan['parts'][0]['business_status'], 'success')
+                self.assertEqual(len(attempts), 1)
+                evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
+                data = json.loads(evidence['data'])
+                self.assertEqual([d['doc_id'] for d in data['documents']], [name])
+                self.assertEqual([row['text'].strip() for row in data['passages']], [wanted])
+                self.assertIn(wanted, original)
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+
     async def test_just_window_reads_the_approved_shared_rule_in_the_requested_version(self):
         from test_platform_boundary import KnowledgeAuthorityTests
 
@@ -4643,6 +4684,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for seq,(line,valid) in enumerate((
                 ('100 抽获得的招募点可兑换留影。',False),
                 ('100 抽必出留影？当前规则只提供兑换。',False),
+                ('100 抽必出留影。以上结论未经核实。',False),
+                ('100 抽必出留影。该规则已撤回。',False),
+                ('本期卡池 100 抽必出留影。点数不会跨池继承。',True),
                 ('200 抽必出 SSR，招募点可兑换留影。',False),
                 ('本期卡池 100 抽必出一张指定留影。',True)),1):
             with self.subTest(line=line):
@@ -17332,6 +17376,56 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertTrue(candidate[0].continuation);self.assertTrue(followup['send_allowed'])
         self.assertTrue(any(row['data'].get('status')=='excluded_user' for row in self.backend.diagnostics.group_events('g1')))
 
+    async def test_stale_followup_does_not_cancel_another_speakers_pending_target(self):
+        from ournotes_bot.application.backend_protocol import Request, digest
+
+        self.enable_lightweight_fact_fixture()
+        pro = self.agent.proactive
+        self.current_user = 'u1'
+        old = self.request('old', 1)
+        old.update(body='再讲讲', trigger='proactive', proactive_id='0'*32)
+        old['request_id'] = digest(['fixture','app','qq','group','g1',old['user_id'],'old',old['proactive_id']])
+        self.current_user = 'u2'
+        value = self.observation('这段已经练熟了', seq=2)
+        self.tick += 2
+        stale = Request.parse(old, 'fixture', 'app', self.now)
+        scope = pro.scope(stale)
+        group = pro.controller.groups[scope]
+        before = group.policy_version, group.target_id, group.continuation_user_id, group.version
+        # A delayed candidate may still match the speaker's conversation window.
+        with patch.object(pro.followups, 'match', side_effect=lambda _, mid: object() if mid == 'old' else None):
+            self.assertIsNone(pro.candidate(stale))
+        self.assertEqual((group.policy_version, group.target_id, group.continuation_user_id, group.version), before)
+        self.assertEqual(pro.controller.target(scope).message_id, value['message_id'])
+        self.assertFalse(group.tickets)
+        self.client.request.assert_not_called()
+
+    async def test_followup_lookup_keeps_its_wire_and_group_limits(self):
+        from ournotes_bot.application.backend_protocol import Request
+
+        self.enable_lightweight_fact_fixture()
+        pro = self.agent.proactive
+        pro.one_pass_groups = frozenset({'g1'})
+        raw = self.request('obs', 1)
+        raw.update(body='当前活动什么时候结束？', trigger='observation')
+        request = Request.parse(raw, 'fixture', 'app', self.now)
+        scope = pro.scope(request)
+        pro.configured(request, self.snapshot, continuation=True)
+        group = pro.controller.groups[scope]
+        strategy = group.policy.strategy
+        self.assertTrue(strategy.permits_lookup('activity_time'))
+        self.assertTrue(strategy.permits_lookup('just_window'))
+        self.assertFalse(strategy.permits_lookup('song_ranking'))
+        self.assertFalse(strategy.lightweight or strategy.single_pass)
+        chat = replace(self.snapshot.profile, wire_profile='openai-chat-v1', max_output_tokens=1024)
+        fallback = replace(self.snapshot, profile=chat)
+        pro.configured(request, fallback, continuation=True)
+        self.assertFalse(group.policy.strategy.public_lookup)
+        self.assertFalse(pro.strategy('g1', fallback, self.policy).public_lookup)
+        pro.one_pass_groups = frozenset()
+        pro.configured(request, self.snapshot, continuation=True)
+        self.assertFalse(group.policy.strategy.public_lookup)
+
     async def test_continuation_uses_primary_budget_fallback_and_receipt_projection(self):
         runtime=ChatBudgetRoutingTests.configure(self)
         self.agent.services.policy.return_value=None
@@ -19221,7 +19315,9 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             plan_version=1,gateway_epoch='e1',event='ack',part_id=addressed['parts'][0]['id'],attempt_id='a1',
             result='failure',message_id=None))
         bodies=ChatAgentTests.capture_native_bodies(self)
-        value=self.observation('id不正确',seq=2);value['quoted_text']='6273939'
+        from ournotes_bot.application.backend_protocol import Request
+        value = dict(self.request('observed2', 2), body='id不正确', trigger='observation', quoted_text='6273939')
+        self.assertTrue(self.agent.proactive.observe(Request.parse(value, 'fixture', 'app', self.now)))
         self.tick+=1.6
         marker = self.approved_voice_fixture()
         async def respond(profile, body, **_):
@@ -21697,7 +21793,9 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('just_evidence',json.dumps(wire[1]['input'],ensure_ascii=False))
         retrieval = knowledge.retrieve.call_args
         self.assertEqual(retrieval.args[:2],(retrieval.kwargs['focus_query'],scope))
-        self.assertEqual(retrieval.kwargs['document_ids'],('on-09-score','game-gekiso-just-judgment'))
+        self.assertIsNone(retrieval.kwargs.get('document_ids'))
+        self.assertIn('JUST', retrieval.kwargs['focus_query'])
+        self.assertIn('PERFECT', retrieval.kwargs['focus_query'])
         if after_opinion:
             self.assertEqual(candidate[0].opportunity_id,prior[0].opportunity_id)
             self.assertEqual(candidate[0].expires_at,prior[0].expires_at)

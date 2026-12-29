@@ -40,11 +40,15 @@ from ..query.continuation import catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
 from ..query.info_query import available as info_available, text_value
 from ..query.song_metrics import analysis_request, execute_chat_ranking, parse_chat_ranking_question
-from .song_scope import run_song_query, song_scope_reply
+from .song_scope import song_scope_reply
 from ..query.song_analysis import AnalysisAnswer
 from ..query.song_analysis_intent import analysis_topic, parse_analysis, tool_analysis
 from ..query.story_retrieval import chapter_numbers, chapter_subject_query, seen_episode_query
 from ..query.knowledge_retrieval import chat_evidence_gaps, chat_search_terms, evidence_json
+from ..query.rule_evidence import (
+    DRAW_GUARANTEE, RULE_ROUTES, RuleEvidence, card_detail as has_card_detail,
+    card_question as just_card_question, draw_passage, guarantee_supported,
+)
 from ..sources.errors import ChartDataError
 from ..data import DataError
 from .runtime_tasks import finish_thread, run_reads
@@ -69,7 +73,7 @@ from .chat_jobs import (ChatServices,ServiceBudget,ServiceError,lightweight_prof
                        summary_candidate,summary_messages,validate_summary)
 from .backend_protocol import ProtocolError
 from .chat_proactive_runtime import ProactiveChat
-from .persona import (DRAW_GUARANTEE, REPLY_STYLE, activity_schedule_regions, activity_time_intent, approved_voice_prompt,
+from .persona import (REPLY_STYLE, activity_schedule_regions, activity_time_intent, approved_voice_prompt,
                       chat_needs_evidence, contextual_just_evidence_route, explicit_evidence_route, public_story_subject, lightweight_image_reference,
                       lightweight_needs_evidence, public_lookup_candidate, referenced_story_question,
                       story_clarification, supplied_story_premise, unscoped_pity_question)
@@ -261,13 +265,6 @@ def guarded_mechanic(question):
     return field.group(), subsystem
 
 
-_JUST_WINDOWS = ('两个JUST扩窗怎么叠加', None)
-_JUST_EVIDENCE = {
-    'just_window': _JUST_WINDOWS,
-    'just_score': ('激奏区间怎样比较 JUST 数量 区间得分 PERFECT', None),
-    'just_card': ('扩大判定持续多久 JUST支援5级零秒是不是无效', None),
-    'just_minimum': _JUST_WINDOWS,
-}
 _REGION_NAME = {'jp':'日服','intl':'国际服','common':'各区服'}
 _TEAM_BUILDER_HELP = 'on-haneoka-team-builder-help'
 _CALENDAR_ZONE = timezone(timedelta(hours=8))
@@ -289,76 +286,10 @@ _ACTIVITY_SCHEDULE_TOOL = Tool(
     obj({'field': enum(_ACTIVITY_SCHEDULE_FIELDS), 'clause': string(300)}, ('field',)), 'activity_schedule')
 _LEGACY_JUST_CLARIFY = '你问的是 JUST 扩窗怎么叠，还是激奏里 JUST 区间怎么计分？'
 _JUST_CLARIFY = '你问的是 JUST 扩窗怎么叠，还是激奏区间怎么计分？'
-_JUST_CARD_ID = re.compile(r'(?:留影|快照|支援卡|判定卡|判卡)\s*(?:ID\s*|#\s*)?(\d+(?:\s*[/、]\s*\d+)*)(?![\d星级])', re.I)
-_JUST_LEVEL = re.compile(r'(?:(?<![a-z])Lv\.?\s*([1-5])(?!\d)|(?<!\d)([1-5])\s*级)', re.I)
 _GAP_DEPENDENT_REPLY = re.compile(
     r'(?:反了|说反了|说倒了|那倒是|我也是|就是啊|那可不)[啊呀吧啦呢哈]*[。.!！？?]*'
     r'|(?:[^,，。.!！？?；;：:\n]+?(?:是|有|为)\s*)?'
     r'(?:我们|你们|他们)(?:的)?\s*人数\s*(?:的|[×x])?\s*[\d一二两三四五六七八九十百千万点.]+\s*倍[。.!！？?]*')
-_JUST_LEVEL_RANGE = re.compile(
-    r'(?:技能(?:等级)?|(?<![a-z])Lv\.?)\s*([1-5])\s*级?\s*(?:升到?|到|至|→|[-–])\s*(?:Lv\.?\s*)?([1-5])(?!\d)', re.I)
-
-
-def just_card_question(question, named):
-    text = unicodedata.normalize('NFKC', question)
-    cards = {str(int(card)) for group in _JUST_CARD_ID.findall(text) for card in re.findall(r'\d+',group)}
-    cards.update(str(item['id']) for item in named.values() if item['kind']=='support_card')
-    levels = tuple(dict.fromkeys(match[0] or match[1] for match in _JUST_LEVEL.findall(text)))
-    pair = _JUST_LEVEL_RANGE.search(text)
-    if pair:
-        levels = tuple(dict.fromkeys(pair.groups()))
-    compare = bool(re.search(r'满破|突破|变宽|变久|变长|对比|升到', text))
-    missing = []
-    if len(cards)!=1:
-        missing.append('哪张判定留影（卡名或 ID）')
-    if not levels or len(levels)>2 or compare and len(levels)!=2:
-        missing.append('技能从几级到几级' if compare else '技能等级')
-    return (next(iter(cards)) if len(cards)==1 else '', levels, missing)
-
-
-def _rule_paragraph(text):
-    """Only the body can supply facts. Keep qualifications in the checked passage."""
-    text = unicodedata.normalize('NFKC', text).strip()
-    if (text.endswith(('…', '...')) or re.search(
-            r'已?(?:撤回|撤销|作废|废止|失效)|错误示例|旧版规则|未经核实|未(?:公布|确认|核实|确定|说明|公开)|'
-            r'待(?:定|确认|核实)|尚无资料|后续会公布|有误|不再适用', text)):
-        return ''
-    return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
-
-
-def just_source_matches(route, card, chunk, *, levels=()):
-    # The underlying lease still supplies approval, region, validity and revision.
-    # Match what the passage says after normalizing layout, never its document ID.
-    passage = _rule_paragraph(chunk.text)
-    if not passage or '?' in passage:
-        return False
-    body = re.sub(r'\s+', '', passage).upper()
-    if route == 'just_score':
-        return '区间JUST数量' in body and 'PERFECT数量' in body
-    if route == 'just_card':
-        for row in re.split(r'[。；;\n]', passage):
-            ids = {i for group in re.findall(r'留影\s*(\d+(?:/\d+)*)', row) for i in group.split('/')}
-            if not card or card not in ids or '固定持续' not in row:
-                continue
-            if len(re.findall(r'留影\s*\d', row)) != 1:
-                continue
-            # Read the complete level, including numbers outside the selectable
-            # range. An unsupported 15 is neither a missing level nor level 5.
-            actual = {a or b for a,b in re.findall(
-                r'(?<![a-z])lv\.?\s*(\d+)|(\d+)\s*级', row, re.I)}
-            if actual and levels and set(levels)!=actual:
-                continue
-            return True
-        return False
-    return (route in ('just_window','just_minimum') and
-            bool(re.search(r'扩窗|判定(?:窗|范围)(?:扩大|扩张)|扩大判定(?:窗|范围)',body)) and
-            bool(re.search(r'叠加|叠用|相加|相乘|累加|独立计算|取整|同时生效|毫秒',body))
-            and not body.rstrip('。').endswith(('?', '？')))
-
-
-def just_lease(lease, route, card, *, levels=()):
-    return replace(lease,chunks=tuple(chunk for chunk in lease.chunks
-                                     if just_source_matches(route,card,chunk,levels=levels)))
 
 
 _MECHANIC_CHUNK = re.compile(r'(.+:s\d+):p([1-9]\d*):[0-9a-f]{16}')
@@ -655,25 +586,7 @@ def _mechanic_passage_covers(text, body, mechanic, question):
     if _MECHANIC_CONDITION_QUESTION.search(question) and not _MECHANIC_CONDITION.search(body):
         return False
     if field=='保底' and DRAW_GUARANTEE.search(question):
-        # Require the same reward in the guarantee clause. A second
-        # sentence on exchanges, an example or a question is not proof.
-        reward = re.compile(r'(指定|随机|当期|自选|限定)?\s*(?:的\s*)?(留影|成员)')
-        asked = {(m[1], m[2]) for m in reward.finditer(question)}
-        if len(asked) > 1:
-            return False
-        qualifier, kind = next(iter(asked), (None, None))
-        for line in re.split(r'(?<=[。；;!?！？])|\n', body):
-            if line.strip().endswith(('?', '？')):
-                continue
-            normalized = re.sub(r'抽满\s*([0-9]+)\s*次(?=\s*(?:必[出得]|一定|保证))', r'\1抽', line)
-            for match in DRAW_GUARANTEE.finditer(normalized):
-                if match[1] in ('几','多少') or re.search(r'不(?:是|满|到)|并非|假设|举例|例如', normalized[:match.start()]):
-                    continue
-                tail = re.sub(r'^\s*(?:[0-9一二两三]+[张名]\s*)?', '', normalized[match.end():])
-                actual = reward.match(tail)
-                if kind is None or (actual and actual[2] == kind and (not qualifier or actual[1] == qualifier)):
-                    return True
-        return False
+        return guarantee_supported(body, question)
     quantity = _MECHANIC_QUANTITY.search(question)
     if quantity or field == '保底':
         asked_unit = quantity[1] if quantity else None
@@ -719,6 +632,10 @@ def matching_mechanic_passage(leases, mechanic, question):
                 heading = _MECHANIC_HEADING.match(run[0])
                 prefix = heading[0] if heading else ''
                 body = ''.join(text.removeprefix(prefix) for text in run)
+                if mechanic[0] == '保底':
+                    body = draw_passage(body, question)
+                    if not body:
+                        continue
                 passage = prefix + body
                 if _mechanic_passage_covers(unicodedata.normalize('NFKC', passage),
                                            unicodedata.normalize('NFKC', body), mechanic, question):
@@ -2213,7 +2130,7 @@ class ChatAgent:
             work.hooks.decision(work,'{"participation":"skip"}')
             return PreparedReply('',business_status='proactive_skip')
         history = history[last_image + 1:]
-        one_pass=work.request.conversation_id in self.proactive.one_pass_groups
+        one_pass=work.proactive.one_pass
         rules = _ONE_PASS_SOURCE_RULES if one_pass else (
             '只用当前群最近的文字。需要外部事实、核对资料、读图或无法从文字确定所指时跳过。'
             '群友说法只用于理解话题，不能用作事实依据。游戏体验可以接感受，不能确认群友对机制或卡片需求的说法。')
@@ -2459,7 +2376,7 @@ class ChatAgent:
         selection = ('JUST 扩窗怎么叠' if short in ('扩窗','判定窗','扩判') else
                      '激奏 JUST 区间怎么计分' if short in
                      ('区间','区间计分','区间得分','激奏区间','区间怎么计分','区间怎么算') else '')
-        card_detail = _JUST_CARD_ID.search(short) or _JUST_LEVEL.search(short)
+        card_detail = has_card_detail(short)
         if not (selection or card_detail):
             return None
         rows = [json.loads(item['content']) for item in self.context.messages(request)]
@@ -2670,7 +2587,7 @@ class ChatAgent:
                 work, topic.text, topic.text, server, topic.route, registry, site, leases, tool_deadline, deadline)
             trace('knowledge_search', data['status'])
             if (data['status'] == 'ok' and scope and scope.server == server
-                    and any(just_source_matches(topic.route, '', chunk)
+                    and any(RuleEvidence(topic.route).matches(chunk)
                             for lease in proofs if lease.scope.server == server for chunk in lease.chunks)):
                 pending.append({'question':topic.text, 'just_evidence':data})
             else:
@@ -2807,7 +2724,7 @@ class ChatAgent:
         mechanic = guarded_mechanic(user_question) if (explicit_text and not route or route == 'mechanic') else None
         draw_guarantee = bool(mechanic and mechanic[0]=='保底' and
                               DRAW_GUARANTEE.search(unicodedata.normalize('NFKC',user_question)))
-        just_evidence = route in _JUST_EVIDENCE
+        just_evidence = route in RULE_ROUTES
         mechanic_server = (requested_server(chat_query_question(user_question)) or 'jp') if mechanic or just_evidence else None
         activity = local_activity or (activity_time_intent(chat_query_question(user_question)) if route == 'activity_time' else None)
         activity_questions = activity.questions if activity else ()
@@ -2968,7 +2885,7 @@ class ChatAgent:
         work.persona_reason=persona_reason
         runtime.trace('persona',
             reason=persona_reason,persona_version=persona['persona_sha256'] if persona else PERSONA_VERSION)
-        one_pass=light and request.conversation_id in self.proactive.one_pass_groups
+        one_pass=light and work.proactive.one_pass
         prompt=PERSONA+'\n'+COMMUNITY_TERMS+band_alias_reference()
         if light:
             # Leave input space for the selected observations and the response schema.
@@ -3129,7 +3046,7 @@ class ChatAgent:
         if light:
             return await self.lightweight_turn(work,prompt,natural_prompt,history,user,group,deadline)
 
-        public_plan=self.proactive.uses_public_lookup(request.conversation_id,proactive_evidence)
+        public_plan=work.proactive is not None and work.proactive.public_lookup
         public_guide = proactive_evidence == 'site_guide'
         pages = site_page_hint(user_question) if public_guide or plain_request and not (topics or route or lookup or event_lookup) else ''
         directions = site_directions(user_question) if (plain_request or public_guide) and not (topics or pages or event_lookup) else ''
@@ -3823,8 +3740,7 @@ class ChatAgent:
         if local_ranking is not None:
             if proactive_evidence and not self.proactive.controller.take_tool(work.proactive, budget.tool_calls):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted')
-            result = await run_song_query(runtime, work, deadline, leases, execute_chat_ranking,
-                                          local_ranking, catalog=bool(analysis))
+            result = await runtime.rank_songs(work, deadline, leases, local_ranking, catalog=bool(analysis))
             runtime.check(work, deadline, leases)
             if isinstance(result, PreparedReply):
                 return skip_proactive_evidence('source_unavailable') if proactive_evidence else result
@@ -3916,7 +3832,7 @@ class ChatAgent:
                     else:
                         local_text = quote_prefix+f'{_REGION_NAME[mechanic_server]}抽卡保底我不知道。'
                 elif result['status']=='ok' and scope is not None and scope.server==mechanic_server and any(
-                        just_source_matches(route,just_card,chunk) for lease in scoped for chunk in lease.chunks):
+                        RuleEvidence(route, just_card, just_levels).matches(chunk) for lease in scoped for chunk in lease.chunks):
                     if route=='just_minimum':
                         local_text = (quote_prefix+'还定不了要几张满破判定卡。'+_REGION_NAME[mechanic_server]
                                       +'资料能说明扩窗怎么叠，要估张数还得看具体留影、技能等级和你想把判定窗扩到多少。')
@@ -5122,7 +5038,7 @@ class ChatAgent:
                 if knowledge is None:
                     return {'status':'not_available','retryable':False,
                             'data':{'source':'approved_knowledge','server':args['server']}},leases
-                source_question=(meta_question or question) if evidence_route in _JUST_EVIDENCE else question
+                source_question=(meta_question or question) if evidence_route in RULE_ROUTES else question
                 scope_question=chat_query_question(source_question)
                 background_only=chat_background_only(source_question,scope_question)
                 if work.knowledge_correction:
@@ -5331,7 +5247,7 @@ class ChatAgent:
                         if kind in RESOURCES:
                             output['data']['entity_ref']=ref
             elif tool.kind=='knowledge':
-                source_question = (meta_question or question) if evidence_route in _JUST_EVIDENCE else question
+                source_question = (meta_question or question) if evidence_route in RULE_ROUTES else question
                 scope_question=chat_query_question(source_question)
                 background_only=chat_background_only(source_question,scope_question)
                 if (background_only and not work.knowledge_correction and work.proactive is None
@@ -5360,14 +5276,12 @@ class ChatAgent:
                     args = {**args, 'query': meta_question}
                 if evidence_route == 'team_builder_help':
                     focus = {'document_ids': (_TEAM_BUILDER_HELP,), 'focus_query': 'Haneoka 配队工具使用'}
-                levels = ()
-                if evidence_route in _JUST_EVIDENCE:
-                    focus_query, document_ids = _JUST_EVIDENCE[evidence_route]
-                    if just_card:
-                        focus_query = f'留影{just_card} '+focus_query
-                        levels = just_card_question(source_question, {})[1]
-                    focus = {'focus_query': focus_query}
-                    retrieval_query = focus_query if evidence_route in ('just_score','just_window') else scope_question
+                rule = None
+                if evidence_route in RULE_ROUTES:
+                    levels = just_card_question(source_question, {})[1] if just_card else ()
+                    rule = RuleEvidence(evidence_route, just_card, levels)
+                    focus = {'focus_query': rule.focus}
+                    retrieval_query = rule.focus if evidence_route in ('just_score','just_window') else scope_question
                     args = {**args, 'query': retrieval_query, 'followup': False,
                             'server': requested_server(scope_question) or 'jp'}
                 if args.get('followup'):
@@ -5471,7 +5385,7 @@ class ChatAgent:
                         retrieval_options['limit'] = 4
                 if scope.server == mechanic_server and not args.get('followup'):
                     retrieval_options['prioritize_adjacent'] = True
-                retrieval_identity = (focus.get('focus_query'), focus.get('document_ids'),
+                retrieval_identity = (rule, focus.get('focus_query'), focus.get('document_ids'),
                                       retrieval_options.get('prioritize_adjacent', False),retrieval_options.get('limit',6))
                 scopes,versions=baseline_scopes(runtime.backend.settings,scope)
                 if versions:
@@ -5494,14 +5408,16 @@ class ChatAgent:
                         new_leases=tuple(r.lease for r in results if r.lease.chunks)
                         if not new_leases:
                             return {'status':'missing','retryable':True},leases
-                    if evidence_route in _JUST_EVIDENCE:
+                    if rule:
                         new_leases=tuple(narrowed for lease in new_leases
-                                         if (narrowed:=just_lease(lease,evidence_route,just_card,levels=levels)).chunks)
+                                         if (narrowed:=rule.narrow(lease)).chunks)
                         if not new_leases:
                             return {'status':'missing','retryable':False},leases
                     self._execution(work).check(work,turn_deadline,leases)
                     data=[json.loads(await finish_thread(partial(knowledge.prepare_evidence,lease)))
                           for lease in new_leases]
+                    if rule:
+                        data = [rule.project(item) for item in data]
                     leases=(*leases,*(lease for lease in new_leases if lease not in leases))
                     self._execution(work).check(work,turn_deadline,leases)
                     if cache is not None:
@@ -5527,13 +5443,15 @@ class ChatAgent:
                     if retrieval.code!='ok':
                         return {'status':retrieval.code,'data':retrieval.message,'retryable':True},leases
                     lease=retrieval.lease
-                if evidence_route in _JUST_EVIDENCE:
-                    lease=just_lease(lease,evidence_route,just_card,levels=levels)
+                if rule:
+                    lease=rule.narrow(lease)
                     if not lease.chunks:
                         return {'status':'missing','retryable':False},leases
                 if lease not in leases:
                     leases=(*leases,lease)
                 evidence=await finish_thread(partial(knowledge.prepare_evidence,lease))
+                if rule:
+                    evidence = rule.project(evidence)
                 self._execution(work).check(work,turn_deadline,leases)
                 if cache is not None:
                     if key not in cache and len(cache)>=2:del cache[next(iter(cache))]

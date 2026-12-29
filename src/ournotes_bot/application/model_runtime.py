@@ -326,6 +326,19 @@ class Hooks:
     def query_repository(self):
         return self._runtime.backend.query_repository()
 
+    async def rank_songs(self, state, deadline, leases, ranking, *, catalog):
+        from .chat_agent import execute_chat_ranking
+        from .song_scope import run_song_query
+
+        return await run_song_query(self._runtime, self._owner(state), min(self._deadline, deadline),
+                                    leases, execute_chat_ranking, ranking, catalog=catalog)
+
+    async def select_songs(self, state, deadline, plan, stats):
+        from .song_scope import answer_selection, run_song_query
+
+        return await run_song_query(self._runtime, self._owner(state), min(self._deadline, deadline),
+                                    (), answer_selection, plan, catalog=plan.goal == 'latest', extra=(stats,))
+
     @property
     def has_knowledge(self):
         return self._runtime.backend.knowledge is not None
@@ -863,7 +876,7 @@ class ModelRuntime:
         profile=work.model_snapshot.profile
         if lightweight_stage is not None:
             require(work.proactive is not None and work.proactive.lightweight and not action_budget,'invalid_reservation')
-            one_pass=work.request.conversation_id in self.agent.proactive.one_pass_groups
+            one_pass=work.proactive.one_pass
             profile=lightweight_profile(profile,lightweight_stage or one_pass)
             require(bound==profile.max_input_tokens,'invalid_reservation')
         elif max_output_tokens is not None:
@@ -910,7 +923,7 @@ class ModelRuntime:
         return len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode())+4096+image_tokens
 
     def lightweight_request(self,work,messages,generation,*,check_bound=True):
-        one_pass=work.request.conversation_id in self.agent.proactive.one_pass_groups
+        one_pass=work.proactive.one_pass
         profile=lightweight_profile(work.model_snapshot.profile,generation or one_pass)
         require(all(m['role'] in ('system','user','assistant')
                     and set(m)=={'role','content'} and isinstance(m['content'],str) for m in messages),
@@ -990,13 +1003,11 @@ class ModelRuntime:
             body=request_body(profile,messages,tools,parallel_tool_calls=parallel_tool_calls)
         if (not light and work.proactive is not None and web is None and service_policy is None
                 and billing_request_id is None and not getattr(work,'proactive_generation',False) and profile.wire_profile=='openai-responses-v1'):
-            body['text']={'format':self.agent.proactive.response_format(one_pass=visual_one_pass, lookup=
-                self.agent.proactive.uses_public_lookup(work.request.conversation_id, getattr(work.proactive,'evidence_route','')))}
+            body['text']={'format':self.agent.proactive.response_format(one_pass=visual_one_pass, lookup=work.proactive.public_lookup)}
         action_budget=()
         if web is not None:
             require(profile.wire_profile=='openai-responses-v1' and not tools,'chat_capability_unverified')
-            web_calls = 1 if self.agent.proactive.uses_public_lookup(
-                work.request.conversation_id, getattr(work.proactive, 'evidence_route', '')) else web.max_calls
+            web_calls = 1 if work.proactive is not None and work.proactive.public_lookup else web.max_calls
             body.update(tools=[{'type':'web_search','search_context_size':'low'}],max_tool_calls=web_calls)
             action_budget=(('web_search',web_calls,web.unit_cost_micro),)
         # Verified native wires support required tool choice; no fallback/retry.

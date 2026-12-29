@@ -8,6 +8,11 @@ from pathlib import Path
 from ..domain.model_calls import ModelError, require
 
 
+def supports_compact_responses(profile):
+    """Only the verified wire/model pair may use the compact participation schema."""
+    return (profile.wire_profile, profile.model) == ('openai-responses-v1', 'gpt-6.1-terra')
+
+
 @dataclass(frozen=True)
 class WebCapability:
     max_calls: int

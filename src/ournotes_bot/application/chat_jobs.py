@@ -188,6 +188,33 @@ def lightweight_minimum_cost_micro(profile):
     return math.ceil(sum(maximum_cost_micro(lightweight_profile(profile, stage)) for stage in (False, True)))
 
 
+@dataclass(frozen=True)
+class ParticipationCost:
+    """Minimum to admit this path and ceiling shared by all its replacements."""
+    minimum: int
+    ceiling: Fraction
+    evidence_calls: int = 0
+
+
+def participation_cost(profile, strategy, call_limit, *, route='', local_activity=False, image_only=False):
+    if image_only:
+        price = math.ceil(maximum_cost_micro(profile))
+        return ParticipationCost(price, price)
+    if route:
+        calls = 1 if local_activity or route in (
+            'just_clarify', 'just_minimum', 'story_clarify', 'song_ranking') else 2
+        if route == 'mechanic':
+            calls = 3
+        price = math.ceil(maximum_cost_micro(profile) * calls)
+        return ParticipationCost(price, price, calls)
+    if strategy.lightweight:
+        staged = lightweight_minimum_cost_micro(profile)
+        minimum = math.ceil(maximum_cost_micro(lightweight_profile(profile, True))) if strategy.single_pass else staged
+        # A defer or a replacement shares the original staged opportunity cap.
+        return ParticipationCost(minimum, staged + maximum_cost_micro(lightweight_profile(profile, False)))
+    return ParticipationCost(proactive_minimum_cost_micro(profile), maximum_cost_micro(profile) * call_limit)
+
+
 def uses_proactive_day_accounting(policy):
     return policy.currency == 'USD' and policy.proactive.max_cost_micro_per_day > 0
 

@@ -6,6 +6,7 @@ import unicodedata
 
 from ..query.activity_query import CALENDAR_SERVERS
 from ..query.knowledge_retrieval import OTHER_RHYTHM_GAME as _OTHER_RHYTHM_GAME
+from ..query.rule_evidence import DRAW_GUARANTEE
 from ..query.story_retrieval import (cast_question, cast_subject_groups, cross_reference,
                                      story_reference_question, unrelated_cast)
 
@@ -114,7 +115,7 @@ def _is_composite_just_research(text):
             and bool(re.search(r'快照|留影|支援卡|snap', text, re.I))
             and not _NUMERIC_SUPPORT_ID.search(text))
 _JUST_ASK = re.compile(
-    r'怎么(?:算|计算|计分|叠|判定|触发|生效)|如何(?:算|计算|计分|叠|判定|触发)|是什么|什么(?:规则|效果|区别|变化)|有何变化|多久|多宽|多长|几秒|变宽还是变久|能不能叠|是否叠|是不是叠|怎么排|怎么比|如何排|如何比')
+    r'怎么(?:算|计算|计分|叠|判定|触发|生效)|如何(?:算|计算|计分|叠|判定|触发)|是什么|什么(?:规则|效果|区别|变化)|有何变化|多久|多宽|多长|几秒|变[宽久长](?:了)?\s*(?:还是|或是)\s*变[宽久长]|能不能叠|是否叠|是不是叠|怎么排|怎么比|如何排|如何比')
 _QUESTION_END = re.compile(r'(?:吗|嗎|么|麼|呢|\?)\s*[。!！]*$')
 _JUST_WINDOW = re.compile(r'扩窗|扩判|判定窗|判定范围|多宽|叠')
 _JUST_WINDOW_COMBINATION = re.compile(r'叠|相加|相乘|累加|(?:一起|同时)(?:生效|触发)|合起来|幾毫秒|几毫秒')
@@ -221,7 +222,7 @@ _UNSCOPED_PITY = re.compile(
 _OMITTED_EVIDENCE_SUBJECT = re.compile(
     r'^(?:但(?:是)?|不过|那|所以|请问|到底|实际|想问|我想问|\s)*(?:'
     r'(?:是什么|什么关系|怎么(?:算|计算|计分|叠加?|判定|触发|生效|排名?|比较?)|如何(?:算|计算|计分|叠加?|排名?|比较?))[呢啊呀吗?\s]*$|'
-    r'区间|满破|突破|技能|(?:至少|最少)?还?(?:要|需要|得)\s*(?:几|[0-9一二两三四五六七八九十]+)\s*张)')
+    r'区间|满破|突破|(?:从)?技能|从\s*([Ll][Vv]\.?\s*)?\d+\s*(?:级)?\s*(?:升|到|至)|(?:至少|最少)?还?(?:要|需要|得)\s*(?:几|[0-9一二两三四五六七八九十]+)\s*张)')
 _LIGHTWEIGHT_IMAGE_REFERENCE = re.compile(
     r'[这那](?:张|幅)(?:图|截图|截屏|照片)|(?:图|图片|截图|截屏)(?:上|里|中|内|所示)|'
     r'(?:看|按|根据|参考)(?:[这那]张)?(?:截图|截屏|图片)|[这那]张卡面|[这那]张卡怎么样')
@@ -491,9 +492,6 @@ _LIGHTWEIGHT_QUESTION = re.compile(
     r'请问|谁知道|想知道|是不是|是什么|怎么(?:算|计分|叠|判定|触发|打|玩)|如何|什么(?:意思|规则|机制|效果)|'
     r'哪[个张种]|能不能|有没有|对不对|帮(?:我)?(?:查|核实|算)|'
     r'(?:到底|实际|^)(?:还)?(?:要|需要|得)\s*几张|(?:至少|最少).{0,12}吗\s*$')
-DRAW_GUARANTEE = re.compile(
-    r'(\d+|[一二三四五六七八九十百千两]+|几|多少)\s*(?:连)?抽'
-    r'(?:\s*(?:以后|之后|以内|就|能|会)){0,3}\s*(?:必[出得]|一定(?:能)?(?:出|抽到)|保证(?:出|获得))')
 
 
 def lightweight_needs_evidence(question):

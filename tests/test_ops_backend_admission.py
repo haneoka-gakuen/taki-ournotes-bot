@@ -202,7 +202,10 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status, 200 if size <= limit else 413, (path,size))
             self.assertEqual(owner.save_chat_settings.call_count, 2)
             self.assertEqual(owner.save_budget.call_count, 2)
-            owner.save_chat_settings.assert_called_with("group1",{})
+            for saved in owner.save_chat_settings.call_args_list:
+                self.assertEqual(saved.args, ("group1", {}))
+                self.assertEqual(set(saved.kwargs), {"route_changed"})
+                self.assertTrue(callable(saved.kwargs["route_changed"]))
             owner.save_budget.assert_called_with({})
 
     async def test_http_epoch_controls_real_image_and_lookup_content(self):

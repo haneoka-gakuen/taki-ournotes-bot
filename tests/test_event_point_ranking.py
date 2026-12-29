@@ -444,6 +444,25 @@ class CombinedPointsTests(unittest.TestCase):
                     self.assertEqual(line.score, 19999 if current else None)
                     self.assertEqual(len(line.samples), 1 if current else 2)
 
+    def test_slow_middle_pt_pages_get_a_usable_window_on_short_overviews(self):
+        import time
+
+        self.source.deadline = lambda: time.monotonic() + 5
+        client = self.repo.public_queries
+        for first in (901, 4901):
+            def delayed(url, limit, timeout):
+                if not url.endswith(f'/points/ranking?start={first}') or timeout < 4.2:
+                    raise TimeoutError()
+                return self.fetch(url, limit, timeout)
+
+            client.cache.clear()
+            client.fetch = delayed
+            with self.subTest(first=first):
+                answer = resolve_command('/查榜线 PT', self.repo).cutoff
+                self.assertIsNotNone(answer.point_board)
+                line, = (r for r in answer.point_board.lines if r.score is not None)
+                self.assertEqual(line.position, first + 99)
+
     def test_pt_batch_bounds_blocked_pages_and_history_without_retrying(self):
         from urllib.parse import urlsplit
 

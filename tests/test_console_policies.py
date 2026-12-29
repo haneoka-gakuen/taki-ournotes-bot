@@ -22114,7 +22114,12 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_lightweight_evidence_oversized_lookup_result_stops_without_claiming_no_source(self):
         self.enable_lightweight_fact_fixture()
         knowledge,_ = self.install_lightweight_score_evidence()
-        knowledge.prepare_evidence.return_value={'passages':['核对资料'*10000]}
+        from ournotes_bot.query.knowledge_retrieval import evidence_json
+        # Project a valid rule row so the oversized evidence reaches the model budget check.
+        chunk, = knowledge.retrieve.return_value.lease.chunks
+        oversized = replace(chunk, text=(chunk.text + '\n') * 1800)
+        knowledge.prepare_evidence.return_value = evidence_json((oversized,))
+        self.assertGreater(len(oversized.text), 40000)
         self.client.request.return_value=self.result('{"participation":"reply","text":"","delay_seconds":null}')
         value=self.observation('激奏 JUST 区间怎么计分？');self.tick+=1.6
         plan,attempts,_=await self.candidate(value)

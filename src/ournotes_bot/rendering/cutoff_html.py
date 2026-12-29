@@ -193,6 +193,8 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
         rows = []
         saved = answer.missing_history(board)
         history = artwork((saved,), files) if saved else {}
+        if history:
+            model['hasInsights'] = True
         if saved and not any(board.score(p) is not None for p in ranks):
             model["boards"].append(dict(title=song["title"] if song else "总榜", song=song, rows=[],
                                         status="", **_clock(None, None), **history))

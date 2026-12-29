@@ -78,22 +78,26 @@ def _windows(client, event, positions, deadline, history_positions):
 
 
 def _read_history(client, event, targets, deadline, history, errors, preloaded):
+    single = len(history) == 1
+    before = None
     if preloaded:
         for p, result in preloaded.items():
             if isinstance(result, PublicQueryError):
                 errors.append(result.status)
                 continue
-            samples, error = result
+            samples, cursor = result
             history[p].update(samples)
-            if error:
-                errors.append(error)
-        targets = [p for p in targets if p not in preloaded]
+            if single and cursor and cursor > event.start_ms:
+                before = cursor
+        if before is None:
+            targets = [p for p in targets if p not in preloaded]
     if not targets or time.monotonic() >= deadline:
         return
-    single = len(history) == 1
     stop = deadline if single else min(deadline, time.monotonic() + 8)
     batch = getattr(client, "event_point_timelines", None)
     limited = 'rate_limited' in errors
+    if before and limited:
+        return
     results = (batch(event, targets, stop, rate_limited=limited)
                if batch and (not single or limited) else None)
     for p in targets:
@@ -101,7 +105,10 @@ def _read_history(client, event, targets, deadline, history, errors, preloaded):
             if results is None:
                 if 'rate_limited' in errors or time.monotonic() >= stop:
                     break
-                history[p].update(client.event_point_timeline(event, p, stop, pages=4 if single else 1))
+                if before:
+                    history[p].update(client.event_point_timeline(event, p, stop, pages=3, before=before))
+                else:
+                    history[p].update(client.event_point_timeline(event, p, stop, pages=4 if single else 1))
             elif isinstance(results[p], PublicQueryError):
                 raise results[p]
             else:
@@ -122,7 +129,8 @@ def read_points(event, request, client, deadline, *, experiment=None):
     local = {}
     if line_view and live and experiment is not None:
         now = min(int(client.clock() * 1000), event.end_ms)
-        local = experiment.history(event, dict.fromkeys(positions, now))
+        observations = experiment.history(event, dict.fromkeys(positions, now))
+        local = {p: record for p, record in observations.items() if any(v is not None for v in record[0].values())}
     targets = tuple(p for p in positions if p not in local) if line_view else ()
     pages, timelines = _windows(client, event, positions, deadline, targets)
     for page in pages.values():
@@ -150,7 +158,7 @@ def read_points(event, request, client, deadline, *, experiment=None):
             if p in current:
                 samples = {t: v for t, v in samples.items() if t <= current[p]}
             history[p] = samples
-            if (p in current and samples) or sum(v is not None for v in samples.values()) >= 2:
+            if sum(v is not None for v in samples.values()) >= (1 if p in current else 2):
                 recorded[p] = decisions
         targets = [p for p in (*current, *missing) if p not in recorded]
         _read_history(client, event, targets, deadline, history, errors, timelines)

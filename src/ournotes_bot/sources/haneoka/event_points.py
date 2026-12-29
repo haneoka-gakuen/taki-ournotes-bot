@@ -153,14 +153,18 @@ def timeline_path(event, position):
     return _path(event, "v2") + f"/timeline?rank={position}"
 
 
-def timeline(client, event, position, deadline, *, pages=4, limited=None):
+def timeline_page(client, event, position, deadline, *, before=None, limited=None, transfer_timeout=None):
     path = timeline_path(event, position)
-    cursor = None
+    url = path + (f"&before={before}" if before else "")
+    return client.read(url, deadline=deadline, background=True, limited=limited,
+                       transfer_timeout=transfer_timeout, project=partial(_timeline, event, position, before))
+
+
+def timeline(client, event, position, deadline, *, pages=4, limited=None, before=None):
+    cursor = before
     # Keep the newest measured points even when an older page isn't available.
     for _ in range(min(pages, 4)):
-        url = path + (f"&before={cursor}" if cursor else "")
-        rows, cursor = client.read(url, deadline=deadline, background=True, limited=limited,
-                                   project=partial(_timeline, event, position, cursor))
+        rows, cursor = timeline_page(client, event, position, deadline, before=cursor, limited=limited)
         yield from rows
         if not cursor or cursor <= event.start_ms:
             break

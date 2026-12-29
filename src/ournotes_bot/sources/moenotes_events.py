@@ -43,6 +43,9 @@ class SourceError(Exception):
         super().__init__(code)
         self.code, self.retry_after = code, max(1, retry_after)
 
+    def exhausted(self, deadline, now):
+        return self.code == "budget" or (self.code == "timeout" and now >= deadline)
+
 
 def _retry_after(value: str, now: float) -> float:
     try:
@@ -654,8 +657,7 @@ class EventCutoffRepository:
                 self._note_retrieval(key,'upstream')
                 return entry
             except SourceError as exc:
-                exhausted = exc.code == "budget" or (exc.code == "timeout" and self.monotonic() >= deadline)
-                if not exhausted and (not negative or negative[0] <= self.monotonic()):
+                if not exc.exhausted(deadline, self.monotonic()) and (not negative or negative[0] <= self.monotonic()):
                     self._negative[key] = (self.monotonic() + (60 if exc.code == "not_found" else exc.retry_after), exc)
                 # A confirmed absence must not resurrect an old event/board.
                 if old and age <= max_age and exc.code != "not_found":

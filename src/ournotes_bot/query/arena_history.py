@@ -553,9 +553,11 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap,
     if not any(p <= 10 and slot.row.state != "conflict" for p, slot in finish.items()):
         return replace(result, status="no_history")
     frames = {t: _players(f) for t, f in timeline.items() if begin <= t <= end}
+    shortened = False
     if relative and not historical_only:
         first = min(frames)
         if end - first >= MINUTE:
+            shortened = first > begin
             begin = first
     rows, trends = [], []
     for p in range(1, 11):
@@ -585,7 +587,7 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap,
     ranked = tuple(replace(r, net_rank=1 + sum(n > r.net for n in nets)) if r.net is not None else r
                    for r in rows)
     partial = nets or result.errors or any(t.has_history for t in trends)
-    status = "success" if len(nets) == len(rows) else "partial" if partial else "no_history"
+    status = "success" if len(nets) == len(rows) and not shortened else "partial" if partial else "no_history"
     return replace(result, rows=ranked, status=status, trends=tuple(trends),
                    blocks=(_chase(ranked, trends, target, end),),
                    start_ms=begin if any(s.score is not None for s in timeline.get(begin, {}).values()) else None,

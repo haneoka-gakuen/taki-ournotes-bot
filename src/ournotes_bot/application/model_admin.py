@@ -433,9 +433,17 @@ class ModelAdmin:
         return dict(operation_id=row['id'],state=row['state'],result=json.loads(row['result']) if row['result'] else None) if row else None
 
     def audit(self):
-        return [dict(operation_id=r['id'],action=r['action'],created_at=r['created'],state=r['state'],
-                     config_version=r['config_version'],result=json.loads(r['result']) if r['result'] else None)
-                for r in self.db.execute('SELECT * FROM actions ORDER BY created DESC LIMIT 25')]
+        entries = []
+        for row in self.db.execute('SELECT * FROM actions ORDER BY created DESC LIMIT 25'):
+            result = json.loads(row['result']) if row['result'] else None
+            # The console displays state alone. Saving the switch does not
+            # confirm cleanup, including when a previous process stopped.
+            state = row['state']
+            if row['action'] == 'chat_settings' and state == 'succeeded' and (result or {}).get('cleanup_pending'):
+                state = 'unknown'
+            entries.append(dict(operation_id=row['id'], action=row['action'], created_at=row['created'],
+                                state=state, config_version=row['config_version'], result=result))
+        return entries
 
     def begin(self, value, action, version):
         require(not self.error,'model_admin_unavailable')

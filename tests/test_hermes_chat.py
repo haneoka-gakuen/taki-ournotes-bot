@@ -395,6 +395,10 @@ class HermesRouteTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await result.json())['error'], 'chat_hermes_cleanup_failed')
         current = await self.group_settings()
         self.assertEqual(current['guard']['revision'], change['operation_id'])
+        audit = {row['operation_id']:row for row in self.runtime.admin.audit()}
+        entry = audit[change['operation_id']]
+        self.assertEqual(entry['state'], 'unknown')
+        self.assertEqual(entry['result'], {'code':'saved', 'cleanup_pending':True})
         self.assertFalse(current['settings']['hermes_enabled'])
         self.assertFalse(current['hermes_available'])
         self.assertFalse(self.backend.chat_switches)

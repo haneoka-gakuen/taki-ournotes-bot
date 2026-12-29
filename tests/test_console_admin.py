@@ -332,7 +332,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         snapshot.for_group = lambda group:snapshot
         runtime = SimpleNamespace(agent=None,config=SimpleNamespace(snapshot=lambda:snapshot),
             usage=SimpleNamespace(configuration=Mock(side_effect=sqlite3.OperationalError('injected')),
-                                  reconcile=lambda:None), quiesce=AsyncMock(), close=AsyncMock())
+                                  reconcile=lambda:None), request_stop=Mock(), quiesce=AsyncMock(), close=AsyncMock())
         runtime.capture = MethodType(ModelRuntime.capture, runtime)
         self.backend.model_runtime = runtime
         payload = self.payload(); payload['body']='/问 fixture'
@@ -342,6 +342,9 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.backend.submit(payload))['status'], 'failed')
         self.assertFalse(self.backend.works)
         runtime.usage.configuration.assert_called_once()
+        await self.backend.quiesce_business()
+        runtime.request_stop.assert_called_once_with()
+        runtime.quiesce.assert_awaited_once_with()
 
     async def test_termination_save_failure_retains_owner_and_recovers_before_other_maintenance(self):
         payload = self.payload()

@@ -804,6 +804,37 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertIn('+2,000', result.text)
         self.assertNotIn('查询条件', result.text)
 
+    def test_pt_rate_limit_cannot_overtake_the_first_history_admission(self):
+        import threading
+        import time
+        from unittest.mock import patch
+        from ournotes_bot.sources.haneoka import event_points
+
+        self.missing.add(9901)
+        self.point_history({1: [(-3600000, 17999)], 10000: 429})
+        client = self.repo.public_queries
+        timeline, serve = event_points.timeline_page, client.fetch
+        second = threading.Event()
+
+        def delayed(client, event, position, *args, **kwargs):
+            if position == 1:
+                # Another worker can wake first after the current pages finish.
+                time.sleep(.12)
+            return timeline(client, event, position, *args, **kwargs)
+
+        def measure(url, limit, timeout):
+            if url.endswith('timeline?rank=1'):
+                self.assertTrue(second.wait(1), 'T2 must be able to start while T1 is in flight')
+            if url.endswith('timeline?rank=2'):
+                second.set()
+            return serve(url, limit, timeout)
+
+        client.fetch = measure
+        with patch.object(event_points, 'timeline_page', delayed):
+            result = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertEqual(result.status, 'partial')
+        self.assertIn('+2,000', result.text)
+
     def test_rate_limit_without_a_measurable_interval_reports_the_source(self):
         self.repo.public_queries.fetch = lambda *a: (429, b'{}', {'retry-after': '30'})
         for mode in ('时速表', '分速表'):

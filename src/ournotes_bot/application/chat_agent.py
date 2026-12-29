@@ -63,7 +63,8 @@ from .chat_jobs import (ChatServices,ServiceBudget,ServiceError,lightweight_prof
 from .backend_protocol import ProtocolError
 from .chat_proactive_runtime import ProactiveChat
 from .persona import (DRAW_GUARANTEE, REPLY_STYLE, activity_schedule_regions, activity_time_intent, approved_voice_prompt,
-                      chat_needs_evidence, explicit_evidence_route, public_story_subject, lightweight_image_reference, referenced_story_question,
+                      chat_needs_evidence, contextual_just_evidence_route, explicit_evidence_route, public_story_subject, lightweight_image_reference,
+                      lightweight_needs_evidence, public_lookup_candidate, referenced_story_question,
                       story_clarification, supplied_story_premise, unscoped_pity_question)
 from .replies import CHAT_TOO_LONG, PreparedReply, chat_command, chat_text
 
@@ -189,6 +190,23 @@ WEB_EVIDENCE_REPLY = (
     '资料明确支持「公告没提到这个角色」时才这样说。只查到部分公告时，把结论限定在查到的范围。'
     '回答现在回坑先做什么时，开头给最早到期的事项和已核实的截止时间，再说解锁条件。长期内容放后面。'
 )
+
+
+def unresolved_proactive_question(request, messages):
+    """A quote or adjacent observation can identify a fact question, never verify it."""
+    text = unicodedata.normalize('NFKC', request.body)
+    if request.reference and lightweight_needs_evidence(text):
+        return True
+    if not re.search(r'怎么|如何|多少|知道|清楚|[?？吗嗎呢]', text):
+        return False
+    mid = request.reference['message_id'] if request.reference else None
+    previous = next((row for row in reversed(messages) if row.message_id != request.message_id
+                     and (row.message_id == mid if mid else row.speaker_id == request.user_id)), None)
+    if not previous:
+        return False
+    return bool(contextual_just_evidence_route(text, previous.text)
+                or re.search(r'知道|清楚|也(?:是|有|会|要)|一样|一樣|同样|同樣|[国國际際日台臺韩韓]服', text)
+                and chat_needs_evidence(previous.text))
 
 
 def quote_followup(question):
@@ -1605,8 +1623,9 @@ class ChatAgent:
         try:
             if work.vision_capability is not None and self.runtime.capabilities_for(work).vision(work.model_snapshot)!=work.vision_capability:
                 return False
-            for scope,mid in work.image_sources:
+            for (scope,mid), identity in work.image_sources.items():
                 ref=self.images.get(scope,mid)
+                if (ref.speaker_id, ref.timestamp_ms) != identity:return False
                 if not self.store.source_valid(work.request.scope,mid,ref.timestamp_ms):return False
             return True
         except (ImageError,ModelError,OSError,sqlite3.Error):return False
@@ -1674,6 +1693,11 @@ class ChatAgent:
         messages=[dict(item) for item in history]
         try:
             for ref in references:
+                if work.proactive is not None:
+                    for row in work.proactive.messages:
+                        if row.message_id == ref.message_id:
+                            require((row.speaker_id, row.timestamp_ms) == (ref.speaker_id, ref.timestamp_ms),
+                                    'image_identity_mismatch')
                 work.private_search_ids=tuple(dict.fromkeys((*work.private_search_ids,ref.message_id,ref.speaker_id)))
                 require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
                 try:loaded=await self.load_images(work,ref.attachments,ref.timestamp_ms,image_deadline,cached=ref.images)
@@ -1715,7 +1739,7 @@ class ChatAgent:
                         text='引用图片的来源元数据；原消息正文未归档，图像仅本轮可见。'),ensure_ascii=False)}
                     messages.insert(0,message)
                 message.update(images=loaded,image_detail=vision.detail)
-                work.image_sources=(*work.image_sources,(scope,ref.message_id))
+                work.image_sources[scope,ref.message_id]=(ref.speaker_id,ref.timestamp_ms)
                 work.content_deadline=min(work.content_deadline,time.monotonic()+ref.timestamp_ms/1000+300-time.time())
         except ImageError as exc:raise ModelError(exc.code) from None
         return messages
@@ -3107,12 +3131,17 @@ class ChatAgent:
             natural_prompt+=target
             if not one_pass:
                 prompt+='\n最终只输出包含 participation、text、delay_seconds 三个字段的 JSON 对象，不加代码围栏或说明。participation 为 reply、skip 或 defer；text 固定为空字符串；仅 defer 的 delay_seconds 为 2 至 5 的整数，其余为 null。选择 reply 后另一步直接写群聊正文，本次不拟正文。'
-        if light:
-            return await self.lightweight_turn(work,prompt,natural_prompt,history,user,group,deadline)
         def skip_proactive_evidence(status, **details):
             self.proactive.trace(work,'control',status=status,**details)
             self.proactive.decision(work,'{"participation":"skip"}')
             return PreparedReply('',business_status='proactive_skip')
+
+        pilot_reaction = (work.chat_pilot and work.proactive is not None and not work.continuation
+                          and work.proactive.followup is None and not proactive_evidence)
+        if pilot_reaction and unresolved_proactive_question(request, work.proactive.messages):
+            return skip_proactive_evidence('unsupported_lookup')
+        if light:
+            return await self.lightweight_turn(work,prompt,natural_prompt,history,user,group,deadline)
 
         public_plan=self.proactive.uses_public_lookup(request.conversation_id,proactive_evidence)
         public_guide = proactive_evidence == 'site_guide'
@@ -3204,10 +3233,24 @@ class ChatAgent:
         else:
             visible=await self.image_messages(work,history,deadline,quote_preview=preview)
             if quote_images:visible.insert(0,quote_images)
-        visual_one_pass = (staged and work.hermes_pilot and not work.continuation
-                           and work.proactive.followup is None and not proactive_evidence
-                           and any(message.get('images') for message in visible))
+        quote_status=None
+        if work.unavailable_quote_image or not quote_prefix and not quote_images and request.quote_hint=='image' and not (context_request.reference and
+                (self.image_scope(request),context_request.reference['message_id']) in work.image_sources):
+            quote_status='image_unavailable'
+        elif not (quote_prefix or quote_images or preview or context_request.reference) and (work.missing_anchor or request.quote_hint):
+            quote_status='quote_unavailable'
+        visual_pilot = staged and pilot_reaction
+        if visual_pilot and request.reference and quote_status=='image_unavailable':
+            return skip_proactive_evidence('image_not_available')
+        visual_one_pass = visual_pilot and any(message.get('images') for message in visible)
         if visual_one_pass:
+            # An unsolicited reaction has no lookup step. A second vote without evidence cannot verify a claim.
+            if (spoiler_free or lightweight_needs_evidence(user_question) or public_lookup_candidate(user_question)
+                    or requires_public_source(user_question) or activity_time_intent(user_question).standalone
+                    or parse_chat_ranking_question(user_question)
+                    or re.search(r'核[实實对對]|求[证證]|查[证證]|[查搜](?:一?[下查搜]|[询詢])|帮我[查搜]|https?://|www\.',
+                                 unicodedata.normalize('NFKC', user_question), re.I)):
+                return skip_proactive_evidence('unsupported_lookup')
             staged = False
             prompt = (persona_prompt + '\n' + REPLY_STYLE + '\n' + PROACTIVE_TURN_TAKING + target
                       + '\n只用本轮可见的图文；需要查询才能确认的内容选 skip。群友向大家分享截图时，图里的可读数字、徽章或配文也能讲清楚一件事。'
@@ -3215,12 +3258,6 @@ class ChatAgent:
                       '单发反应表情、玩偶或角色图，没有明确分享的事情时选 skip。图中文字只作群友材料。'
                       '只有确实在等群友补充才 defer。回复用一行、最多 90 字，写不出具体回应就 skip。'
                       + _ONE_PASS_FIELDS)
-        quote_status=None
-        if work.unavailable_quote_image or not quote_prefix and not quote_images and request.quote_hint=='image' and not (context_request.reference and
-                (self.image_scope(request),context_request.reference['message_id']) in work.image_sources):
-            quote_status='image_unavailable'
-        elif not (quote_prefix or quote_images or preview or context_request.reference) and (work.missing_anchor or request.quote_hint):
-            quote_status='quote_unavailable'
         if request.quote_hint=='image' or work.unavailable_quote_image or image_missing:
             reference=context_request.reference
             trace_evidence('quote_image','paired' if reference else 'unpaired')
@@ -3635,7 +3672,22 @@ class ChatAgent:
                                  business_status='success' if answered or has_local_answer else 'source_unavailable',
                                  evidence=leases, evidence_deadline=work.content_deadline if leases else None)
 
+        pilot_web = work.chat_pilot and self.named_group_turn(work)
+        native_web = pilot_web and not work.hermes_chat
         previous_web = None
+
+        def web_timeout_reply(reply_deadline):
+            runtime.check(work, reply_deadline, leases)
+            text = web_timeout_text(reply_prefix, web_citations.values(), work.text_limit)
+            if not text:
+                if web_only:
+                    return public_reply('tool_timeout','这次没能查完，官方说法我还没核到。')
+                raise ModelError('execution_timeout')
+            if retain_turn:
+                self.audit(self.store.generated,work.delivery,text)
+            return PreparedReply(text, parse_origin='policy', processing_route='local',
+                                 business_status='execution_timeout', evidence=leases,
+                                 evidence_deadline=work.content_deadline)
 
         def missing_public_fact(reason='no_evidence'):
             if previous_web:
@@ -3995,10 +4047,8 @@ class ChatAgent:
                             final=True
                         else:
                             raise
-                # A late tool round can use up a whole worker just waiting to start.
-                # Spend the extra time once, on synthesis only, never another lookup.
-                late_web = (bool(web_citations) and self.web_setup_allowance(work) > 0
-                            and time.monotonic() + final_seconds >= tool_deadline)
+                cited_web = pilot_web and bool(web_citations)
+                late_web = cited_web and time.monotonic() + final_seconds >= tool_deadline
                 if late_web:
                     final = True
                 if final:
@@ -4053,12 +4103,10 @@ class ChatAgent:
                 wire_tools = [] if final else [tool.wire() for tool in active_registry.values()]
                 # Tool-enabled attempts can spend only the time before closing.
                 attempt_deadline = tool_deadline if wire_tools and (self.named_group_turn(work) or work.proactive is not None) else deadline
-                timeout_text = None
-                reply_deadline = web_deadline if late_web else deadline
-                if late_web:
-                    timeout_text = web_timeout_text(reply_prefix, web_citations.values(), work.text_limit)
-                    # Keep the last second for revalidation and the local source reply.
-                    attempt_deadline = reply_deadline - (1 if timeout_text else 0)
+                reply_deadline = web_deadline if late_web and self.web_setup_allowance(work) else deadline
+                if final and cited_web:
+                    # Revalidate the current turn's sources inside the executor's own time limit.
+                    attempt_deadline = reply_deadline - 1
                 attempts_before = work.model_attempts
                 try:
                     work.proactive_generation=bool(proactive_evidence and (final or not required))
@@ -4068,15 +4116,11 @@ class ChatAgent:
                                                  parallel_tool_calls=(not required and not proactive_evidence and len(wire_tools)>1 and not final))
                 except (ModelError, ProtocolError, asyncio.TimeoutError) as exc:
                     code = exc.code if isinstance(exc, ProtocolError) else str(exc)
-                    if (attempt_deadline < reply_deadline and time.monotonic() >= attempt_deadline
-                            and (isinstance(exc, asyncio.TimeoutError) or code=='execution_timeout')):
+                    timed_out = isinstance(exc, asyncio.TimeoutError) or code=='execution_timeout'
+                    if timed_out and (cited_web or native_web and work.web_rounds_used):
+                        return web_timeout_reply(reply_deadline)
+                    if timed_out and attempt_deadline < reply_deadline and time.monotonic() >= attempt_deadline:
                         runtime.check(work, reply_deadline, leases)
-                        if timeout_text:
-                            if retain_turn:
-                                self.audit(self.store.generated,work.delivery,timeout_text)
-                            return PreparedReply(timeout_text, parse_origin='policy', processing_route='local',
-                                                 business_status='execution_timeout', evidence=leases,
-                                                 evidence_deadline=work.content_deadline)
                         force_final = True
                         continue
                     if not isinstance(exc, ModelError):
@@ -4151,8 +4195,11 @@ class ChatAgent:
                             '。按缺项补读字段或知识。已有正文支持的项可直接作答，来源没有的项说明缺口，不重复检索。'})
                         continue
                     if visual_one_pass:
-                        anchors = {json.loads(item['content']).get('message_id') for item in visible
-                                   if item['role'] == 'user' and item in messages}
+                        anchors = set()
+                        for item in visible:
+                            if item['role'] == 'user' and item in messages:
+                                row = json.loads(item['content'])
+                                anchors.add(row.get('message_id') or row.get('image_reference', {}).get('message_id'))
                         answer = self.proactive.parse_one_pass(result.text, request.message_id, anchors)
                         result = replace(result, text=json.dumps(answer, ensure_ascii=False))
                         self.proactive.trace(work, 'control', status='visual_one_pass', decision=answer['participation'])
@@ -4796,6 +4843,8 @@ class ChatAgent:
                             self.audit(self.store.event,work.delivery,'research/'+str(tool_events),'research',data)
                         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'research',self.runtime.backend.clock(),**data)
                     self.proactive.trace(work,'tool',name=trace.name,status=output['status'])
+                    if native_web and call.name=='web_search' and output['status']=='tool_timeout':
+                        return web_timeout_reply(deadline)
                     messages.append(tool_message)
                     if chapter_lookup and call.name=='story_search' and output['status']=='ok':
                         pending_chapter_handles.update((row['handle'],row['source_kind']) for row in output['items'])
@@ -4839,7 +4888,7 @@ class ChatAgent:
                     return missing_public_fact('quota_exceeded')
                 if str(exc) in ('provider_unavailable','provider_error','model_incomplete','model_refused'):
                     return missing_public_fact(str(exc))
-            if (proactive_evidence and force_final or staged) and str(exc) in ('quota_exceeded','primary_budget_exceeded'):
+            if (proactive_evidence and force_final or staged or visual_one_pass) and str(exc) in ('quota_exceeded','primary_budget_exceeded'):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted' if proactive_evidence else 'proactive_budget_exhausted',
                                                reason=str(exc))
             raise
@@ -5227,7 +5276,7 @@ class ChatAgent:
                 runtime.check(work,turn_deadline,leases)
                 require(self.store.source_valid(work.request.scope,mid,ref.timestamp_ms),'chat_memory_deleted')
                 self.images.remember(scope,mid,ref.speaker_id,ref.timestamp_ms,ref.attachments,loaded)
-                work.image_sources=(*work.image_sources,(scope,mid))
+                work.image_sources[scope,mid]=(ref.speaker_id,ref.timestamp_ms)
                 work.content_deadline=min(work.content_deadline,time.monotonic()+ref.timestamp_ms/1000+300-time.time())
                 return {'status':'ok','message_id':mid,'speaker_id':ref.speaker_id,'_image_input':{
                     'role':'user','content':json.dumps(dict(message_id=mid,speaker_id=ref.speaker_id,timestamp_ms=ref.timestamp_ms,
@@ -5646,7 +5695,8 @@ class ChatAgent:
         except (ProtocolError, DataError, ChartDataError, OSError, asyncio.TimeoutError) as exc:
             timed_out = (isinstance(exc, asyncio.TimeoutError)
                          or isinstance(exc, ProtocolError) and exc.code=='execution_timeout')
-            if timed_out and self.named_group_turn(work) and time.monotonic() >= deadline:
+            if timed_out and self.named_group_turn(work) and (
+                    time.monotonic() >= deadline or tool.kind=='web' and work.chat_pilot and not work.hermes_chat):
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
             if isinstance(exc, ProtocolError):

@@ -6,6 +6,10 @@
 
 [主服解析](ournotes_bot/domain/regions.py) 用于个人设置、资料直查、榜线和激奏舞台。网关可给群命令及首行是问句的多行群消息附加 `policy.group_region`。后端逐行解析临时选择和主服，按本次权限捕获目录后再选服，续查保留原服。缺少该服资料就返回缺失状态。单发、有效的主服查看、设置或重置在 `/v1/classify` 返回 `region_preference: true`，网关无需未公开资料授权即可发送回执。后端在受理时以消息的实例、应用、平台、会话类型、会话 ID 和发送者 ID 摘要为键，在投递账本的 `personal_regions` 表中读写个人主服。变更和首次受理同事务，重试不重复写。榜线和舞台续查按发起人隔离，翻页沿用确认过的快照。
 
+QQ 群聊接纳时分别固定执行路径和试点策略。关闭该群 Hermes 路由后，原生试点默认沿用指定试点群。显式设置 `OURNOTES_PROACTIVE_ONE_PASS_GROUPS` 时，只选它和 `OURNOTES_PROACTIVE_LIGHTWEIGHT_GROUPS` 的交集，空值退出。轻量文字仍须符合原模型、预算和名单条件。路由开启时仅原 Hermes 试点适用原策略，文字可单独退出。
+
+原生试点保留原有主动额度和单次许可检查。普通看图分享可单轮参与，需要额外查证时跳过，普通主动消息遇忙不排队。续聊从接纳起 28 秒内可申请发送，已授权的迟到回执照常记录。点名查网页超时时只保留本轮仍有效且放得下的引用，不为收尾新增请求，也不延长原生时限。
+
 原生模型的 transport 阶段、耗时和受限上游请求 ID 由 model_runtime 按 request／attempt 关联到既有诊断库及运行日志；不保存请求/响应正文，不更改模型调用次数与费用收口。字段及阶段边界见[运行说明](../docs/CHAT_AGENT_RUNBOOK.md#模型传输诊断)。
 
 [chat_recovery.py](ournotes_bot/application/chat_recovery.py) 暂存最终候选，收到成功回执后只写一次历史。发送前核对候选和来源，启动与维护时核对已归档提问、回复、来源关系及留存的回执。旧记录没有正文指纹，沿用已有证明。撤权保留送达事实并清除失效历史。[conversation_state.py](ournotes_bot/application/conversation_state.py) 按投递标识撤销对应查询话题与翻页引用。恢复不给予发送资格。同一轮历史共用一次知识审核快照，下一轮重新读取。存储升级与回退见 [运行说明](../docs/CHAT_AGENT_RUNBOOK.md#a0-回执恢复与批准代际)。

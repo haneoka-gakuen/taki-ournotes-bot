@@ -93,6 +93,7 @@ class Work:
     terminal_retries: int = 0
     terminal_retry_at: float | None = None
     chat: bool = False
+    chat_pilot: bool = False
     hermes_chat: bool = False
     hermes_pilot: bool = False
     hermes_native_fallback: bool = False
@@ -101,7 +102,7 @@ class Work:
     hermes_marks: dict = field(default_factory=dict)
     hermes_claim_started: float | None = None
     hermes_claim_finished: float | None = None
-    hermes_send_deadline: float | None = None
+    send_deadline: float | None = None
     story_versions: tuple = ()
     persona_version: str = 'taki-v0/legacy-derived'
     persona_reason: str | None = None
@@ -109,7 +110,7 @@ class Work:
     chat_inline_quote_preview: bool = False
     chat_display_only: bool = False
     memory_sources: tuple = ()
-    image_sources: tuple = ()
+    image_sources: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     vision_capability: object = None
     continuation: bool = False
     just_clarification: dict | None = None
@@ -154,6 +155,15 @@ class Work:
     query_region: Region | None = None
     ranking_owner: str | None = None
     preference_reply: replies.PreparedReply | None = None
+
+    @property
+    def hermes_send_deadline(self):
+        """Legacy name for the continuation cutoff, independent of the executor."""
+        return self.send_deadline
+
+    @hermes_send_deadline.setter
+    def hermes_send_deadline(self, value):
+        self.send_deadline = value
 
     @property
     def quote_turn_only(self):
@@ -485,8 +495,11 @@ class Backend:
                 if chat and request.platform=='qq' and request.kind=='group':
                     work.hermes_chat=self.model_runtime.admin.hermes_route(request.conversation_id)
                     work.hermes_pilot=work.hermes_chat and request.conversation_id==self.model_runtime.hermes.pilot_group
-                    if work.hermes_pilot and work.continuation:
-                        work.hermes_send_deadline=time.monotonic()+HERMES_PILOT_CONTINUATION_SECONDS
+                    work.chat_pilot = work.hermes_pilot or (
+                        not work.hermes_chat and self.model_runtime.agent is not None
+                        and request.conversation_id in self.model_runtime.agent.proactive.native_pilot_groups)
+                    if work.chat_pilot and work.continuation:
+                        work.send_deadline=time.monotonic()+HERMES_PILOT_CONTINUATION_SECONDS
                 if self.model_runtime and self.model_runtime.agent:
                     self.model_runtime.agent.proactive.start_addressed(work)
                     if proactive is not None and not work.continuation:self.model_runtime.agent.store.service_run(delivery,request.scope,work.service_request_id)
@@ -498,9 +511,10 @@ class Backend:
                     observed_commands.append({'kind':'overflow','outcome':'invalid_arguments'})
                 self.diagnostics.admitted(request, delivery, self.runtime, self.clock(), observed_commands,
                                           billing_id=work.service_request_id)
-                if work.hermes_pilot:
+                if work.chat_pilot:
                     lane = 'continuation' if work.continuation else 'named' if proactive is None else 'proactive'
-                    self.diagnostics.chat_event(request.request_id,'control',self.clock(),status='hermes_pilot',stage=lane)
+                    status = 'hermes_pilot' if work.hermes_pilot else 'native_chat_pilot'
+                    self.diagnostics.chat_event(request.request_id,'control',self.clock(),status=status,stage=lane)
                 self.diagnostics.span(uuid.uuid4().hex,request.request_id,'admission',admission_ms,self.clock(),outcome='ok')
                 work.operation = parse_operation(commands[0]) if len(commands) == 1 else None
                 work.anchor = self.conversations.resolve(request,query_only=not chat) if work.operation or request.reference or (not chat and
@@ -698,14 +712,16 @@ class Backend:
             remaining = max(.001, work.request.timestamp_ms / 1000 + WINDOW - self.clock())
             if work.proactive is not None:
                 remaining = min(remaining, work.content_deadline - now)
-            if work.hermes_send_deadline is not None:
-                remaining = min(remaining, work.hermes_send_deadline - now)
+            if work.send_deadline is not None:
+                remaining = min(remaining, work.send_deadline - now)
             deadline_token = CURRENT_CONTENT_DEADLINE.set(min(
                 now + remaining, work.content_deadline, self.contexts.deadline(work.key) or work.content_deadline))
             await asyncio.wait_for(work.lock.acquire(), remaining)
             work.lock_acquired = True
             self.expire()
             if not work.active: return
+            if work.send_deadline is not None and time.monotonic() >= work.send_deadline:
+                raise asyncio.TimeoutError
             if work.proactive is not None and time.monotonic() >= work.content_deadline:
                 self.finish(work, 'expired', reason='candidate_expired')
                 return
@@ -815,22 +831,22 @@ class Backend:
             if not parts:
                 self.finish(work, 'finished')
             else:
-                if work.hermes_send_deadline is not None:
+                if work.send_deadline is not None:
                     try:
-                        await asyncio.wait_for(work.ended.wait(),work.hermes_send_deadline-time.monotonic())
+                        await asyncio.wait_for(work.ended.wait(),work.send_deadline-time.monotonic())
                     except asyncio.TimeoutError:
                         # Keep an already-granted delivery alive for its ACK.
                         if not self.ledger.has_unknown(work.delivery):
                             self.diagnostics.chat_event(work.request.request_id,'control',self.clock(),
-                                status='hermes_continuation_expired',stage='intent')
+                                status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired',stage='intent')
                             raise
                     else:
                         return
                 await asyncio.wait_for(work.ended.wait(), max(.001, work.request.timestamp_ms/1000+WINDOW-self.clock()))
         except asyncio.TimeoutError:
-            if work.hermes_send_deadline is not None and not work.lock_acquired:
+            if work.send_deadline is not None and not work.lock_acquired:
                 self.diagnostics.chat_event(work.request.request_id,'control',self.clock(),
-                    status='hermes_continuation_expired',stage='group_lock')
+                    status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired',stage='group_lock')
             self.finish(work, 'expired', reason='delivery_timeout' if work.prepared else 'preparation_timeout')
         except asyncio.CancelledError:
             self.finish(work, 'aborted',reason='preparation_cancelled')
@@ -884,9 +900,6 @@ class Backend:
     def live(self, row, epoch, *, sending=True):
         if self.recovery_revoked: return False
         work = self.works.get(row['delivery'])
-        # A continuation's send cutoff does not revoke an already granted delivery.
-        if sending and work and work.hermes_send_deadline is not None and time.monotonic()>=work.hermes_send_deadline:
-            return False
         if work and not work.chat and not self.contexts.active(work.lease):
             return False
         if work and work.chat and getattr(self.settings,'chat_engine','legacy')!='agent':
@@ -920,7 +933,9 @@ class Backend:
                 CURRENT_POLICY.reset(token)
         return (self.valid_evidence(lease for reply in work.prepared for lease in reply.evidence)
                 and all(reply.evidence_deadline is None or time.monotonic() < reply.evidence_deadline
-                        for reply in work.prepared))
+                        for reply in work.prepared)
+                and (not sending or not work.chat or work.send_deadline is None
+                     or time.monotonic() < work.send_deadline))
 
     def snapshot(self, row, epoch):
         require(row is not None, 'unknown_request', 404)
@@ -1085,8 +1100,8 @@ class Backend:
                     if work.chat and not work.operation:
                         self.contexts.commit(work.lease, work.candidate, confirmed=work.candidate is not None)
                     self.finish(work, 'finished' if payload['result'] == 'success' else payload['result'])
-            elif (changed and work and work.hermes_send_deadline is not None
-                  and time.monotonic()>=work.hermes_send_deadline):
+            elif (changed and work and work.send_deadline is not None
+                  and time.monotonic()>=work.send_deadline):
                 # The receipt is durable, and the cutoff prevents new send intents.
                 status = payload['result']
                 if status=='success':
@@ -1121,6 +1136,8 @@ class Backend:
                     and candidate['digest']==projection['digest'] and candidate['expires']>store.clock()
                     and store.candidate_matches(candidate),
                     'chat_final_unavailable',409)
+        if work.send_deadline is not None:
+            require(time.monotonic() < work.send_deadline, 'inactive_delivery', 409)
         granted = self.ledger.intent(delivery, part_id, payload['attempt_id'])
         if granted == 'granted' and work.proactive is not None:
             self.model_runtime.agent.proactive.controller.mark_send_started(work.proactive)

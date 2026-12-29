@@ -238,9 +238,15 @@ class ProactiveChat:
             if group_id.strip()
         )
         settings = agent.runtime.backend.settings
-        compact_group = getattr(settings, 'hermes_pilot_group', '') if getattr(settings, 'hermes_compact_standby', False) else ''
-        one_pass = os.getenv('OURNOTES_PROACTIVE_ONE_PASS_GROUPS', compact_group)
-        self.one_pass_groups = self.lightweight_groups.intersection(group_id.strip() for group_id in one_pass.split(','))
+        pilot_group = getattr(settings, 'hermes_pilot_group', '')
+        compact_group = pilot_group if getattr(settings, 'hermes_compact_standby', False) else ''
+        one_pass = os.getenv('OURNOTES_PROACTIVE_ONE_PASS_GROUPS')
+        selected = compact_group if one_pass is None else one_pass
+        self.one_pass_groups = self.lightweight_groups.intersection(group_id.strip() for group_id in selected.split(','))
+        # An explicit list (including empty) replaces the inherited native pilot.
+        self.native_pilot_groups = self.one_pass_groups
+        if one_pass is None and pilot_group:
+            self.native_pilot_groups = frozenset({pilot_group})
         self.services=ChatServices(agent.runtime.usage.path.parent,agent.runtime.backend.instance_id,
             agent.runtime.backend.app_id,filename='chat-proactive-services-v1.json',authority=agent.runtime.admin.db,require_authority=True)
 

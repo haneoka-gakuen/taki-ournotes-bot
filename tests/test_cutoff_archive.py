@@ -366,6 +366,32 @@ class PublicTotalHistoryTests(unittest.TestCase):
         self.assertIn('综合榜来源限流', answer.message)
         self.assertIn('未找到对应的 Haneoka 综合榜历史', answer.message)
 
+    def test_current_total_overview_shows_only_dated_archive_scores_during_outage(self):
+        from ournotes_bot.rendering.cutoff_html import build_cutoff
+        from ournotes_bot.sources.moenotes_events import display_time
+
+        self.clock = (STAMP + 4_000_000) / 1000
+        scores = [str(140_000_000 - i) for i in (*range(1, 11), *range(20, 101, 10))]
+        self.pages['timeline?milestones=1'] = dict(
+            samples=[dict(atMs=STAMP+1_000, scores=scores), dict(atMs=STAMP-1, scores=scores)], nextBefore=None)
+        with patch.object(self.source, 'event', return_value=replace(self.event, status='nowOn')), \
+                patch.object(self.totals, 'capture', return_value=None):
+            answer = self.ask('总榜')
+        self.assertEqual(answer.status, 'partial')
+        self.assertFalse(answer.message)
+        self.assertIsNone(answer.total.score(1))
+        self.assertIsNone(answer.total.fetched_ms)
+        self.assertIn('历史观测', answer.text)
+        self.assertIn('139,999,999', answer.text)
+        self.assertIn('139,999,900', answer.text)
+        self.assertIn(display_time(STAMP+1_000, 'jp'), answer.text)
+        self.assertNotIn('ID：', answer.text)
+        self.assertNotIn('源采集', answer.text)
+        board, = build_cutoff(answer, assets={}, load=None, server_label='日服').model['boards']
+        self.assertTrue(board['insights'])
+        self.assertFalse(board['rows'])
+        self.assertIsNone(board['observed'])
+
     def test_current_outage_does_not_promote_a_history_score_to_live(self):
         self.clock = (STAMP + 4_000_000) / 1000
         self.pages['timeline?rank=1'] = dict(samples=[dict(atMs=STAMP, score='555'),

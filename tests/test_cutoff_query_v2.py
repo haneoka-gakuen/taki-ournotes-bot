@@ -585,6 +585,52 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertEqual(store.read_board(event, recorded, (1,)).points[0].scores, (40_123_456,))
         return fixture, source, store, event, recorded
 
+    def test_official_total_missing_positions_only_read_matching_history_for_overviews(self):
+        from ournotes_bot.commands import resolve_command
+        from ournotes_bot.sources.moenotes_events import SourceError, display_time
+        from ournotes_bot.sources.total_rankings import TotalRankingHistory, TotalRankingRepository, TotalRankingSnapshot, event_key
+
+        fixture, source, _, event, song = self._official_fixture()
+        event = replace(event, total_ranking_enabled=True)
+        store = TotalRankingHistory(Path(self.tmp.name)/'total.db', 'haneoka', min_free_mb=0)
+        source.total_rankings = TotalRankingRepository(store, fetch=Mock(side_effect=SourceError('network')))
+        source.player_observations.read.return_value = ()
+        repository = SimpleNamespace(event_cutoffs=source)
+        stamp = int(fixture.now*1000) - 60_000
+        saved = TotalRankingSnapshot(event_key(event), 'haneoka', (125_000_001, 0), stamp, stamp, stamp,
+                                     player_ids=('444', None), player_names=('旧玩家', None))
+        self.assertEqual(store.record(event, saved), 'valid')
+
+        def ask(args, edition=event):
+            with patch.object(source, 'event', return_value=edition), patch.object(source, 'boards', return_value=(song,)):
+                return resolve_command('/查榜线 ' + args, repository).cutoff
+
+        with patch.object(store, 'read', wraps=store.read) as read:
+            for command in ('总榜 T1', '总榜 前100', '单曲'):
+                self.assertNotIn('125,000,001', ask(command).text)
+            with patch.object(source.total_rankings, 'capture', return_value=replace(saved, scores=(120,)*100)):
+                complete = ask('总榜')
+                self.assertIsNone(complete.missing_history(complete.total))
+            read.assert_not_called()
+        for command in ('总榜', ''):
+            answer = ask(command)
+            self.assertFalse(answer.message)
+            self.assertIsNone(answer.total.score(1))
+            self.assertIn('125,000,001', answer.text)
+            self.assertNotIn('旧玩家', answer.text)
+            self.assertEqual(answer.missing_history(answer.total).rows[:2],
+                             (('T1', display_time(stamp, 'jp'), '125,000,001'), ('T2', '—', '—')))
+            if not command:
+                self.assertEqual(answer.boards[0].score(1), song.score(1))
+        shifted = replace(event, api_start_ms=event.start_ms+1000, api_end_ms=event.end_ms)
+        self.assertEqual(ask('总榜', shifted).status, 'data_unavailable')
+        current = replace(saved, scores=(None, 110_000_000), player_ids=(), player_names=(), fetched_ms=stamp+10_000)
+        with patch.object(source.total_rankings, 'capture', return_value=current):
+            answer = ask('总榜')
+            self.assertIsNone(answer.total.score(1))
+            self.assertEqual(answer.total.score(2), 110_000_000)
+            self.assertIn('125,000,001', answer.text)
+
     def test_haneoka_outage_reads_only_a_matching_local_song_partition(self):
         from ournotes_bot.sources.history_partitions import TIMES
 

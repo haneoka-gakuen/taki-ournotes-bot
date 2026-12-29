@@ -67,6 +67,20 @@ class Fixture:
 
 
 class HaneokaCutoffTests(unittest.TestCase):
+    def test_exhausted_query_does_not_block_next_song_request(self):
+        event = self.source.event("jp", self.source.deadline())
+        missed = self.source.board(event, event.songs[0], self.fixture.now)
+        self.assertEqual(missed.error_code, "budget")
+        self.assertEqual(self.board()[1].score(1), 100)
+
+    def test_song_refresh_when_snapshot_expires_inside_cache_ttl(self):
+        self.fixture.fetched -= 590_000
+        self.assertEqual(self.board()[1].score(1), 100)
+        self.fixture.now += 15
+        self.fixture.fetched = int(self.fixture.now * 1000)
+        self.fixture.rows[0]["score"] = 150
+        self.assertEqual(self.board()[1].score(1), 150)
+
     def test_jp_rankings_give_slow_headers_more_time_within_one_deadline(self):
         import asyncio
 

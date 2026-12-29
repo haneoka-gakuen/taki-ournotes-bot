@@ -219,6 +219,27 @@ class CombinedPointsTests(unittest.TestCase):
             page = dict(samples=[], nextBefore=None)
         return 200, json.dumps(page).encode(), {}
 
+    def test_slow_points_do_not_hold_up_song_requests(self):
+        from threading import Event
+
+        songs_started = Event()
+
+        def points(url, limit, timeout):
+            if not songs_started.wait(0.5):
+                return 503, b'{}', {}
+            return self.fetch(url, limit, timeout)
+
+        def songs(*args):
+            songs_started.set()
+            return self.source.boards.return_value
+
+        self.repo.public_queries.fetch = points
+        self.source.boards.side_effect = songs
+        answer = resolve_command('/查榜线', self.repo).cutoff
+        self.assertEqual(answer.boards[0].score(1), 100)
+        self.assertIsNotNone(answer.point_board)
+        self.assertEqual(answer.point_board.lines[-1].score, 10000)
+
     def test_pt_first_song_unchanged_and_explicit_scopes(self):
         from ournotes_bot.application.replies import prepare_reply
         from ournotes_bot.rendering.cutoff_html import cutoff_sheets

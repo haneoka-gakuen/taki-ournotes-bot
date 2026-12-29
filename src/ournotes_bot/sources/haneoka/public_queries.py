@@ -214,6 +214,14 @@ class PublicQueries:
         from .event_points import page
         return page(self, event, first, deadline, background=background)
 
+    def event_point_pages(self, event, starts, deadline):
+        from .event_points import page
+
+        def read_page(first, limited, end):
+            return page(self, event, first, end, limited=limited)
+
+        return self._ranking_batch(((first, first) for first in starts), read_page, 'pt-page', deadline)
+
     def event_point_player(self, event, profile, deadline):
         from .event_points import player
         return player(self, event, profile, deadline)
@@ -509,7 +517,7 @@ class PublicQueries:
             return self.arena_population(region, season, band, deadline=end, limited=limited)
 
         items = (((season, band), band) for band in bands)
-        return self._arena_batch(items, read_band, 'arena-population', deadline, history_region=region)
+        return self._ranking_batch(items, read_band, 'arena-population', deadline, history_region=region)
 
     def arena_population(self, region, season, band, *, deadline, limited=None):
         """Convert Haneoka's cumulative threshold counts into disjoint bins for this league."""
@@ -613,7 +621,7 @@ class PublicQueries:
             return self.arena_timeline(region, season, band, deadline=end, limited=limited, extended=True)
 
         items = (((season, band), band) for band in bands)
-        return self._arena_batch(items, read_band, 'arena-history', deadline,
+        return self._ranking_batch(items, read_band, 'arena-history', deadline,
                                  history_region=region, rate_limited=rate_limited)
 
     def board(self, request, season, thresholds=(), *, deadline=None, limited=None):
@@ -644,7 +652,7 @@ class PublicQueries:
             return self.board(request, season, deadline=end, limited=limited)
 
         items = (((r.band, r.first), r) for r in requests)
-        return self._arena_batch(items, read_page, 'arena-page', deadline)
+        return self._ranking_batch(items, read_page, 'arena-page', deadline)
 
     def _history_delay(self, resource):
         # Stagger the last lane across batches. Aim to leave a standalone read
@@ -655,7 +663,7 @@ class PublicQueries:
         earliest = min(end for _, end in self._history_reads.values())
         return earliest - time.monotonic() - (_SINGLE_HISTORY_TIMEOUT - .5)
 
-    def _arena_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False):
+    def _ranking_batch(self, items, read_item, thread_name, deadline, *, history_region=None, rate_limited=False):
         limited = Event()
         if rate_limited:
             limited.set()

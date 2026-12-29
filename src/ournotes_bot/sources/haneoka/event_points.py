@@ -85,10 +85,10 @@ def _window(event, first, clock, snapshot, data):
     return tuple(result)
 
 
-def page(client, event, first, deadline, *, background=False):
+def page(client, event, first, deadline, *, background=False, limited=None):
     _require(type(first) is int and 1 <= first <= 999_999_999 and first % 100 == 1)
     path = _path(event, "v1") + f"/ranking?start={first}"
-    read = partial(client.read, path, deadline=deadline, background=background,
+    read = partial(client.read, path, deadline=deadline, background=background, limited=limited,
                    project=partial(_window, event, first, client.clock))
     try:
         return read()

@@ -52,19 +52,32 @@ class PointBoard:
         return "\n".join(labels)
 
 
+def _pages(client, event, positions, deadline):
+    starts = sorted({_page(p) for p in positions})
+    batch = getattr(client, "event_point_pages", None)
+    if len(starts) > 1 and batch:
+        pages = batch(event, starts, deadline)
+        for first in starts:
+            yield pages[first]
+        return
+    for first in starts:
+        try:
+            yield client.event_point_page(event, first, deadline)
+        except PublicQueryError as exc:
+            yield exc
+            if exc.status == "rate_limited":
+                return
+
+
 def read_points(event, request, client, deadline, *, experiment=None):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
     slots, profiles, errors = {}, [], []
     history = {p: {} for p in positions}
     live = event.point_ranking_status == 'collecting' and event.status not in {'end', 'result', 'aggregation', 'historical'}
-    for first in sorted({_page(p) for p in positions}):
-        try:
-            page = client.event_point_page(event, first, deadline)
-        except PublicQueryError as exc:
-            errors.append(exc.status)
-            if exc.status == "rate_limited":
-                break
+    for page in _pages(client, event, positions, deadline):
+        if isinstance(page, PublicQueryError):
+            errors.append(page.status)
             continue
         for entry in page:
             if entry.server_ms >= event.end_ms:

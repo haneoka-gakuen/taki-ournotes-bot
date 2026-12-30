@@ -13,7 +13,7 @@ from ..domain.player_watch import Entry, Frame
 from ..domain.query_cancellation import thread_cancel_event
 from ..domain.public_queries import ArenaRequest, PublicQueryError
 from ..domain.ranking_insights import Occupant
-from .arena_history import _official, _capture, _collect, _page, _players, _latest_finish
+from .arena_history import _time_state, _capture, _collect, _page, _players, _latest_finish
 
 _LOG = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ def arena_latest(repository, region, season, band, *, deadline, position=None, p
     return current
 
 
-def public_occupants(source, region, owners):
+def public_occupants(source, region, season, owners):
     """Capture only public fields from pages already validated by _collect, never stored aliases."""
     project = getattr(source, 'arena_entry', None)
     if owners is None or not project:
@@ -101,7 +101,7 @@ def public_occupants(source, region, owners):
 
     def capture(page, positions):
         data = json.loads(page.body)
-        if not _official(page, data) or page.freshness != 'fresh' or data.get('stale'):
+        if _time_state(page, data, season)[1] is not None:
             return
         for raw in data['rows']:
             p = raw['position']
@@ -131,7 +131,7 @@ def arena_race_frames(repository, region, season, band, duration, deadline, *, p
     now = int(source.clock() * 1000)
     start, stop = bounds if bounds is not None else (None, None)
     live, series, errors = _collect(source, region, band, [season], range(1, 101), (), 'race',
-                                    start, stop, duration, store, public_occupants(source, region, owners), now, {(band, 1): page})
+                                    start, stop, duration, store, public_occupants(source, region, season, owners), now, {(band, 1): page})
     finish = next((slot.row.observed_ms for slot in live.values()
                    if slot.row.state in ('value', 'source_zero', 'null', 'missing')), None)
     timeline = series[sid]

@@ -18,7 +18,7 @@ from .arena_metrics import bounds, cutoff_series, last_stamp, report_row
 def _event_scores(reader, data, positions, owners):
     if data.server != reader.request.region:
         raise PublicQueryError('invalid_source', '活动区服不一致。')
-    samples = reader.observations.read(data, None, deadline=reader.deadline)
+    samples = reader.observations.read(data, None, deadline=reader.deadline, details=frozenset(positions))
     if not samples and reader.current is not None and reader.current.event_id == data.event_id:
         current = getattr(reader.observations, 'current', None)
         if current and reader.active():

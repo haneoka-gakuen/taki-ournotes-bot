@@ -73,7 +73,7 @@ def cutoff_series(repository, region, season, band, positions, deadline, *, page
     live, series, errors = _collect(source, region, band, [season], positions, (), 'lines',
                                     season['startAt'] if local_only else None, through if local_only else None,
                                     0, getattr(repository, 'arena_history', None),
-                                    public_occupants(source, region, owners), now, pages)
+                                    public_occupants(source, region, season, owners), now, pages)
     if not archive and any(code == 'rate_limited' for _, code in errors):
         raise PublicQueryError('rate_limited', '激奏榜线来源限流，请稍后重试。')
     timeline = series[sid]

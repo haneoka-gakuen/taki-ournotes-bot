@@ -49,13 +49,22 @@ def _block_groups(blocks, limit):
     for block, _, rows, need in layout(blocks):
         if need > limit and rows:
             pieces = []
+            # Keep the row layout on continuations even for anonymous finishers.
+            people = block.players
+            if people:
+                people += ((),) * max(0, len(block.rows) - len(people))
+
+            def section(start, stop):
+                return replace(block, rows=block.rows[start:stop], players=people[start:stop],
+                               leaders=block.leaders if start == 0 else ())
+
             start, size = 0, 126 + rows[0][1]
             for i, (_, h) in enumerate(rows[1:]):
                 if i > start and size+h > limit:
-                    pieces.append((replace(block, rows=block.rows[start:i], players=block.players[start:i]), size))
+                    pieces.append((section(start, i), size))
                     start, size = i, 126+rows[0][1]
                 size += h
-            pieces.append((replace(block, rows=block.rows[start:], players=block.players[start:]), size))
+            pieces.append((section(start, None), size))
         else:
             pieces = [(block, need)]
         for item, size in pieces:

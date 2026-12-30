@@ -15,13 +15,24 @@ from ..domain.regions import REGIONS
 from ..rendering.event_cutoff_visuals import load_artwork
 from ..rendering.ranking_header import decorate_watch
 from ..rendering.ranking_html_assets import artwork_time
+from ..rendering.ranking_profiles import roster_profiles
 from ..rendering.player_watch import build_watch, paginate, periods, profiles, report_profiles
 from ..sources.haneoka.arena_profiles import profile_pages, profile_thumbnail
 from ..sources.haneoka.ranking_art import cards_for
 
 
 def _thumbnails(answer):
-    urls = tuple(dict.fromkeys(urls[0] for detail in (*profiles(answer), *report_profiles(answer))
+    if answer.mode in ('periods', 'speed'):
+        # Reports can span many players. Share one budget and keep only
+        # reduced images. Without a per-player stamp the cache stays local.
+        files = {}
+        groups = (profile_pages(answer.region, d.get('profileCard'))
+                  for d in (*profiles(answer), *report_profiles(answer)))
+        references = ((urls[0], None, urls) for urls in groups if urls)
+        _, photos = roster_profiles(files, answer.region, references, profile_thumbnail, True, lambda: None)
+        return {first: files[path] for (first, _), path in photos.items()}
+
+    urls = tuple(dict.fromkeys(urls[0] for detail in profiles(answer)
                                if (urls := profile_pages(answer.region, detail.get('profileCard')))))
 
     def read(url):
@@ -37,8 +48,6 @@ def _thumbnails(answer):
                 return None
         return None
 
-    if answer.mode in ('periods', 'speed'):
-        urls = urls[:24]
     if not urls or not artwork_time(1):
         return {}
     with ThreadPoolExecutor(max_workers=3) as pool:

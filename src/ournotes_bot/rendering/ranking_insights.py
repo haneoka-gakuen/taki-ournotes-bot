@@ -47,7 +47,7 @@ def _group(block, i):
 
 
 def _inline(block):
-    return any(block.players) and (block.columns[0] == '档位' or block.columns[:2] == ('位置', '昵称'))
+    return bool(block.players) and (block.columns[0] == '档位' or block.columns[:2] == ('位置', '昵称'))
 
 
 def _metrics(columns, cells):

@@ -256,9 +256,11 @@ def _execute(reader):
         selected = {e.position: e.profile for e in targets if e.position and e.position <= 10}
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=True,
                                race=True, reference=ref, detail=True)
-        last = frames[-1]
-        owners = {(p, last.stamp): Occupant(key, last.rows[key], last.stamp) for p, key in selected.items()}
-        return _report(answer, 'PT 前十竞速', last.stamp, with_players(blocks, frames, selected, owners),
+        finish = frames[-1]
+        # The selected public players belong to the current frame only.
+        owners = {(p, last): Occupant(key, finish.rows[key], last) for p, key in selected.items()
+                  if finish.stamp == last and key in finish.rows}
+        return _report(answer, 'PT 前十竞速', finish.stamp, with_players(blocks, frames, selected, owners),
                        r.window.label(60))
     if r.mode == 'duel':
         keys = [e.profile for e in targets]

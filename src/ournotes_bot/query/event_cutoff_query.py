@@ -1146,7 +1146,9 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
         except SourceError as exc:
             current_error = exc
         else:
-            if current.server == request.server and current.event_id == request.event_id and not current.stale:
+            if (current.server == request.server and current.event_id == request.event_id
+                    and (not current.stale or request.board_scope == 'points'
+                         and _active_pt_history(request, current, getattr(repository, 'public_queries', None)))):
                 event = current
                 historical = False
     try:
@@ -1204,6 +1206,11 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
     return capture_scores()
 
 
+def _active_pt_history(request, event, client):
+    return (request.mode in {'trend', 'discrete'} and event.start_ms and event.end_ms
+            and hasattr(client, 'clock') and event.start_ms <= client.clock() * 1000 < event.end_ms)
+
+
 def _read_pt(request, repository, event, deadline):
     if event.point_ranking_enabled is False:
         return CutoffAnswer(request, event, message='本期未开放活动 PT 榜。', status='empty')
@@ -1211,8 +1218,7 @@ def _read_pt(request, repository, event, deadline):
     if (event.point_ranking_enabled is not True or event.source != 'haneoka'
             or event.provider not in (None, 'official')
             or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
-            or event.stale and (request.mode not in {'trend', 'discrete'}
-                                or not event.start_ms <= client.clock() * 1000 < event.end_ms)
+            or event.stale and not _active_pt_history(request, event, client)
             or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
         logging.getLogger(__name__).warning(
             'PT unavailable stage=event region=%s event=%s stale=%s status=%s',

@@ -4227,6 +4227,12 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                     self.event(plan, 'ack')
                     self.assertEqual(len(attempts), 3, text)
                     self.assertTrue({'guide_search', 'guide_read'} <= {t['function']['name'] for t in bodies[-3]['tools']})
+                    rows = self.backend.model_runtime.usage.request_view(plan['request_id'])
+                    kinds = {row['tool_kind'] for row in rows}
+                    self.assertNotIn('unrecognized_tool', kinds)
+                    self.assertIn('guide_search', kinds)
+                    self.assertIn('guide_read', kinds)
+                    self.assertFalse(any(row['state'] in ('reserved', 'started') for row in rows))
                     if seq in (2, 3):
                         self.assertTrue(any('prior_research' in m['content'] and 'event-points#tradeoff' in m['content']
                                             for m in bodies[-3]['messages']))

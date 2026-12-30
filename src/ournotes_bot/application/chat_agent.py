@@ -1496,7 +1496,10 @@ def chat_tools():
 
 def _guide_read_allowed(question):
     return not web_excluded(question) and not re.search(
-        r'(?:别|不要|不用|禁止|不许|请勿)(?:再|去|帮我|给我|\s)*(?:读|看|查|访问)[^，。！？\n]*(?:攻略|机制解析|haneoka|羽丘|guides?)',
+        r'不用\s*(?:haneoka|羽丘|攻略|机制解析|guides?)|'
+        r'(?:[别別]|不要|不用|禁止|不[许許]|请勿|不准|无需)(?:再|去|帮我|给我|\s)*'
+        r'(?:(?:读|看|查|访问)[^，。！？\n]*(?:攻略|机制解析|haneoka|羽丘|guides?)'
+        r'|(?:使用|用|参考|引用|依据)\s*(?:haneoka|羽丘|攻略|机制解析|guides?))',
         question, re.I)
 
 

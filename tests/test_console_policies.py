@@ -4183,6 +4183,56 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for prompt in ('帮我登录羽丘查未读通知', '上次咱群是谁转的停服公告？', '网站登录密码怎么改？'):
             self.assertFalse(site_page_hint(prompt))
 
+    async def test_public_guide_reads_named_article_and_only_own_delivered_excerpt(self):
+        from ournotes_bot.application import guide_reader
+
+        root = 'https://haneoka.org/zh-CN/guides/event-points'
+        title = guide_reader.ARTICLES['event-points'][1]
+        raw = (f'---\ntitle: "{title}"\ncanonical: "{root}/"\nmarkdown: "{root}.md"\n'
+               'lang: "zh-CN"\nserver: "global"\nkind: "guides"\ntype: "article"\n'
+               f'id: "event-points"\n---\n\n# {title}\n\n'
+               '开头只介绍演出队伍的两种选择。\n\n## 活动期间与兑换期限\n\n'
+               '这是合成样本中单独列出的兑换条件。\n\n这是同一篇文章紧接着的下一段。').encode()
+        self.client.request.return_value = self.result('普通对话')
+        with patch.object(guide_reader, 'public_response',
+                          return_value=(200, raw, {'content-type': 'text/markdown; charset=utf-8'})) as get:
+            for seq, (user, question, expected) in enumerate((
+                    ('u1', f'帮我读 Haneoka 的《{title}》正文', '开头只介绍'),
+                    ('u1', '这篇的活动期间与兑换期限怎么说？', '单独列出的兑换条件'),
+                    ('u1', '继续读', '紧接着的下一段'),
+                    ('u2', '继续读', '普通对话')), 1):
+                self.current_user = user
+                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                text = plan['parts'][0]['text']
+                self.assertIn(expected, text)
+                self.assertEqual(len(attempts), int(user == 'u2'))
+                if user == 'u1':
+                    self.assertIn(root + '/', text)
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+            self.assertEqual(get.call_count, 3)
+            for call in get.call_args_list:
+                self.assertEqual(call.args[0], root + '.md')
+                self.assertEqual(call.kwargs, {'header_retry': False})
+
+    async def test_public_guide_never_substitutes_catalog_or_wrong_page_for_body(self):
+        from ournotes_bot.application import guide_reader
+
+        question = '现在能读 Haneoka 上的 guides 了吗？'
+        with patch.object(guide_reader, 'public_response') as get:
+            for status, mime, body in ((302, 'text/markdown', b''), (200, 'text/html', b'error'),
+                                       (200, 'text/markdown', b'# Some other article\n\nUnrelated text.')):
+                get.return_value = (status, body, {'content-type': mime})
+                reply = await guide_reader.guide_reply(question, '', float('inf'), 1800)
+                self.assertIn('没能读到', reply)
+                self.assertNotIn('原文摘录', reply)
+            get.reset_mock()
+            for unrelated in ('羽丘高中在哪里？', 'Haneoka 配队工具怎么看结果？',
+                              '读一下 https://example.com/zh-CN/guides/event-points.md',
+                              '别读 Haneoka 的攻略', '继续读'):
+                self.assertFalse(await guide_reader.guide_reply(unrelated, '', float('inf'), 1800))
+            get.assert_not_called()
+
     async def test_site_page_followup_needs_own_acknowledged_website_topic(self):
         bodies=self.capture_native_bodies()
         self.client.request.return_value=self.result('从目录进去。')

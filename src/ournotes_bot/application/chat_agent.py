@@ -45,6 +45,7 @@ from .knowledge_service import baseline_scopes, baseline_version_context, eviden
 from .site_lookup import SKILL_VIEWS, SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
+from .guide_reader import guide_reply
 from .chat_topics import (PublicCheck, addressed_public_check, avoid_spoilers, can_reuse_web_reply, catalog_profile_question, fixed_role_question, independent_topics,
                           multi_song_setup, multiple_questions, premiere_question, previous_team_question,
                           private_context, public_source_question, required_card_setup, requires_public_source,
@@ -3533,6 +3534,7 @@ class ChatAgent:
         # Host plans, identity hints and separate quote previews are turn-local.
         settings_reply = ''
         previous_lookup = None
+        previous_guide = ''
         context=[]
         for message in messages:
             if message['role']=='system':continue
@@ -3557,6 +3559,7 @@ class ChatAgent:
                     if (before.get('speaker_id') == request.user_id and not before.get('reply_to')
                             and not before.get('image_attachments')):
                         previous_lookup = before['message_id'], answer['message_id']
+                        previous_guide = answer['text']
                     # Do not widen the history window for unaddressed participation.
                     if context[-3]['role']=='user':
                         work.prior_exchange_ids=(before['message_id'],answer['message_id'])
@@ -3605,7 +3608,11 @@ class ChatAgent:
             if bare_cancel:
                 # Keep the cancelled task on the work so its ACK retires the saved scope.
                 settings_reply = '已取消原任务。'
-            elif settings_reply:
+            elif (plain_request and not (settings_reply or work.chat_additions or work.chat_task.goal
+                                         or transition or work.knowledge_correction)):
+                runtime.check(work, deadline, leases)
+                settings_reply = await guide_reply(user_question, previous_guide, deadline - .5, work.text_limit)
+            if settings_reply and not bare_cancel:
                 # This ACK must not replace or extend the previous field comparison.
                 work.chat_task = None
             if settings_reply:

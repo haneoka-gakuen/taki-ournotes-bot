@@ -2,6 +2,8 @@
 
 当前默认来源为 Haneoka，配置和已知缺失见 [统一来源说明](docs/HANEOKA_UNIFIED.md)。Haneoka Game Records 挑战榜由 Haneoka 转接 MoeNotes tracker（api.bdon.moe）。本项目独立实现 DTO 校验，不复制上游 MPL 代码；展示同时署名 Haneoka / MoeNotes，历史明确记录转接观测口径。更换入口不改变真实数据血缘或游戏数据权利。
 
+[Haneoka 机制解析](https://haneoka.org/zh-CN/guides/)的简中公开目录和[小节索引](https://haneoka.org/zh-CN/guides/search.json)用于定位文章，聊天按需从站方公开 Markdown 读取并标注摘录出处。随包保存导航所需的标题、标识和小节别名，正文、摘要、图表和全文检索内容均不随包分发。文章由 Haneoka 及相应作者维护。
+
 Haneoka 默认主资料：`OURNOTES_DATA_SOURCE=haneoka` 使用[公开 Catalog 合同](https://docs.haneoka.org/openapi.json)的固定 JP 版本，以及核对实体／日文／技能机制一致的 intl 文本；完整技能有限模板转换为本项目原创，不复制上游 MPL 实现。14 个成员／SNAP 测试样本的必要字段与中日文、属性参考来自 2026-10-07 的公开 Haneoka 和 Project Yume 接口，仅用于对拍，不随 wheel／sdist 再分发。游戏素材、Master 与真实来源权利不因更换镜像而改变。图片和属性图标默认按需读取 Haneoka，不打包；旧源仅在显式配置时使用。版本及转换合同见 [主资料说明](docs/HANEOKA_CATALOG.md)，当前剩余标签映射和技能缺失见统一来源说明。
 
 本仓库只授权本项目自行编写的代码。MIT 许可证不涵盖游戏名称、商标、美术、音视频、歌词、谱面、上游 MasterData、QQ 平台或第三方软件。

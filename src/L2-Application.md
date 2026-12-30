@@ -59,6 +59,8 @@ CLI 模式与组合、配置根/数据路径、包身份；为多个系统域提
 
 - [application/chat_topics.py](ournotes_bot/application/chat_topics.py) 识别独立子问题、角色资料、公开查证及同一发言人追问的来源约束、首播调档、群内指代和防剧透要求，调用 [site_guide.py](ournotes_bot/application/site_guide.py) 按区服和用途提供本地菜单概览、相关页面与操作指引。两者均无读写副作用。[chat_agent.py](ournotes_bot/application/chat_agent.py) 仅沿用同人同话题、经 `chat_store.py` 核对回执及批准的已送达网页来源。`model_runtime.py` 与 `usage_ledger.py` 在发送前按实际输入上界调整受保护的回复额度，见[查证排查](../docs/CHAT_AGENT_RUNBOOK.md#查证请求没有联网)。
 
+- [guide_reader.py](ournotes_bot/application/guide_reader.py) 在显式聊天中按[攻略目录](ournotes_bot/application/guide_directory.py)读取 Haneoka 公开 Markdown。只向固定文章路径匿名请求，回执只用于定位续读，每次重新取正文。
+
 ## Dependencies
 
 `main → Query/Data/QQ`；其他域可依赖 config/ai_client/i18n 叶子，但不导入 main。

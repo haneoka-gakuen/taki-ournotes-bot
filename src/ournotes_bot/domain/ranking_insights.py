@@ -127,13 +127,9 @@ def compare_periods(periods, *, arena, plot=False):
         paths = []
         for _, start, end, scores in periods:
             points = []
-            previous = None
             for t, score in scores.items():
-                if score is None:
-                    previous = None
-                elif start <= t <= end:
-                    points.append((t-start, score, previous is None or t-previous > HOUR))
-                    previous = t
+                if start <= t <= end and score is not None:
+                    points.append((t-start, score, not points))
             paths.append(tuple(points))
         if any(paths):
             scale, suffix = ((HOUR, 'h') if length >= 4*HOUR else

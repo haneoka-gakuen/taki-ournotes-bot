@@ -18,13 +18,30 @@ class PointLine:
     model: str | None = None
 
 
+def hourly_speed(samples):
+    """PT per hour at the last measured point, within one continuous run."""
+    if not samples or samples[-1][1] is None:
+        return None
+    end, score = samples[-1]
+    later, upper = end, score
+    for i in range(len(samples)-2, -1, -1):
+        at, value = samples[i]
+        if value is None or value > upper or later - at > HOUR:
+            break
+        if end - at >= HOUR:
+            return round((score - value) * HOUR / (end - at))
+        later, upper = at, value
+    return None
+
+
 def summarize(position, score, observed, history, end, *, live, start=None, recorded=None):
     """Prefer the decision actually issued at each time. Never reselect past points using today's winner."""
     pairs = tuple((t, v) for t, v in sorted(history.items()) if observed is not None and t <= observed)
     stamps = [t for t, _ in pairs]
     event_start = start if start is not None else (stamps[0] if stamps else 0)
     segment = 0
-    gain = speed = None
+    gain = None
+    speed = hourly_speed(pairs) if pairs and pairs[-1] == (observed, score) else None
     for i, (t, value) in enumerate(pairs):
         if value is None:
             segment = i + 1
@@ -32,10 +49,6 @@ def summarize(position, score, observed, history, end, *, live, start=None, reco
         if i > segment and (t - stamps[i-1] > HOUR or value < pairs[i-1][1]):
             segment = i
         current = t == observed and value == score
-        if current:
-            j = bisect_right(stamps, t-HOUR, segment, i)-1
-            if j >= segment:
-                speed = round((value-pairs[j][1])*HOUR/(t-stamps[j]))
         j = bisect_right(stamps, t-DAY, segment, i)-1
         if j < segment:
             continue

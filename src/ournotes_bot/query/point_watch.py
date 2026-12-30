@@ -3,9 +3,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 from ..domain.player_watch import Entry, Frame
+from ..domain.point_lines import hourly_speed
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, personal_history
-from ..domain.ranking_insights import Block, Occupant, occupants_at
+from ..domain.ranking_insights import Block, Occupant, occupants_at, signed
 from ..domain.ranking_tables import cutoff_changes, cutoff_rates, player_tables
 from ..domain.regions import ranking_tokens
 from ..domain.watch_activity import Measurement, duel
@@ -61,13 +62,23 @@ def _scores(reader, event, owners, positions=()):
         if row.ap is not None and (row.name or profiles.get(p)):
             entry = Entry(p, row.rank, row.ap, row.name, details.get(p))
             owners[p, row.observed_ms] = Occupant(profiles.get(p), entry, row.observed_ms)
-    return {line.position: dict(line.samples) for line in board.lines}, 'rate_limited' in board.errors
+    scores = {line.position: dict(line.samples) for line in board.lines}
+    return scores, 'rate_limited' in board.errors, board.lines
+
+
+def _hourly_rate(line, end):
+    if line.score is not None:
+        return line.speed
+    # A timeline alone can only describe the report instant, not an earlier endpoint.
+    if line.samples and line.samples[-1][0] == end:
+        return hourly_speed(line.samples)
+    return None
 
 
 def _fixed(reader, event, answer):
     r = reader.request
     owners = {}
-    scores, limited = _scores(reader, event, owners)
+    scores, limited, lines = _scores(reader, event, owners)
     last = last_stamp(scores)
     if not last and limited:
         raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
@@ -81,6 +92,10 @@ def _fixed(reader, event, answer):
         bounds(r, answer.period, int(reader.repository.public_queries.clock()*1000))
         raise PublicQueryError('rate_limited', '来源限流，请稍后重试。') from exc
     blocks = []
+    window = r.window
+    rates = {}
+    if r.mode == 'hourly' and not window.dated and not window.whole and window.minutes in (None, 60):
+        rates = {line.position: signed(_hourly_rate(line, end)) for line in lines}
     ranks = list(scores)
     for i in range(0, len(ranks), 4):
         group = {p: scores[p] for p in ranks[i:i+4]}
@@ -88,7 +103,8 @@ def _fixed(reader, event, answer):
             blocks.extend(replace(b, leaders=occupants_at(owners, group, start, end))
                           for b in cutoff_changes(group, start, end, r.region))
         else:
-            blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (cutoff_rates(group, start, end),),
+            values = tuple(rates[p] for p in group) if rates else cutoff_rates(group, start, end)
+            blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (values,),
                                 players=(occupants_at(owners, group, start, end),)))
     if limited:
         if not any(v != '—' for block in blocks for row in block.rows for v in row):
@@ -148,7 +164,7 @@ def _history(reader, answer, profile):
                 if page and page[0].maximum:
                     counts.append((f'第{period.identity}期', f'{page[0].maximum:,}', page[0].observed_ms))
             else:
-                scores, limited = _scores(reader, event, people.setdefault(period.identity, {}), r.positions)
+                scores, limited, _ = _scores(reader, event, people.setdefault(period.identity, {}), r.positions)
                 if r.window.day:
                     start, end = bounds(r, period, period.end)
                     scores = {p: {t: v for t, v in s.items() if start <= t <= end} for p, s in scores.items()}

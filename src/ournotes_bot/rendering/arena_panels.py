@@ -229,11 +229,6 @@ def _axis_step(rough):
     return next(unit * n for n in (1, 2, 4, 5, 8, 10) if unit * n >= rough)
 
 
-def _segments(points):
-    cuts = [0, *(i for i, point in enumerate(points) if i and point.break_before), len(points)]
-    return list(zip(cuts, cuts[1:]))
-
-
 def _season_plot(result, colors):
     series = [t for t in result.trends if t.kind == 'comparison' and t.points and t.season_id in colors]
     if not series:
@@ -259,7 +254,7 @@ def _season_plot(result, colors):
     for trend in series:
         points = [(x(p.elapsed_ms), y(p.ap)) for p in trend.points]
         lines.append(dict(name=f'第 {trend.season_id} 赛季', color=colors[trend.season_id],
-                          points=points, segments=_segments(trend.points)))
+                          points=points, segments=[(0, len(points))]))
     return dict(x=[(x(day * DAY), f'{day} 天') for day in range(0, stop + 1, step)],
                 y=[(y(v), number(v)) for v in range(base, top + 1, tick)], lines=lines)
 
@@ -338,7 +333,7 @@ def _single_plots(result, region, *, event=False):
             stamp(t, region, '%m/%d') for t in (first, last)))
         title = ('昨日以来 PT' if day else '本期 PT') if event else ('昨日以来 AP' if day else '本季 AP')
         out.append(dict(title=title, range=f'{len(points)} 个观测点　{extent}',
-                        color=RISE if day else '#80caff', points=points, segments=_segments(trend.points)))
+                        color=RISE if day else '#80caff', points=points, segments=[(0, len(points))]))
     return out
 
 

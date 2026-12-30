@@ -23,6 +23,76 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await case.asyncSetUp()
         return case
 
+    async def test_detached_hooks_do_not_reopen_a_completed_agent_run(self):
+        case = await self.fixture()
+        runtime = case.backend.model_runtime
+        run, bind = runtime.agent.run, runtime.bind_chat
+        captured = []
+
+        def capture(*args):
+            state = bind(*args)
+            captured.append(state.hooks)
+            return state
+
+        async def inspect(work, question, user, group, deadline, **options):
+            reply = await run(work, question, user, group, deadline, **options)
+            self.assertTrue(work.active)
+            self.assertIsNone(work.chat_state.hooks)
+            with self.assertRaisesRegex(ModelError, 'policy_denied'):
+                bind(work, user, group, deadline + 600)
+            return reply
+
+        case.client.request.return_value = case.result('休息一下吧')
+        with patch.object(runtime, 'bind_chat', side_effect=capture), patch.object(runtime.agent, 'run', inspect):
+            _, attempts = await case.prepare_native('/聊 今天有点累')
+        self.assertEqual(len(attempts), 1)
+        hooks, = captured
+        for method in (hooks.quoted_page, hooks.query_repository, hooks.vision, hooks.web,
+                       lambda: hooks.trace('control'), lambda: hooks.approved_sources(())):
+            with self.subTest(method=method), self.assertRaisesRegex(ModelError, 'policy_denied'):
+                method()
+
+    async def test_invalid_deadline_cannot_reach_a_host_attempt_or_summary(self):
+        case = await self.fixture()
+        runtime = case.backend.model_runtime
+        run, seen = runtime.agent._run, []
+
+        async def inspect(state, question, user, group, deadline, **options):
+            hooks = state.hooks
+            with patch.object(runtime, 'attempt') as request, patch.object(runtime.agent, 'maybe_summary') as summary:
+                with self.assertRaises(ModelError):
+                    await hooks.attempt(state, [], [], user, group, float('nan'))
+                with self.assertRaises(ModelError):
+                    await hooks.summary(state, float('nan'), after_ms=0)
+                request.assert_not_called()
+                summary.assert_not_called()
+            seen.append(True)
+            return await run(state, question, user, group, deadline, **options)
+
+        case.client.request.return_value = case.result('休息一下吧')
+        with patch.object(runtime.agent, '_run', inspect):
+            _, attempts = await case.prepare_native('/聊 今天有点累')
+        self.assertEqual((len(attempts), seen), (1, [True]))
+
+    async def test_unissued_document_identifier_never_grants_a_title_or_body(self):
+        case = await self.fixture()
+        runtime = case.backend.model_runtime
+        case.backend.knowledge, _ = case._autonomy_knowledge([
+            ('sample-rule', '合成规则', '## 第二节\n合成规则第二节。', ('jp',))])
+        run, seen = runtime.agent._run, []
+
+        async def inspect(state, *args, **options):
+            self.assertIn('sample-rule', case.backend.knowledge.allowed)
+            fake = SimpleNamespace(chunks=(SimpleNamespace(doc_id='sample-rule'),))
+            self.assertFalse(state.hooks.approved_sources((fake,)))
+            seen.append(True)
+            return await run(state, *args, **options)
+
+        case.client.request.return_value = case.result('休息一下吧')
+        with patch.object(runtime.agent, '_run', inspect):
+            _, attempts = await case.prepare_native('/聊 今天有点累')
+        self.assertEqual((len(attempts), seen), (1, [True]))
+
     async def test_invalid_arguments_do_not_lose_the_next_read(self):
         for seq, (name, args) in enumerate((
                 ('group_memory_search', dict(query='  ')),
@@ -826,6 +896,32 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(services.policy(alternate,'g'))
         self.assertEqual(services.code,'chat_service_profile_mismatch')
 
+    async def test_web_attempt_cannot_substitute_the_price_or_search_limit(self):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        from ournotes_bot.application.model_runtime import Hooks
+
+        case = await self.fixture(fixtures.ChatWebTests)
+        runtime = case.backend.model_runtime
+        grant = WebCapability(1, 10000, 'fixture-web')
+        case.client.request.side_effect = [
+            case.result(calls=(ToolCall('search', 'web_search', '{"query":"公开音乐新闻"}'),)),
+            case.web_result(), case.result('查到了公开报道。')]
+        attempt = Hooks.attempt
+
+        async def inspect(hooks, *args, web=None, **kwargs):
+            if web is not None:
+                self.assertEqual(web, grant)
+                with patch.object(runtime, 'reserve', side_effect=AssertionError('altered web terms reached reserve')):
+                    for changed in (replace(web, unit_cost_micro=1), replace(web, max_calls=2)):
+                        with self.subTest(changed=changed), self.assertRaisesRegex(ModelError, 'chat_capability_revoked'):
+                            await attempt(hooks, *args, web=changed, **kwargs)
+            return await attempt(hooks, *args, web=web, **kwargs)
+
+        with patch.object(runtime.capabilities, 'web', return_value=grant), patch.object(Hooks, 'attempt', inspect):
+            _, attempts = await case.prepare_native('/聊 查一下公开音乐新闻')
+        self.assertEqual((len(attempts), case.client.request.await_count), (3, 3))
+        self.assertEqual(runtime.usage.get(attempts[1])['charged'], '10014')
+
     async def test_fourth_tool_request_for_native_web_preserves_both_final_positions(self):
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.domain.model_calls import ToolCall
@@ -1059,6 +1155,8 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
         async def expire(work, *args, **kwargs):
             answer = await run(work, *args, **kwargs)
+            row = agent.store.db.execute('SELECT visible FROM runs WHERE id=?', (work.delivery,)).fetchone()
+            self.assertEqual(row[0], '已过期的答复')
             work.content_deadline = time.monotonic() - 1
             return answer
 
@@ -1071,6 +1169,31 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         for operation in (capture, stage, prepared):
             operation.assert_not_called()
         self.assertEqual(agent.store.db.execute('SELECT COUNT(*) FROM chat_final_candidates').fetchone()[0], 0)
+        self.assertIsNone(agent.store.db.execute('SELECT 1 FROM runs WHERE visible=?', ('已过期的答复',)).fetchone())
+
+    async def test_expiry_during_ack_keeps_receipt_without_finishing_as_fresh(self):
+        c = await self.fixture()
+        backend = c.backend
+        c.client.request.return_value = c.result('先练最后一段')
+        plan, _ = await c.prepare_native('/聊 排练哪一段')
+        work = backend.works[plan['delivery_id']]
+        c.event(plan, 'intent')
+        live = backend.live
+
+        def expire_after_live(*args, **kwargs):
+            allowed = live(*args, **kwargs)
+            work.content_deadline = time.monotonic() - 1
+            return allowed
+
+        with patch.object(backend, 'live', new=expire_after_live):
+            ack = c.event(plan, 'ack')
+        self.assertFalse(ack['duplicate'])
+        self.assertFalse(ack['send_allowed'])
+        self.assertTrue(c.event(plan, 'ack')['duplicate'])
+        self.assertEqual(backend.ledger.parts(work.delivery)[0]['receipt'], 'success')
+        self.assertEqual(backend.ledger.projection_rows(work.delivery)[0]['state'], 'blocked')
+        self.assertEqual(ack['status'], 'expired')
+        self.assertEqual(work.terminal_reason, 'chat_content_expired')
 
 
 class ChatBillingCompatibilityTests(unittest.TestCase):

@@ -4942,11 +4942,9 @@ class ResearchTask:
         """Lost visibility or later contradictions may retire, never create a binding."""
         self.document_colors.clear()
         if approved and '色资料' in question:
-            for proof in proofs:
-                for chunk in proof.chunks:
-                    pair = approved.get(chunk.doc_id)
-                    if pair and pair[1].key == chunk.key and re.fullmatch(r'[\u3400-\u9fff]色资料', pair[0].title):
-                        self.document_colors[chunk.key] = pair[0].title[:2]
+            for key, title in approved(proofs).items():
+                if re.fullmatch(r'[\u3400-\u9fff]色资料', title):
+                    self.document_colors[key] = title[:2]
         self.knowledge_chunks = {chunk.chunk_id for proof in proofs for chunk in proof.chunks}
         # A different visible passage can amend a delivered fact even when the
         # original document is still approved. Reopen only, never infer a new link.

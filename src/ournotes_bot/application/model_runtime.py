@@ -6,9 +6,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, replace
 from functools import partial
-from types import MappingProxyType
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -255,6 +255,15 @@ class Hooks:
         require(self._work.chat_state is state and state.hooks is self, 'policy_denied')
         return self._work
 
+    def _current(self):
+        work = self._owner(self._work.chat_state)
+        require(work.active and not work.ended.is_set(), 'policy_denied')
+        return work
+
+    def _until(self, deadline):
+        require(math.isfinite(deadline), 'execution_timeout')
+        return min(self._deadline, deadline)
+
     def _billing(self, state, user, group):
         work = self._owner(state)
         require(work.active and not work.ended.is_set() and (user, group) == (self._user, self._group),
@@ -262,7 +271,7 @@ class Hooks:
         return work
 
     def check(self, state, deadline, leases=()):
-        self._runtime.check(self._owner(state), min(deadline, self._deadline), leases)
+        self._runtime.check(self._owner(state), self._until(deadline), leases)
 
     def reserve(self, state, attempt, user, group, bound, *, lightweight_stage=None, max_output_tokens=None):
         work = self._billing(state, user, group)
@@ -280,7 +289,7 @@ class Hooks:
         work = self._billing(state, user, group)
         require(not {'service_policy', 'billing_request_id', 'summary_source_ids'}.intersection(options),
                 'invalid_reservation')
-        return await self._runtime.attempt(work, messages, tools, user, group, min(deadline, self._deadline),
+        return await self._runtime.attempt(work, messages, tools, user, group, self._until(deadline),
                                            leases, **options)
 
     def input_bound(self, state, messages, tools):
@@ -298,7 +307,7 @@ class Hooks:
         self._runtime.proactive_charge_denied(self._owner(state), exc)
 
     async def summary(self, state, deadline, *, after_ms):
-        return await self._runtime.agent.maybe_summary(self._owner(state), min(deadline, self._deadline),
+        return await self._runtime.agent.maybe_summary(self._owner(state), self._until(deadline),
                                                        after_ms=after_ms)
 
     def decision(self, state, text, *, check_recent=False):
@@ -311,7 +320,7 @@ class Hooks:
         return self._runtime.agent.proactive.commit_decision(self._owner(state), decision)
 
     def quoted_page(self):
-        anchor = self._work.anchor
+        anchor = self._current().anchor
         snapshot = self._runtime.backend.conversations.snapshots.get(anchor.snapshot_id) if anchor else None
         require(snapshot is not None and 0 <= anchor.page < len(snapshot.pages), 'context_expired')
         page = snapshot.pages[anchor.page]
@@ -321,49 +330,59 @@ class Hooks:
         return self._runtime.backend.clock()
 
     def trace(self, kind, **data):
-        self._runtime.backend.diagnostics.chat_event(self.request.request_id, kind, self.clock(), **data)
+        work = self._owner(self._work.chat_state)
+        self._runtime.backend.diagnostics.chat_event(work.request.request_id, kind, self.clock(), **data)
 
     def query_repository(self):
+        self._current()
         return self._runtime.backend.query_repository()
 
     async def rank_songs(self, state, deadline, leases, ranking, *, catalog):
         from .chat_agent import execute_chat_ranking
         from .song_scope import run_song_query
 
-        return await run_song_query(self._runtime, self._owner(state), min(self._deadline, deadline),
+        return await run_song_query(self._runtime, self._owner(state), self._until(deadline),
                                     leases, execute_chat_ranking, ranking, catalog=catalog)
 
     async def select_songs(self, state, deadline, plan, stats):
         from .song_scope import answer_selection, run_song_query
 
-        return await run_song_query(self._runtime, self._owner(state), min(self._deadline, deadline),
+        return await run_song_query(self._runtime, self._owner(state), self._until(deadline),
                                     (), answer_selection, plan, catalog=plan.goal == 'latest', extra=(stats,))
 
     @property
     def has_knowledge(self):
+        self._current()
         return self._runtime.backend.knowledge is not None
 
     def valid_sources(self, leases):
+        self._current()
         service = self._runtime.backend.knowledge
         return service is not None and service.validate_current(leases)
 
     def knowledge_revision(self):
+        self._current()
         service = self._runtime.backend.knowledge
         return service.approved_set_revision if service is not None else None
 
     def approved_sources(self, proofs):
-        # Only expose documents represented in the current model-visible evidence.
+        # Only the title is needed for disambiguation. A bare identifier
+        # never authorizes reading a document from the host's approval set.
+        if not self.valid_sources(proofs):
+            return {}
         allowed = getattr(self._runtime.backend.knowledge, 'allowed', None)
         if not isinstance(allowed, dict):
-            return None
-        return MappingProxyType({c.doc_id: allowed[c.doc_id] for proof in proofs
-                                 for c in proof.chunks if c.doc_id in allowed})
+            return {}
+        return {chunk.key: pair[0].title for proof in proofs for chunk in proof.chunks
+                if (pair := allowed.get(chunk.doc_id)) and pair[1].key == chunk.key}
 
     def vision(self):
-        return self._runtime.capabilities_for(self._work).vision(self._work.model_snapshot)
+        work = self._current()
+        return self._runtime.capabilities_for(work).vision(work.model_snapshot)
 
     def web(self):
-        return self._runtime.capabilities_for(self._work).web(self._work.model_snapshot)
+        work = self._current()
+        return self._runtime.capabilities_for(work).web(work.model_snapshot)
 
 
 class ModelRuntime:
@@ -633,6 +652,9 @@ class ModelRuntime:
             # Only a pre-permit rejection may choose another model; never retry HTTP.
             if str(exc)!='primary_budget_exceeded' or work.model_attempts or work.budget_fallback or work.proactive is not None and not getattr(work,'continuation',False):raise
             self.use_fallback(work)
+            # Only this pre-permit fallback can re-enter the chat operation.
+            if getattr(work, 'chat', False):
+                work.chat_bound = False
             work.image_bytes=0
             return await operation(deadline)
 
@@ -776,11 +798,13 @@ class ModelRuntime:
 
     def bind_chat(self, work, user, group, deadline):
         state = work.chat_state
-        require(work.active and not work.ended.is_set() and work.chat and work.native_claimed
+        require(work.active and not work.ended.is_set() and work.chat and work.native_claimed and not work.chat_bound
                 and state.hooks is None and self.backend.works.get(work.delivery) is work
                 and (user, group) == self._chat_principal(work), 'policy_denied')
+        require(math.isfinite(deadline), 'execution_timeout')
         work.model_attempt_limit = self.agent.budget_for(work).model_calls
-        state.hooks = Hooks(self, work, user, group, deadline)
+        state.hooks = Hooks(self, work, user, group, min(deadline, work.content_deadline))
+        work.chat_bound = True
         return state
 
     async def prepare_chat(self,work,question):
@@ -1007,6 +1031,10 @@ class ModelRuntime:
         action_budget=()
         if web is not None:
             require(profile.wire_profile=='openai-responses-v1' and not tools,'chat_capability_unverified')
+            # check() verified this turn's live grant. Price the same grant.
+            require(work.chat and work.web_capability is not None and web == work.web_capability,
+                    'chat_capability_revoked')
+            web = work.web_capability
             web_calls = 1 if work.proactive is not None and work.proactive.public_lookup else web.max_calls
             body.update(tools=[{'type':'web_search','search_context_size':'low'}],max_tool_calls=web_calls)
             action_budget=(('web_search',web_calls,web.unit_cost_micro),)

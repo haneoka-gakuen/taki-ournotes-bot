@@ -177,6 +177,7 @@ class Work:
     budget_fallback: bool = False
     model_started_at: float | None = None
     native_claimed: bool = False
+    chat_bound: bool = False
     hint: bool = False
     terminal_status: str | None = None
     terminal_reason: str | None = None
@@ -417,7 +418,9 @@ class Backend:
                                   0, self.clock(), outcome=work.terminal_reason)
         if self.model_runtime and self.model_runtime.agent:self.model_runtime.agent.proactive.finish(work)
         if work.chat and self.model_runtime and self.model_runtime.agent:
-            self.model_runtime.agent.audit(self.model_runtime.agent.store.finish,work.delivery,status)
+            agent = self.model_runtime.agent
+            discard_generated = work.terminal_reason == 'chat_content_expired' and work.chat_final_expires is None
+            agent.audit(agent.store.finish, work.delivery, status, discard_generated)
         self.permissions.abort(work)
         work.ended.set()
         work.prepared = ()
@@ -1222,6 +1225,9 @@ class Backend:
                     payload = {**payload, 'allow_context': False}
             if work and (work.terminal_reason in REVOKED_CHAT_REASONS or self.chat_content_expired(work)):
                 payload = {**payload, 'allow_context': False}
+                if work.active and work.chat_expired:
+                    self.finish(work, 'expired', reason='chat_content_expired')
+                    live = False
             try:
                 changed = self.ledger.ack(delivery, part_id, payload['attempt_id'], payload['result'], payload['message_id'],
                     allow_context=payload.get('allow_context') is not False,now=self.clock())

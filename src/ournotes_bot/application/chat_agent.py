@@ -3425,7 +3425,7 @@ class ChatAgent:
                 visible_knowledge = applicable
                 task.refresh_knowledge(applicable, task.turn_question or work.public_question,
                                        server=answer_server,
-                                       approved=runtime.approved_sources(applicable))
+                                       approved=runtime.approved_sources)
 
         def evidence_reply(text,status='success'):
             decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')

@@ -201,7 +201,9 @@ _PUBLIC_SUBJECT = re.compile(
     r'演唱[会會]|巡演|公演|音[乐樂][节節]|演出|[开開]演|[开開]票|入[场場]|物[贩販]|参战攻略|'
     r'[线線]下活[动動]|展[会會览覽]|漫展|[见見]面[会會]|首映|首播|[发發]售|末班[车車]|通[关關]时间|航班|天[气氣]|[气氣]象|'
     r'(?<![a-z])live(?![a-z])', re.I)
+_OFFLINE_SHOW = re.compile(r'演唱[会會]|巡演|公演|音[乐樂][节節]|[开開][演票]|票[价價务務]|售票|主[办辦]方|[场場][馆館]')
 _GAME_CONTEXT = re.compile(
+    r'(?i:live\s*boost|(?:活动|挑战)\s*pt)|(?:跳过|试炼|重复|普通|单人|联机)演出|演出(?:入门|中|的达成|结算)|'
     r'日服|[国國][际際]服|遊戲|游戏|帮助|活动(?:门票|奖励|加成)|(?:自由|[协協]力|挑[战戰]|多人|激奏|排位)演出|'
     r'演出(?:得分|分(?=$|[\s？?！!。，,、]|[数數]|怎么算|怎么加|如何|还是|還是|吗|嗎|呢)|[奖獎][励勵]|[记記][录錄]|[评評]价|次[数數]|跳[过過])|卡池|留影|招募|抽卡|'
     r'判定|谱面|[组配]队|技能|[剧劇]情|台[词詞]|同人|[关關]卡|(?:[乐樂]曲|歌曲).{0,6}(?:等级|难度)')
@@ -239,7 +241,14 @@ _PRIVATE_OR_OPINION = re.compile(
 
 
 def _local_context(text):
-    return _PRIVATE_OR_OPINION.search(text) or _GAME_CONTEXT.search(_REDIRECT.sub('',text))
+    if _PRIVATE_OR_OPINION.search(text):
+        return True
+    text = _REDIRECT.sub('', text)
+    if _GAME_CONTEXT.search(text):
+        return True
+    return (
+        re.search(r'haneoka|羽丘', text, re.I) and re.search(r'攻略|机制解析|《|「|guides?/', text, re.I)
+        and not _OFFLINE_SHOW.search(text))
 
 
 def requires_public_source(text):

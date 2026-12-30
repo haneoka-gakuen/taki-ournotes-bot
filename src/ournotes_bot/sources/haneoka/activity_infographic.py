@@ -26,7 +26,7 @@ from ...domain.regions import REGIONS
 from ..activity_infographic_store import write_atomic
 from ..errors import ChartDataError
 from ..json_validation import decode_json
-from .catalog_assets import asset_url, attribute_url
+from .catalog_assets import asset_url, attribute_url, live_attribute_url
 from .guide_extras import GuideExtras, guide_extras
 from .chart_paths import chart_asset_url
 from .identity import check_headers, release_identity
@@ -79,7 +79,8 @@ class InfographicData:
         return asset_url(path, self.identity['releaseId']) if path else ''
 
     def attribute(self, value):
-        return attribute_url(self.marks, value, self.identity['releaseId'], self.identity['server'])
+        resolve = live_attribute_url if value == 99 else attribute_url
+        return resolve(self.marks, value, self.identity['releaseId'], self.identity['server'])
 
 
 @dataclass(frozen=True)

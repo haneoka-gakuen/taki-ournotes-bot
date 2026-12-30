@@ -973,6 +973,42 @@ class CombinedPointsTests(unittest.TestCase):
         block, = answer.sections[0].measurement.blocks
         self.assertEqual([row[2] for row in block.rows], ['0'])
 
+    def test_pt_watch_scope_and_sleep_threshold_use_event_units(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.player_watch import Entry, Frame
+        from ournotes_bot.rendering.player_watch import build_watch
+
+        minute = 60_000
+        uid = '8000000001'
+        self.current = replace(self.current, start_ms=NOW-3*1440*minute)
+        # A confirmed plateau older than 24h distinguishes an entire event
+        # from a one-day window. No missing time is counted.
+        frames = [Frame(NOW-(1500-i)*minute, {uid: Entry(1, 1, 19000, '玩家1')}, False)
+                  for i in range(0, 31, 5)]
+        frames += [Frame(NOW-i*minute, {uid: Entry(1, 1, 19999, '玩家1')}, False)
+                   for i in (10, 5)]
+        store = self.repo.point_experiment = SimpleNamespace(frames=Mock(side_effect=
+            lambda event, rows, end, *, start, include_all: [f for f in frames if start <= f.stamp <= end]))
+        answer = resolve_command('/查榜线 PT 查睡觉 T1 25分', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(store.frames.call_args.kwargs['start'], self.current.start_ms)
+        self.assertEqual(answer.filter_label, 'PT 持平超过 25 分钟')
+        row = answer.sections[0]
+        self.assertEqual(row.measurement.metrics[0][1], '1')
+        sheet = build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={})
+        self.assertEqual(sheet.model['sections'][0]['metrics'][0], ('PT 持平超过 25 分钟', '1 段'))
+        answer = resolve_command('/查榜线 PT 稼动 T1 3小时 最近2次', self.repo).watch
+        self.assertEqual(answer.filter_label, '近 3 小时　最近 2 次')
+        self.assertEqual(store.frames.call_args.kwargs['start'], NOW-180*minute)
+
+        answer = resolve_command('/查榜线 PT 查岗 T1', self.repo).watch
+        block = answer.sections[0].measurement.blocks[0]
+        self.assertEqual(block.title, '观测变化')
+        self.assertEqual(block.columns, ('时段', '涨分次数', '平均间隔', '平均变化 PT'))
+        self.assertEqual(block.rows[0], ('近 1 小时', '0', '—', '—'))
+        self.assertEqual(block.rows[-1], ('本期', '0', '—', '—'))
+        self.assertNotRegex(answer.text, 'AP|赛季|·|•')
+
     def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
         from ournotes_bot.application.point_sampling import PointSampler
         from ournotes_bot.sources.point_experiment import PointExperiment

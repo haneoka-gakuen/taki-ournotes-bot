@@ -268,7 +268,8 @@ def _execute(reader):
             targets.append(_target(reader, event, *r.opponent, pages))
     last = targets[0].observed_ms
     if r.mode in ('duel', 'rest', 'activity'):
-        start, end = bounds(r, period, last, default=60 if r.mode == 'duel' else 1440)
+        default = 60 if r.mode == 'duel' else 1440 if r.mode == 'activity' else None
+        start, end = bounds(r, period, last, default=default)
     elif r.mode != 'race':
         start, end = period.start, last
     frames = [f for f in _frames(reader, event, targets, start, end) if f.stamp <= end]
@@ -288,8 +289,8 @@ def _execute(reader):
         # Historical frame keys can be anonymous. They are for comparison only.
         owners = {(p, last): Occupant(key, finish.rows[key], last) for p, key in selected.items()
                   if finish.stamp == last}
-        return _report(answer, 'PT 前十竞速', finish.stamp, with_players(blocks, frames, selected, owners),
-                       r.window.label(60))
+        blocks = with_players(blocks, frames, selected, owners, include_all=r.include_all)
+        return _report(answer, 'PT 前十竞速', finish.stamp, blocks, r.window.label(60))
     if r.mode == 'duel':
         keys = [e.profile for e in targets]
         blocks = duel(frames, keys, None, r.region, allow_zero=True)
@@ -300,15 +301,22 @@ def _execute(reader):
                          for i, k in enumerate(keys))
         return replace(answer, sections=sections, filter_label=r.window.label(60))
     row = summarize(BOARD, frames, targets[0].profile, period, mode=r.mode, region=r.region, arena=True,
-                    event_points=True, hours=r.hours, rest_minutes=r.rest_minutes)
+                    event_points=True, hours=None if r.window.dated else r.hours, rest_minutes=r.rest_minutes)
     data = row.measurement
     data = replace(data, metrics=tuple((_label(k), _label(v)) for k, v in data.metrics),
                    columns=tuple(map(_label, data.columns)), rows=data.rows[:r.recent], blocks=tuple(_blocks(data.blocks)))
     records = row.records
     if r.mode == 'records':
         records = tuple(replace(c, changes=()) for c in r.filters.apply(records, period.start, r.region))
+    label = r.filters.label
+    if r.mode in ('rest', 'activity'):
+        window = r.window.label(1440 if r.mode == 'activity' else None).replace('整季', '整期')
+        label = '　'.join(filter(None, (
+            '' if r.mode == 'rest' and window == '整期' else window,
+            f'最近 {r.recent} 次' if r.recent else '',
+            f'PT 持平超过 {r.rest_minutes} 分钟' if r.mode == 'rest' else '')))
     return replace(answer, sections=(replace(row, measurement=data, records=records),),
-                   title='PT ' + answer.heading, filter_label=r.filters.label)
+                   title='PT ' + answer.heading, filter_label=label)
 
 
 def point_action(arguments, repository, default):

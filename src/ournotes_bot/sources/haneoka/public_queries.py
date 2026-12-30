@@ -22,7 +22,7 @@ from ..errors import ChartDataError
 from ..json_validation import decode_json
 from .identity import release_identity, GAME_REGIONS
 from .transport import ORIGIN, RELEASE_PATHS, public_http_scope, public_response, release_retry_after, response_failure
-from .catalog_assets import asset_url
+from .catalog_assets import asset_url, live_attribute_url
 from .arena_profiles import arena_entry, arena_players
 from .ranking_art import cards_for
 
@@ -972,10 +972,5 @@ class PublicQueries:
         server='jp' if region=='jp' else 'intl'
         if not snapshot or snapshot.get('identities',{}).get(server,{}).get('releaseId')!=release:
             return ''
-        path=snapshot.get('documents',{}).get(server,{}).get('ui-marks',{}).get(f'sp_icon_live_music_type_{value}.png')
-        if not isinstance(path,str) or not path.startswith('runtime/'):
-            return ''
-        try:
-            return asset_url(f'/runtime/{server}/'+path.removeprefix('runtime/'),release)
-        except ValueError:
-            return ''
+        marks=snapshot.get('documents',{}).get(server,{}).get('ui-marks',{})
+        return live_attribute_url(marks,value,release,server)

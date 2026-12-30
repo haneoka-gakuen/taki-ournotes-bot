@@ -50,7 +50,9 @@ function bandLogo(b){
 }
 function attribute(r){
   const label=attr[r.musicType]||'未确认';
-  return '<div class="attribute">'+([1,2,3,4,5].includes(r.musicType)?icon('type',r.musicType,label):'')+'<b>'+label+'</b></div>';
+  const src=[1,2,3,4,5,99].includes(r.musicType)?r.attributeImage:null;
+  const mark=src?'<img src="'+src+'" alt="'+label+'">':([1,2,3,4,5].includes(r.musicType)?icon('type',r.musicType,label):'');
+  return '<div class="attribute">'+mark+'<b>'+label+'</b></div>';
 }
 function missionTitle(mark) {
   const pack=server==='jp'?'jp':'intl';
@@ -70,15 +72,13 @@ function period(r){
 function column(future) {
   const slots=bands.map(b=>future?b.next[0]:b.current);
   const shared=slots[0] && slots.every(r=>r && r.startAt===slots[0].startAt && r.endAt===slots[0].endAt);
-  const oneType=shared && slots.every(r=>r.musicType===slots[0].musicType);
   const phase=future?(before?'首轮':'下一轮'):(bands.every(b=>b.current&&!b.next.length)?'最后一轮':'本轮');
-  const title='<div class="columnTitle"><div class="cap"><h2>'+phase+'</h2>'+
-    (oneType?attribute(slots[0]):'')+'</div>'+(shared?period(slots[0]):'')+'</div>';
+  const title='<div class="columnTitle"><div class="cap"><h2>'+phase+'</h2></div>'+(shared?period(slots[0]):'')+'</div>';
   const rows=slots.map((r,i)=>{
     const blank=!bands[i].hasRules?'暂无轮换资料':future?'本季无后续轮换':'暂无生效轮换';
-    return '<div class="cell">'+(r?(shared?'':period(r))+condition(r,oneType):'<span>'+blank+'</span>')+'</div>';
+    return '<div class="cell">'+(r?(shared?'':period(r))+condition(r):'<span>'+blank+'</span>')+'</div>';
   });
-  return '<section class="round '+(future?'upcoming':'active')+(oneType?' grouped':' individual')+'">'+title+rows.join('')+'</section>';
+  return '<section class="round '+(future?'upcoming':'active')+'">'+title+rows.join('')+'</section>';
 }
 function overview(){
   const current=bands.some(b=>b.current), next=bands.some(b=>b.next.length);

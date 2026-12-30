@@ -56,6 +56,21 @@ def attribute_url(marks, color, release, server="jp"):
         return ""
 
 
+def live_attribute_url(marks, color, release, server="jp"):
+    """The game's own music-type mark, distinct from five card attribute marks."""
+    if type(color) is not int or color not in (1, 2, 3, 4, 5, 99):
+        return ""
+    logical = f"sp_icon_live_music_type_{color}"
+    path = marks.get(logical + ".png") if isinstance(marks, dict) else None
+    if not isinstance(path, str) or not path.startswith("runtime/") or not re.fullmatch(
+            rf"{logical}--Sprite--?[0-9]+\.png", path.rsplit("/", 1)[-1]):
+        return ""
+    try:
+        return asset_url(f"/runtime/{server}/" + path.removeprefix("runtime/"), release)
+    except ValueError:
+        return ""
+
+
 def record_attribute_url(record):
     """Captured source art only; a missing Haneoka mark stays a text/color fallback."""
     catalog = getattr(record, "catalog", {})

@@ -218,13 +218,15 @@ def _arena_stage_rows(request, league, now, mission_icons):
     upcoming = [rule for rule in rules if rule['startAt'] > now][:3 if request.band else 1]
     rows = []
     body = [] if current else ['当前无生效轮换']
-    icons = []
+    icons, rounds = [], []
     image = league.get('image', '')
     for rule in ([current] if current else []) + upcoming:
         when = f"{stamp(rule['startAt'], request.region)} 至 {stamp(rule['endAt'], request.region)}"
         label = '当前规则' if rule is current else '接下来的轮换'
         title = f'{label}：{rule_text(rule)}'
         marks = mission_icons(rule)
+        rounds.append(StageRound(rule['startAt'], rule['endAt'], rule['musicType'],
+                                 tuple(rule['missions']), marks[0]))
         if request.band:
             rows.append(InfoRow(name + ' · ' + title, (when,), image_url=image, icons=marks))
         else:
@@ -234,11 +236,8 @@ def _arena_stage_rows(request, league, now, mission_icons):
         body.append('本赛季无后续轮换' if rules else '暂无轮换资料')
     if not request.band or body:
         rows.insert(0 if not current else len(rows), InfoRow(name, tuple(body), image_url=image, icons=tuple(icons)))
-    def project(rule):
-        return StageRound(rule['startAt'], rule['endAt'], rule['musicType'], tuple(rule['missions']))
-
-    return rows, StageBand(league['bandId'], name, project(current) if current else None,
-                           tuple(map(project, upcoming)), bool(rules))
+    return rows, StageBand(league['bandId'], name, rounds[0] if current else None,
+                           tuple(rounds[1:] if current else rounds), bool(rules))
 
 
 def _race_times(request, season):

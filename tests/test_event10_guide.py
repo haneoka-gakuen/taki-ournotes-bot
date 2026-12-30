@@ -345,7 +345,7 @@ class Event10BonusTests(unittest.TestCase):
         groups = full_bonus_targets(changed, range(1, 6), 10)
         self.assertNotEqual(groups[2, 'band'], groups[3, 'band'])
 
-    def test_renderer_shows_each_band_and_attribute_once(self):
+    def test_renderer_shows_each_band_and_verified_all_attribute_once(self):
         canvas = Mock(y=0)
         canvas.data.event = {'id': '10', 'effects': effect_set()}
         canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
@@ -356,9 +356,52 @@ class Event10BonusTests(unittest.TestCase):
             _bonus_rows(canvas)
         self.assertFalse(any(str(call.args[3]).endswith('ALL') for call in fit.call_args_list))
         self.assertEqual(canvas.art.call_count, 5)
-        self.assertEqual(canvas.data.attribute.call_count, 5)
+        canvas.data.attribute.assert_not_called()
+        self.assertEqual([call.args[0] for call in canvas.attribute_mark.call_args_list], [99])
         attr.assert_not_called()
         band.assert_not_called()
+
+    def test_renderer_retains_partial_attribute_groups(self):
+        canvas = Mock(y=0)
+        effects = [row for row in effect_set()
+                   if row['raw']['_cardType'] != 5]
+        canvas.data.event = {'id': '10', 'effects': effects}
+        canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
+        with patch('ournotes_bot.rendering.activity_infographic.wash'), \
+             patch('ournotes_bot.rendering.activity_infographic.fit'), \
+             patch('ournotes_bot.rendering.activity_infographic.attribute') as attr:
+            _bonus_rows(canvas)
+        self.assertEqual([call.args[1] for call in attr.call_args_list], [1, 2, 3, 4])
+        canvas.attribute_mark.assert_not_called()
+
+    def test_all_attribute_uses_pinned_live_mark_and_packaged_fallback(self):
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
+        from ournotes_bot.sources.haneoka.catalog_assets import attribute_url, live_attribute_url
+        from ournotes_bot.rendering.guide_canvas import InfographicCanvas
+        from ournotes_bot.domain.regions import REGIONS
+        release = 'r-'+'1'*20
+        path = ('runtime/unity/Assets/AddressableResources/UI/Atlas/FixUiSpriteAtlas.spriteatlasv2/'
+                'sp_icon_live_music_type_99--Sprite--7014312281891175280.png')
+        identity = {'server': 'jp', 'releaseId': release}
+        marks = {'sp_icon_live_music_type_99.png': path}
+        data = InfographicData({}, None, (), None, identity, marks)
+        url = data.attribute(99)
+        self.assertEqual(url, f'https://haneoka.org/runtime/jp/{path.removeprefix("runtime/")}?release={release}')
+        self.assertEqual(attribute_url(marks, 99, release), '')
+        self.assertEqual(live_attribute_url({'sp_icon_live_music_type_99.png': path.replace('_99--', '_1--')},
+                                            99, release), '')
+        self.assertEqual(live_attribute_url(marks, True, release), '')
+        # Unavailable dynamic artwork reuses the same statically reviewed mark.
+        load = Mock(return_value=None)
+        canvas = InfographicCanvas(data, load, REGIONS['jp'])
+        try:
+            with patch('ournotes_bot.rendering.guide_canvas.attribute') as fallback:
+                canvas.attribute_mark(99, 10, 50, 68)
+                canvas.paint_artwork()
+                load.assert_called_once_with(url, (68, 68))
+                fallback.assert_called_once_with(canvas, 99, 10, 50, 68)
+        finally:
+            canvas.image.close()
 
     def test_home_spot_asset_is_release_pinned_and_narrow(self):
         from ournotes_bot.sources.haneoka.catalog_assets import asset_url
@@ -605,13 +648,15 @@ class Event10BonusTests(unittest.TestCase):
             worker = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
                 source=source, render=render, clock=clock)
             store = worker.stores['tw']
-            # Old generated JPEG and v2 marker migrate once; curated PNGs stay authoritative.
+            # A previous generated layout migrates once; curated PNGs stay authoritative.
             store.observe(period)
-            store.publish(period, old)
+            store.publish(period, old, revision=['tracker-old', source_module.scoring_pin_revision(),
+                          'challenge-rewards-3'], capture_identity=data.identity)
             self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
             record = json.loads(store.generated_revision.read_text())
             self.assertEqual(record['capture'], data.identity)
             self.assertEqual(record['revision'][0], 'tracker-old')
+            self.assertEqual(record['revision'][2], 'challenge-rewards-4')
             self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
             self.assertEqual(source.capture.call_count, 1)
             # Tracker and captured releases can differ. This must not itself trigger a retry.

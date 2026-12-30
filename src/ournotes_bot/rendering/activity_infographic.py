@@ -190,19 +190,15 @@ def _bonus_rows(c):
                     c.draw_card(details, x, y, width, height, f'#{entry.id}')
         else:
             center = 380 if all(roles.values()) else 190 if roles[MEMBER] else 530
-            if target[0] in ('band-all', 'attribute-all'):
+            if target[0] == 'attribute-all':
+                # full_bonus_targets proves the complete, unconstrained axis
+                # and equal full rank curves. Use the existing game ALL mark.
+                c.attribute_mark(99, center-34, cy, 68)
+            elif target[0] == 'band-all':
                 for j, entry in enumerate(sorted(roles[MEMBER] or roles[SUPPORT], key=lambda row: row.id)):
                     cx = center+(j-2)*(130 if all(roles.values()) else 56)
-                    if target[0] == 'band-all':
-                        w = 121 if all(roles.values()) else 54
-                        c.art(bands[str(entry.id)].get('logo') or entry.image, cx-w//2, cy-42, w, 84, fallback=entry.name)
-                    else:
-                        size = 68 if all(roles.values()) else 50
-                        url = c.data.attribute(entry.id)
-                        if url:
-                            c.artwork.append((url, (size, size), cx-size//2, cy-size//2, 0, ''))
-                        else:
-                            attribute(c, entry.id, cx-size//2, cy, size)
+                    w = 121 if all(roles.values()) else 54
+                    c.art(bands[str(entry.id)].get('logo') or entry.image, cx-w//2, cy-42, w, 84, fallback=entry.name)
             elif target[0] == 'band':
                 entry = (roles[MEMBER] or roles[SUPPORT])[0]
                 band_mark(c, entry.name, center-92, cy, 184, 76, entry.id)

@@ -61,9 +61,9 @@ def cutoff_changes(scores, start, end, region):
     dates = clock(start, region, '%m/%d') != clock(end, region, '%m/%d')
     rows = tuple((_interval(a, b, region, dates, seconds=seconds),
                   *(changes[b, a].get(p, '—') for p in scores)) for b, a in intervals)
-    title = '相邻观测 · AP 变化'
+    title = '相邻观测　AP 变化'
     if len(changes) > MAX_INTERVALS:
-        title += f' · 最近 {MAX_INTERVALS} 段'
+        title += f'　最近 {MAX_INTERVALS} 段'
     return (Block(title, ('观测区间', *(f'T{p}' for p in scores)), rows),)
 
 
@@ -134,9 +134,9 @@ def player_tables(frames, selected, region, *, include_all, intervals, race=Fals
                     valid = not a.truncated and b.stamp-a.stamp <= MAX_PAIR
                     changes.append(signed(right-left if valid and None not in (left, right) else None))
                 rows.append((_interval(a.stamp, b.stamp, region, dates), *changes))
-            title = '相邻观测 · AP 变化'
+            title = '相邻观测　AP 变化'
             if len(frames) > MAX_INTERVALS+1:
-                title += f' · 最近 {MAX_INTERVALS} 段'
+                title += f'　最近 {MAX_INTERVALS} 段'
             blocks.append(Block(title, ('观测区间', *(row[0] for row in summary[i:j])), tuple(reversed(rows))))
     if race and (detail or reference):
         target_label = next((row[0] for k, row in zip(keys, summary) if k == reference), '指定玩家')

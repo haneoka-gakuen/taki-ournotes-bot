@@ -10,6 +10,29 @@ logger = logging.getLogger(__name__)
 _MIB = 1024 * 1024
 
 
+def low_sheet_headroom():
+    """Defer optional sheet retries near a Linux memory limit. Ignore reclaimable file cache."""
+    if sys.platform != 'linux':
+        return False
+    try:
+        relative = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
+                        if line.startswith('0::/'))
+        if '..' in Path(relative).parts:
+            return False
+        root = Path('/sys/fs/cgroup') / relative.lstrip('/')
+        limits = [(root / k).read_text().strip() for k in ('memory.high', 'memory.max')]
+        limit = min((int(v) for v in limits if v.isdecimal()), default=0)
+        if not limit:
+            return False
+        stats = dict(line.split() for line in (root / 'memory.stat').read_text().splitlines())
+        used = sum(int(stats[k]) for k in ('anon', 'shmem', 'kernel'))
+        # Reserve room for a full sheet, crop, encoder, captured game data
+        # and foreground work. Do not charge the filesystem cache twice.
+        return limit - used < 384 * _MIB
+    except (OSError, ValueError, KeyError, StopIteration):
+        return False
+
+
 class _Mallinfo2(ctypes.Structure):
     # glibc malloc.h. The older mallinfo uses int fields and is not compatible.
     _fields_ = [(name, ctypes.c_size_t) for name in (

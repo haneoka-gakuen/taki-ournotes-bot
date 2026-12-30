@@ -1,4 +1,5 @@
 """Synthetic skill forms: complete authored readings, not unreleased card data."""
+from copy import deepcopy
 from dataclasses import replace
 import re
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 from PIL import ImageDraw
 
+from ournotes_bot.application.member_html import _skill
 from ournotes_bot.data import Card, Skill
 from ournotes_bot.rendering.card_detail_layout import render as render_pillow
 
@@ -15,6 +17,8 @@ from ournotes_bot.rendering.member_html.skills import (
 )
 from ournotes_bot.rendering.member_html.sheet import make
 from ournotes_bot.rendering.support_detail_html import _detail_rows
+from ournotes_bot.sources.haneoka.catalog_records import skill_record
+from ournotes_bot.sources.haneoka.catalog_text import description
 
 
 def skill_sheet_model(band):
@@ -43,6 +47,40 @@ def skill_sheet_model(band):
                         ("队长", "leader"), ("演出", "live"), ("激奏", "gekisou")), 1)])
 
 
+def fes_leader(skill_id):
+    """Public Fes leader 77/78 numeric identity; synthetic localized templates."""
+    band, color, begin, group, cumulative, condition_id, target, color_target = (
+        ("MyGO!!!!!", "绀碧", 531, 26, 10, 30, 3, 9) if skill_id == 77 else
+        ("Ave Mujica", "紫苑", 541, 182, 75, 174, 4, 12))
+    value = "{effects[0].value/100:F1}%"
+    cap = "{effects[0].value * effects[0].cCon.maxCount/100:F1}%"
+    color_value = "{effects[1].value/100:F1}%"
+    ja = f"{band}メンバー1人ごとに全員の全パラメータ{value}UP (最大{cap}) さらに{color}のメンバーは{color_value}UP"
+    en = f"Each other {band} member gives all members {value} (Max. {cap}) and {color} members {color_value}"
+    zh = f"每编入1名除自身外的{band}成员，全体成员的全部能力值提升{value} (最高{cap}) 并且{color}成员的全部能力值提升{color_value}"
+    effects = []
+    for level, amount in enumerate((650, 725, 800, 900, 1150), 1):
+        effects.extend([
+            dict(level=level, effectId=begin + level - 1, effectType=1500, effectValue=amount,
+                 conditionGroup=group, cumulativeConditionId=cumulative, targetIds=[]),
+            dict(level=level, effectId=begin + level + 4, effectType=1000, effectValue=700,
+                 targetIds=[color_target]),
+        ])
+    skill = dict(id=skill_id, skillName=["隊長", "Leader", "", "队长"],
+                 description=[ja, en, "", zh], effects=effects, icon="icon_skill_test.png")
+    refs = {
+        "conditionSets": {group: {"raw": {"_group": group, "_conditionIds": [condition_id]}}},
+        "conditions": {condition_id: {"raw": {"_conditionValues": [], "_conditionTargetIDs": [target]}}},
+        "cumulativeConditions": {cumulative: {"raw": {
+            "_conditionValues": [1], "_conditionTargetIDs": [target], "_maxCumulativeCount": 4,
+        }}},
+        "targets": {target: {"raw": {"_bandID": 1 if skill_id == 77 else 2},
+                             "name": [band, band, "", band]},
+                    color_target: {"raw": {"_cardType": 2 if skill_id == 77 else 5}}},
+    }
+    return skill, refs
+
+
 class MemberSkillDetailsTests(unittest.TestCase):
     def setUp(self):
         self.leader = [f'每编入1名除自身外的测试团成员，\n全体成员的全部能力值提升{a}%\n(最高{b}%) 并且翡翠成员的全部能力值提升{c}%'
@@ -62,6 +100,91 @@ class MemberSkillDetailsTests(unittest.TestCase):
         self.assertEqual(contextual_clauses(changing, 'leader')[-1]['values'], [f'{i}.0%' for i in range(1, 6)])
         inconsistent = list(self.leader); inconsistent[2] = inconsistent[2].replace('翡翠', '紫苑')
         self.assertIsNone(contextual_clauses(inconsistent, 'leader'))
+
+    def test_fes_level2_source_precision_flows_to_both_detail_renderers(self):
+        for skill_id in (77, 78):
+            skill, refs = fes_leader(skill_id)
+            jp = {**skill, "description": [skill["description"][0]], "skillName": [skill["skillName"][0]]}
+            intl = deepcopy(skill)
+            band = 1 if skill_id == 77 else 2
+            for server, base, peer in (("jp", jp, intl), ("intl", intl, intl)):
+                with self.subTest(skill_id=skill_id, server=server):
+                    levels = [skill_record("leaderSkill", base, peer, refs, refs, level) for level in range(1, 6)]
+                    self.assertTrue(all(ok for _, ok, _ in levels))
+                    for locale in ("ja", "en", "zh"):
+                        actual = [re.findall(r"\d+(?:\.\d+)?%", item.localized["description"][locale])
+                                  for item, _, _ in levels]
+                        self.assertEqual(actual, [
+                            ["6.5%", "26.0%", "7.0%"], ["7.25%", "29.0%", "7.0%"],
+                            ["8.0%", "32.0%", "7.0%"], ["9.0%", "36.0%", "7.0%"],
+                            ["11.5%", "46.0%", "7.0%"],
+                        ])
+                        direct = _skill("leader", "队长", base, {"resolvedSkills": {"leader": peer}},
+                                        (refs, refs), locale, band, lambda name, path: name)
+                        self.assertRegex(direct["sourceTexts"][1], r"7\.25%")
+                        self.assertNotIn("7.2%", direct["sourceTexts"][1])
+                    model = skill_sheet_model(band)
+                    model["skills"] = [_skill("leader", "队长", base, {"resolvedSkills": {"leader": peer}},
+                                              (refs, refs), "zh", band, lambda name, path: name)]
+                    markup = make(model)["markup"]
+                    self.assertIn("7.25%", markup)
+                    self.assertIn("29.0%", markup)
+                    self.assertNotIn("7.2%", markup)
+                    card = Card(93 if skill_id == 77 else 94, 900, "测试卡", "测试角色", "测试团",
+                                4, 1, 100, 100, 100, "", "", "", "",
+                                skills=(levels[-1][0],),
+                                catalog={"skill_levels": [[item.localized["description"] for item, _, _ in levels]]})
+                    painted = []
+                    original = ImageDraw.ImageDraw.text
+                    def capture(draw, xy, value, *args, **kwargs):
+                        painted.append(str(value))
+                        return original(draw, xy, value, *args, **kwargs)
+                    with patch.object(ImageDraw.ImageDraw, "text", capture):
+                        render_pillow(card, load=lambda *args, **kwargs: None)
+                    self.assertIn("7.25%", painted)
+                    self.assertIn("29.0%", painted)
+                    self.assertNotIn("7.2%", painted)
+
+    def test_fes_level2_precision_is_exact_and_fallback_local(self):
+        skill, refs = fes_leader(77)
+        def render(candidate, *, kind="leaderSkill", level=2):
+            result, complete, _ = skill_record(kind, candidate, None, refs, refs, level)
+            self.assertTrue(complete)
+            return result.localized["description"]
+
+        # Explicit F2 should survive unchanged, as should generic rounded F1.
+        original = render(skill)
+        f2 = deepcopy(skill)
+        f2["description"] = [t.replace("{effects[0].value/100:F1}", "{effects[0].value/100:F2}")
+                             for t in f2["description"]]
+        self.assertEqual(render(f2), original)
+        for field, value in (("effectId", 900), ("effectType", 1000), ("effectValue", 735)):
+            altered = deepcopy(skill)
+            altered["effects"][2][field] = value
+            with self.subTest(field=field):
+                self.assertNotIn("7.25%", render(altered)["ja"])
+        wrong_id = deepcopy(skill)
+        wrong_id["id"] = 999
+        self.assertIn("7.2%", render(wrong_id)["ja"])
+        self.assertIn("7.2%", render(skill, kind="liveSkill")["ja"])
+        lv3 = deepcopy(skill)
+        lv3["effects"][4]["effectValue"] = 725
+        self.assertIn("7.2%", render(lv3, level=3)["ja"])
+        self.assertEqual(description("{effects[0].value/100:F1}", {"effects": [{"value": 725}]}),
+                         ("7.2", True))
+        reordered = deepcopy(skill)
+        reordered["effects"][2], reordered["effects"][3] = reordered["effects"][3], reordered["effects"][2]
+        reordered["effects"][2]["effectValue"] = 725
+        reordered["description"] = [t.replace("effects[0]", "EFFECT").replace("effects[1]", "effects[0]")
+                                    .replace("EFFECT", "effects[1]") for t in reordered["description"]]
+        readings = re.findall(r"\d+(?:\.\d+)?%", render(reordered)["zh"])
+        self.assertEqual(readings, ["7.25%", "29.0%", "7.2%"])
+        # A failed Chinese template falls back to corrected Japanese without dropping precision.
+        fallback = deepcopy(skill)
+        fallback["description"][3] = "{unrecognized}"
+        result = render(fallback)
+        self.assertEqual(result["zh"], result["ja"])
+        self.assertIn("7.25%", result["zh"])
 
     def test_decimal_is_not_split_across_a_line(self):
         self.assertIn('<span class="keep">1.25%</span>', signed_text('得分提升1.25%'))

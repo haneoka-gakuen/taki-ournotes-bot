@@ -176,19 +176,22 @@ def _history(reader, answer, profile):
     raise PublicQueryError('no_history', '暂无符合条件的活动 PT 榜记录。')
 
 
-def _frames(reader, event, targets, start):
+def _frames(reader, event, targets, start, end):
     last = targets[0].observed_ms
     rows = {e.profile: _entry(e) for e in targets}
     if len(rows) != len(targets) or any(e.observed_ms != last for e in targets):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
     store = getattr(reader.repository, 'point_experiment', None)
-    frames = store.frames(event, rows, last, start=start, include_all=reader.request.include_all) if store else []
+    past_race = reader.request.mode == 'race' and end < last
+    frames = store.frames(event, rows, min(end, last), start=start,
+                          include_all=past_race or reader.request.include_all) if store else []
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
         if any(k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
                for k, v in rows.items()):
             frames = []
-    frames.append(Frame(last, rows, False))
+    if not past_race:
+        frames.append(Frame(last, rows, False))
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}
     for i in range(len(frames)-1, -1, -1):
@@ -249,17 +252,19 @@ def _execute(reader):
     start, end = period.start, last
     if r.mode in ('race', 'duel', 'rest', 'activity'):
         start, end = bounds(r, period, last, default=60 if r.mode in ('race', 'duel') else 1440)
-    frames = [f for f in _frames(reader, event, targets, start) if f.stamp <= end]
+    frames = [f for f in _frames(reader, event, targets, start, end) if f.stamp <= end]
     if not frames or r.mode in ('race', 'duel', 'rest', 'activity') and len(frames) < 2:
         raise PublicQueryError('no_history', '暂无该时段的连续 PT 观测。')
     if r.mode == 'race':
-        selected = {e.position: e.profile for e in targets if e.position and e.position <= 10}
+        finish = frames[-1]
+        selected = {e.position: key for key, e in finish.rows.items() if e.position and e.position <= 10}
+        if not selected:
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=True,
                                race=True, reference=ref, detail=True)
-        finish = frames[-1]
-        # The selected public players belong to the current frame only.
+        # Historical frame keys can be anonymous. They are for comparison only.
         owners = {(p, last): Occupant(key, finish.rows[key], last) for p, key in selected.items()
-                  if finish.stamp == last and key in finish.rows}
+                  if finish.stamp == last}
         return _report(answer, 'PT 前十竞速', finish.stamp, with_players(blocks, frames, selected, owners),
                        r.window.label(60))
     if r.mode == 'duel':

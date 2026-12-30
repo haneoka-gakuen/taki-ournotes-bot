@@ -6,6 +6,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from io import BytesIO
+from time import monotonic
 
 from PIL import Image
 
@@ -15,7 +16,7 @@ from ..domain.regions import REGIONS
 from ..rendering.event_cutoff_visuals import load_artwork
 from ..rendering.ranking_header import decorate_watch
 from ..rendering.ranking_html_assets import artwork_time
-from ..rendering.ranking_profiles import roster_profiles
+from ..rendering.ranking_profiles import ProfileBudget, roster_profiles
 from ..rendering.player_watch import build_watch, paginate, periods, profiles, report_profiles
 from ..sources.haneoka.arena_profiles import profile_pages, profile_thumbnail
 from ..sources.haneoka.ranking_art import cards_for
@@ -29,7 +30,11 @@ def _thumbnails(answer):
         groups = (profile_pages(answer.region, d.get('profileCard'))
                   for d in (*profiles(answer), *report_profiles(answer)))
         references = ((urls[0], None, urls) for urls in groups if urls)
-        _, photos = roster_profiles(files, answer.region, references, profile_thumbnail, True, lambda: None)
+        budget = ProfileBudget()
+        # HTML capture stops five seconds before delivery. Leave drawing time as well.
+        budget.deadline = monotonic() + max(0, artwork_time(8) - 5)
+        _, photos = roster_profiles(files, answer.region, references, profile_thumbnail, True,
+                                    lambda: None, budget)
         return {first: files[path] for (first, _), path in photos.items()}
 
     urls = tuple(dict.fromkeys(urls[0] for detail in profiles(answer)

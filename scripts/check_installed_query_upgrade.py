@@ -8,7 +8,8 @@ import importlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import posixpath
 import sys
 import tempfile
 
@@ -18,7 +19,9 @@ def _check_agent_inventory(source, installed, code_files, query_code_files):
     def modules(package):
         assert package.is_dir(), f"missing package directory: {package}"
         root = package / "agent"
-        assert not root.is_symlink() and root.resolve().is_relative_to(package.resolve()), "invalid Agent directory"
+        roots = [p.name for p in package.iterdir() if p.name.casefold() == "agent"]
+        assert roots == ["agent"] and root.is_dir() and not root.is_symlink(), f"invalid Agent directory: {root}"
+        assert root.resolve() == package.resolve() / "agent", f"invalid Agent directory: {root}"
         names = set()
         for path in root.rglob("*"):
             assert not path.is_symlink() and path.resolve().is_relative_to(root.resolve()), f"invalid Agent path: {path}"
@@ -30,15 +33,19 @@ def _check_agent_inventory(source, installed, code_files, query_code_files):
     assert not expected - actual, f"missing installed Agent files: {sorted(expected - actual)}"
     assert not actual - expected, f"unexpected installed Agent files: {sorted(actual - expected)}"
 
+    assert "agent/__init__.py" in expected, "missing Agent package initializer"
+
     # Backend reads both inventories relative to application/, including ../ paths.
     def agent_entries(names):
         for name in names:
             base = installed.resolve()
-            assert not Path(name).anchor and "\\" not in name, f"invalid inventory path: {name}"
+            assert not PureWindowsPath(name).anchor and "\\" not in name, f"invalid inventory path: {name}"
             path = (base / "application" / name).resolve()
             assert path.is_relative_to(base), f"inventory path outside package: {name}"
-            if path.is_relative_to(base / "agent"):
-                yield path.relative_to(base).as_posix()
+            # resolve() may silently correct spelling on case-insensitive filesystems.
+            entry = posixpath.normpath("application/" + name)
+            if entry.partition("/")[0].casefold() == "agent" or path.is_relative_to(base / "agent"):
+                yield entry
 
     listed = set()
     for name in agent_entries(code_files):

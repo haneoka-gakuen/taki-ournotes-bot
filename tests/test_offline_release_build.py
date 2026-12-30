@@ -395,8 +395,11 @@ class OfflineBuildTests(unittest.TestCase):
                 (package / "application").mkdir(parents=True)
                 (package / "domain").mkdir()
                 (package / "domain/chat_images.py").touch()
+                (package / "agent").mkdir()
+                (package / "agent/__init__.py").touch()
             shared = ("../domain/chat_images.py",)
-            _check_agent_inventory(source, installed, shared, shared)
+            base = shared + ("../agent/__init__.py",)
+            _check_agent_inventory(source, installed, base, shared)
             names = ("../agent/task.py", "../agent/sub/task.py")
             for package in (source, installed):
                 (package / "agent/sub").mkdir(parents=True)
@@ -404,9 +407,9 @@ class OfflineBuildTests(unittest.TestCase):
                     (package / "application" / name).touch()
                 if package == source:
                     with self.assertRaisesRegex(AssertionError, "missing installed Agent files"):
-                        _check_agent_inventory(source, installed, shared, shared)
+                        _check_agent_inventory(source, installed, base, shared)
 
-            full = shared + names
+            full = base + names
             _check_agent_inventory(source, installed, full, shared)
             for code, query, error in (
                 (full + ("../../agent/extra.py",), shared, "inventory path outside package"),
@@ -415,6 +418,9 @@ class OfflineBuildTests(unittest.TestCase):
                 (full + ("../agent/old.py",), shared, "stale Agent entry"),
                 (full + ("../agent/./task.py",), shared, "duplicate Agent entry"),
                 (full, shared + names[-1:], "Agent entry in QUERY_CODE_FILES"),
+                (full[:-1] + ("../Agent/sub/task.py",), shared, "stale Agent entry"),
+                (full[:-1] + ("../agent/sub/TASK.py",), shared, "stale Agent entry"),
+                (full, shared + ("../Agent/task.py",), "Agent entry in QUERY_CODE_FILES"),
             ):
                 with self.subTest(error=error), self.assertRaisesRegex(AssertionError, error):
                     _check_agent_inventory(source, installed, code, query)
@@ -422,6 +428,24 @@ class OfflineBuildTests(unittest.TestCase):
             (installed / "agent/sub/task.py").write_bytes(b"old_revision = True\n")
             with self.assertRaisesRegex(AssertionError, "different installed Agent file.*agent/sub/task.py"):
                 _check_agent_inventory(source, installed, full, shared)
+
+    def test_installed_agent_requires_a_real_package_on_both_sides(self):
+        for shape in ("absent", "file", "no_init", "wrong_case"):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as temporary:
+                source, installed = Path(temporary) / "src", Path(temporary) / "installed"
+                for package in (source, installed):
+                    package.mkdir()
+                    root = package / "agent"
+                    if shape == "file":
+                        root.touch()
+                    elif shape == "no_init":
+                        root.mkdir()
+                    elif shape == "wrong_case":
+                        (package / "Agent").mkdir()
+                        (package / "Agent/__init__.py").touch()
+                code = ("../agent/__init__.py",) if shape == "wrong_case" else ()
+                with self.assertRaisesRegex(AssertionError, "invalid Agent directory|missing Agent package initializer"):
+                    _check_agent_inventory(source, installed, code, ())
 
     def test_working_tree_and_stale_build_files_cannot_enter_commit_bundle(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -507,6 +531,40 @@ class OfflineBuildTests(unittest.TestCase):
                 patch.object(builder, "run", side_effect=AssertionError("unexpected build or download")):
             with self.assertRaisesRegex(SystemExit, module):
                 builder.build(Path(directory))
+
+    def test_release_inventory_uses_the_paired_source_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            package = root / 'src/ournotes_bot/agent'
+            package.mkdir(parents=True)
+            (package / '__init__.py').touch()
+            (package / '规则.py').touch()
+            names = ['ournotes_bot/agent/__init__.py', 'ournotes_bot/agent/规则.py']
+            for source in (False, True):
+                entries = [('release/src/' if source else '') + name for name in names]
+                check_release_artifact.check_agent_modules(entries, source=source, source_root=root)
+                with self.assertRaisesRegex(ValueError, 'Agent modules differ'):
+                    check_release_artifact.check_agent_modules(entries[:1], source=source, source_root=root)
+
+    def test_release_checks_only_regular_package_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = Path(folder) / 'fixture.whl'
+            for name in ('pkg/../module.py', 'pkg\\module.py', '/module.py'):
+                with self.subTest(name=name):
+                    with zipfile.ZipFile(wheel, 'w') as archive:
+                        entry = zipfile.ZipInfo(name)
+                        entry.filename = name  # Preserve the raw spelling on Windows.
+                        archive.writestr(entry, '')
+                    with self.assertRaisesRegex(ValueError, 'invalid release member'):
+                        check_release_artifact.check(wheel)
+            tar = Path(folder) / 'fixture.tar.gz'
+            with tarfile.open(tar, 'w:gz') as archive:
+                member = tarfile.TarInfo('fixture/src/module.py')
+                member.type = tarfile.SYMTYPE
+                member.linkname = 'another.py'
+                archive.addfile(member)
+            with self.assertRaisesRegex(ValueError, 'invalid release member'):
+                check_release_artifact.check(tar)
 
     def test_changed_tracked_source_is_rejected_before_build_or_download(self):
         with patch.object(builder, "require_target"), \

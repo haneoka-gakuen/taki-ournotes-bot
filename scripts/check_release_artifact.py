@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import stat
 import sys
 import tarfile
 import zipfile
@@ -55,9 +56,9 @@ SDIST_REQUIRED = SDIST_BUILD_JSON | {
 MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mp3"}
 
 
-def check_agent_modules(names, *, source):
+def check_agent_modules(names, *, source, source_root):
     """Compare full package paths. A same-named module elsewhere is not a substitute."""
-    package = Path(__file__).resolve().parents[1] / "src" / "ournotes_bot"
+    package = source_root / "src" / "ournotes_bot"
     expected = {p.relative_to(package).as_posix() for p in (package / "agent").rglob("*.py") if p.is_file()}
     if "agent/__init__.py" not in expected:
         raise ValueError("missing Agent package in release source")
@@ -69,24 +70,35 @@ def check_agent_modules(names, *, source):
         if parts[:2] != ("ournotes_bot", "agent") or not name.endswith(".py"):
             continue
         module = "/".join(parts[1:])
-        if module in found or ".." in parts:
+        if module in found:
             raise ValueError(f"ambiguous Agent module: {name}")
         found.add(module)
     if expected != found:
         raise ValueError(f"Agent modules differ: missing={sorted(expected - found)}, extra={sorted(found - expected)}")
 
 
-def check(path: Path) -> None:
+def _member_name(name, regular):
+    path = PurePosixPath(name)
+    if (not regular or not path.parts or path.is_absolute() or ".." in path.parts
+            or "\\" in name or ":" in path.parts[0] or name != path.as_posix()):
+        raise ValueError(f"invalid release member: {name}")
+    return name
+
+
+def check(path: Path, *, source_root=None) -> None:
     if path.name.endswith(".whl"):
         with zipfile.ZipFile(path) as archive:
-            names = archive.namelist()
+            names = [_member_name(entry.orig_filename, stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG))
+                     for entry in archive.infolist() if not entry.is_dir()]
     elif path.name.endswith(".tar.gz"):
         with tarfile.open(path, "r:gz") as archive:
-            names = [member.name for member in archive.getmembers() if member.isfile()]
+            names = [_member_name(entry.name, entry.isfile()) for entry in archive if not entry.isdir()]
     else:
         raise ValueError("unsupported release archive")
 
-    check_agent_modules(names, source=path.name.endswith(".tar.gz"))
+    # Offline builds must use the same clean export as the wheel builder.
+    check_agent_modules(names, source=path.name.endswith(".tar.gz"),
+                        source_root=source_root or Path(__file__).resolve().parents[1])
     aliases = False
     code = False
     documents: set[str] = set()

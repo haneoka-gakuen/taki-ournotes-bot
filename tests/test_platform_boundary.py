@@ -60,10 +60,18 @@ class PlatformBoundaryTests(unittest.TestCase):
             from ournotes_bot.data import Song, SongRepository
             assert 'ournotes_bot.domain.chat_images' in sys.modules
             assert 'ournotes_bot.domain.chat' not in sys.modules
+            from ournotes_bot.application.diagnostics import Diagnostics
+            try:
+                Diagnostics.chat_metadata('persona', dict(reason='invalid', persona_version=''))
+            except ValueError as exc:
+                assert str(exc) == 'chat_persona_data'
+            else:
+                raise AssertionError('invalid persona reason accepted')
             read=Path.read_bytes
             def query_digest(path):
-                if 'agent' in path.parts or path.name in {'chat.py','model_runtime.py','chat_agent.py','personal_runtime.py','persona.py','haneoka_link.py',
-                                  'haneoka_group_link.py'}:
+                if (path.is_relative_to(Path(bootstrap.__file__).resolve().parents[1] / 'agent')
+                        or path.name in {'chat.py','model_runtime.py','chat_agent.py','personal_runtime.py','persona.py','haneoka_link.py',
+                                  'haneoka_group_link.py'}):
                     raise AssertionError('personal digest read: '+path.name)
                 return read(path)
 

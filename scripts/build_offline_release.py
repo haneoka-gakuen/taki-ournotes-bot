@@ -75,7 +75,7 @@ def build(output: Path, *, capture_query_plan: bool = False):
         if len(application) != 1:
             raise SystemExit("Expected one application wheel")
         from scripts.check_release_artifact import check
-        check(application[0])
+        check(application[0], source_root=source)
         version = application[0].name.split("-")[1]
         requirements = lock.read_text(encoding="utf-8") + "\ntaki-ournotes-bot==" + version + " --hash=sha256:" + digest(application[0]) + "\n"
         (staging / "requirements.lock").write_text(requirements, encoding="utf-8")

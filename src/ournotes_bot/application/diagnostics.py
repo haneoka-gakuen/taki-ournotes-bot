@@ -120,8 +120,10 @@ class Diagnostics:
                     raise ValueError('chat_persona_data')
             else:
                 # Query-only backends share diagnostics but never need the fallback persona.
+                if reason not in _PERSONA_FALLBACKS:
+                    raise ValueError('chat_persona_data')
                 from ..domain.chat import PERSONA_VERSION
-                if reason not in _PERSONA_FALLBACKS or version!=PERSONA_VERSION:
+                if version!=PERSONA_VERSION:
                     raise ValueError('chat_persona_data')
             return json.dumps(data)
         if kind=='provider_chat':

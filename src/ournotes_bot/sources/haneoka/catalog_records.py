@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
+import re
 
 from ...data import Card, Chart, Skill, Song, SupportCard
 from .catalog_assets import asset_url, attribute_url
@@ -71,6 +72,22 @@ def _prepare_skill(jp, other, jp_refs, other_refs):
     return names, templates, refs
 
 
+def _skill_description(kind, skill, template, refs, locale, level):
+    # Official correction 2026-12-29: Fes leaders 77/78 Lv.2 display 7.25%
+    # per teammate, not the rounded F1 reading. Use the same-release value and
+    # its exact effect identity; leave the cap, other effects and F1 untouched.
+    if kind in ("leader", "leaderSkill") and level == 2 and type(skill.get("id")) is int:
+        effect_id = {77: 532, 78: 542}.get(skill.get("id"))
+        if effect_id is not None:
+            rows = [effect for effect in skill["effects"] if effect.get("level") == level]
+            for index, row in enumerate(rows):
+                identity = (row.get("effectId"), row.get("effectType"), row.get("effectValue"))
+                if identity == (effect_id, 1500, 725) and all(type(value) is int for value in identity):
+                    token = rf"(\{{\s*effects\[{index}\]\.value\s*/\s*100\s*:F)1(\s*\}})"
+                    template = re.sub(token, r"\g<1>2\g<2>", template)
+    return description(template, effect_context(skill, refs, locale, level))
+
+
 def _render_skill(kind, jp, prepared, level):
     names, templates, refs = prepared
     descriptions, complete, chinese_language = {}, True, "ja/en"
@@ -81,13 +98,13 @@ def _render_skill(kind, jp, prepared, level):
             continue
         actual_locale = next((key for key, i in LANGUAGES.items() if i == selected), "ja")
         try:
-            value, valid = description(templates[selected], effect_context(jp, refs, actual_locale, level))
+            value, valid = _skill_description(kind, jp, templates[selected], refs, actual_locale, level)
         except (ValueError, KeyError, TypeError, IndexError):
             value, valid = UNKNOWN, False
         if not valid and selected != 0 and templates and templates[0]:
             selected = 0
             try:
-                value, valid = description(templates[0], effect_context(jp, refs, "ja", level))
+                value, valid = _skill_description(kind, jp, templates[0], refs, "ja", level)
             except (ValueError, KeyError, TypeError, IndexError):
                 value, valid = UNKNOWN, False
         descriptions[locale] = value

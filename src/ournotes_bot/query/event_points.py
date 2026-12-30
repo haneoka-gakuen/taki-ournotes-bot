@@ -130,7 +130,7 @@ def _read_history(client, event, targets, deadline, history, errors, preloaded):
                 history[p].clear()
 
 
-def _recover_chart(client, event, pages, timelines, history):
+def _recover_chart(client, event, pages, timelines, history, *, borrow_cache):
     """Recover missing lines independently, without changing current values."""
     if not event.start_ms <= client.clock() * 1000 < event.end_ms:
         return
@@ -150,7 +150,10 @@ def _recover_chart(client, event, pages, timelines, history):
             row.setdefault(at, value)
         if isinstance(timeline, PublicQueryError):
             failed.append(p)
-    if failed and hasattr(client, 'prior_point_samples'):
+    # Borrow expired cache only as a last resort for an otherwise unusable chart.
+    if any(sum(v is not None for v in row.values()) >= 2 for row in history.values()):
+        return
+    if borrow_cache and failed and hasattr(client, 'prior_point_samples'):
         for p, samples in client.prior_point_samples(event, failed).items():
             for at, value in samples:
                 history[p].setdefault(at, value)
@@ -205,7 +208,8 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
         targets = [p for p in (*current, *missing) if p not in recorded]
         _read_history(client, event, targets, deadline, history, errors, timelines)
         if missing and event.point_ranking_status == 'collecting':
-            _recover_chart(client, event, pages, timelines, {p: history[p] for p in missing})
+            _recover_chart(client, event, pages, timelines, {p: history[p] for p in missing},
+                           borrow_cache=chart and not current)
         # Never promote recovered scores to the current window or replay predictions on them.
         load = getattr(source, 'point_observations', None)
         if load:

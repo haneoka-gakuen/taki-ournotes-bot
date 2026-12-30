@@ -346,7 +346,7 @@ Object.assign(eventValues,{
  tool_arguments_invalid:'参数无效',knowledge_context_unavailable:'无法沿用原资料范围',
  story_scope_mismatch:'剧情范围不符',story_handle_unissued:'未提供剧情候选',invalid_argument:'参数无效',
  knowledge_read:'续读知识库',calculate:'数值计算',song_analysis:'乐曲分析',story_search:'剧情搜索',
- story_read:'读取剧情',catalog_info:'活动日程',
+ story_read:'读取剧情',guide_search:'攻略目录搜索',guide_read:'读取 Haneoka 攻略',catalog_info:'活动日程',
 });
 const eventText=value=>eventValues[value];
 eventValues.chat_service_pacing_limit='当前已释放额度不足，剩余额度将分时释放';

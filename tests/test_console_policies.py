@@ -4183,55 +4183,365 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for prompt in ('帮我登录羽丘查未读通知', '上次咱群是谁转的停服公告？', '网站登录密码怎么改？'):
             self.assertFalse(site_page_hint(prompt))
 
-    async def test_public_guide_reads_named_article_and_only_own_delivered_excerpt(self):
-        from ournotes_bot.application import guide_reader
+    @staticmethod
+    def guide_response(key='event-points'):
+        from ournotes_bot.application.guide_directory import ARTICLES
 
-        root = 'https://haneoka.org/zh-CN/guides/event-points'
-        title = guide_reader.ARTICLES['event-points'][1]
+        root = 'https://haneoka.org/zh-CN/guides/' + key
+        title = ARTICLES[key][1] + '！'
         raw = (f'---\ntitle: "{title}"\ncanonical: "{root}/"\nmarkdown: "{root}.md"\n'
-               'lang: "zh-CN"\nserver: "global"\nkind: "guides"\ntype: "article"\n'
-               f'id: "event-points"\n---\n\n# {title}\n\n'
-               '开头只介绍演出队伍的两种选择。\n\n## 活动期间与兑换期限\n\n'
-               '这是合成样本中单独列出的兑换条件。\n\n这是同一篇文章紧接着的下一段。').encode()
-        self.client.request.return_value = self.result('普通对话')
-        with patch.object(guide_reader, 'public_response',
-                          return_value=(200, raw, {'content-type': 'text/markdown; charset=utf-8'})) as get:
-            for seq, (user, question, expected) in enumerate((
-                    ('u1', f'帮我读 Haneoka 的《{title}》正文', '开头只介绍'),
-                    ('u1', '这篇的活动期间与兑换期限怎么说？', '单独列出的兑换条件'),
-                    ('u1', '继续读', '紧接着的下一段'),
-                    ('u2', '继续读', '普通对话')), 1):
-                self.current_user = user
-                plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
-                text = plan['parts'][0]['text']
-                self.assertIn(expected, text)
-                self.assertEqual(len(attempts), int(user == 'u2'))
-                if user == 'u1':
-                    self.assertIn(root + '/', text)
+               'lang: "zh-CN"\nserver: "jp"\nkind: "guides"\ntype: "article"\n'
+               f'id: "{key}"\n---\n\n# {title}\n\n资料截至 2026-12-01，仅日服\n\n'
+               '## 一场演出结算出的三种奖励\n\n| 队伍 | pt |\n|---|---|\n| A | 120 |\n\n'
+               '$$\n100 * 1.2 = 120\n$$\n\n## 高加成队与高分队的取舍\n\n'
+               '### 条件\n\n基础分相同才直接比较 $加成$。\n\n' + chr(96)*3 + '\n示例\n' + chr(96)*3)
+        return 200, raw.encode(), {'content-type': 'text/markdown; charset=utf-8'}
+
+    async def test_public_guide_model_reads_and_followups(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        root = 'https://haneoka.org/zh-CN/guides/event-points/'
+        title = guide_reader.ARTICLES['event-points'][1]
+        bodies = self.capture_native_bodies()
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()) as get:
+            for seq, (question, answer) in enumerate((
+                    ('读 Haneoka 活动 pt 攻略，比较两支队伍为什么收益相反', '基础分不同，加成高的队伍也可能落后'),
+                    ('继续读', '接下来看两队的基础分'),
+                    ('国际服呢？', '日服活动加成 20%，国际服未确认'),
+                    ('读 Haneoka 活动 pt 攻略，只摘一段', '基础分相同才直接比较加成。\n' + root),
+                    ('读 Haneoka 活动 pt 攻略，给新手一句话概括', '先看两队的基础分'),
+                    (f'帮我读 Haneoka 的《{title}》正文，顺便解释什么时候选高分队', '分数优势抵消加成差时'),
+                    ('读 Haneoka 攻略，活动加成是多少？', '活动加成 20%'),
+                    ('读 Haneoka 攻略，扩窗持续时间是多少秒？', '示例持续时间为 5 秒'),
+                    ('读 Haneoka 攻略，每局活动 pt 效率是多少？', '每局活动 pt 效率是 120 pt')), 1):
+                with self.subTest(question=question):
+                    self.client.request.side_effect = [
+                        self.result(calls=(ToolCall('search', 'guide_search', '{"query":"活动 pt"}'),)),
+                        self.result(calls=tuple(ToolCall(section, 'guide_read', json.dumps(
+                            dict(article_id='event-points', section=section))) for section in ('tables', 'tradeoff'))),
+                        self.result(answer)]
+                    plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+                    text = plan['parts'][0]['text']
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+                    self.assertEqual(len(attempts), 3, text)
+                    self.assertTrue({'guide_search', 'guide_read'} <= {t['function']['name'] for t in bodies[-3]['tools']})
+                    rows = self.backend.model_runtime.usage.request_view(plan['request_id'])
+                    kinds = {row['tool_kind'] for row in rows}
+                    self.assertNotIn('unrecognized_tool', kinds)
+                    self.assertIn('guide_search', kinds)
+                    self.assertIn('guide_read', kinds)
+                    self.assertFalse(any(row['state'] in ('reserved', 'started') for row in rows))
+                    if seq in (2, 3):
+                        self.assertTrue(any('prior_research' in m['content'] and 'event-points#tradeoff' in m['content']
+                                            for m in bodies[-3]['messages']))
+                    search, table, trade = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                    self.assertEqual(search['candidates'][0]['article_id'], 'event-points')
+                    self.assertIn('| A | 120 |', table['content'])
+                    self.assertIn('$$\n100 * 1.2 = 120\n$$', table['content'])
+                    self.assertIn('### 条件', trade['content'])
+                    self.assertEqual(trade['canonical_url'], root + '#tradeoff')
+                    self.assertEqual((trade['server'], trade['data_as_of']), ('jp', '资料截至 2026-12-01，仅日服'))
+                    self.assertIn(answer, text)
+                    self.assertTrue(text.endswith(root), text)
+                    self.assertEqual(text.count(root), 1)
+                    self.assertEqual(get.call_count, seq)
+            self.current_user = 'u2'
+            self.client.request.side_effect = [self.result('想读哪篇？')]
+            await self.prepare_native('/聊 继续读', seq=10)
+            self.assertFalse(any('prior_research' in m['content'] for m in bodies[-1]['messages']))
+
+    async def test_public_guide_combined_questions(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        bodies = self.capture_native_bodies()
+        keys = ('daily-route', 'event-points')
+        titles = [guide_reader.ARTICLES[key][1] for key in keys]
+        with patch.object(guide_reader, 'public_response', side_effect=[self.guide_response(k) for k in keys]):
+            self.client.request.side_effect = [
+                self.result(calls=tuple(ToolCall(key, 'guide_read', json.dumps(dict(article_id=key))) for key in keys)),
+                self.result('先安排日常，再考虑活动收益')]
+            plan, attempts = await self.prepare_native(f'/聊 对比 Haneoka《{titles[0]}》和《{titles[1]}》')
+            self.assertEqual(len(attempts), 2)
+            for key in keys:
+                self.assertIn('/guides/' + key + '/', plan['parts'][0]['text'])
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+
+        current = ActivityInfo(7, '合成当前', {}, start_at=self.now-60, end_at=self.now+3600)
+        self.repo.activity_calendars = {server: ActivityCalendar((current,), 'r1', 'fixture', 'observation')
+                                        for server in ('jp', 'intl')}
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),
+                               ToolCall('when', 'activity_schedule', json.dumps(
+                                   dict(field='current_end', clause='顺便查这期活动什么时候结束'))))),
+            self.result('已分别核对')]
+        from ournotes_bot.application import chat_agent
+        with (patch.object(guide_reader, 'public_response', return_value=self.guide_response()),
+              patch.object(chat_agent, '_guide_read_allowed', wraps=chat_agent._guide_read_allowed) as allowed):
+            plan, attempts = await self.prepare_native('/聊 读 Haneoka 活动 pt 攻略，顺便查这期活动什么时候结束？', seq=2)
+            allowed.assert_called_once()
+            self.assertIn('顺便查这期活动什么时候结束', allowed.call_args.args[0])
+        self.assertEqual(len(attempts), 2, plan['parts'])
+        outputs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual([o['status'] for o in outputs], ['ok', 'ok'], outputs)
+        names = {t['function']['name'] for t in bodies[-2]['tools']}
+        self.assertTrue({'guide_search', 'guide_read', 'activity_schedule'} <= names, names)
+
+    async def test_public_guide_boundaries(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        bodies = self.capture_native_bodies()
+        with patch.object(guide_reader, 'public_response') as get:
+            for seq, question in enumerate(('别联网，只按现有资料说说活动 pt 攻略', '别读 Haneoka 攻略',
+                                             '不要访问羽丘的攻略'), 1):
+                self.client.request.side_effect = [
+                    self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
+                    self.result('只按已有资料回答')]
+                plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
+                self.assertNotIn('guide_read', {t['function']['name'] for t in bodies[-2]['tools']})
                 self.event(plan, 'intent')
                 self.event(plan, 'ack')
-            self.assertEqual(get.call_count, 3)
+            self.client.request.side_effect = [
+                self.result(calls=(ToolCall('search', 'guide_search', '{"query":"《我编造的活动pt研究》"}'),)),
+                self.result('我查到了这篇正文')]
+            plan, _ = await self.prepare_native('/聊 读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代', seq=4)
+            self.assertIn('还不能确认', plan['parts'][0]['text'])
+            self.assertNotIn('/guides/', plan['parts'][0]['text'])
+            lookup = guide_reader.GuideLookup()
+            result = lookup.search('读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代')
+            self.assertIsNone(result['exact_title_match'])
+            self.assertEqual(result['candidates'][0]['article_id'], 'event-points')
+            key = 'event-points'
+            root = 'https://haneoka.org/zh-CN/guides/event-points/'
+            self.assertIn('tradeoff', lookup.search(root + '#tradeoff')['candidates'][0]['matched_sections'])
+            for slug in ('unknown', 'https://example.com/evil.md'):
+                self.assertEqual(lookup.read(slug, deadline=float('inf'))['status'], 'guide_not_found')
+            for offset in (-1, True, 1.2):
+                self.assertEqual(lookup.read(key, offset=offset, deadline=float('inf'))['status'], 'invalid_argument')
+            self.assertEqual(lookup.read(key, 'bad', deadline=float('inf'))['status'], 'section_not_found')
+            self.assertEqual(lookup.read(key, deadline=0)['status'], 'tool_timeout')
+            get.assert_not_called()
+            lookup = guide_reader.GuideLookup()
+            _, raw, headers = self.guide_response()
+            invalid = [b'# no header', raw.replace(b'\n# ', b'\n'),
+                       raw.replace(b'id: "event-points"', b'id: "daily-route"'),
+                       raw.replace(root.encode(), b'https://example.com/'),
+                       raw.replace(b'lang: "zh-CN"', b'lang: "en"')]
+            for response in [(302, raw, headers), (200, raw, {'content-type': 'text/html'}),
+                             *((200, body, headers) for body in invalid)]:
+                get.return_value = response
+                self.assertEqual(lookup.read(key, deadline=float('inf'))['status'], 'source_unavailable')
+            get.side_effect = TimeoutError
+            self.assertEqual(lookup.read(key, deadline=float('inf'))['status'], 'tool_timeout')
+            self.assertFalse(lookup.has_reads)
+            self.assertFalse(lookup.attribution())
             for call in get.call_args_list:
-                self.assertEqual(call.args[0], root + '.md')
+                self.assertEqual(call.args[:2], (root[:-1] + '.md', 512 * 1024))
                 self.assertEqual(call.kwargs, {'header_retry': False})
 
-    async def test_public_guide_never_substitutes_catalog_or_wrong_page_for_body(self):
+    async def test_public_guide_after_knowledge_miss(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        bodies = self.capture_native_bodies()
+        read = ToolCall('read', 'guide_read', '{"article_id":"event-points","section":"#tradeoff"}')
+        search = ToolCall('lookup', 'knowledge_search', '{"query":"活动pt","server":"intl","version":null,"date":null}')
+        answer = '国际服审核规则里暂未查到对应条目。Haneoka 公开攻略仅标注日服，国际服加成未确认。'
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('browse', 'guide_search', '{"topic":"event"}'),)),
+            self.result(calls=(read,)), self.result('基础分相同才直接比较加成。'),
+            self.result(calls=(search,)), self.result(calls=(read,)), self.result(answer)]
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()):
+            plan, _ = await self.prepare_native('/聊 读 Haneoka 活动 pt 攻略，比较高加成队与高分队', seq=1)
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+            first = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+            self.assertEqual([r['status'] for r in first], ['ok', 'ok'])
+            plan, _ = await self.prepare_native('/聊 国际服呢？', seq=2)
+            miss, guide = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+            self.assertIn(miss['status'], ('not_available', 'no_results', 'missing'))
+            self.assertEqual(guide['status'], 'ok')
+            self.assertIn(answer, plan['parts'][0]['text'])
+
+    async def test_public_guide_calculation_with_unbound_knowledge_task(self):
+        from ournotes_bot.application import chat_agent, guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        NativeRuntimeTests.reviewed_fixture(self)
+        bodies = self.capture_native_bodies()
+        read = ToolCall('read', 'guide_read', '{"article_id":"event-points","section":"tables"}')
+        search = ToolCall('search', 'knowledge_search', '{"query":"红色","server":"jp","version":null,"date":null}')
+        task = ToolCall('set', 'research_task', json.dumps(dict(
+            action='set', goal='计算三场活动 pt', entity_refs=[],
+            requirements=[dict(label='每场活动 pt', entity_refs=[], fields=[], knowledge=True, difficulty='')])))
+        calc = ToolCall('calc', 'calculate', '{"code":"result = 120 * 3"}')
+        answer = 'A 队每场 120 pt，三场共 360 pt。'
+        root = 'https://haneoka.org/zh-CN/guides/event-points/'
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()):
+            for seq, case in enumerate(('unbound', 'marker', 'visible'), 1):
+                with self.subTest(case=case), patch.object(
+                        chat_agent, 'grounded_knowledge_reply', wraps=chat_agent.grounded_knowledge_reply) as guard:
+                    self.current_user = f'u{seq}'
+                    draft = answer + ('[TAKI_EVIDENCE:123456789abc]' if case == 'marker' else '')
+                    self.client.request.side_effect = [
+                        self.result(calls=(read, search) if case == 'visible' else (read,)),
+                        self.result(calls=(task, calc)),
+                        self.result(draft), self.result(draft)]  # Repeat after the task coverage reminder.
+                    plan, _ = await self.prepare_native(
+                        '/聊 读 Haneoka 活动 pt 攻略，按表里的 A 队算三场有多少 pt？', seq=seq)
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+                    outputs = {m['tool_call_id']: json.loads(m['content']) for m in bodies[-1]['messages']
+                               if m['role'] == 'tool'}
+                    self.assertIn('| A | 120 |', outputs['read']['content'])
+                    self.assertEqual(outputs['set']['status'], 'ok')
+                    self.assertEqual(outputs['calc']['result'], 360)
+                    text = plan['parts'][0]['text']
+                    if case == 'unbound':
+                        self.assertIn(answer, text)
+                        self.assertNotIn('没查到能确认的资料', text)
+                        self.assertTrue(text.endswith(root), text)
+                        guard.assert_not_called()
+                    else:
+                        guard.assert_called_once()
+                        self.assertEqual(bool(guard.call_args.args[1]), case == 'visible')
+                        self.assertEqual(text, '没查到能确认的资料')
+
+    async def test_public_guide_compact_answer_reserves_space_after_attribution(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        bodies = self.capture_native_bodies()
+        draft = '| A | 120 |\n' * 160
+        short = 'A 队每场 120 pt。'
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
+            self.result(draft), self.result(short)]
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()):
+            plan, attempts = await self.prepare_native('/聊 读 Haneoka 活动 pt 攻略，整理表格里的收益')
+        self.assertEqual(len(attempts), 3)
+        messages = bodies[-1]['messages']
+        footer = json.loads(messages[-1]['content'])['系统另附的来源']
+        self.assertTrue(footer.endswith('https://haneoka.org/zh-CN/guides/event-points/'), footer)
+        available = self.backend.works[plan['delivery_id']].text_limit - len(footer)
+        self.assertGreater(available, 500)
+        self.assertIn(f'{available - 250}个字符以内（上限{available}）', messages[0]['content'])
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(plan['parts'][0]['text'], short + footer)
+
+    async def test_public_guide_preserves_quantity_guards(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        NativeRuntimeTests.reviewed_fixture(self)
+        bodies = self.capture_native_bodies()
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()) as get:
+            for seq, (server, tool, args, draft) in enumerate((
+                    ('jp', 'guide_read', '{"article_id":"event-points"}', '加成是 99%。'),
+                    ('intl', 'guide_search', '{"query":"guides"}', '加成是 99%。'),
+                    ('intl', 'guide_read', '{"article_id":"event-points"}', '加成是 99%。[TAKI_EVIDENCE:123456789abc]')), 1):
+                with self.subTest(server=server, tool=tool):
+                    search = ToolCall('lookup', 'knowledge_search', json.dumps(
+                        dict(query='红色', server=server, version=None, date=None)))
+                    self.client.request.side_effect = [
+                        self.result(calls=(search,)), self.result(calls=(ToolCall('guide', tool, args),)),
+                        self.result(draft)]
+                    region = '日服' if server == 'jp' else '国际服'
+                    plan, _ = await self.prepare_native(f'/聊 读 Haneoka 攻略，{region}这个加成是多少？', seq=seq)
+                    knowledge, guide = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+                    self.assertEqual(knowledge['status'], 'ok' if server == 'jp' else 'missing')
+                    self.assertEqual(guide['status'], 'ok')
+                    if tool == 'guide_search':
+                        self.assertEqual(sum(row['count'] for row in guide['topics']), len(guide_reader.ARTICLES))
+                    self.assertIn('没查到能确认的资料', plan['parts'][0]['text'])
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+            self.assertEqual(get.call_count, 2)
+
+    def test_public_guide_keywords_and_topics(self):
+        from ournotes_bot.application.guide_reader import ARTICLES, GuideLookup
+
+        lookup = GuideLookup()
+        self.assertEqual(lookup.search()['status'], 'invalid_argument')
+        events = lookup.search('', topic='event')
+        self.assertIsNone(events['exact_title_match'])
+        self.assertEqual([r['article_id'] for r in events['candidates']],
+                         [key for key, (topic, _, _) in ARTICLES.items() if topic == 'event'][:12])
+        for word in ('guide', 'guides', '攻略', '机制解析', '目录', '全部'):
+            result = GuideLookup().search(word)
+            self.assertIsNone(result['exact_title_match'])
+            self.assertEqual(len(result['candidates']), 6)
+            self.assertEqual({r['topic']: r['count'] for r in result['topics'] if r['name']},
+                             {t: sum(c == t for c, _, _ in ARTICLES.values()) for t, _, _ in ARTICLES.values()})
+        for words, key, anchor in (('高加成队 高分队', 'event-points', 'tradeoff'),
+                                   ('高加成队，和高分队', 'event-points', 'tradeoff'),
+                                   ('LIVE BOOST 分配', 'event-points', 'cost'),
+                                   ('跳过 活动收益', 'skip-live', 'records')):
+            result = lookup.search(words)
+            self.assertIsNone(result['exact_title_match'])
+            top = result['candidates'][0]
+            self.assertEqual(top['article_id'], key, words)
+            self.assertEqual(top['matched_sections'][0], anchor, words)
+        self.assertIsNone(lookup.search('《我编造的活动pt研究》')['exact_title_match'])
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=self.guide_response()):
+            self.assertEqual(lookup.read('event-points', section=' #tradeoff ', deadline=float('inf')),
+                             lookup.read('event-points', section='tradeoff', deadline=float('inf')))
+
+    def test_public_guide_numeric_heading_drift_requires_unique_match(self):
         from ournotes_bot.application import guide_reader
 
-        question = '现在能读 Haneoka 上的 guides 了吗？'
-        with patch.object(guide_reader, 'public_response') as get:
-            for status, mime, body in ((302, 'text/markdown', b''), (200, 'text/html', b'error'),
-                                       (200, 'text/markdown', b'# Some other article\n\nUnrelated text.')):
-                get.return_value = (status, body, {'content-type': mime})
-                reply = await guide_reader.guide_reply(question, '', float('inf'), 1800)
-                self.assertIn('没能读到', reply)
-                self.assertNotIn('原文摘录', reply)
-            get.reset_mock()
-            for unrelated in ('羽丘高中在哪里？', 'Haneoka 配队工具怎么看结果？',
-                              '读一下 https://example.com/zh-CN/guides/event-points.md',
-                              '别读 Haneoka 的攻略', '继续读'):
-                self.assertFalse(await guide_reader.guide_reply(unrelated, '', float('inf'), 1800))
-            get.assert_not_called()
+        key = 'expert-charts'
+        header = self.guide_response(key)[1].split(b'\n## ', 1)[0]
+
+        def sections(*headings):
+            raw = header + ''.join(f'\n## {h}\n' for h in headings).encode()
+            return [(s.anchor, s.heading) for s in guide_reader._parse(raw, key).sections]
+
+        old = '全部 104 张 EXPERT 谱面'
+        new = '全部 105 张 EXPERT 谱面'
+        self.assertEqual(sections(new, 'Lv.27', 'Lv.26', 'Lv.25', 'Lv.30'), [
+            ('all', new), ('twenty-seven', 'Lv.27'), ('twenty-six', 'Lv.26'), ('twenty-five', 'Lv.25')])
+        self.assertEqual(sections(new, '全部 106 张 EXPERT 谱面'), [])
+        self.assertEqual(sections(new, old), [('all', old)])
+
+    def test_public_guide_directory_and_paging(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.application.chat_topics import requires_public_source
+
+        for key, (_, title, _) in guide_reader.ARTICLES.items():
+            question = f'读 Haneoka 的《{title}》攻略，顺便解释一下？'
+            self.assertFalse(requires_public_source(title), title)
+            self.assertFalse(requires_public_source(question), title)
+            self.assertEqual(guide_reader.GuideLookup().search(question)['exact_title_match'], key)
+        for question in ('日服卡池里的演唱会主题卡是谁？', '游戏里活动奖励有没有演唱会主题卡池？'):
+            self.assertFalse(requires_public_source(question), question)
+        for question in ('MyGO 2026 演唱会几点开演？', 'Ave Mujica 巡演上海场票价是多少？',
+                         '去官网查一下这次线下 LIVE 什么时候开票', '主办方公布演出改期了吗？',
+                         'Haneoka 攻略里有没有演唱会参战指南？'):
+            self.assertTrue(requires_public_source(question), question)
+        for term in ('live BOOST', '活动 PT', '挑战 Pt', '跳过演出', '试炼演出', '重复演出',
+                     '普通演出', '单人演出', '联机演出', '演出入门', '演出中', '演出的达成', '演出结算'):
+            self.assertFalse(requires_public_source(f'{term}的演出攻略怎么说？'), term)
+        for subject in ('演唱会', '巡演', 'Live 开票', 'Live 开演时间', 'Live 票价', 'Live 主办方'):
+            self.assertTrue(requires_public_source(f'帮我查一下 MyGO!!!!! {subject}的资料？'), subject)
+        lookup = guide_reader.GuideLookup(max_chunk_chars=70)
+        result = lookup.search('对比《日常安排与阶段目标》与「活动 pt、挑战 pt 与 LIVE BOOST 的分配」')
+        self.assertEqual({r['article_id'] for r in result['candidates'][:2]}, {'daily-route', 'event-points'})
+        response = self.guide_response()
+        with patch.object(guide_reader, 'public_response', return_value=response) as get:
+            offset, parts = 0, []
+            while offset is not None:
+                row = lookup.read('event-points', offset=offset, deadline=float('inf'))
+                parts.append(row['content'])
+                self.assertLessEqual(len(parts[-1]), 70)
+                offset = row['next_offset']
+            self.assertEqual(''.join(parts), response[1].decode().split('\n---\n')[1])
+            get.assert_called_once()
 
     async def test_site_page_followup_needs_own_acknowledged_website_topic(self):
         bodies=self.capture_native_bodies()

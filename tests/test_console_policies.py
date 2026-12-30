@@ -9901,6 +9901,21 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('99%', text)
         return text, info['reply_confirmed'], sum(i['complete'] for i in task.coverage()['items'])
 
+    def test_distinct_exchange_items_do_not_hide_account_or_time_restrictions(self):
+        for item, subject, condition in (('银卡', '金卡', False), ('蓝牌', '红牌', False),
+                                         ('银币', '铜币', False), ('绯石', '青石', False),
+                                         ('星光称号', '体验账号', True), ('收藏家', '新玩家', True),
+                                         ('会员七天', '开服当天', True), ('蓝券', '未持有红券', True)):
+            with self.subTest(item=item, subject=subject):
+                question = f'日服和国际服的{item}兑换上限分别是多少？'
+                labels = [area + item + '兑换上限' for area in ('日服', '国际服')]
+                note = '只有国际服' + subject + '不能兑换'
+                text, n, done = self._known_reply(
+                    question, labels, [f'两服{item}兑换上限均为7次。{note}。'], link=0, server='common')
+                self.assertEqual(note in text, condition, text)
+                if not condition:
+                    self.assertEqual((n, done), (2, 2), text)
+
     def test_overlapping_exchange_names_and_double_negation_do_not_change_the_cap(self):
         question = '日服和国际服的珊瑚券兑换上限分别是多少？'
         labels = ['日服珊瑚券兑换上限', '国际服珊瑚券兑换上限']

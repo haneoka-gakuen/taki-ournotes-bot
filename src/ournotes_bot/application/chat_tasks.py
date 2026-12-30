@@ -1202,7 +1202,7 @@ def _current_statements(statements, server, withdrawn, question, label=''):
                 claim = sentence[ban.start(1):]
             elif (not denial and item and (
                     subject.endswith(item) or item.endswith(subject) or subject.startswith(item)
-                    or (item[-1] in '卡牌券' and subject.endswith(item[-1])))
+                    or (item[-1] in '卡牌券币石' and subject.endswith(item[-1])))
                     and not _RESTRICTION.search(subject) and not _PREDICATE.search(subject)
                     and not _SUBJECT.match(subject) and not _NUMBER.search(subject) and '有' not in subject):
                 # Distinct item names do not qualify the previous cap.

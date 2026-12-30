@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 from ..domain.player_watch import Entry, Frame
-from ..domain.point_lines import hourly_speed
+from ..domain.point_lines import active_points, hourly_speed
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, personal_history
 from ..domain.ranking_insights import Block, Occupant, occupants_at, signed
@@ -45,8 +45,9 @@ def _report(answer, title, at, blocks, label=''):
                    sections=(report_row(BOARD, at, _blocks(blocks)),))
 
 
-def _eligible(event, region):
-    return (event and event.server == region and event.source == 'haneoka' and not event.stale
+def _eligible(event, reader):
+    return (event and event.server == reader.request.region and event.source == 'haneoka'
+            and (not event.stale or active_points(event, reader.repository.public_queries.clock()))
             and event.provider in (None, 'official') and event.start_ms and event.end_ms
             and event.point_ranking_enabled is True
             and event.point_ranking_status in {'collecting', 'archived', 'finalizing'})
@@ -55,7 +56,7 @@ def _eligible(event, region):
 def _scores(reader, event, owners, positions=()):
     request = CutoffRequest(event.server, ranks=positions, board_scope='points')
     board = read_points(event, request, reader.repository.public_queries, reader.deadline,
-                        experiment=getattr(reader.repository, 'point_experiment', None))
+                        source=reader.source, experiment=getattr(reader.repository, 'point_experiment', None))
     profiles, details = dict(board.profiles), dict(board.details)
     for row in board.rows:
         p = row.position
@@ -140,10 +141,10 @@ def _history(reader, answer, profile):
             current = reader.source.event(r.region, reader.deadline)
         except SourceError:
             current = None
-        if _eligible(current, r.region):
+        if _eligible(current, reader):
             events = (current, *(e for e in events if e.event_id != current.event_id))
     for event in events:
-        if not _eligible(event, r.region):
+        if not _eligible(event, reader):
             continue
         period = _period(event, False)
         dates = r.dates if profile else r.anchor_dates
@@ -234,7 +235,7 @@ def _execute(reader):
     if reader.archive is None and not reader.observations and (r.anchor or r.anchor_dates or r.anchor_selection.offset):
         raise PublicQueryError('no_history', '暂无指定活动的 PT 观测。')
     event = reader.anchor()
-    if not _eligible(event, r.region):
+    if not _eligible(event, reader):
         raise PublicQueryError('empty', '该期暂无可用的活动 PT 榜。')
     period = _period(event, False)
     answer = replace(answer, period=period)

@@ -13,6 +13,7 @@ from dataclasses import replace
 from ..data import normalize, regional_catalog
 from ..domain.attributes import ATTRIBUTE_ALIASES, attribute_id
 from ..domain.info_catalog import ACTIVITY_ATTRIBUTES, event_song_attribute, track_level, CHALLENGE_EVENT, TRIAL_EVENT
+from ..domain.point_lines import active_points
 from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGIONS
 from .entity_lexicon import band_name_variants, character_name_variants, information_alias_entries, information_alias_targets
 from .contracts.info import ActivitySheet, CalendarTime, InfoAnswer, InfoRow, InfoSchedule, InfoView
@@ -563,7 +564,8 @@ def _current(server, repository, now):
                     kind='schedule',schedule=InfoSchedule(f'活动 ID {event.event_id}',label,
                         display_time(event.start_ms,server),display_time(event.end_ms,server),zone_label(server), stale=event.stale))]
     event_command = ''
-    pt_ready = (getattr(event, 'point_ranking_enabled', None) is True and not event.stale
+    pt_ready = (getattr(event, 'point_ranking_enabled', None) is True
+                and (not event.stale or active_points(event, now))
                 and event.point_ranking_status in {'collecting', 'finalizing', 'archived'})
     if pt_ready:
         event_command = f"/查榜线 {'hk' if server == 'tw' else server} 锁定活动{event.event_id} PT"

@@ -2,6 +2,7 @@
 import time
 
 from ..config import read_flag
+from ..domain.point_lines import active_points
 from ..domain.public_queries import PublicQueryError
 from ..query.ranking_positions import PT_POSITIONS
 from ..sources.arena_store import PAUSE_BYTES, arena_free_bytes
@@ -35,7 +36,8 @@ class PointSampler:
         except SourceError as exc:
             return dict(code=exc.code)
         if (event.source != 'haneoka' or event.server != 'jp' or event.provider not in (None, 'official')
-                or event.stale or event.point_ranking_enabled is not True
+                or (event.stale and not active_points(event, self.store.clock()))
+                or event.point_ranking_enabled is not True
                 or event.status != 'nowOn' or event.point_ranking_status != 'collecting'
                 or not event.start_ms or not event.end_ms
                 or not event.start_ms <= self.store.clock()*1000 < event.end_ms

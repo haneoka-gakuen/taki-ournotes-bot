@@ -5,6 +5,14 @@ from dataclasses import dataclass
 from .point_forecasting import DAY, HOUR, forecasts
 
 
+def active_points(event, now):
+    """A delayed event header can locate official pages, never attest their freshness."""
+    return (event.source == 'haneoka' and event.provider == 'official'
+            and event.point_ranking_enabled is True and event.point_ranking_status == 'collecting'
+            and event.status == 'nowOn' and event.start_ms and event.end_ms
+            and event.start_ms <= now * 1000 < event.end_ms)
+
+
 @dataclass(frozen=True)
 class PointLine:
     position: int

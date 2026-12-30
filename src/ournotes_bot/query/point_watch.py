@@ -234,13 +234,14 @@ def _execute(reader):
             return _report(answer, 'PT 榜人数', page[0].observed_ms, [block])
         targets = [e for e in page[:10] if e.profile and e.value is not None]
         ref = None
-        if r.position or r.profile:
+        if not targets:
+            raise PublicQueryError('no_history', '暂无前十玩家的 PT 观测。')
+        start, end = bounds(r, period, targets[0].observed_ms)
+        if r.profile or r.position and end >= targets[0].observed_ms:
             other = _target(reader, event, r.position, r.profile, pages)
             ref = other.profile
             if all(e.profile != ref for e in targets):
                 targets.append(other)
-        if not targets:
-            raise PublicQueryError('no_history', '暂无前十玩家的 PT 观测。')
     else:
         targets = [_target(reader, event, r.position, r.profile, pages)]
         if r.mode == 'history':
@@ -249,9 +250,10 @@ def _execute(reader):
         if r.opponent:
             targets.append(_target(reader, event, *r.opponent, pages))
     last = targets[0].observed_ms
-    start, end = period.start, last
-    if r.mode in ('race', 'duel', 'rest', 'activity'):
-        start, end = bounds(r, period, last, default=60 if r.mode in ('race', 'duel') else 1440)
+    if r.mode in ('duel', 'rest', 'activity'):
+        start, end = bounds(r, period, last, default=60 if r.mode == 'duel' else 1440)
+    elif r.mode != 'race':
+        start, end = period.start, last
     frames = [f for f in _frames(reader, event, targets, start, end) if f.stamp <= end]
     if not frames or r.mode in ('race', 'duel', 'rest', 'activity') and len(frames) < 2:
         raise PublicQueryError('no_history', '暂无该时段的连续 PT 观测。')
@@ -260,6 +262,10 @@ def _execute(reader):
         selected = {e.position: key for key, e in finish.rows.items() if e.position and e.position <= 10}
         if not selected:
             raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
+        if r.position and finish.stamp != last:
+            ref = selected.get(r.position)
+            if ref is None:
+                raise PublicQueryError('no_history', '暂无该时段参照名次的 PT 观测。')
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=True,
                                race=True, reference=ref, detail=True)
         # Historical frame keys can be anonymous. They are for comparison only.

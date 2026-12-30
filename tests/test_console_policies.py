@@ -4368,6 +4368,72 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(guide['status'], 'ok')
             self.assertIn(answer, plan['parts'][0]['text'])
 
+    async def test_public_guide_calculation_with_unbound_knowledge_task(self):
+        from ournotes_bot.application import chat_agent, guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        NativeRuntimeTests.reviewed_fixture(self)
+        bodies = self.capture_native_bodies()
+        read = ToolCall('read', 'guide_read', '{"article_id":"event-points","section":"tables"}')
+        search = ToolCall('search', 'knowledge_search', '{"query":"红色","server":"jp","version":null,"date":null}')
+        task = ToolCall('set', 'research_task', json.dumps(dict(
+            action='set', goal='计算三场活动 pt', entity_refs=[],
+            requirements=[dict(label='每场活动 pt', entity_refs=[], fields=[], knowledge=True, difficulty='')])))
+        calc = ToolCall('calc', 'calculate', '{"code":"result = 120 * 3"}')
+        answer = 'A 队每场 120 pt，三场共 360 pt。'
+        root = 'https://haneoka.org/zh-CN/guides/event-points/'
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()):
+            for seq, case in enumerate(('unbound', 'marker', 'visible'), 1):
+                with self.subTest(case=case), patch.object(
+                        chat_agent, 'grounded_knowledge_reply', wraps=chat_agent.grounded_knowledge_reply) as guard:
+                    self.current_user = f'u{seq}'
+                    draft = answer + ('[TAKI_EVIDENCE:123456789abc]' if case == 'marker' else '')
+                    self.client.request.side_effect = [
+                        self.result(calls=(read, search) if case == 'visible' else (read,)),
+                        self.result(calls=(task, calc)),
+                        self.result(draft), self.result(draft)]  # Repeat after the task coverage reminder.
+                    plan, _ = await self.prepare_native(
+                        '/聊 读 Haneoka 活动 pt 攻略，按表里的 A 队算三场有多少 pt？', seq=seq)
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+                    outputs = {m['tool_call_id']: json.loads(m['content']) for m in bodies[-1]['messages']
+                               if m['role'] == 'tool'}
+                    self.assertIn('| A | 120 |', outputs['read']['content'])
+                    self.assertEqual(outputs['set']['status'], 'ok')
+                    self.assertEqual(outputs['calc']['result'], 360)
+                    text = plan['parts'][0]['text']
+                    if case == 'unbound':
+                        self.assertIn(answer, text)
+                        self.assertNotIn('没查到能确认的资料', text)
+                        self.assertTrue(text.endswith(root), text)
+                        guard.assert_not_called()
+                    else:
+                        guard.assert_called_once()
+                        self.assertEqual(bool(guard.call_args.args[1]), case == 'visible')
+                        self.assertEqual(text, '没查到能确认的资料')
+
+    async def test_public_guide_compact_answer_reserves_space_after_attribution(self):
+        from ournotes_bot.application import guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        bodies = self.capture_native_bodies()
+        draft = '| A | 120 |\n' * 160
+        short = 'A 队每场 120 pt。'
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
+            self.result(draft), self.result(short)]
+        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()):
+            plan, attempts = await self.prepare_native('/聊 读 Haneoka 活动 pt 攻略，整理表格里的收益')
+        self.assertEqual(len(attempts), 3)
+        messages = bodies[-1]['messages']
+        footer = json.loads(messages[-1]['content'])['系统另附的来源']
+        self.assertTrue(footer.endswith('https://haneoka.org/zh-CN/guides/event-points/'), footer)
+        available = self.backend.works[plan['delivery_id']].text_limit - len(footer)
+        self.assertGreater(available, 500)
+        self.assertIn(f'{available - 250}个字符以内（上限{available}）', messages[0]['content'])
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        self.assertEqual(plan['parts'][0]['text'], short + footer)
+
     async def test_public_guide_preserves_quantity_guards(self):
         from ournotes_bot.application import guide_reader
         from ournotes_bot.domain.model_calls import ToolCall
@@ -4425,6 +4491,23 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         with patch('ournotes_bot.application.guide_reader.public_response', return_value=self.guide_response()):
             self.assertEqual(lookup.read('event-points', section=' #tradeoff ', deadline=float('inf')),
                              lookup.read('event-points', section='tradeoff', deadline=float('inf')))
+
+    def test_public_guide_numeric_heading_drift_requires_unique_match(self):
+        from ournotes_bot.application import guide_reader
+
+        key = 'expert-charts'
+        header = self.guide_response(key)[1].split(b'\n## ', 1)[0]
+
+        def sections(*headings):
+            raw = header + ''.join(f'\n## {h}\n' for h in headings).encode()
+            return [(s.anchor, s.heading) for s in guide_reader._parse(raw, key).sections]
+
+        old = '全部 104 张 EXPERT 谱面'
+        new = '全部 105 张 EXPERT 谱面'
+        self.assertEqual(sections(new, 'Lv.27', 'Lv.26', 'Lv.25', 'Lv.30'), [
+            ('all', new), ('twenty-seven', 'Lv.27'), ('twenty-six', 'Lv.26'), ('twenty-five', 'Lv.25')])
+        self.assertEqual(sections(new, '全部 106 张 EXPERT 谱面'), [])
+        self.assertEqual(sections(new, old), [('all', old)])
 
     def test_public_guide_directory_and_paging(self):
         from ournotes_bot.application import guide_reader

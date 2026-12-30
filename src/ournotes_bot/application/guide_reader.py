@@ -1,4 +1,5 @@
 """显式聊天专用的 Haneoka 公开攻略只读检索与分段阅读，不写入知识库。"""
+from collections import defaultdict
 from dataclasses import dataclass
 import json
 import re
@@ -52,6 +53,15 @@ def _directory(key):
     return [dict(anchor=a, heading=h) for a, h, _ in ARTICLES[key][2]]
 
 
+def _unique_numbered_titles(titles):
+    groups = defaultdict(list)
+    for title in titles:
+        pattern = re.sub(r'\d+', '#', title)
+        if pattern != title:
+            groups[pattern].append(title)
+    return {pattern: names[0] for pattern, names in groups.items() if len(names) == 1}
+
+
 def _parse(raw, key):
     header, sep, body = raw.decode('utf-8').replace('\r\n', '\n').partition('\n---\n')
     if not header.startswith('---\n') or not sep:
@@ -75,7 +85,6 @@ def _parse(raw, key):
         raise ValueError('wrong article')
 
     body = re.sub(r'[\x00-\x08\x0b-\x1f]', '', body)
-    anchors = {_fold(h): a for a, h, _ in ARTICLES[key][2]}
     headings = []
     fence = as_of = h1 = ''
     # Ignore headings inside fenced examples. A parent includes all lower-level headings.
@@ -97,6 +106,15 @@ def _parse(raw, key):
             as_of = line.lstrip('> ')
     if not h1:
         raise ValueError('missing H1')
+    directory = [(_fold(h), a) for a, h, _ in ARTICLES[key][2]]
+    anchors = dict(directory)
+    titles = [_fold(h) for _, h, _ in headings]
+    unmatched = _unique_numbered_titles(h for h in titles if h not in anchors)
+    if unmatched:
+        # Check the entire directory so even one remaining Lv.XX cannot be reassigned.
+        for pattern, title in _unique_numbered_titles(h for h, _ in directory).items():
+            if title not in titles and pattern in unmatched:
+                anchors[unmatched[pattern]] = anchors[title]
     sections = []
     ends = [len(body)] * 7
     for level, heading, start in reversed(headings):

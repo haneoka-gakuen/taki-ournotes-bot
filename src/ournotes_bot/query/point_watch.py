@@ -207,7 +207,8 @@ def _frames(reader, event, targets, start, end):
         if any(k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
                for k, v in rows.items()):
             frames = []
-    if not past_race:
+    # Corrections after a dated window must not invalidate observations inside it.
+    if start <= last <= end:
         frames.append(Frame(last, rows, False))
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}

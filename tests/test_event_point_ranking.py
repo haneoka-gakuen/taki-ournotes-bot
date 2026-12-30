@@ -1009,6 +1009,70 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(block.rows[-1], ('本期', '0', '—', '—'))
         self.assertNotRegex(answer.text, 'AP|赛季|·|•')
 
+    def _store_pt_observations(self, root, observations):
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        minute = 60_000
+        self.current = replace(self.current, start_ms=NOW-3*60*minute)
+        store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+        self.assertTrue(store.bind(self.current))
+        for offset, scores in observations:
+            page = [SimpleNamespace(profile=str(8000000000+p), position=p, rank=p,
+                                    value=score, observed_ms=NOW+offset*minute)
+                    for p, score in enumerate(scores, 1)]
+            store.record(self.current, {}, [(1, page)])
+        store.frames = Mock(wraps=store.frames)
+        return store
+
+    def test_dated_pt_window_isolated_from_later_correction(self):
+        from ournotes_bot.rendering.player_watch import build_watch
+
+        # JP local 13:11:40–13:41:40: confirmed plateau. At 15:01:40
+        # the current T1 is corrected from 20,000 to 19,999 PT.
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_observations(root, [
+                (offset, (20000, 19000+i)) for i, offset in enumerate(range(-110, -79, 5))])
+            past = NOW-80*60_000
+            for command in ('查睡觉 T1 25分', '稼动 T1', 'T1vsT2', '竞速'):
+                with self.subTest(command=command):
+                    answer = resolve_command('/查榜线 PT '+command+' 12/29 13:00-14:00', self.repo).watch
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertEqual(answer.sections[0].observed, past)
+                    self.assertEqual(store.frames.call_args.kwargs['include_all'], command == '竞速')
+                    if command != '竞速':
+                        self.assertEqual(answer.sections[0].entry.score, 20000)
+                    if command.startswith('查睡觉'):
+                        self.assertEqual(answer.sections[0].measurement.metrics[0][1], '1')
+                        model = build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={}).model
+                        self.assertEqual(model['sections'][0]['metrics'][0], ('PT 持平超过 25 分钟', '1 段'))
+
+    def test_current_pt_correction_and_same_timestamp_confirmation(self):
+        # The correction within the requested window discards the older
+        # 20,000 sample. The identical archived/live endpoint is counted once.
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [
+                (-10, (20000,)), (-5, (19995,)), (0, (19999,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].observed, NOW)
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['变化次数'], '1')
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['PT 净变化'], '+4')
+        # A disagreement at the same timestamp is still a discontinuity.
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [
+                (-10, (19990,)), (-5, (19995,)), (0, (19998,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_current_pt_window_appends_unarchived_latest_sample(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [(-5, (19995,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].observed, NOW)
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['PT 净变化'], '+4')
+
     def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
         from ournotes_bot.application.point_sampling import PointSampler
         from ournotes_bot.sources.point_experiment import PointExperiment

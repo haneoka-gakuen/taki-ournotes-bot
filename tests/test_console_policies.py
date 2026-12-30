@@ -4309,9 +4309,13 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
         bodies = self.capture_native_bodies()
         with patch.object(guide_reader, 'public_response') as get:
-            for seq, question in enumerate(('别联网，只按现有资料说说活动 pt 攻略', '别读 Haneoka 攻略',
-                                             '不要访问羽丘的攻略', '不要使用羽丘攻略',
-                                             '不准参考 Haneoka 的攻略', '别用攻略', '不用攻略'), 1):
+            exclusions = ('别联网，只按现有资料说说活动 pt 攻略', '别读 Haneoka 攻略',
+                          '不要访问羽丘的攻略', '不要使用羽丘攻略',
+                          '不准参考 Haneoka 的攻略', '别用攻略', '不用攻略',
+                          '不使用羽丘攻略', '不参考 Haneoka 的攻略', '不要引用这篇羽丘攻略',
+                          '不引用攻略', '不要参考任何羽丘攻略', '不需要使用攻略',
+                          '請勿參考這篇羽丘攻略')
+            for seq, question in enumerate(exclusions, 1):
                 self.client.request.side_effect = [
                     self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
                     self.result('只按已有资料回答')]
@@ -4322,7 +4326,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.client.request.side_effect = [
                 self.result(calls=(ToolCall('search', 'guide_search', '{"query":"《我编造的活动pt研究》"}'),)),
                 self.result('我查到了这篇正文')]
-            plan, _ = await self.prepare_native('/聊 读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代', seq=8)
+            plan, _ = await self.prepare_native('/聊 读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代', seq=len(exclusions)+1)
             self.assertIn('guide_read', {t['function']['name'] for t in bodies[-2]['tools']})
             self.assertIn('还不能确认', plan['parts'][0]['text'])
             self.assertNotIn('/guides/', plan['parts'][0]['text'])

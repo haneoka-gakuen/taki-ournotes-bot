@@ -1,12 +1,12 @@
 """Project event PT into the fixed-position table used by the solo Arena view."""
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from datetime import datetime
 import time
 
 from ..domain.arena_history import ArenaRow, ArenaSlot, Trend
-from ..domain.point_lines import PointLine, summarize
+from ..domain.point_lines import PointLine, active_points, summarize
 from ..domain.public_queries import PublicQueryError
 from ..domain.regions import REGIONS
 from .arena_history import _fixed, _page
@@ -68,7 +68,9 @@ class PointBoard:
 
 
 def _windows(client, event, positions, deadline, history_positions):
-    starts = [] if event.stale else sorted({_page(p) for p in positions})
+    starts = sorted({_page(p) for p in positions})
+    if event.stale and not active_points(event, client.clock()):
+        starts = []
     overview = getattr(client, 'event_point_overview', None)
     if history_positions and overview:
         return overview(event, starts, history_positions, deadline, single=len(positions) == 1)
@@ -129,14 +131,14 @@ def _read_history(client, event, targets, deadline, history, errors, preloaded):
 
 
 def _recover_chart(client, event, pages, timelines, history):
-    """Only a chart with no usable line can borrow older observations."""
-    if any(sum(v is not None for v in row.values()) >= 2 for row in history.values()):
-        return
+    """Recover missing lines independently, without changing current values."""
     if not event.start_ms <= client.clock() * 1000 < event.end_ms:
         return
     retryable = {'data_unavailable', 'rate_limited', 'pending'}
     failed = []
     for p, row in history.items():
+        if sum(v is not None for v in row.values()) >= 2:
+            continue
         page = pages.get(_page(p))
         timeline = (timelines or {}).get(p)
         if any(isinstance(item, PublicQueryError) and item.status not in retryable
@@ -154,7 +156,7 @@ def _recover_chart(client, event, pages, timelines, history):
                 history[p].setdefault(at, value)
 
 
-def read_points(event, request, client, deadline, *, experiment=None, chart=False):
+def read_points(event, request, client, deadline, *, experiment=None, chart=False, source=None):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
     slots, errors = {}, []
@@ -190,6 +192,7 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
             if entry.profile:
                 players[p] = entry
     recorded = {}
+    supplemental = {}
     if line_view:
         current = {p: slot.row.observed_ms for p, slot in slots.items() if slot.score is not None}
         missing = [p for p in positions if p not in current]
@@ -201,12 +204,12 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
                 recorded[p] = decisions
         targets = [p for p in (*current, *missing) if p not in recorded]
         _read_history(client, event, targets, deadline, history, errors, timelines)
-        if chart and not current and event.point_ranking_status == 'collecting':
-            _recover_chart(client, event, pages, timelines, history)
-        for p in missing:
-            latest = max((t for t, v in history[p].items() if v is not None), default=None)
-            if latest is not None:
-                slots[p] = ArenaSlot(ArenaRow(p, observed_ms=latest, state="historical"), None)
+        if missing and event.point_ranking_status == 'collecting':
+            _recover_chart(client, event, pages, timelines, {p: history[p] for p in missing})
+        # Never promote recovered scores to the current window or replay predictions on them.
+        load = getattr(source, 'point_observations', None)
+        if load:
+            supplemental = load(event, positions)
     for p, slot in slots.items():
         if slot.row.state == "value":
             at = slot.row.observed_ms
@@ -217,12 +220,28 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
                 errors.append("conflict")
             else:
                 history[p][at] = slot.score
-        history[p] = dict(sorted(history[p].items()))
+    observed = {}
+    for p, samples in history.items():
+        merged = {**supplemental.get(p, {}), **samples}
+        observed[p] = dict(sorted(merged.items()))
+        if line_view and (p not in slots or slots[p].row.state == 'missing'):
+            latest = max((t for t, v in merged.items() if v is not None), default=None)
+            if latest is not None:
+                slots[p] = ArenaSlot(ArenaRow(p, observed_ms=latest, state="historical"), None)
     period = {"startAt": event.start_ms, "endAt": event.end_ms, "seasonId": int(event.event_id)}
-    rows, trends = _fixed(positions, slots, period, history, view, request.target_rank, 3_600_000, event.server)
-    lines = tuple(summarize(r.position, r.ap, r.observed_ms, history[r.position], event.end_ms,
-                            live=live, start=event.start_ms, recorded=recorded.get(r.position))
-                  for r in rows) if line_view else ()
+    rows, trends = _fixed(positions, slots, period, observed, view, request.target_rank, 3_600_000, event.server)
+
+    def line_for(row):
+        p = row.position
+        line = summarize(p, row.ap, row.observed_ms, history[p], event.end_ms,
+                         live=live, start=event.start_ms, recorded=recorded.get(p))
+        if observed[p] == history[p]:
+            return line
+        measured = summarize(p, row.ap, row.observed_ms, observed[p], event.end_ms,
+                             live=False, start=event.start_ms)
+        return replace(line, samples=measured.samples, gain=measured.gain, speed=measured.speed)
+
+    lines = tuple(map(line_for, rows)) if line_view else ()
     if chart and (errors or event.stale or not any(r.ap is not None for r in rows)):
         logging.getLogger(__name__).info(
             'PT read region=%s event=%s stale=%s pages=%s timelines=%s current=%d history=%d remaining_ms=%d',

@@ -19,6 +19,7 @@ from ..data import regional_catalog
 
 from ..sources.moenotes_events import (ACTIVITY_STALE_NOTE, BoardSnapshot, EventSnapshot, EventSong, SERVERS, SourceError,
                                       display_time, zone_label, event_ranking_format)
+from ..domain.point_lines import active_points
 from ..domain.regions import CURRENT_REGION, REGIONS, REGION_ALIASES as RANK_SERVERS, ranking_tokens
 from .ranking_options import PeriodScope, period_scope
 from .ranking_positions import KEY_POSITIONS as NODES, nearby_window, select_positions, difference, signed
@@ -739,7 +740,8 @@ def _execute_points(request, source):
                 raise SourceError('not_found')
             event = archive.event(request.server, request.event_id, deadline)
         if (event.server != request.server or (request.event_id and event.event_id != request.event_id)
-                or event.stale or event.point_ranking_enabled is not True
+                or (event.stale and not active_points(event, getattr(source, "clock", time.time)()))
+                or event.point_ranking_enabled is not True
                 or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
             raise SourceError('not_found')
         board = source.point_board(event, deadline)
@@ -1147,8 +1149,8 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
             current_error = exc
         else:
             if (current.server == request.server and current.event_id == request.event_id
-                    and (not current.stale or request.board_scope == 'points'
-                         and _active_pt_history(request, current, getattr(repository, 'public_queries', None)))):
+                    and (not current.stale or request.board_scope in {'points', 'all'}
+                         and _usable_pt(request, current, getattr(repository, 'public_queries', None)))):
                 event = current
                 historical = False
     try:
@@ -1206,9 +1208,14 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
     return capture_scores()
 
 
-def _active_pt_history(request, event, client):
-    return (request.mode in {'trend', 'discrete'} and event.start_ms and event.end_ms
-            and hasattr(client, 'clock') and event.start_ms <= client.clock() * 1000 < event.end_ms)
+def _usable_pt(request, event, client):
+    if not hasattr(client, "clock"):
+        return False
+    if active_points(event, client.clock()):
+        return True
+    return (request.board_scope == 'points' and request.mode in {'trend', 'discrete'}
+            and event.start_ms and event.end_ms
+            and event.start_ms <= client.clock() * 1000 < event.end_ms)
 
 
 def _read_pt(request, repository, event, deadline):
@@ -1218,14 +1225,14 @@ def _read_pt(request, repository, event, deadline):
     if (event.point_ranking_enabled is not True or event.source != 'haneoka'
             or event.provider not in (None, 'official')
             or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
-            or event.stale and not _active_pt_history(request, event, client)
+            or event.stale and not _usable_pt(request, event, client)
             or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
         logging.getLogger(__name__).warning(
             'PT unavailable stage=event region=%s event=%s stale=%s status=%s',
             event.server, event.event_id, event.stale, event.point_ranking_status)
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status='data_unavailable')
     with getattr(client, 'query_scope', nullcontext)():
-        board = read_points(event, request, client, deadline, chart=True,
+        board = read_points(event, request, client, deadline, chart=True, source=repository.event_cutoffs,
                             experiment=getattr(repository, 'point_experiment', None))
     values = sum(row.ap is not None for row in board.rows)
     minimum = 1 if len(board.lines) > 1 else 2

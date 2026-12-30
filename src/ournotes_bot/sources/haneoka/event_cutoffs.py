@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 from dataclasses import replace
@@ -330,6 +331,44 @@ class HaneokaEventCutoffRepository(EventCutoffRepository):
         return {"x-fetched-at": str(payload.get("fetched") or ""),
                 "x-server-time": str(payload.get("server") or ""),
                 "x-stale": str(payload.get("stale", False)).lower()}
+
+    def point_observations(self, event, positions):
+        """Optional read-only recovery of anonymous fixed positions, never player frames."""
+        if (event.source != self.source or event.provider != 'official' or event.server not in SERVERS
+                or not re.fullmatch(r'[1-9][0-9]{0,18}', event.event_id)):
+            return {}
+        path = self.cache_dir.parent / f'pt-observations-v1-{event.server}-{event.event_id}.json'
+        try:
+            with path.open('rb') as stream:
+                raw = stream.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                raise ValueError
+            data = strict_json(raw)
+            if (not isinstance(data, dict) or data.get('region') != event.server
+                    or data.get('eventId') != event.event_id or data.get('provider') != event.provider
+                    or data.get('start') != event.start_ms or data.get('end') != event.end_ms
+                    or not isinstance(data.get('samples'), dict)):
+                raise ValueError
+            through = min(event.end_ms - 1, int(self.clock() * 1000))
+            result = {}
+            for position in positions:
+                samples = {}
+                previous = 0
+                for at, value in data['samples'].get(str(position), []):
+                    if (type(at) is not int or not event.start_ms <= at < event.end_ms or at <= previous
+                            or type(value) is not int or not 0 <= value < 10**19):
+                        raise ValueError
+                    if at <= through:
+                        samples[at] = value
+                    previous = at
+                if samples:
+                    result[position] = samples
+            return result
+        except FileNotFoundError:
+            return {}
+        except (OSError, TypeError, ValueError, RecursionError):
+            logging.getLogger(__name__).warning('Invalid PT history %s', path.name)
+            return {}
 
     def point_board(self, event, deadline):
         if (event.point_ranking_enabled is not True or event.point_ranking_status not in

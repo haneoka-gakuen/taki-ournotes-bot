@@ -250,7 +250,7 @@ _QUOTE_IMAGE_REF = (r'(?:这(?:张|个|幅)?(?:成绩|战绩|结算)?(?:图片?|
 _QUOTE_IMAGE_TARGET = re.compile(
     rf'(?:{_QUOTE_IMAGE_REF}[^。！？?；;\n]{{0,80}}'
     r'(?:多少|多高|几[个项分张级抽]|哪[天日集]|是什么|怎么看|如何|算不算|算高|吗'
-    r'|写(?:了|着|的)(?:什么|啥)|(?:翻译|转写|读)(?:一下|下)?)'
+    r'|写(?:了|着|的)?(?:什么|啥)|(?:翻译|转写|读)(?:一下|下)?)'
     r'|(?:请|麻烦|能不能|可以)?\s*(?:帮我|给我)?\s*'
     rf'(?:翻译|转写|读|念|识别|辨认|看清)(?:一下|下)?\s*{_QUOTE_IMAGE_REF}[^。！？?；;\n]{{0,64}})'
     r'[呢啊呀嘛]?[？?！!。\s]*$', re.I)
@@ -289,7 +289,7 @@ _VALUE = re.compile(
 # may omit the field, repeat only the unit, or retract the statement without a value.
 _QUOTE_REVISION = re.compile(
     r'不是|并非|不为|不实|假的|造假|谣言|辟谣|记混|搞混|弄混|混淆|记反|搞反|说反|错记|不可信|'
-    r'更正|撤回|作废|错误|否认|有误|笔误|勘误|无效|不(?:对|准|成立|正确|适用|算数)'
+    r'更正|修正|订正|实为|才对|撤回|作废|错误|否认|有误|笔误|勘误|无效|不(?:对|准|成立|正确|适用|算数)'
     r'|(?:写|记|说|填|算|打|标|弄|报|录|发|抄)错|错了'
     r'|(?:勿|别|不要|不可)(?:再)?(?:采|引|使|沿)?用'
     r'|(?:更|调|改|变)(?:正|整)?(?:为|成|至|到)|以.+为准'
@@ -414,7 +414,7 @@ def literal_reply(question, source, limit):
     return '我没法从引用里确定唯一的对应数值，请标出要读的那一句'
 
 
-_QUOTE_ADDITION = re.compile(r'[，,。！？?；;\n]+\s*(?:另外|另问|还有个问题)[\s，,：:]*')
+_QUOTE_ADDITION = re.compile(r'[，,。！？?；;\n]+\s*(?:另外|另问|还有个问题|顺便)[\s，,：:]*')
 _ON_MECHANICS = re.compile(r'保底|掉率|出货率|概率|倍率|公式|判定规则|计分规则|抽卡规则')
 _ON_TITLE = re.compile(r'(?<![a-z0-9_])(?:our\s*notes|on)(?![a-z0-9_])', re.I)
 _COMPOSITE_MECHANIC_RESEARCH = re.compile(
@@ -5504,15 +5504,19 @@ class ChatAgent:
                 revision = knowledge.approved_set_revision
                 page = (read_scopes, versions, args['document_id'], args.get('section'), args.get('offset'), revision)
                 read = document_reads.get((*page, expected_key)) if document_reads else None
-                if read is not None and read.lease in leases:
+                cached = read is not None and read.lease in leases
+                if cached:
                     self._execution(work).check(work,deadline,leases)
-                elif len(read_scopes)==1 and expected_key is None and not versions:
-                    read=await finish_thread(partial(knowledge.read_document,read_scopes[0],args['document_id'],
-                        section=args.get('section') or None,offset=args.get('offset',0)))
-                else:
-                    read=await finish_thread(partial(knowledge.read_document_scopes,read_scopes,args['document_id'],
-                        section=args.get('section') or None,offset=args.get('offset',0),
-                        expected_key=expected_key, regional_versions=versions))
+                    # Checking can observe a new approval set while this page remains valid.
+                    cached = knowledge.approved_set_revision == revision
+                if not cached:
+                    if len(read_scopes)==1 and expected_key is None and not versions:
+                        read=await finish_thread(partial(knowledge.read_document,read_scopes[0],args['document_id'],
+                            section=args.get('section') or None,offset=args.get('offset',0)))
+                    else:
+                        read=await finish_thread(partial(knowledge.read_document_scopes,read_scopes,args['document_id'],
+                            section=args.get('section') or None,offset=args.get('offset',0),
+                            expected_key=expected_key, regional_versions=versions))
                 if read.code!='ok':
                     self._execution(work).check(work,turn_deadline,leases)
                     return {'status':read.code,'data':read.message,'sections':list(read.sections),

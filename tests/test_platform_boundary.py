@@ -25,6 +25,13 @@ class PlatformBoundaryTests(unittest.TestCase):
                 with self.subTest(profile=profile, name=name):
                     self.assertEqual(files.count(name), 1)
 
+    def test_shared_query_and_attachment_sources_are_measured_once(self):
+        from ournotes_bot.application.backend_sources import CODE_FILES, QUERY_CODE_FILES
+
+        for files in (CODE_FILES, QUERY_CODE_FILES):
+            for name in ('../ai_client.py', '../query/field_query.py', '../domain/chat_images.py'):
+                self.assertEqual(files.count(name), 1, name)
+
     def test_query_composition_has_no_personal_runtime_import_or_digest_reads(self):
         probe = textwrap.dedent("""
             import asyncio

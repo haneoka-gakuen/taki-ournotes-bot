@@ -108,3 +108,8 @@ QUERY_CODE_FILES += SONG_QUERY_FILES
 AGENT_FILES = ('../agent/__init__.py', '../agent/dispatch.py', '../agent/evidence.py',
                '../agent/planning.py', '../agent/response.py')
 CODE_FILES += AGENT_FILES
+
+# Both hosts load the query client and field parser. The full digest already covers attachments.
+SHARED_QUERY_FILES = ('../ai_client.py', '../query/field_query.py')
+CODE_FILES += SHARED_QUERY_FILES
+QUERY_CODE_FILES += SHARED_QUERY_FILES + ('../domain/chat_images.py',)

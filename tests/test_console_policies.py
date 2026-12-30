@@ -6448,6 +6448,42 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('蓝色合成标记', part['text'])
         self.assertNotIn('错误预览', part['text'])
 
+    async def test_document_page_cache_rechecks_revision_after_validation(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        manifest = NativeRuntimeTests.reviewed_fixture(self).with_name('approvals.json')
+        service = self.backend.knowledge
+        agent = self.backend.model_runtime.agent
+        execute = agent.execute
+        previous = service.approved_set_revision
+
+        class ChangedDuringHit(dict):
+            def get(self, key):
+                page = super().get(key)
+                updated = dict(json.loads(manifest.read_text(encoding='utf-8')), revision=2)
+                manifest.write_text(json.dumps(updated), encoding='utf-8')
+                return page
+
+        async def intercept(work, call, *args, **kwargs):
+            if call.id == 'second':
+                kwargs['document_reads'] = ChangedDuringHit(kwargs['document_reads'])
+            return await execute(work, call, *args, **kwargs)
+
+        args = json.dumps(dict(document_id='fixture', server='jp'))
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('first', 'knowledge_read', args),)),
+            self.result(calls=(ToolCall('second', 'knowledge_read', args),)),
+            self.result('已核对夹具。'),
+        ]
+        with (patch.object(agent, 'execute', new=intercept),
+              patch.object(service, 'prepare_evidence', wraps=service.prepare_evidence) as evidence):
+            plan, attempts = await self.prepare_native('/聊 查一下日服红色夹具')
+        self.assertEqual(len(attempts), 3)
+        self.assertNotEqual(previous, service.approved_set_revision)
+        self.assertEqual([call.args[0].approved_set_revision for call in evidence.call_args_list],
+                         [previous, service.approved_set_revision])
+        self.event(plan, 'intent')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
     async def test_knowledge_read_scope_revocation_and_onestep_followup(self):
         from ournotes_bot.domain.model_calls import ToolCall
         service, root = self._autonomy_knowledge([
@@ -8761,7 +8797,9 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         regions='日服红牌加成为13%。\n国际服红牌加成为18%。'
         self.assertEqual(literal_reply('只提取引用里国际服红牌加成多少？',regions,200),'原文写的是「18%」')
         for statement in (regions,'蓝牌的红牌的加成是13%。','红牌的加成是13%。其实不是这个数。',
-                          '红牌加成是13%。这个是假的。','红牌加成是13%。刚才记混了。'):
+                          '红牌加成是13%。这个是假的。','红牌加成是13%。刚才记混了。',
+                          '红牌加成13%。修正为18%。','红牌加成13%。订正为18%。',
+                          '红牌加成13%。实为18%。','红牌加成13%。18%才对。'):
             self.assertEqual(literal_reply(query,statement,200),'我没法从引用里确定唯一的对应数值，请标出要读的那一句')
 
     async def test_unplanned_amounts_need_the_requested_field_even_with_a_site_footer(self):
@@ -10239,6 +10277,94 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         # A link to an old passage cannot certify dates found in other passages.
         self.assertEqual(self._known_reply(q, labels, [old, jp, intl], link=0)[1:], (0, 0))
         self.assertEqual(self._known_reply(q, labels, [old, jp, intl])[1:], (2, 0))
+
+    def test_duration_exception_never_copies_the_shared_value_to_both_servers(self):
+        question = '日服和国际服的云影持续时间分别是多少？'
+        labels = ['日服云影持续时间', '国际服云影持续时间']
+        for area, other in [('日服', '国际服'), ('国际服', '日服')]:
+            for sep in ('。', '，', '/'):
+                for unit in ('秒', '分钟'):
+                    source = f'两服云影持续时间为12{unit}{sep}唯独{area}云影持续时间为15{unit}。'
+                    with self.subTest(source=source):
+                        answer, confirmed, done = self._known_reply(
+                            question, labels, source.split('/'), link=0, server='common')
+                        self.assertEqual((confirmed, done), (1, 1), answer)
+                        self.assertIn(other, answer)
+                        self.assertEqual(answer.count('12' + unit), 1)
+                        self.assertIn(area + '云影持续时间没查到', answer)
+
+    def test_effect_owner_and_evidence_survive_quotes_and_omitted_subjects(self):
+        question = '查日服云影的触发条件、持续时间和冷却时间'
+        labels = ['云影触发条件', '云影持续时间', '云影冷却时间']
+        for prefix in ('「云影」', '【云影】', '云影 的 ', '日服的云影'):
+            source = prefix + '触发条件为佩戴挂饰且完成合奏。云影持续时间为12秒，冷却时间为35秒。'
+            with self.subTest(prefix=prefix):
+                answer, n, done = self._known_reply(question, labels, [source], link=0)
+                self.assertEqual((n, done), (3, 3), answer)
+                self.assertIn('佩戴挂饰且完成合奏', answer)
+        for source in ('云影持续时间12秒，仅在演奏时触发，冷却时间35秒。',
+                       '日服的云影在演奏时触发，持续时间12秒，冷却时间35秒。'):
+            answer, n, done = self._known_reply(question, labels, [source], link=0)
+            self.assertEqual((n, done), (3, 3), answer)
+            self.assertIn('在演奏时触发', answer)
+        for source in ('日服云影在演奏时触发，国际服云影持续时间77秒，冷却时间82秒。',
+                       '云影仅在演奏时触发，「新云影」持续时间77秒，冷却时间82秒。'):
+            answer, n, done = self._known_reply(question, labels, [source], link=0)
+            self.assertEqual((n, done), (1, 1), answer)
+            self.assertNotIn('82秒', answer)
+            self.assertNotIn('77秒', answer)
+
+    def test_pending_effect_and_release_notice_are_not_confirmed_rule_values(self):
+        for word in ('待定', '暂定', '未定', '预计'):
+            text = '云影在维护后生效。云影持续时间' + word + '12秒，冷却时间35秒。'
+            answer, n, done = self._known_reply('查日服云影的生效条件、持续时间和冷却时间',
+                ['云影生效条件', '云影持续时间', '云影冷却时间'], [text], link=0)
+            self.assertEqual((n, done), (1, 1), answer)
+            self.assertIn('35秒', answer)
+            self.assertNotIn('12秒', answer)
+            self.assertNotIn('维护后生效', answer)
+
+    def test_three_exchange_fields_do_not_cross_a_named_item(self):
+        labels = ['云影券领取条件', '云影券兑换地点', '日服云影券兑换上限', '国际服云影券兑换上限']
+        source = '两服云影券领取条件均为持有通行证。两服云影券兑换地点为港口。日服云影券兑换上限为5次。国际服云影券兑换上限为9次。'
+        for name, count in [('', 4), ('晚星券', 2)]:
+            q = '日服和国际服的云影券领取条件、兑换地点和' + name + '兑换上限各是什么？'
+            answer, n, done = self._known_reply(q, labels, [source], link=0, server='common')
+            self.assertEqual((n, done), (count, count), answer)
+            self.assertIn('持有通行证', answer)
+            self.assertIn('港口', answer)
+            self.assertEqual('9次' in answer, not name)
+
+    def test_pending_duration_does_not_hide_a_confirmed_cooldown(self):
+        question = '查日服汐音的触发条件、持续时间和冷却时间'
+        labels = ['汐音触发条件', '汐音持续时间', '汐音冷却时间']
+        for source in ('汐音持续时间暂定12秒，冷却时间35秒。汐音仅在独奏时触发。',
+                       '汐音在独奏时触发，持续时间预计为12秒，冷却时间35秒。',
+                       '汐音持续时间未定12秒，冷却时间为35秒。汐音仅在独奏时触发。'):
+            answer, n, done = self._known_reply(question, labels, [source], link=0)
+            self.assertEqual((n, done), (2, 2), answer)
+            self.assertIn('35秒', answer)
+            self.assertNotIn('12秒', answer)
+        for other in ('新汐音', '国际服汐音'):
+            answer, n, done = self._known_reply(question, labels,
+                [other + '持续时间暂定12秒，冷却时间35秒。'], link=0)
+            self.assertEqual((n, done), (0, 0), answer)
+
+    def test_matching_conditions_must_keep_the_entire_compound_predicate(self):
+        question = '查日服汐音的触发条件、持续时间和冷却时间'
+        labels = ['汐音触发条件', '汐音持续时间', '汐音冷却时间']
+        source = '汐音持续时间为12秒，仅当持有徽章且合奏达到3次时才触发，冷却时间为35秒。'
+        for predicate, count in (('同时持有徽章且合奏达到3次', 3),
+                                 ('同时持有徽章且合奏达到5次', 2),
+                                 ('同时未持有徽章且合奏达到3次', 2)):
+            with self.subTest(predicate=predicate):
+                rule = '汐音触发条件为' + predicate + '。'
+                for text in (source + rule, rule + source):
+                    answer, n, done = self._known_reply(question, labels, [text], link=0)
+                    self.assertEqual((n, done), (count, count), answer)
+                    if count == 3:
+                        self.assertNotIn('没查到', answer)
+                        self.assertEqual(answer.count('持有徽章'), 1, answer)
 
     def test_timed_effects_keep_their_own_subject_and_exceptions(self):
         question = '查日服映光的触发条件、持续时间和冷却时间'
@@ -17451,6 +17577,36 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         agent.image_loader.load_many.assert_awaited_once()
         agent.store.delete_messages(scope,[mid])
         self.assertFalse(self.backend.lookup(raw['request_id'],'e1')['send_allowed'])
+
+    async def test_expired_quote_separates_the_image_from_an_independent_question(self):
+        agent=self.backend.model_runtime.agent
+        bodies=self.capture_native_bodies()
+        self.client.request.return_value=self.result('看到这张图了。')
+        first,_=await self.prepare_native('/聊 看这张图')
+        self.event(first,'intent');self.event(first,'ack')
+        request=self.backend.works[first['delivery_id']].request
+        agent.images.forget(agent.image_scope(request),'native1')
+        self.attachments=[]
+        self.backend.reference_profiles=frozenset({'fixture'})
+        self.reference=dict(message_id='native1',adapter_profile_version='fixture')
+        for seq,(question,subject,reply) in enumerate((
+            ('这张图几分？另外，什么是节奏？','什么是节奏','节奏是声音长短和强弱的安排'),
+            ('这张图写啥，顺便查迷星叫几级？','查迷星叫几级','你想查迷星叫的哪个难度'),
+        ),2):
+            raw=dict(self.request('native'+str(seq),seq),quote_hint='image',quoted_text='预览888888分')
+            self.client.request.return_value=self.result(reply)
+            with patch.object(self,'request',return_value=raw):
+                plan,attempts=await self.prepare_native('/聊 '+question,seq=seq)
+            self.assertEqual(len(attempts),1)
+            text=plan['parts'][0]['text']
+            self.assertIn('读不到',text)
+            self.assertIn(reply,text)
+            sent=str(bodies[-1]['input'])
+            self.assertIn(subject,sent)
+            self.assertNotIn('888888',sent)
+            self.assertNotIn('[图片附件 ',sent)
+            self.event(plan,'intent');self.event(plan,'ack')
+        agent.image_loader.load_many.assert_awaited_once()
 
     async def test_chat_prefix_with_only_attachment_uses_vision(self):
         self.client.request.return_value=self.result('这是图像说明。')

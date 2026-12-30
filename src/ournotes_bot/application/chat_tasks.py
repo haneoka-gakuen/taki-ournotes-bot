@@ -267,19 +267,39 @@ def _claim_continuation(owner, prefix):
 
 _TIMED_FIELD = re.compile(r'(?:触发|生效)条件|(?:冷却|持续)(?:时间|时长)')
 _CONDITIONAL_EFFECT = re.compile(
-    r'(?P<owner>[\w -]{1,32}?)(?:只有|仅|只)?(?:在|当)(?P<condition>[\w +.%≥≤-]{1,36}?)(?:时|后)'
+    r'(?P<owner>[\w 《》「」【】“”"-]{0,32}?)(?:只有|仅|只)?(?:在|当)(?P<condition>[\w +.%≥≤-]{1,36}?)(?:时|后)'
     r'(?:才)?(?P<negative>不|无法)?(?:会)?(?P<verb>触发|生效)')
 _EFFECT_EXCEPTION = re.compile(r'[\w ]{1,16}时(?:不|不会|无法)(?:触发|生效)')
 
 
+_TIMING_PENDING = re.compile(r'暂定|拟定|待定|未定|尚未确定|预计|暂估|预估')
+
+
+# A pending duration is not a value. Elide only a whole numeric field
+# before an explicit, adjacent timer, keeping its owner and regional prefix.
+_PENDING_TIMER = re.compile(
+    r'(?:持续|冷却)(?:时间|时长)\s*(?:' + _TIMING_PENDING.pattern + r')\s*(?:为|是)?\s*'
+    r'\d+(?:\.\d+)?\s*(?:秒|分钟|小时|回合)\s*[,，]\s*(?=(?:持续|冷却)(?:时间|时长))')
+
+
+def _effect_name(name):
+    name = name.strip(': ').removesuffix('的').strip()
+    if len(name) > 2 and name[0] + name[-1] in ('《》', '「」', '【】', '“”', '""'):
+        return name[1:-1].strip()
+    return name
+
+
 def _effect_clause(part):
     """Identify a named field or an explicit positive predicate in one source clause."""
-    part = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*', '', _normalize_label(part))
+    part = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*的?', '', _normalize_label(part))
     if field := _TIMED_FIELD.search(part):
-        return part[:field.start()].rstrip(': ').removesuffix('的'), field[0]
+        return _effect_name(part[:field.start()]), field[0]
     if rule := _CONDITIONAL_EFFECT.fullmatch(part):
         if not re.search(r'如果|假设|可能|传闻|据说|例如|说明|提示|预计|取消|不再|另行|未定', part):
-            return rule['owner'].strip(), '' if rule['negative'] else rule['verb'] + '条件'
+            # A notice taking effect after maintenance is not a skill condition.
+            if rule['verb'] == '生效' and rule['condition'].endswith(('维护', '更新', '版本上线')):
+                return '', ''
+            return _effect_name(rule['owner']), '' if rule['negative'] else rule['verb'] + '条件'
     return '', ''
 
 
@@ -299,11 +319,16 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
         return False
     timed_field = ''
     if _TIMED_FIELD.fullmatch(label[-4:]):
-        target = _REGION.sub('', label[:-4]).rstrip(': ').removesuffix('的')
+        target = _effect_name(_REGION.sub('', label[:-4]))
+        if _TIMING_PENDING.search(clause):
+            return False
         owner, field = _effect_clause(clause)
         if target and field == label[-4:]:
             if not owner:
-                owner = _timed_owner(sentence.partition(clause)[0])
+                prefix = sentence.partition(clause)[0]
+                if _UNRESOLVED.search(prefix) or _TIMING_PENDING.search(prefix):
+                    return False
+                owner = _timed_owner(prefix)
             if owner:
                 if owner != target:
                     return False
@@ -557,7 +582,8 @@ _DAY = r'(?:\d{4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\
 # Strip a discourse marker only before a named region. Keep eligibility
 # restrictions such as “只有日服可领取” attached to their original claim.
 _CONTRAST_LEAD = r'(?:例外(?:情况)?\s*(?:[:：]|是|为)|但(?:是)?|不过)\s*'
-_CONTRAST_VALUE = r'[为是]\s*(?:[+-]?\d+(?:\.\d+)?\s*(?:次|张|枚|个|[％%倍点])|' + _DAY + ')'
+_CONTRAST_UNIT = r'(?:次|张|枚|个|[％%倍点秒层]|分钟|小时|回合)'
+_CONTRAST_VALUE = r'[为是:：]\s*(?:[+-]?\d+(?:\.\d+)?\s*' + _CONTRAST_UNIT + '|' + _DAY + ')'
 _REGIONAL_CONTRAST = re.compile(
     r'(?:' + _CONTRAST_LEAD + r')?(?:仅|唯独|只有)\s*'
     r'(?=(?:日服|国际服)[^，,。;；!！\n]{0,40}(?:' + _CONTRAST_VALUE + '|'
@@ -1504,7 +1530,7 @@ def _scope_parts(sentence):
     return '', sentence
 
 
-_BARE_EXCEPTION = re.compile(r'(日服|国际服)[:： ]*(?:除外|例外|不适用|[为是]\s*[+-]?\d+(?:\.\d+)?\s*(次|张|枚|个|[％%倍点]))')
+_BARE_EXCEPTION = re.compile(r'(日服|国际服)[:： ]*(?:除外|例外|不适用|[为是]\s*[+-]?\d+(?:\.\d+)?\s*(' + _CONTRAST_UNIT + '))')
 
 
 def _limited_default(fact, note, server):
@@ -1585,6 +1611,8 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|待定|延期|延后|推迟|提前|延长|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question, label)
     for sentence, section in statements:
+        if _TIMED_FIELD.fullmatch(label[-4:]) and _TIMING_PENDING.search(sentence):
+            sentence = _PENDING_TIMER.sub('', sentence)
         # Only a bare second predicate in this same sentence may reuse the
         # field. Keep the pair together until withdrawals have been applied.
         if (label.endswith(_MEASURES) and (pair := _REGIONAL_PAIR.match(sentence))
@@ -1952,6 +1980,8 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                 fragment = sentence[parts[left].start():parts[right-1].end()].strip()
                 if not fragment or len(fragment) > 220 or _UNSAFE_EXCERPT.search(fragment):
                     continue
+                if _TIMED_FIELD.fullmatch(label[-4:]) and _TIMING_PENDING.search(fragment):
+                    continue
                 regions = _clause_regions(fragment, sentence[:parts[left].start()])
                 if server in ('jp', 'intl') and ('国际服' if server == 'jp' else '日服') in regions:
                     continue
@@ -2066,7 +2096,9 @@ def _requested_measure_owners(query, field):
         # A bare second field shares the first claim's explicit owner,
         # not its field name. Do not pass an owner across clauses or regions.
         parts = _NAMED_LIST.split(label)
-        if (len(parts) == 2 and parts[1].strip() == field
+        if (len(parts) >= 2 and field in (item.strip() for item in parts[1:])
+                and all(re.fullmatch(r'(?:兑换|领取)(?:地点|次数|条件|方式|时间|上限)', item.strip())
+                        for item in parts[1:])
                 and (first := _CLAIM_OWNER.fullmatch(parts[0].strip()))
                 and not (_ANAPHORA.match(first[1]) or _PREDICATE.search(first[1])
                          or _REGION.search(first[1]) or _BOTH.search(first[1]))):
@@ -2836,6 +2868,25 @@ def _consistent_measures(label, excerpt, question):
                                for field in fields if field.strip().endswith(('触发时间', '生效时间')))
 
 
+def _condition_key(text, label):
+    """Compare the full conjunction, without altering the selected quotation."""
+    if not label.endswith('触发条件'):
+        return text
+    # Treat plain adjacent timers only as context. Keep exceptions, limits,
+    # names, polarity and numbers in the comparison.
+    owner = _normalize_label(label[:-4]).removesuffix('的')
+    body = text.removeprefix(owner)
+    if not owner or body == text:
+        return text
+    timer = r'(?:持续|冷却)(?:时间|时长)(?:为|是)?\d+(?:\.\d+)?(?:秒|分钟|小时|回合)'
+    explicit = re.fullmatch(r'触发条件为同时([\w +.%≥≤-]+且[\w +.%≥≤-]+)', body)
+    condition = re.fullmatch(r'(?:' + timer + r',)?仅(?:当|在)([\w +.%≥≤-]+且[\w +.%≥≤-]+)时才触发'
+                             r'(?:,' + timer + r')?', body)
+    if match := explicit or condition:
+        return owner, match[1]
+    return text
+
+
 def _scope_claim(sources, label, entity, question, ids, server, *, projection=False, bound=False):
     automatic = ids is None
     match = None
@@ -2893,12 +2944,17 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                     value = _region_quote(value, target)
             normalized = re.sub(r'^(日服|国际服):\s*', r'\1', _normalize_label(value))
             if content is not None and normalized != content:
-                if _supersedes_default(previous, prior_section, excerpt, section, question):
+                if section == prior_section and _condition_key(normalized, label) == _condition_key(content, label):
+                    # Prefer the joint sentence so its timers and condition are quoted once.
+                    if match and match[1] is chunk and ',' in content and ',' not in normalized:
+                        continue
+                elif _supersedes_default(previous, prior_section, excerpt, section, question):
                     continue
-                if not _supersedes_default(excerpt, section, previous, prior_section, question):
+                elif _supersedes_default(excerpt, section, previous, prior_section, question):
+                    # A link to the old default cannot certify the update.
+                    match = None
+                else:
                     return None
-                # A link to the old default cannot certify the update.
-                match = None
             content = normalized
             previous, prior_section = excerpt, section
             if (automatic or chunk.chunk_id in ids) and (not projection or scope.server == 'common'):
@@ -3200,7 +3256,7 @@ _EFFECT_HEAD = re.compile(r'([\w-]{2,32}?)' + _EFFECT_SEPARATOR + _EFFECT_FIELD)
 
 def _effect_owners(claim, field):
     text = _normalize_label(claim)
-    text = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*', '', text)
+    text = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*的?', '', text)
     text = re.sub(r'^(?:涉及|包括|包含|获得)', '', text, count=1)
     shared = _shared_value(text)
     heads = text[:shared.start()] if shared else text

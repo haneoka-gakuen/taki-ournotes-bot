@@ -1191,12 +1191,23 @@ def _current_statements(statements, server, withdrawn, question, label=''):
             denial = _SUSPENDED.search(claim)
         # A ban can withdraw a cap only for the exact item and region.
         # Keep conditional clauses and questions out of this rule.
-        if (not correction and not denial and label.endswith('兑换上限')
-                and (ban := _EXCHANGE_BAN.fullmatch(sentence))):
+        if not correction and label.endswith('兑换上限') and (ban := _EXCHANGE_BAN.fullmatch(sentence)):
             item = _EXCHANGE_REGION.sub('', _BOTH.sub('', label[:-4])).removeprefix('的').removesuffix('的')
-            if _normalize_label(item) == _normalize_label(ban[1]):
+            item, subject = _normalize_label(item), _normalize_label(ban[1])
+            if denial and denial[0] in ('并非', '不是') and subject.endswith(denial[0]):
+                # Negating a prohibition neither withdraws nor supplies a count.
+                continue
+            if not denial and item == subject:
                 denial = ban
                 claim = sentence[ban.start(1):]
+            elif (not denial and item and (
+                    subject.endswith(item) or item.endswith(subject) or subject.startswith(item)
+                    or (item[-1] in '卡牌券' and subject.endswith(item[-1])))
+                    and not _RESTRICTION.search(subject) and not _PREDICATE.search(subject)
+                    and not _SUBJECT.match(subject) and not _NUMBER.search(subject) and '有' not in subject):
+                # Distinct item names do not qualify the previous cap.
+                # Keep account, timing and ownership conditions attached.
+                continue
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
             other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
@@ -2217,6 +2228,13 @@ def _matches_owner(question, label, claim, context, section, *, bound=False):
                              _AMOUNT_PREFIX.sub('', _normalize_label(claim))))
     query = _SHARED_PREFIX.sub('', _ASK_PREFIX.sub('', question))
     effect_label = _REGION.sub('', _BOTH.sub('', label))
+    if effect_label.endswith('兑换上限') and (notice := re.match(
+            r'(' + _NOTICE_OWNER.pattern + r')(?:里面|里|中|内)[,，]\s*(?=' + _BOTH.pattern + ')', query)):
+        # Resolve the notice before stripping the paired server name.
+        # A bare cap cannot supply a missing or competing event heading.
+        if [h for h in section.splitlines() if _NOTICE_OWNER.fullmatch(h)] != [notice[1]]:
+            return False
+        query = query[notice.end():]
     if pair := _BOTH.match(query):
         query = query[pair.end():].removeprefix('的')
         label = _REGION.sub('', label, count=1) if _REGION.match(label) else label

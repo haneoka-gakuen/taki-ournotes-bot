@@ -9901,6 +9901,22 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('99%', text)
         return text, info['reply_confirmed'], sum(i['complete'] for i in task.coverage()['items'])
 
+    def test_overlapping_exchange_names_and_double_negation_do_not_change_the_cap(self):
+        question = '日服和国际服的珊瑚券兑换上限分别是多少？'
+        labels = ['日服珊瑚券兑换上限', '国际服珊瑚券兑换上限']
+        shared = '两服珊瑚券兑换上限均为7次。'
+        for note in ('只有国际服新珊瑚券不能兑换。', '只有日服珊瑚券碎片不能兑换。',
+                     '只有国际服微风券不能兑换。',
+                     '例外是国际服珊瑚券并非不能兑换。', '只有日服珊瑚券不是不能兑换。'):
+            with self.subTest(note=note):
+                text, n, done = self._known_reply(question, labels, [shared + note], link=0, server='common')
+                self.assertEqual((n, done), (2, 2), text)
+                self.assertNotIn('不能兑换', text)
+                self.assertEqual(self._known_reply(question, labels, [note], link=0, server='common')[1:], (0, 0))
+        gate = '只有国际服未持有珊瑚券不能兑换'
+        text, _, _ = self._known_reply(question, labels, [shared + gate + '。'], link=0, server='common')
+        self.assertIn(gate, text)
+
     def test_region_contrast_keeps_only_the_unaffected_claim(self):
         question = '日服和国际服的夜市券兑换上限分别是多少？'
         labels = ['日服夜市券兑换上限', '国际服夜市券兑换上限']
@@ -10242,6 +10258,21 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             result = self._known_reply('日服青果委托获得银币需要完成几次演出？', ['银币'],
                                        [task + '\n仅限日服，但该奖励已取消。'], link=link)
             self.assertEqual(result[1:], (0, 0))
+
+    def test_exchange_cap_after_an_event_prefix_requires_the_same_heading(self):
+        q = '花海活动中，日服和国际服的海盐章兑换上限分别是多少？'
+        labels = ['日服海盐章兑换上限', '国际服海盐章兑换上限']
+        shared = '两服海盐章兑换上限均为4次。'
+        note = '国际服海盐章不能兑换。'
+        for title, expected in [('花海活动', 1), ('灯会活动', 2)]:
+            docs = ['## 花海活动\n' + shared, '## ' + title + '\n' + note]
+            text, n, done = self._known_reply(q, labels, docs, link=0, server='common')
+            self.assertEqual((n, done), (expected, expected), text)
+            self.assertIn('4次', text)
+            self.assertEqual('国际服海盐章兑换上限没查到' in text, expected == 1)
+        for title in ('', '## 灯会活动\n', '## 花海活动\n### 灯会活动\n'):
+            text, n, done = self._known_reply(q, labels, [title + shared], link=0, server='common')
+            self.assertEqual((n, done), (0, 0), text)
 
     def test_withdrawal_invalidates_only_the_named_field_in_a_notice(self):
         question = '月灯委托的奖励和截止时间分别是什么？'

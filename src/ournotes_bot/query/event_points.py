@@ -1,5 +1,7 @@
 """Project event PT into the fixed-position table used by the solo Arena view."""
+from collections import Counter
 from dataclasses import dataclass
+import logging
 from datetime import datetime
 import time
 
@@ -59,7 +61,7 @@ class PointBoard:
 
 
 def _windows(client, event, positions, deadline, history_positions):
-    starts = sorted({_page(p) for p in positions})
+    starts = [] if event.stale else sorted({_page(p) for p in positions})
     overview = getattr(client, 'event_point_overview', None)
     if history_positions and overview:
         return overview(event, starts, history_positions, deadline, single=len(positions) == 1)
@@ -119,12 +121,39 @@ def _read_history(client, event, targets, deadline, history, errors, preloaded):
                 history[p].clear()
 
 
-def read_points(event, request, client, deadline, *, experiment=None):
+def _recover_chart(client, event, pages, timelines, history):
+    """Only a chart with no usable line can borrow older observations."""
+    if any(sum(v is not None for v in row.values()) >= 2 for row in history.values()):
+        return
+    if not event.start_ms <= client.clock() * 1000 < event.end_ms:
+        return
+    retryable = {'data_unavailable', 'rate_limited', 'pending'}
+    failed = []
+    for p, row in history.items():
+        page = pages.get(_page(p))
+        timeline = (timelines or {}).get(p)
+        if any(isinstance(item, PublicQueryError) and item.status not in retryable
+               for item in (page, timeline)):
+            continue
+        point = getattr(page, 'observations', {}).get(p)
+        if point:
+            at, value = point
+            row.setdefault(at, value)
+        if isinstance(timeline, PublicQueryError):
+            failed.append(p)
+    if failed and hasattr(client, 'prior_point_samples'):
+        for p, samples in client.prior_point_samples(event, failed).items():
+            for at, value in samples:
+                history[p].setdefault(at, value)
+
+
+def read_points(event, request, client, deadline, *, experiment=None, chart=False):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
     slots, profiles, errors = {}, [], []
     history = {p: {} for p in positions}
-    live = event.point_ranking_status == 'collecting' and event.status not in {'end', 'result', 'aggregation', 'historical'}
+    live = (not event.stale and event.point_ranking_status == 'collecting'
+            and event.status not in {'end', 'result', 'aggregation', 'historical'})
     line_view = view in ('overview', 'lines')
     local = {}
     if line_view and live and experiment is not None:
@@ -162,6 +191,8 @@ def read_points(event, request, client, deadline, *, experiment=None):
                 recorded[p] = decisions
         targets = [p for p in (*current, *missing) if p not in recorded]
         _read_history(client, event, targets, deadline, history, errors, timelines)
+        if chart and not current and event.point_ranking_status == 'collecting':
+            _recover_chart(client, event, pages, timelines, history)
         for p in missing:
             latest = max((t for t, v in history[p].items() if v is not None), default=None)
             if latest is not None:
@@ -180,4 +211,12 @@ def read_points(event, request, client, deadline, *, experiment=None):
     lines = tuple(summarize(r.position, r.ap, r.observed_ms, history[r.position], event.end_ms,
                             live=live, start=event.start_ms, recorded=recorded.get(r.position))
                   for r in rows) if line_view else ()
+    if chart and (errors or event.stale or not any(r.ap is not None for r in rows)):
+        logging.getLogger(__name__).info(
+            'PT read region=%s event=%s stale=%s pages=%s timelines=%s current=%d history=%d remaining_ms=%d',
+            event.server, event.event_id, event.stale,
+            dict(Counter(getattr(v, 'status', 'ok') for v in pages.values())),
+            dict(Counter(getattr(v, 'status', 'ok') for v in (timelines or {}).values())),
+            sum(r.ap is not None for r in rows), sum(bool(line.samples) for line in lines),
+            int((deadline - time.monotonic()) * 1000))
     return PointBoard(view, request.target_rank, rows, trends, tuple(profiles), tuple(errors), lines)

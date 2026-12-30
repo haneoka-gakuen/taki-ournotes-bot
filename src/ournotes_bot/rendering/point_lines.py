@@ -52,6 +52,11 @@ def _curve(c, samples, xy, tint, *, estimate=False, end=None):
         x, y = points[-1]
         c.draw.ellipse((x-8, y-8, x+8, y+8), tint, BASE, 2)
 
+    if not estimate:
+        # Connect measured points in time order without synthesizing samples.
+        draw([xy(t, v) for t, v in samples if v is not None])
+        return
+
     path, prev = [], None
     for t, v in samples:
         if v is None or (prev is not None and t-prev > HOUR):
@@ -60,7 +65,7 @@ def _curve(c, samples, xy, tint, *, estimate=False, end=None):
         if v is not None:
             path.append(xy(t, v))
         prev = t
-    if path and estimate and end > prev:
+    if path and end > prev:
         path.append(xy(end, samples[-1][1]))
     draw(path)
 
@@ -115,6 +120,7 @@ def render_lines(model):
     single = len(rows) == 1
     prediction = any(r['forecast'] is not None for r in rows)
     times = {r['observed'] for r in rows if r['observed'] is not None}
+    historical = not times
     separate = len(times) > 1
     title = lines(model['title'], WIDTH-100, 45, True)
     header = 298 + 60*len(title)
@@ -145,7 +151,9 @@ def render_lines(model):
                 c.text(47, y, '开始  '+_stamp(region, model['start']), 40, MUTED)
             c.text(1153, y, '截止  '+_stamp(region, model['end']), 40, MUTED, align='right')
             c.text(47, header-42, '档位', 41, MUTED, True)
-            c.text(current_x, header-42, '当前 PT', 41, WHITE, True, 'right')
+            if historical:
+                c.text(370, header-42, '观测时间', 41, MUTED, True)
+            c.text(current_x, header-42, '历史 PT' if historical else '当前 PT', 41, WHITE, True, 'right')
             if second:
                 label = '预测终榜 PT' if prediction else '近 24h 增量' if daily else '时速 PT/h'
                 c.text(1153, header-42, label, 41, GOLD if prediction else MINT, True, 'right')
@@ -155,7 +163,13 @@ def render_lines(model):
                 tint = row['color']
                 c.box((42, y+42, 59, y+row_height-42), tint, 8)
                 c.text(82, y+row_height/2, 'T'+str(row['position']), 51, WHITE, True)
-                c.text(current_x, y+54, _number(row['score']), 61, WHITE, True, 'right')
+                score = row['score']
+                if historical:
+                    last = next(((t, v) for t, v in reversed(row['samples']) if v is not None), None)
+                    if last:
+                        stamp, score = last
+                        c.text(370, y+54, _stamp(region, stamp), 43, MUTED)
+                c.text(current_x, y+54, _number(score), 61, WHITE, True, 'right')
                 if second:
                     expected = row['forecast'] if prediction else row['gain'] if daily else row['speed']
                     c.text(1153, y+54, _number(expected), 61, GOLD if prediction else MINT, True, 'right')

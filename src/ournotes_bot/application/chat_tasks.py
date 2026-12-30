@@ -543,6 +543,8 @@ _DISPOSITION = re.compile(
     r'^(?:日服|国际服)?(?:剩余|没用完的?|未使用的?|未用完的?)\w{1,24}'
     r'(?:运营例外|处理方式|结算方式|处置结果)(?:为|是)(?:全部|统一)作废(?:$|[,，]除)')
 _SUSPENDED = re.compile(r'(?:现已|已经|已)?(?:停用|禁用|不适用|不可用|不生效)(?=$|[，,。;；!！\n])')
+_NO_EXCHANGE = re.compile(r'(?:不能|不可|无法|禁止|不允许|不支持)兑换(?=$|[。;；!！\n])')
+_EXCHANGE_BAN = re.compile(r'(?:仅|唯独|只有)?\s*(?:日服|国际服)[:： ]*的?([\w-]{2,20}?)\s*' + _NO_EXCHANGE.pattern)
 _DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|另行公布|未确认|尚待确认|并非|不是|不为)')
 
 
@@ -552,9 +554,19 @@ _GROUP_LIMIT = re.compile(r'(?:以上|上述|前述)(?:[两二2][项条])?(?:均
 _REGIONAL_LIMIT = re.compile(
     r'(?:日服|国际服)\s*[:：]?\s*(?:' + _GROUP_LIMIT.pattern + '|' + _POST_LIMIT.pattern + ')')
 _DAY = r'(?:\d{4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\s*[日号]'
-_REGIONAL_CONTRAST = re.compile(r'(?:例外\s*[:：]|但(?:是)?|不过)\s*(?=日服|国际服)')
+# Strip a discourse marker only before a named region. Keep eligibility
+# restrictions such as “只有日服可领取” attached to their original claim.
+_CONTRAST_LEAD = r'(?:例外(?:情况)?\s*(?:[:：]|是|为)|但(?:是)?|不过)\s*'
+_CONTRAST_VALUE = r'[为是]\s*(?:[+-]?\d+(?:\.\d+)?\s*(?:次|张|枚|个|[％%倍点])|' + _DAY + ')'
+_REGIONAL_CONTRAST = re.compile(
+    r'(?:' + _CONTRAST_LEAD + r')?(?:仅|唯独|只有)\s*'
+    r'(?=(?:日服|国际服)[^，,。;；!！\n]{0,40}(?:' + _CONTRAST_VALUE + '|'
+    + _DENIAL.pattern + '|' + _SUSPENDED.pattern + r')\s*(?:[(（][^）)\n]{1,40}[）)])?(?=$|[,，。；;!！]))'
+    r'|' + _CONTRAST_LEAD + r'(?=日服|国际服)')
 _SENTENCE_BREAK = re.compile(
     r'[,，]\s*(?=' + _REGIONAL_CONTRAST.pattern + ')|'
+    r'[,，]\s*(?=(?:更正|勘误)[:：]\s*(?:日服|国际服))|'
+    r'[,，]\s*(?=(?:日服|国际服)\s*(?:例外|除外)(?=$|[,，。；;]))|'
     r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
     r'|[,，]\s*(?=' + _GROUP_LIMIT.pattern + ')'
     # Separate a date change from a calendar list, keeping both the
@@ -687,6 +699,12 @@ def _withdraws(withdrawal, sentence, section, question, *, explicit_owner=False)
     target = _fact_scope(sentence, section)
     if any(a and b and a.isdisjoint(b) for a, b in zip(scope[:2], target[:2])):
         return False
+    if name.endswith('兑换上限'):
+        # The same item may occur in two distinct activity sections.
+        changed, original = ({h for h in headings if _NOTICE_OWNER.fullmatch(h)}
+                             for headings in (scope[2], target[2]))
+        if changed and original and changed.isdisjoint(original):
+            return False
     # Ordinary headings (e.g. table vs appendix) are not scopes unless
     # the question identifies one as the otherwise implicit subject.
     if scope[2] and not explicit_owner:
@@ -1171,6 +1189,14 @@ def _current_statements(statements, server, withdrawn, question, label=''):
             denial = _UNRESOLVED.search(claim)
         if not denial and (not _POST_LIMIT.match(claim) or _SUSPENDED.fullmatch(claim)):
             denial = _SUSPENDED.search(claim)
+        # A ban can withdraw a cap only for the exact item and region.
+        # Keep conditional clauses and questions out of this rule.
+        if (not correction and not denial and label.endswith('兑换上限')
+                and (ban := _EXCHANGE_BAN.fullmatch(sentence))):
+            item = _EXCHANGE_REGION.sub('', _BOTH.sub('', label[:-4])).removeprefix('的').removesuffix('的')
+            if _normalize_label(item) == _normalize_label(ban[1]):
+                denial = ban
+                claim = sentence[ban.start(1):]
         if correction or denial:
             scopes = set(_REGION.findall(sentence))
             other = scopes == ({'国际服'} if server == 'jp' else {'日服'} if server == 'intl' else None)
@@ -1180,6 +1206,8 @@ def _current_statements(statements, server, withdrawn, question, label=''):
                 other = scopes == ({'日服'} if server == 'jp' else {'国际服'} if server == 'intl' else None)
             if prior:
                 name = ''
+            elif denial and denial.re is _EXCHANGE_BAN:
+                name = _claim_key(denial[1] + '兑换上限')
             else:
                 name = _claim_key((correction['name'] or '') if correction else claim[:denial.start()])
                 if correction and not name and correction.start():
@@ -1220,12 +1248,13 @@ def _current_statements(statements, server, withdrawn, question, label=''):
                 withdrawn.add((withdrawal, other, date_owner))
             if other:
                 continue
+            regional = len(scopes) == 1 and name and name == _claim_key(_REGION.sub('', _BOTH.sub('', label)))
             if name:
                 schedule = _schedule_name(name)
                 dated = schedule and _current_value(sentence) != sentence
                 # named_dates already checks later deadlines by exact owner.
                 # A field-only withdrawal here would also erase other events.
-                if schedule and not date_owner:
+                if (schedule and not date_owner) or regional:
                     rescheduled.append(withdrawal)
                 current = [(part, h) for text, h in current for part in _parallel_values(text, question, name)
                            if date_owner and _date_key(_date_owner(part)) != _date_key(date_owner)
@@ -1251,10 +1280,13 @@ def _current_statements(statements, server, withdrawn, question, label=''):
                         current.pop()
             if correction and (correction.re is not _REVISED_FACT or _current_value(sentence) == sentence):
                 continue
+            if denial and regional:
+                # A named denial can invalidate a figure, not supply a new one.
+                continue
         current.append((sentence, section))
     if rescheduled:
-        # A shared default may follow the explicit exceptions in a table.
-        # Never use the default to reinstate an amended time.
+        # A shared default may follow a regional exception in a table.
+        # Never use it to reinstate a withdrawn value for that same field.
         current = [(s, h) for s, h in current if not _BOTH.search(s)
                    or _current_value(s) != s
                    or not any(_withdraws(update, s, h, question) for update in rescheduled)]
@@ -1461,6 +1493,21 @@ def _scope_parts(sentence):
     return '', sentence
 
 
+_BARE_EXCEPTION = re.compile(r'(日服|国际服)[:： ]*(?:除外|例外|不适用|[为是]\s*[+-]?\d+(?:\.\d+)?\s*(次|张|枚|个|[％%倍点]))')
+
+
+def _limited_default(fact, note, server):
+    # An adjacent exception may cast doubt on a shared default. Never
+    # promote a detached number to an independent field or approved proof.
+    if not (_BOTH.match(fact) or _INLINE_BOTH.search(fact)):
+        return None
+    exception = _BARE_EXCEPTION.fullmatch(note)
+    if not exception or (exception[2] and not fact.endswith(exception[2])):
+        return None
+    target = {'jp': '日服', 'intl': '国际服'}.get(server)
+    return _region_quote(fact, server) if target and target != exception[1] else ''
+
+
 def _with_followup(previous, sentence, label, server):
     """Return the qualified claim and whether it consumed the next sentence."""
     heading, tail = _scope_parts(sentence)
@@ -1507,6 +1554,10 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
     # Read one sentence ahead: a correction invalidates a stale amount and
     # an adjacent restriction must be quoted together with its claim.
     previous, prior_section = '', ''
+    exchange = label.endswith('兑换上限') and _NO_EXCHANGE.search(body)
+    if exchange:
+        # Split after an amount, never after an activity qualification.
+        body = re.sub(r'(?<=[次枚张个份件])[,，]\s*(?=' + _EXCHANGE_BAN.pattern + ')', '。', body)
     statements = _scoped_sentences(body.strip() if original else _normalize_label(body), label)
     if '分别' in body and '日服' in body and '国际服' in body:
         statements = ((_server_date(s, server), section) for s, section in statements)
@@ -1518,7 +1569,7 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
         statements = _notice_fields(statements, server)
     if _GROUP_LIMIT.search(body):
         statements = _apply_group_limits(statements, server)
-    if (_VOID_HEADING.search(body) or _DENIAL.search(body) or _SUSPENDED.search(body)
+    if (exchange or _VOID_HEADING.search(body) or _DENIAL.search(body) or _SUSPENDED.search(body)
             or label.endswith('效果') and '恢复' in body and _UNRESOLVED.search(body)
             or re.search(r'有误|错误|不实|现行规则|仅限|仅在|只在|只限|待定|延期|延后|推迟|提前|延长|' + _REPLACEMENT, body)):
         statements = _current_statements(statements, server, withdrawn, question, label)
@@ -1546,6 +1597,13 @@ def _fact_sentences(body, label, *, server='', original=False, withdrawn=None, q
         focused = _DEFAULT_CONTRAST.sub('', claim)
         if focused != claim:
             sentence = (heading + '：' if heading else '') + focused
+        if previous and prior_section == section:
+            limited = _limited_default(previous, sentence, server)
+            if limited is None:
+                limited = _limited_default(sentence, previous, server)
+            if limited is not None:
+                previous = limited
+                continue
         if previous:
             previous, consumed = _with_followup(previous, sentence, label, server)
             if consumed:
@@ -2808,8 +2866,14 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                 continue
             if automatic and _ANAPHORA.match(excerpt):
                 continue
-            normalized = _normalize_label(_current_value(excerpt))
-            normalized = re.sub(r'^(日服|国际服):\s*', r'\1', normalized)
+            value = _current_value(excerpt)
+            # The same figure under a common heading and under one region
+            # is not a contradiction. Compare only within that named field.
+            if _BOTH.match(value) and _REGION.search(label):
+                target = _field_server(label, entity, effective)
+                if target in ('jp', 'intl'):
+                    value = _region_quote(value, target)
+            normalized = re.sub(r'^(日服|国际服):\s*', r'\1', _normalize_label(value))
             if content is not None and normalized != content:
                 if _supersedes_default(previous, prior_section, excerpt, section, question):
                     continue
@@ -2834,11 +2898,14 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
             if scope.server != 'common' or not _may_follow(match, chunk):
                 continue
             first = _SENTENCE_BREAK.split(chunk.text.strip(), 1)[0]
+            if contrast := _REGIONAL_CONTRAST.match(first):
+                first = first[contrast.end():]
             area = _REGION.match(first)
             if not area:
                 continue
             note = first[area.end():].lstrip('：: ')
             if not (_POST_LIMIT.match(note) or _DENIAL.fullmatch(note)
+                    or _limited_default(match[0], first, match_server) is not None
                     or _CORRECTION.match(note) and not _REGIONAL_DATE.fullmatch(first)):
                 continue
             if match_server not in ('jp', 'intl') or area[0] == ('日服' if match_server == 'jp' else '国际服'):

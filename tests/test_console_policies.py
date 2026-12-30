@@ -9921,6 +9921,27 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual((n, done), (2, 2))
         self.assertNotIn('13次', text)
 
+    def test_named_regional_exception_does_not_revive_a_default(self):
+        question = '日服和国际服的暮光券兑换上限各是多少？'
+        labels = ['日服暮光券兑换上限', '国际服暮光券兑换上限']
+        shared = '两服暮光券兑换上限均为6次。'
+        for link in (None, 0):
+            for area, other in [('日服', '国际服'), ('国际服', '日服')]:
+                for note in ('例外是' + area + '暮光券兑换上限为11次。', '唯独' + area + '不适用。',
+                             '但仅' + area + '暮光券兑换上限尚未公布。', area + '除外。'):
+                    for docs in ([shared + note], [note + shared], [shared, note]):
+                        with self.subTest(link=link, docs=docs):
+                            text, confirmed, done = self._known_reply(question, labels, docs, link=link, server='common')
+                            self.assertEqual((confirmed, done), (1, int(link == 0)), text)
+                            self.assertIn(other + '：暮光券兑换上限为6次', text)
+                            self.assertIn(area + '暮光券兑换上限没查到', text)
+                            self.assertNotIn('两服', text)
+        for note in ('唯独国际服晨光券兑换上限为11次。', '例外是国际服暮光券领取上限为11次。',
+                     '国际服暮光券兑换上限为6次。'):
+            text, confirmed, done = self._known_reply(question, labels, [shared + note], link=0, server='common')
+            self.assertEqual((confirmed, done), (2, 2), text)
+            self.assertNotIn('11次', text)
+
     def test_bare_second_field_uses_only_the_requested_item(self):
         question = '日服和国际服的晨星券领取条件和兑换上限各是什么？'
         labels = ['晨星券领取条件', '日服晨星券兑换上限', '国际服晨星券兑换上限']
@@ -9932,6 +9953,21 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertIn('持有通行证', text)
             self.assertIn('5次，仅限周末', text)
             self.assertEqual('9次' in text, total == 3)
+
+    def test_region_emphasis_does_not_strip_a_players_condition(self):
+        labels = ['日服织光券兑换上限', '国际服织光券兑换上限']
+        question = '日服和国际服的织光券兑换上限分别是多少？'
+        for area in ('日服', '国际服'):
+            for condition in ('玩家等级为9级以上时才可使用', '完成演奏次数为3次后才可使用'):
+                gate = '只有' + area + condition
+                for separator in ('，', '。'):
+                    with self.subTest(gate=gate, separator=separator):
+                        source = '两服织光券兑换上限均为5次' + separator + gate + '。'
+                        text, confirmed, done = self._known_reply(question, labels, [source], link=0, server='common')
+                        self.assertEqual((confirmed, done), (1, 1), text)
+                        self.assertIn(gate, text)
+                        self.assertIn('5次', text)
+                        self.assertNotIn('两服', text)
 
     def test_exchange_location_and_limit_follow_the_same_named_item(self):
         question = '两张霞券的兑换地点和兑换上限分别是什么'
@@ -10049,6 +10085,30 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(item, text)
                     if count == 3:
                         self.assertNotIn('没查到', text)
+
+    def test_exchange_ban_retires_only_the_corresponding_regional_cap(self):
+        q = '日服和国际服的云舟券兑换上限分别是多少？'
+        labels = ['日服云舟券兑换上限', '国际服云舟券兑换上限']
+        shared = '两服云舟券兑换上限均为6次。'
+        for area, other in [('日服', '国际服'), ('国际服', '日服')]:
+            note = '例外是' + area + '云舟券不能兑换。'
+            for docs in ([shared + note], ['唯独' + area + '云舟券不可兑换。' + shared],
+                         [shared[:-1] + '，' + area + '云舟券无法兑换。'], [shared, note]):
+                with self.subTest(docs=docs):
+                    text, n, done = self._known_reply(q, labels, docs, link=0, server='common')
+                    self.assertEqual((n, done), (1, 1), text)
+                    self.assertIn(other + '：云舟券兑换上限为6次', text)
+                    self.assertIn(area + '云舟券兑换上限没查到', text)
+                    self.assertNotIn('两服', text)
+        for docs in ([shared + '例外是国际服新云舟券不能兑换。'], [shared + '国际服云舟券不能兑换吗？'],
+                     [shared + '国际服云舟券不能领取。'], [shared + '国际服云舟券仅在秋季活动期间不能兑换。'],
+                     ['## 春季活动\n' + shared, '## 秋季活动\n国际服云舟券不能兑换。']):
+            with self.subTest(docs=docs):
+                text, n, done = self._known_reply(q, labels, docs, link=0, server='common')
+                self.assertEqual((n, done), (2, 2), text)
+        limit = '只有国际服玩家等级不足时不能兑换'
+        text, _, _ = self._known_reply(q, labels, [shared + limit + '。'], link=0, server='common')
+        self.assertIn(limit, text)
 
     def test_time_and_condition_must_belong_to_the_requested_subject(self):
         for question in ('晨星生效时间、夕月生效条件分别是什么？', '晨星的触发条件和生效时间是什么？'):

@@ -9875,6 +9875,38 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('99%', text)
         return text, info['reply_confirmed'], sum(i['complete'] for i in task.coverage()['items'])
 
+    def test_region_contrast_keeps_only_the_unaffected_claim(self):
+        question = '日服和国际服的夜市券兑换上限分别是多少？'
+        labels = ['日服夜市券兑换上限', '国际服夜市券兑换上限']
+        shared = '两服夜市券兑换上限均为8次。'
+        for region, other in [('日服', '国际服'), ('国际服', '日服')]:
+            note = '例外：' + region + '夜市券兑换上限为13次。'
+            for body in ([shared + note], [note + shared], [shared, note],
+                         [shared.rstrip('。') + '，但' + region + '不适用。'],
+                         [shared + region + '夜市券兑换上限另行公布。']):
+                with self.subTest(body=body):
+                    text, n, done = self._known_reply(question, labels, body, link=0, server='common')
+                    self.assertEqual((n, done), (1, 1), text)
+                    self.assertIn(other + '：夜市券兑换上限为8次', text)
+                    self.assertIn(region + '夜市券兑换上限没查到', text)
+                    self.assertNotIn('两服', text)
+        text, n, done = self._known_reply(question, labels,
+            [shared + '例外：国际服摊位券兑换上限为13次。'], link=0, server='common')
+        self.assertEqual((n, done), (2, 2))
+        self.assertNotIn('13次', text)
+
+    def test_bare_second_field_uses_only_the_requested_item(self):
+        question = '日服和国际服的晨星券领取条件和兑换上限各是什么？'
+        labels = ['晨星券领取条件', '日服晨星券兑换上限', '国际服晨星券兑换上限']
+        base = '两服晨星券领取条件均为持有通行证。日服晨星券兑换上限为5次，仅限周末。'
+        for item, total in [('晨星券', 3), ('晨曦券', 2)]:
+            body = base + '国际服' + item + '兑换上限为9次。'
+            text, n, done = self._known_reply(question, labels, [body], link=0, server='common')
+            self.assertEqual((n, done), (total, total), text)
+            self.assertIn('持有通行证', text)
+            self.assertIn('5次，仅限周末', text)
+            self.assertEqual('9次' in text, total == 3)
+
     def test_exchange_location_and_limit_follow_the_same_named_item(self):
         question = '两张霞券的兑换地点和兑换上限分别是什么'
         place = '霞券可在东廊兑换。'
@@ -9962,6 +9994,35 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         # A link to an old passage cannot certify dates found in other passages.
         self.assertEqual(self._known_reply(q, labels, [old, jp, intl], link=0)[1:], (0, 0))
         self.assertEqual(self._known_reply(q, labels, [old, jp, intl])[1:], (2, 0))
+
+    def test_timed_effects_keep_their_own_subject_and_exceptions(self):
+        question = '查日服映光的触发条件、持续时间和冷却时间'
+        labels = ['映光触发条件', '映光持续时间', '映光冷却时间']
+        timing = '持续时间为12秒，冷却时间为35秒'
+        condition = '映光仅在演奏时触发'
+        cases = (
+            (condition + '，合奏时不触发，' + timing, 3, ('仅在演奏时触发', '合奏时不触发', '12秒', '35秒')),
+            ('映光只有在连击达到20次时才会触发，' + timing, 3, ('达到20次', '12秒', '35秒')),
+            ('映光在独奏时不会触发，' + timing, 2, ('12秒', '35秒')),
+            ('月歌仅在合奏时触发，映光' + timing, 2, ('12秒', '35秒')),
+            (condition + '，月歌持续时间为77秒，冷却时间为82秒', 1, ('仅在演奏时触发',)),
+            (condition + '，持续时间为12秒，月歌冷却时间为82秒', 2, ('仅在演奏时触发', '12秒')),
+            ('月歌映光的持续时间为77秒，冷却时间为82秒', 0, ()),
+            ('国际服映光在独奏时触发。日服映光' + timing, 2, ('12秒', '35秒')),
+            (condition + '。映光仅在休息时触发。映光' + timing, 2, ('12秒', '35秒')),
+        )
+        for link in (None, 0):
+            for source, count, required in cases:
+                with self.subTest(source=source, link=link):
+                    text, confirmed, complete = self._known_reply(question, labels, [source + '。'], link=link)
+                    # A local excerpt can answer the user. Only a bound proof can close the task.
+                    self.assertEqual((confirmed, complete), (count, count if link == 0 else 0))
+                    for item in required:
+                        self.assertIn(item, text)
+                    for item in ('77秒', '82秒', '月歌', '国际服'):
+                        self.assertNotIn(item, text)
+                    if count == 3:
+                        self.assertNotIn('没查到', text)
 
     def test_time_and_condition_must_belong_to_the_requested_subject(self):
         for question in ('晨星生效时间、夕月生效条件分别是什么？', '晨星的触发条件和生效时间是什么？'):

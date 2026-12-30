@@ -265,13 +265,52 @@ def _claim_continuation(owner, prefix):
     return False
 
 
+_TIMED_FIELD = re.compile(r'(?:触发|生效)条件|(?:冷却|持续)(?:时间|时长)')
+_CONDITIONAL_EFFECT = re.compile(
+    r'(?P<owner>[\w -]{1,32}?)(?:只有|仅|只)?(?:在|当)(?P<condition>[\w +.%≥≤-]{1,36}?)(?:时|后)'
+    r'(?:才)?(?P<negative>不|无法)?(?:会)?(?P<verb>触发|生效)')
+_EFFECT_EXCEPTION = re.compile(r'[\w ]{1,16}时(?:不|不会|无法)(?:触发|生效)')
+
+
+def _effect_clause(part):
+    """Identify a named field or an explicit positive predicate in one source clause."""
+    part = re.sub(r'^(?:' + _BOTH.pattern + r'|日服|国际服)[: ]*', '', _normalize_label(part))
+    if field := _TIMED_FIELD.search(part):
+        return part[:field.start()].rstrip(': ').removesuffix('的'), field[0]
+    if rule := _CONDITIONAL_EFFECT.fullmatch(part):
+        if not re.search(r'如果|假设|可能|传闻|据说|例如|说明|提示|预计|取消|不再|另行|未定', part):
+            return rule['owner'].strip(), '' if rule['negative'] else rule['verb'] + '条件'
+    return '', ''
+
+
+def _timed_owner(prefix):
+    """Skip only bare sibling fields. A second named subject starts a new statement."""
+    for part in reversed(prefix.rstrip(', ').split(',')):
+        name, field = _effect_clause(part)
+        if name or not (field or _EFFECT_EXCEPTION.fullmatch(part.strip())):
+            return name
+    return ''
+
+
 def _label_supported(label, sentence, clause, server, regions, section=''):
     if label.endswith('效果') and _effect_notice_only(clause):
         return False
     if _clock_value(label, clause, sentence, section):
         return False
-    # Names and numbers must be local. Do not borrow a neighbour's score.
-    if any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
+    timed_field = ''
+    if _TIMED_FIELD.fullmatch(label[-4:]):
+        target = _REGION.sub('', label[:-4]).rstrip(': ').removesuffix('的')
+        owner, field = _effect_clause(clause)
+        if target and field == label[-4:]:
+            if not owner:
+                owner = _timed_owner(sentence.partition(clause)[0])
+            if owner:
+                if owner != target:
+                    return False
+                timed_field = field
+    # A named subject, including a Latin name, must occur in this clause or
+    # be carried by an uninterrupted list of that subject's fields.
+    if not timed_field and any(not _ascii_match(t, clause) for t in _LATIN.findall(label)):
         return False
     # Keep an increase bound to the quantity whose value changed.
     for term, alias in (('得分', '加分'), ('速度', '加速')):
@@ -289,7 +328,8 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
     if label in ('领取次数', '领取上限') and _REDEMPTION.fullmatch(clause):
         return ('领' in clause and not (server == 'jp' and regions == {'国际服'})
                 and not (server == 'intl' and regions == {'日服'}))
-    if not numbers and not _PREDICATE.search(clause) and not re.search(r'为零|无加成', clause):
+    if not numbers and not _PREDICATE.search(clause) and not re.search(r'为零|无加成', clause) and not (
+            timed_field and _CONDITIONAL_EFFECT.fullmatch(_REGION.sub('', clause).lstrip(': '))):
         return False
     if not _has_amount(label, clause):
         return False
@@ -300,6 +340,8 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
     if ('国际服' in label or server == 'intl') and regions == {'日服'}:
         return False
     text = label.replace('国际服', '').replace('日服', '')
+    if text.endswith(('触发条件', '生效条件')) and text[-4:] not in clause and clause.endswith(('触发', '生效')):
+        return bool(timed_field)
     if text.endswith('效果') and '效果' not in clause:
         # An explicit recovery amount can be the effect itself. Require
         # the entire subject and value, without replacing the quoted text.
@@ -354,7 +396,7 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
                 return False
         if schedule and text.endswith(('时间', '时刻', '日期')):
             text = text[:-2]
-    runs = _CJK.findall(text)
+    runs = _CJK.findall(timed_field or text)
     if not runs and not re.search(r'[a-z]', text):
         return False
     for span in runs:
@@ -379,7 +421,7 @@ def _label_supported(label, sentence, clause, server, regions, section=''):
                 return False
         # A bare duration can continue the adjacent rule, not another
         # subject's rule earlier in the sentence.
-        if span.endswith(('触发条件', '持续时间')):
+        if _TIMED_FIELD.fullmatch(span[-4:]):
             prefix = prefix.rstrip(', ').rsplit(',', 1)[-1]
         if not field_here or _UNRESOLVED.search(prefix) or not _cjk_covered(span, prefix + clause):
             return False
@@ -501,7 +543,7 @@ _DISPOSITION = re.compile(
     r'^(?:日服|国际服)?(?:剩余|没用完的?|未使用的?|未用完的?)\w{1,24}'
     r'(?:运营例外|处理方式|结算方式|处置结果)(?:为|是)(?:全部|统一)作废(?:$|[,，]除)')
 _SUSPENDED = re.compile(r'(?:现已|已经|已)?(?:停用|禁用|不适用|不可用|不生效)(?=$|[，,。;；!！\n])')
-_DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|未确认|尚待确认|并非|不是|不为)')
+_DENIAL = re.compile(r'(?:尚|暂)?(?:未定|未确定|未公布|另行公布|未确认|尚待确认|并非|不是|不为)')
 
 
 # A server-specific amendment is a separate sentence even after a comma.
@@ -510,7 +552,9 @@ _GROUP_LIMIT = re.compile(r'(?:以上|上述|前述)(?:[两二2][项条])?(?:均
 _REGIONAL_LIMIT = re.compile(
     r'(?:日服|国际服)\s*[:：]?\s*(?:' + _GROUP_LIMIT.pattern + '|' + _POST_LIMIT.pattern + ')')
 _DAY = r'(?:\d{4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\s*[日号]'
+_REGIONAL_CONTRAST = re.compile(r'(?:例外\s*[:：]|但(?:是)?|不过)\s*(?=日服|国际服)')
 _SENTENCE_BREAK = re.compile(
+    r'[,，]\s*(?=' + _REGIONAL_CONTRAST.pattern + ')|'
     r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
     r'|[,，]\s*(?=' + _GROUP_LIMIT.pattern + ')'
     # Separate a date change from a calendar list, keeping both the
@@ -1354,6 +1398,10 @@ def _scoped_sentences(body, label):
             continue
         for sentence in _SENTENCE_BREAK.split(line):
             sentence = sentence.strip()
+            # A regional exception still belongs to the named server. Let it
+            # invalidate a shared default just like a standalone regional line.
+            if contrast := _REGIONAL_CONTRAST.match(sentence):
+                sentence = sentence[contrast.end():]
             if not sentence or (not wants_ranking and _RANKING.search(sentence)):
                 continue
             if named_entries:
@@ -1810,6 +1858,9 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                     # A completed exclusive bonus applies to its own owner.
                     # Do not attach it to another independently named bonus.
                     previous = parts[left-1][0].strip()
+                    current_owner, _ = _effect_clause(parts[left][0])
+                    if current_owner and _effect_clause(previous)[0] not in ('', current_owner):
+                        break
                     if (_EXCLUSIVE_SCOPE.search(previous) and _requested_bonus(question)
                             and re.search(r'加成\s*[为是:：]?\s*[+-]?\d+(?:\.\d+)?\s*%$', previous)
                             and re.match(r'[\u3400-\u9fff]+(?:的|中(?:只有|仅有|仅))\s*[a-zA-Z]+\s*加成',
@@ -1824,7 +1875,9 @@ def _reply_excerpts(body, label, entity, server, *, withdrawn=None, question='')
                     part = parts[right][0].strip()
                     if part.startswith('且') and _SUBJECT.match(part[1:]):
                         break
-                    if not (_EXCEPTION.match(part) or _POST_LIMIT.match(_scope_parts(part)[1])):
+                    if not (_EXCEPTION.match(part) or _POST_LIMIT.match(_scope_parts(part)[1])
+                            or (_TIMED_FIELD.fullmatch(label[-4:]) and _EFFECT_EXCEPTION.fullmatch(part)
+                                and not _effect_clause(part)[0])):
                         break
                     right += 1
                 fragment = sentence[parts[left].start():parts[right-1].end()].strip()
@@ -1941,6 +1994,15 @@ def _requested_measure_owners(query, field):
         if field not in clause:
             continue
         label = _direct_measure_label(clause)
+        # A bare second field shares the first claim's explicit owner,
+        # not its field name. Do not pass an owner across clauses or regions.
+        parts = _NAMED_LIST.split(label)
+        if (len(parts) == 2 and parts[1].strip() == field
+                and (first := _CLAIM_OWNER.fullmatch(parts[0].strip()))
+                and not (_ANAPHORA.match(first[1]) or _PREDICATE.search(first[1])
+                         or _REGION.search(first[1]) or _BOTH.search(first[1]))):
+            yield first[1]
+            continue
         if not label.endswith(field) and not _NAMED_LIST.search(label.partition(field)[2]):
             label = label.partition(field)[0] + field
         for key, _ in _direct_fields(label) or [(item.strip(), item) for item in _NAMED_LIST.split(label)]:
@@ -2841,6 +2903,15 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                for _, chunk in sources if opposite in chunk.text
                for text, _ in _scoped_sentences(chunk.text, label)):
             match = wanted + '：' + _BOTH.sub('', match[0], count=1).lstrip('的：: '), match[1]
+    if (match and len(sources) > 1 and match_server in ('jp', 'intl')
+            and _BOTH.match(match[0]) and _REGION.search(label)):
+        # A second visible page can override one column. Do not describe
+        # the surviving value as common to both servers.
+        opposite = '国际服' if match_server == 'jp' else '日服'
+        field = _claim_key(_REGION.sub('', label))
+        if field and any(opposite + field in _claim_key(_BOTH.sub('', page.text))
+                         for _, page in sources if page != match[1] and opposite in page.text):
+            match = _region_quote(match[0], match_server), match[1]
     # Keep the scope on the surviving default as well as the exception.
     # A shorter common clause must not be lost when excerpts are combined.
     if (match and match_server in ('jp', 'intl')

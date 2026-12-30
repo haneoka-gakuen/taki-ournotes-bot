@@ -5,12 +5,12 @@ from dataclasses import replace
 from ..domain.player_watch import Entry, Frame
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, personal_history
-from ..domain.ranking_insights import Block
+from ..domain.ranking_insights import Block, Occupant, occupants_at
 from ..domain.ranking_tables import cutoff_changes, cutoff_rates, player_tables
 from ..domain.regions import ranking_tokens
 from ..domain.watch_activity import Measurement, duel
 from ..domain.watch_records import Board, PlayerHistory, WatchAnswer, placement, summarize
-from .arena_metrics import bounds, last_stamp, report_row
+from .arena_metrics import bounds, last_stamp, report_row, with_players
 from .event_cutoff_query import CutoffRequest, PT_SCOPES, SourceError
 from .event_points import read_points
 from .player_watch import _Reader, _matches, _period
@@ -51,16 +51,23 @@ def _eligible(event, region):
             and event.point_ranking_status in {'collecting', 'archived', 'finalizing'})
 
 
-def _scores(reader, event, positions=()):
+def _scores(reader, event, owners, positions=()):
     request = CutoffRequest(event.server, ranks=positions, board_scope='points')
     board = read_points(event, request, reader.repository.public_queries, reader.deadline,
                         experiment=getattr(reader.repository, 'point_experiment', None))
+    profiles, details = dict(board.profiles), dict(board.details)
+    for row in board.rows:
+        p = row.position
+        if row.ap is not None and (row.name or profiles.get(p)):
+            entry = Entry(p, row.rank, row.ap, row.name, details.get(p))
+            owners[p, row.observed_ms] = Occupant(profiles.get(p), entry, row.observed_ms)
     return {line.position: dict(line.samples) for line in board.lines}, 'rate_limited' in board.errors
 
 
 def _fixed(reader, event, answer):
     r = reader.request
-    scores, limited = _scores(reader, event)
+    owners = {}
+    scores, limited = _scores(reader, event, owners)
     last = last_stamp(scores)
     if not last and limited:
         raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
@@ -78,9 +85,11 @@ def _fixed(reader, event, answer):
     for i in range(0, len(ranks), 4):
         group = {p: scores[p] for p in ranks[i:i+4]}
         if r.mode == 'speed':
-            blocks.extend(cutoff_changes(group, start, end, r.region))
+            blocks.extend(replace(b, leaders=occupants_at(owners, group, start, end))
+                          for b in cutoff_changes(group, start, end, r.region))
         else:
-            blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (cutoff_rates(group, start, end),)))
+            blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (cutoff_rates(group, start, end),),
+                                players=(occupants_at(owners, group, start, end),)))
     if limited:
         if not any(v != '—' for block in blocks for row in block.rows for v in row):
             raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
@@ -103,7 +112,7 @@ def _target(reader, event, position, profile, pages):
 
 
 def _entry(e):
-    return Entry(e.position, e.rank, e.value, e.name)
+    return Entry(e.position, e.rank, e.value, e.name, getattr(e, 'detail', None))
 
 
 def _history(reader, answer, profile):
@@ -125,7 +134,7 @@ def _history(reader, answer, profile):
         if _matches(period, (), dates, r.region):
             items.append((period, event))
     selected = _select_periods(r, items)
-    values, rows, counts = [], [], []
+    values, rows, counts, people = [], [], [], {}
     client = reader.repository.public_queries
     for period, event in selected:
         limited = False
@@ -139,7 +148,7 @@ def _history(reader, answer, profile):
                 if page and page[0].maximum:
                     counts.append((f'第{period.identity}期', f'{page[0].maximum:,}', page[0].observed_ms))
             else:
-                scores, limited = _scores(reader, event, r.positions)
+                scores, limited = _scores(reader, event, people.setdefault(period.identity, {}), r.positions)
                 if r.window.day:
                     start, end = bounds(r, period, period.end)
                     scores = {p: {t: v for t, v in s.items() if start <= t <= end} for p, s in scores.items()}
@@ -162,24 +171,27 @@ def _history(reader, answer, profile):
         return _report(replace(answer, period=selected[0][0]), 'PT 榜人数', counts[0][2], [block])
     if values and (r.final or values[0][0] == selected[0][0]):
         blocks = period_blocks(values, r.positions, r.region, arena=False, final=r.final,
-                               day=r.window.day, order=tuple(p.identity for p, _ in selected))
+                               day=r.window.day, people=people, order=tuple(p.identity for p, _ in selected))
         return _report(replace(answer, period=values[0][0]), 'PT 历届对比', last_stamp(values[0][1]), blocks)
     raise PublicQueryError('no_history', '暂无符合条件的活动 PT 榜记录。')
 
 
-def _frames(reader, event, targets, start):
+def _frames(reader, event, targets, start, end):
     last = targets[0].observed_ms
     rows = {e.profile: _entry(e) for e in targets}
     if len(rows) != len(targets) or any(e.observed_ms != last for e in targets):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
     store = getattr(reader.repository, 'point_experiment', None)
-    frames = store.frames(event, rows, last, start=start, include_all=reader.request.include_all) if store else []
+    past_race = reader.request.mode == 'race' and end < last
+    frames = store.frames(event, rows, min(end, last), start=start,
+                          include_all=past_race or reader.request.include_all) if store else []
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
         if any(k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
                for k, v in rows.items()):
             frames = []
-    frames.append(Frame(last, rows, False))
+    if not past_race:
+        frames.append(Frame(last, rows, False))
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}
     for i in range(len(frames)-1, -1, -1):
@@ -222,13 +234,14 @@ def _execute(reader):
             return _report(answer, 'PT 榜人数', page[0].observed_ms, [block])
         targets = [e for e in page[:10] if e.profile and e.value is not None]
         ref = None
-        if r.position or r.profile:
+        if not targets:
+            raise PublicQueryError('no_history', '暂无前十玩家的 PT 观测。')
+        start, end = bounds(r, period, targets[0].observed_ms)
+        if r.profile or r.position and end >= targets[0].observed_ms:
             other = _target(reader, event, r.position, r.profile, pages)
             ref = other.profile
             if all(e.profile != ref for e in targets):
                 targets.append(other)
-        if not targets:
-            raise PublicQueryError('no_history', '暂无前十玩家的 PT 观测。')
     else:
         targets = [_target(reader, event, r.position, r.profile, pages)]
         if r.mode == 'history':
@@ -237,17 +250,29 @@ def _execute(reader):
         if r.opponent:
             targets.append(_target(reader, event, *r.opponent, pages))
     last = targets[0].observed_ms
-    start, end = period.start, last
-    if r.mode in ('race', 'duel', 'rest', 'activity'):
-        start, end = bounds(r, period, last, default=60 if r.mode in ('race', 'duel') else 1440)
-    frames = [f for f in _frames(reader, event, targets, start) if f.stamp <= end]
+    if r.mode in ('duel', 'rest', 'activity'):
+        start, end = bounds(r, period, last, default=60 if r.mode == 'duel' else 1440)
+    elif r.mode != 'race':
+        start, end = period.start, last
+    frames = [f for f in _frames(reader, event, targets, start, end) if f.stamp <= end]
     if not frames or r.mode in ('race', 'duel', 'rest', 'activity') and len(frames) < 2:
         raise PublicQueryError('no_history', '暂无该时段的连续 PT 观测。')
     if r.mode == 'race':
-        selected = {e.position: e.profile for e in targets if e.position and e.position <= 10}
+        finish = frames[-1]
+        selected = {e.position: key for key, e in finish.rows.items() if e.position and e.position <= 10}
+        if not selected:
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
+        if r.position and finish.stamp != last:
+            ref = selected.get(r.position)
+            if ref is None:
+                raise PublicQueryError('no_history', '暂无该时段参照名次的 PT 观测。')
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=True,
                                race=True, reference=ref, detail=True)
-        return _report(answer, 'PT 前十竞速', frames[-1].stamp, blocks, r.window.label(60))
+        # Historical frame keys can be anonymous. They are for comparison only.
+        owners = {(p, last): Occupant(key, finish.rows[key], last) for p, key in selected.items()
+                  if finish.stamp == last}
+        return _report(answer, 'PT 前十竞速', finish.stamp, with_players(blocks, frames, selected, owners),
+                       r.window.label(60))
     if r.mode == 'duel':
         keys = [e.profile for e in targets]
         blocks = duel(frames, keys, None, r.region, allow_zero=True)

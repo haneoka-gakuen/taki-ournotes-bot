@@ -303,9 +303,12 @@ def _arena_profile(c, row, x, cy, width, dense, *, points=False):
     avatar = row.get('favorite') or {}
     face = (80 if dense else 92) if avatar.get('art') or avatar.get('id') else 0
     ident, level = row.get('profileId'), row.get('playerLevel')
+    traits = [f'等级 {level}'] if level is not None else []
+    if points and row.get('totalPower'):
+        traits.append(f"综合力 {row['totalPower']:,}")
     details = row.get('comparisons') or ()
     changes = wrap('  '.join(details), width, 29) if details else ()
-    center = cy - (20 if level is not None else 0) - 17*len(changes)
+    center = cy - (24 if traits else 0) - 17*len(changes)
     left = x + face + (14 if face else 0)
     available = width - (left - x)
     size = (45 if dense else 51) if points else (33 if dense else 37)
@@ -323,8 +326,8 @@ def _arena_profile(c, row, x, cy, width, dense, *, points=False):
         c.paragraph(left, center - (line/2 if ident else 0), parts, size, step, INK, True, width=available)
     if ident:
         c.text(left, center + (height - line) / 2, f'ID {ident}', id_size, MUTED, width=available)
-    if level is not None:
-        c.text(x, center + max(height, face) / 2 + 24, f'等级 {level}', 30, MUTED, width=width)
+    if traits:
+        c.text(x, center + max(height, face) / 2 + 26, '  '.join(traits), 38 if points else 30, MUTED, width=width)
     for index, line in enumerate(changes):
         dy = (34 if level is not None else 0) + 34*index
         c.text(x, center + max(height, face)/2 + 24 + dy, line, 29, MUTED, width=width)
@@ -498,6 +501,9 @@ def paint(sheet, card_face):
                     (row['rank'] != row['position'] or row.get('entry') or row.get('previous') is not None)
                     for board in boards for row in board['rows'])
         row_height = 174 if page['arena'] or extra else 128
+    if page.get('eventPoints') and any(row.get('playerLevel') or row.get('totalPower')
+                                      for b in boards for row in b['rows']):
+        row_height = max(row_height, 244)
     if page['arena'] and any(r.get('comparisons') for b in boards for r in b['rows']):
         row_height = max(row_height, 244)
     # A tied badge, tie caption and movement arrow share the same vertical rail.

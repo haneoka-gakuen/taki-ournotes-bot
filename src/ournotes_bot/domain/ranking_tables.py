@@ -182,9 +182,9 @@ def player_tables(frames, selected, region, *, include_all, intervals, race=Fals
     return tuple(blocks)
 
 
-def position_blocks(scores, start, end, region, *, arena=True, opening=None):
+def position_blocks(scores, start, end, region, *, arena=True, opening=None, owners=None):
     unit = 'AP' if arena else '分数'
-    rows, paths = [], []
+    rows, paths, players = [], [], []
     previous = previous_at = None
     for p, series in scores.items():
         path = []
@@ -199,6 +199,8 @@ def position_blocks(scores, start, end, region, *, arena=True, opening=None):
             prior = at
         paths.append(tuple(path))
         value = path[-1][1] if path else None
+        person = (owners or {}).get((p, path[-1][0])) if path else None
+        players.append((person,) if person and person.entry.score == value else ())
         gap = previous-value if value is not None and previous is not None and path[-1][0] == previous_at else None
         delta, elapsed = _pair(series, start, end)
         rows.append((f'T{p}', number(value), signed(delta), _rate(delta, elapsed), number(gap)))
@@ -210,7 +212,7 @@ def position_blocks(scores, start, end, region, *, arena=True, opening=None):
     chart = Block('档线走势', tuple(r[0] for r in rows), curves=tuple(paths),
                   bounds=(start, end), ticks=_ticks(start, end, region), positions=tuple(scores))
     title = clock(start, region) + '–' + clock(end, region)
-    result = [Block(title, cols, tuple(rows)), chart]
+    result = [Block(title, cols, tuple(rows), players=tuple(players)), chart]
     if len(scores) == 1:
         series = next(iter(scores.values()))
         result.extend(daily_scores(series, opening or start, paths[0][-1][0], region, unit=unit))

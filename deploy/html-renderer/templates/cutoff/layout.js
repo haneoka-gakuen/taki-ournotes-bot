@@ -166,7 +166,7 @@ function board(b){
    const gap=r.gap===0?'<span class="flat">'+(daily?'持平':'同分')+'</span>':delta(r.gap)
    const val=(r.abnormal?'<small>异常</small> ':'')+fmt(r.score)
    const pid=r.profileId?'<span class="pid">ID '+esc(r.profileId)+'</span>':''
-   const traits=(r.playerLevel?'<span>等级 '+r.playerLevel+'</span>':'')+(!page.arena&&r.totalPower?'<span>综合力 '+fmt(r.totalPower)+'</span>':'')
+   const traits=(r.playerLevel?'<span>等级 '+r.playerLevel+'</span>':'')+((!page.arena||page.eventPoints)&&r.totalPower?'<span>综合力 '+fmt(r.totalPower)+'</span>':'')
    const changes=(r.comparisons||[]).map(t=>'<span>'+esc(t)+'</span>').join('')
    const old=r.previous?'<span>原 <b>T'+r.previous+'</b></span>':''
    const best=r.best?'<span>最高 <b class="'+(r.best===r.rank?'plus':'')+'">T'+r.best+'</b></span>':''

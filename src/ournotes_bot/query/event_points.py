@@ -1,5 +1,7 @@
 """Project event PT into the fixed-position table used by the solo Arena view."""
+from collections import Counter
 from dataclasses import dataclass
+import logging
 from datetime import datetime
 import time
 
@@ -20,6 +22,7 @@ class PointBoard:
     profiles: tuple[tuple[int, str], ...]
     errors: tuple[str, ...]
     lines: tuple[PointLine, ...] = ()
+    details: tuple[tuple[int, dict], ...] = ()
 
     def text(self, event):
         times = sorted({r.observed_ms for r in self.rows if r.observed_ms is not None and r.ap is not None})
@@ -29,10 +32,17 @@ class PointBoard:
             labels.append("观测 " + " – ".join(dict.fromkeys(
                 datetime.fromtimestamp(t/1000, region.tz).strftime('%Y-%m-%d %H:%M:%S')
                 for t in (times[0], times[-1]))))
+        profiles = dict(self.profiles)
+        names = {r.position: r.name for r in self.rows}
         if self.lines:
             for line in self.lines:
                 now = '—' if line.score is None else f'{line.score:,} PT'
                 fields = [f'T{line.position}　{now}']
+                if line.score is not None:
+                    if name := names.get(line.position):
+                        fields.append(name)
+                    if uid := profiles.get(line.position):
+                        fields.append('ID ' + uid)
                 if line.score is None:
                     for stamp, value in reversed(line.samples):
                         if value is not None:
@@ -49,7 +59,6 @@ class PointBoard:
                     fields.append(datetime.fromtimestamp(line.observed/1000, region.tz).strftime('%m/%d %H:%M'))
                 labels.append('　'.join(fields))
             return '\n'.join(labels)
-        profiles = dict(self.profiles)
         for row in self.rows:
             value = "—" if row.ap is None else f"{row.ap:,} PT"
             rank = f"（第 {row.rank} 名）" if row.rank and row.rank != row.position else ""
@@ -59,7 +68,7 @@ class PointBoard:
 
 
 def _windows(client, event, positions, deadline, history_positions):
-    starts = sorted({_page(p) for p in positions})
+    starts = [] if event.stale else sorted({_page(p) for p in positions})
     overview = getattr(client, 'event_point_overview', None)
     if history_positions and overview:
         return overview(event, starts, history_positions, deadline, single=len(positions) == 1)
@@ -119,12 +128,39 @@ def _read_history(client, event, targets, deadline, history, errors, preloaded):
                 history[p].clear()
 
 
-def read_points(event, request, client, deadline, *, experiment=None):
+def _recover_chart(client, event, pages, timelines, history):
+    """Only a chart with no usable line can borrow older observations."""
+    if any(sum(v is not None for v in row.values()) >= 2 for row in history.values()):
+        return
+    if not event.start_ms <= client.clock() * 1000 < event.end_ms:
+        return
+    retryable = {'data_unavailable', 'rate_limited', 'pending'}
+    failed = []
+    for p, row in history.items():
+        page = pages.get(_page(p))
+        timeline = (timelines or {}).get(p)
+        if any(isinstance(item, PublicQueryError) and item.status not in retryable
+               for item in (page, timeline)):
+            continue
+        point = getattr(page, 'observations', {}).get(p)
+        if point:
+            at, value = point
+            row.setdefault(at, value)
+        if isinstance(timeline, PublicQueryError):
+            failed.append(p)
+    if failed and hasattr(client, 'prior_point_samples'):
+        for p, samples in client.prior_point_samples(event, failed).items():
+            for at, value in samples:
+                history[p].setdefault(at, value)
+
+
+def read_points(event, request, client, deadline, *, experiment=None, chart=False):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
-    slots, profiles, errors = {}, [], []
+    slots, errors = {}, []
     history = {p: {} for p in positions}
-    live = event.point_ranking_status == 'collecting' and event.status not in {'end', 'result', 'aggregation', 'historical'}
+    live = (not event.stale and event.point_ranking_status == 'collecting'
+            and event.status not in {'end', 'result', 'aggregation', 'historical'})
     line_view = view in ('overview', 'lines')
     local = {}
     if line_view and live and experiment is not None:
@@ -132,6 +168,7 @@ def read_points(event, request, client, deadline, *, experiment=None):
         observations = experiment.history(event, dict.fromkeys(positions, now))
         local = {p: record for p, record in observations.items() if any(v is not None for v in record[0].values())}
     targets = tuple(p for p in positions if p not in local) if line_view else ()
+    players = {}
     pages, timelines = _windows(client, event, positions, deadline, targets)
     for page in pages.values():
         if isinstance(page, PublicQueryError):
@@ -145,11 +182,13 @@ def read_points(event, request, client, deadline, *, experiment=None):
                 continue
             # Only reuse the renderer and fixed position maths. No Arena season,
             # identity index or AP cache is read or written here.
-            row = ArenaRow(p, entry.rank, entry.name, entry.value, entry.observed_ms,
-                           "value" if entry.value is not None else "missing")
+            if entry.value is None:
+                slots[p] = ArenaSlot(ArenaRow(p, observed_ms=entry.observed_ms, state='missing'), None)
+                continue
+            row = ArenaRow(p, entry.rank, entry.name, entry.value, entry.observed_ms, "value")
             slots[p] = ArenaSlot(row, entry.profile)
             if entry.profile:
-                profiles.append((p, entry.profile))
+                players[p] = entry
     recorded = {}
     if line_view:
         current = {p: slot.row.observed_ms for p, slot in slots.items() if slot.score is not None}
@@ -162,6 +201,8 @@ def read_points(event, request, client, deadline, *, experiment=None):
                 recorded[p] = decisions
         targets = [p for p in (*current, *missing) if p not in recorded]
         _read_history(client, event, targets, deadline, history, errors, timelines)
+        if chart and not current and event.point_ranking_status == 'collecting':
+            _recover_chart(client, event, pages, timelines, history)
         for p in missing:
             latest = max((t for t, v in history[p].items() if v is not None), default=None)
             if latest is not None:
@@ -171,6 +212,8 @@ def read_points(event, request, client, deadline, *, experiment=None):
             at = slot.row.observed_ms
             if history[p].get(at, slot.score) != slot.score:
                 history[p][at] = None
+                players.pop(p, None)
+                slots[p] = ArenaSlot(ArenaRow(p, observed_ms=at, state='conflict'), None)
                 errors.append("conflict")
             else:
                 history[p][at] = slot.score
@@ -180,4 +223,14 @@ def read_points(event, request, client, deadline, *, experiment=None):
     lines = tuple(summarize(r.position, r.ap, r.observed_ms, history[r.position], event.end_ms,
                             live=live, start=event.start_ms, recorded=recorded.get(r.position))
                   for r in rows) if line_view else ()
-    return PointBoard(view, request.target_rank, rows, trends, tuple(profiles), tuple(errors), lines)
+    if chart and (errors or event.stale or not any(r.ap is not None for r in rows)):
+        logging.getLogger(__name__).info(
+            'PT read region=%s event=%s stale=%s pages=%s timelines=%s current=%d history=%d remaining_ms=%d',
+            event.server, event.event_id, event.stale,
+            dict(Counter(getattr(v, 'status', 'ok') for v in pages.values())),
+            dict(Counter(getattr(v, 'status', 'ok') for v in (timelines or {}).values())),
+            sum(r.ap is not None for r in rows), sum(bool(line.samples) for line in lines),
+            int((deadline - time.monotonic()) * 1000))
+    profiles = tuple((p, entry.profile) for p, entry in players.items())
+    details = tuple((p, entry.detail) for p, entry in players.items() if getattr(entry, 'detail', None))
+    return PointBoard(view, request.target_rank, rows, trends, profiles, tuple(errors), lines, details)

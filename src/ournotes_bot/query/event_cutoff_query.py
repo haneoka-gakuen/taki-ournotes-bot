@@ -1146,7 +1146,9 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
         except SourceError as exc:
             current_error = exc
         else:
-            if current.server == request.server and current.event_id == request.event_id and not current.stale:
+            if (current.server == request.server and current.event_id == request.event_id
+                    and (not current.stale or request.board_scope == 'points'
+                         and _active_pt_history(request, current, getattr(repository, 'public_queries', None)))):
                 event = current
                 historical = False
     try:
@@ -1204,19 +1206,33 @@ def _execute_cutoff(request: CutoffRequest, repository, archive) -> CutoffAnswer
     return capture_scores()
 
 
+def _active_pt_history(request, event, client):
+    return (request.mode in {'trend', 'discrete'} and event.start_ms and event.end_ms
+            and hasattr(client, 'clock') and event.start_ms <= client.clock() * 1000 < event.end_ms)
+
+
 def _read_pt(request, repository, event, deadline):
     if event.point_ranking_enabled is False:
         return CutoffAnswer(request, event, message='本期未开放活动 PT 榜。', status='empty')
     client = getattr(repository, 'public_queries', None)
-    if (event.point_ranking_enabled is not True or event.source != 'haneoka' or event.stale
+    if (event.point_ranking_enabled is not True or event.source != 'haneoka'
             or event.provider not in (None, 'official')
             or not event.start_ms or not event.end_ms or not hasattr(client, "event_point_page")
+            or event.stale and not _active_pt_history(request, event, client)
             or event.point_ranking_status not in {'collecting', 'finalizing', 'archived'}):
+        logging.getLogger(__name__).warning(
+            'PT unavailable stage=event region=%s event=%s stale=%s status=%s',
+            event.server, event.event_id, event.stale, event.point_ranking_status)
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status='data_unavailable')
     with getattr(client, 'query_scope', nullcontext)():
-        board = read_points(event, request, client, deadline, experiment=getattr(repository, 'point_experiment', None))
+        board = read_points(event, request, client, deadline, chart=True,
+                            experiment=getattr(repository, 'point_experiment', None))
     values = sum(row.ap is not None for row in board.rows)
-    if not values and not any(sum(v is not None for _, v in line.samples) >= 2 for line in board.lines):
+    minimum = 1 if len(board.lines) > 1 else 2
+    if not values and not any(sum(v is not None for _, v in line.samples) >= minimum for line in board.lines):
+        logging.getLogger(__name__).warning(
+            'PT unavailable stage=observations region=%s event=%s stale=%s errors=%s',
+            event.server, event.event_id, event.stale, sorted(set(board.errors)))
         code = next((s for s in board.errors if s in ('rate_limited', 'pending')), 'data_unavailable')
         return CutoffAnswer(request, event, message='活动 PT 榜暂无可用观测。', status=code)
     partial = board.errors or values < len(board.rows)

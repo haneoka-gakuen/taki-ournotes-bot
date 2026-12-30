@@ -117,8 +117,8 @@ def _table(c, model, y, portrait, players, art):
                align='left' if left else 'right', width=width - 36)
         x += width
     y += 84
-    height = model['rowHeight']
     for i, row in enumerate(model['rows']):
+        height = row.get('height', model['rowHeight'])
         _shade(c, row, i, model.get('target'), y, height)
         x, cy = 20, y + height / 2
         for j, (cell, (_, width)) in enumerate(zip(row['cells'], model['columns'])):
@@ -134,8 +134,10 @@ def _table(c, model, y, portrait, players, art):
                 lines = wrap(cell['text'], limit, 40)
                 if row['new']:
                     lines = (*lines, '新进前十')
-                size = min(40, 96 // max(1, len(lines)))
-                c.paragraph(x + offset, cy, lines, size, size * 1.16, INK, width=limit)
+                traits = [line for part in row.get('traits', ()) for line in wrap(part, limit, 40)]
+                top = cy - (len(lines)+len(traits)-1)*24
+                for n, part in enumerate((*lines, *traits)):
+                    c.text(x + offset, top+n*48, part, 40, INK if n < len(lines) else MUTED)
             else:
                 c.text(x + width - 18 if j else x + 18, cy, cell['text'], 40 if race else 43,
                        cell['color'], True, 'right' if j else 'left', width - 36)
@@ -155,7 +157,7 @@ def render_panel(sheet, model, load, portrait):
     if five:
         height = ceil(count / 20) * _COLUMNS + sum(row['height'] for row in model['rows'])
     else:
-        height = 84 + count * model['rowHeight']
+        height = 84 + sum(row.get('height', model['rowHeight']) for row in model['rows'])
         if plot := model.get('plot'):
             height += 571 + 61 * (ceil(len(plot['lines']) / 4) - 1)
     notes = [line for note in model['notes'] for line in wrap(note, WIDTH - 94, 46)]

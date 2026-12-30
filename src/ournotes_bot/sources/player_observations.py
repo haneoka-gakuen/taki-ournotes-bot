@@ -50,6 +50,8 @@ def _public_frame(event, song, payload, players, details, profile_stamp=None, *,
     result = project(stamp, board, players=players, details=details)
     if details or profile_stamp == stamp:
         for key, entry in result.rows.items():
+            if isinstance(details, frozenset) and entry.position not in details:
+                continue
             pages = profile_pages(event.server, data['rows'][entry.position - 1].get('profileCard'))
             if pages:
                 card = {'name': None, 'slot': None, 'thumbnailUrls': list(pages)}
@@ -131,6 +133,7 @@ class PlayerObservations:
              details=False, profile_stamp=None) -> tuple[Frame, ...]:
         """Ascending verified frames for one board. None as deadline confines reads to local history.
 
+        A frozenset of positions limits retained display details without filtering frame evidence.
         The player's absence is meaningful only in a complete frame. A deadline, invalid upstream
         row or unavailable store may leave a partial result, or () if there is no verified evidence.
         Programming errors propagate. No extrapolation, rank inference or write-back.

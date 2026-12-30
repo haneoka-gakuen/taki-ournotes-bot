@@ -189,6 +189,22 @@ class _TimelineTurn:
     timeout: float | None
 
 
+class _Transfer(Future):
+    """One pending read. Reservation and network admission are distinct."""
+
+    def __init__(self, background):
+        super().__init__()
+        self.background = background
+        self.started = False
+        self.admissions = set()
+
+    def admit(self):
+        self.started = True
+        for signal in self.admissions:
+            signal.set()
+        self.admissions.clear()
+
+
 class _ReadStopped(PublicQueryError):
     """This caller lost its turn. The source did not report a failure."""
 
@@ -239,7 +255,7 @@ class PublicQueries:
 
     def event_point_overview(self, event, starts, positions, deadline, *, single):
         """Prioritize current windows and let free workers fetch their timelines."""
-        from .event_points import page, timeline_page, timeline_path, timeline_snapshot
+        from .event_points import page, snapshot_key, timeline_page, timeline_path, timeline_snapshot
 
         limit = _reply_limit(deadline, required=True)
         remaining = max(0, limit - time.monotonic())
@@ -248,17 +264,19 @@ class PublicQueries:
         fast_page = min(.3, remaining / 4)
         reserve = min(_PT_HISTORY_RESERVE, max(fast_page, remaining - _PT_HISTORY_BUDGET))
 
-        paths = {p: timeline_path(event, p) for p in positions}
-        order, cached, previous = [], {}, {}
+        paths = {p: snapshot_key(event, timeline_path(event, p)) for p in positions}
+        order, cached, previous = (), {}, {}
         admitted = {p: Event() for p in positions}
         pages_done = Event()
         pending = set(starts)
+        if not pending:
+            pages_done.set()
         grace = time.monotonic() + min(_CLOSE_RESERVE, remaining / 8)
         history_end = _reply_limit(deadline)
         history_timeout = None
 
         def plan_history():
-            nonlocal history_end, history_timeout
+            nonlocal order, history_end, history_timeout
             # Capture hits only when the first timeline worker is ready. An entry
             # that expired during page reads must keep its original network order.
             for p, path in paths.items():
@@ -267,8 +285,9 @@ class PublicQueries:
                     cached[p] = snapshot
                     self.cache.move_to_end(path)
             queued = [p for p in positions if p not in cached]
-            order.extend(cached)
-            order.extend(queued)
+            # The caller can time out while this worker still holds the lock.
+            # Publish a complete mapping in one step.
+            order = (*cached, *queued)
             # Only the start is ordered. Once admitted, transfers run concurrently.
             previous.update({p: admitted[prior] for prior, p in zip(queued, queued[1:])})
             if not single:
@@ -324,6 +343,20 @@ class PublicQueries:
         return ({first: results[first, None] for first in starts},
                 {p: results[None, i] for i, p in enumerate(order or positions)})
 
+    def prior_point_samples(self, event, positions):
+        """Read only the first validated timeline page. Never refresh its TTL."""
+        from .event_points import snapshot_key, timeline_path, timeline_snapshot
+
+        result = {}
+        for p in positions:
+            key = snapshot_key(event, timeline_path(event, p))
+            with self.lock:
+                snapshot = self._cached(key, ttl=600)
+            if snapshot is not None:
+                samples, _ = timeline_snapshot(event, p, snapshot)
+                result[p] = samples
+        return result
+
     def event_point_timelines(self, event, positions, deadline, *, rate_limited=False):
         from .event_points import timeline
 
@@ -341,7 +374,7 @@ class PublicQueries:
         from .event_points import timeline
         return timeline(self, event, position, _reply_limit(deadline), pages=pages, before=before)
 
-    def _acquire(self, deadline, limited, background, pt_history):
+    def _acquire(self, deadline, limited, background, pt_history, transfer=None):
         with self._capacity:
             if not background:
                 self._foreground_waiters += 1
@@ -354,7 +387,7 @@ class PublicQueries:
                     # cache hits, but don't dispatch another HTTP request on that tail.
                     if background and remaining < _MIN_HISTORY_TRANSFER:
                         raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。')
-                    defer = background and self._foreground_waiters
+                    defer = background and (transfer is None or transfer.background) and self._foreground_waiters
                     full = pt_history and self._active_pt_histories >= _PT_HISTORY_CONCURRENCY
                     if not (defer or full) and self.network.acquire(False):
                         if pt_history:
@@ -393,16 +426,27 @@ class PublicQueries:
                 self._check_cooldown(path)
                 future = self.pending.get(key)
                 if future is None:
-                    future = self.pending[key] = Future()
+                    future = self.pending[key] = _Transfer(background)
                     owner = True
                 else:
                     owner = False
+                    if not background and future.background:
+                        future.background = False
+                        self._capacity.notify_all()
+                    if turn is not None:
+                        if future.started:
+                            turn.admitted.set()
+                        else:
+                            future.admissions.add(turn.admitted)
             if owner:
                 return self._transfer(path, project, deadline, limited, background, key, future, turn)
-            if turn is not None:
-                turn.admitted.set()  # Joining an existing request consumes no new slot.
-            while not future.done():
-                wait((future,), timeout=min(.1, _remaining(deadline)))
+            try:
+                while not future.done():
+                    wait((future,), timeout=min(.1, _remaining(deadline)))
+            finally:
+                if turn is not None:
+                    with self.lock:
+                        future.admissions.discard(turn.admitted)
             _remaining(deadline)
             cached = future.result()
             if cached is not None:
@@ -413,14 +457,16 @@ class PublicQueries:
         _remaining(deadline)
         return result
 
-    def _download(self, path, project, deadline, limited, background, turn=None):
+    def _download(self, path, project, deadline, limited, background, turn=None, future=None):
         pt_history = '/points/timeline?' in path
-        self._acquire(deadline, limited, background, pt_history)
+        self._acquire(deadline, limited, background, pt_history, future)
         try:
             if limited is not None and limited.is_set():
                 raise _ReadStopped('rate_limited', '来源限流，请稍后重新查询。')
             with self.lock:
                 self._check_cooldown(path)
+                if future is not None:
+                    future.admit()
             if turn is not None:
                 turn.admitted.set()
                 if turn.timeout is not None:
@@ -439,9 +485,8 @@ class PublicQueries:
 
     def _transfer(self, path, project, deadline, limited, background, key, future, turn):
         try:
-            cached, result = self._download(path, project, deadline, limited, background, turn)
+            cached, result = self._download(path, project, deadline, limited, background, turn, future)
             with self.lock:
-                _time_left(deadline)
                 if self.pending.get(key) is future:
                     self.cache[key] = cached
                     self.cache.move_to_end(key)
@@ -464,9 +509,14 @@ class PublicQueries:
 
     def _fetch_checked(self, path, project, deadline):
         try:
-            status, body, headers = self.fetch(ORIGIN + path, 4_000_000, _remaining(deadline))
+            budget = _remaining(deadline)
+            status, body, headers = self.fetch(ORIGIN + path, 4_000_000, budget)
         except (ChartDataError, OSError) as exc:
             _remaining(deadline)
+            # The HTTP adapter wraps asyncio timeouts in TemporaryFetchError.
+            timed_out = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError)
+            if timed_out and '/points/' in path and budget < _TIMEOUT:
+                raise _ReadStopped('data_unavailable', '读取榜单超时，请稍后重试。') from exc
             raise PublicQueryError('data_unavailable', '公开资料读取失败，请稍后重试。') from exc
         if status != 200:
             code, retry = response_failure(status, body, headers)
@@ -497,7 +547,6 @@ class PublicQueries:
         snapshot = PublicSnapshot(body, self.clock(), path)
         # Validate the resource before replacing the last successful snapshot.
         result = project(snapshot, value) if project is not None else snapshot
-        _time_left(deadline)
         return snapshot, result
 
     def release_delay(self):
@@ -523,7 +572,9 @@ class PublicQueries:
             return release_identity(value, server)
 
         if background:
-            return self._download(path, project, deadline, None, True)[1]
+            result = self._download(path, project, deadline, None, True)[1]
+            _time_left(deadline)
+            return result
         return self.read(path, project=project, deadline=deadline)
 
     def catalog_releases(self):

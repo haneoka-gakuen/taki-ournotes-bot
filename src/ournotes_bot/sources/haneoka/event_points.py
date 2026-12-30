@@ -1,8 +1,10 @@
 """Public activity PT windows and timelines, separate from Arena and song storage."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import re
 
+from ...domain.player_watch import player_detail
+from .arena_profiles import profile_pages
 from ...domain.public_queries import PublicQueryError
 from ..json_validation import decode_json
 from ..moenotes_events import player_identity
@@ -20,6 +22,15 @@ class PointEntry:
     observed_ms: int
     server_ms: int
     maximum: int | None = None
+    detail: dict | None = field(default=None, repr=False, compare=False)
+
+
+def _detail(region, row):
+    detail = player_detail(row)
+    pages = profile_pages(region, row.get('profileCard'))
+    if pages:
+        detail['profileCard'] = {'thumbnailUrls': list(pages)}
+    return detail
 
 
 def _require(ok):
@@ -47,6 +58,14 @@ class _CachedWindowExpired(PublicQueryError):
     pass
 
 
+class _HistoricalWindow(PublicQueryError):
+    """Only anonymous measured points may leave a stale window."""
+
+    def __init__(self, rows):
+        super().__init__('data_unavailable', '活动 PT 榜暂无近期观测。')
+        self.observations = {r.position: (r.observed_ms, r.value) for r in rows if r.value is not None}
+
+
 def _window(event, first, clock, started, snapshot, data):
     _require(data.get("region") == event.server and data.get("eventId") == event.event_id
              and data.get("provider") == "official" and "challengeId" not in data
@@ -68,10 +87,7 @@ def _window(event, first, clock, started, snapshot, data):
         _require(at <= event.end_ms and observation.server_ms < event.end_ms)
     else:
         _require(observation.server_ms >= event.end_ms)
-    if observation.freshness != "fresh" and event.point_ranking_status != "archived":
-        expired = snapshot.fetched_at < started and not data["stale"] and observation.server_ms - at <= 600_000
-        error = _CachedWindowExpired if expired else PublicQueryError
-        raise error("data_unavailable", "活动 PT 榜暂无近期观测。")
+    historical = observation.freshness != "fresh" and event.point_ranking_status != "archived"
     maximum = data.get('maxRank')
     _require(maximum is None or type(maximum) is int and 0 < maximum <= 999_999_999)
     result, previous = [], 0
@@ -84,7 +100,15 @@ def _window(event, first, clock, started, snapshot, data):
         profile, name = player_identity(row.get("profileId"), row.get("name"))
         _require(rank is not None)
         value = _number(row.get("point"))
-        result.append(PointEntry(position, rank, value, name, profile, at, observation.server_ms, maximum))
+        result.append(PointEntry(position, rank, value, name, profile, at, observation.server_ms, maximum,
+                                 _detail(event.server, row) if profile and not historical else None))
+    if historical:
+        # Refresh once when a previously current cache entry crosses the boundary.
+        # A page already old on arrival keeps its normal cache lifetime.
+        if (snapshot.fetched_at < started and not data["stale"]
+                and observation.server_ms - at <= 600_000):
+            raise _CachedWindowExpired("data_unavailable", "活动 PT 榜暂无近期观测。")
+        return _HistoricalWindow(result)
     return tuple(result)
 
 
@@ -92,12 +116,15 @@ def page(client, event, first, deadline, *, background=False, limited=None):
     _require(type(first) is int and 1 <= first <= 999_999_999 and first % 100 == 1)
     path = _path(event, "v1") + f"/ranking?start={first}"
     read = partial(client.read, path, deadline=deadline, background=background, limited=limited,
-                   cache_key=(path, event.point_ranking_status),
+                   cache_key=snapshot_key(event, path),
                    project=partial(_window, event, first, client.clock, client.clock()))
     try:
-        return read()
+        rows = read()
     except _CachedWindowExpired:
-        return read(ttl=0)
+        rows = read(ttl=0)
+    if isinstance(rows, _HistoricalWindow):
+        raise rows
+    return rows
 
 
 def player(client, event, profile, deadline):
@@ -121,7 +148,7 @@ def player(client, event, profile, deadline):
             _require(now < event.end_ms and now-stamp <= 600000)
         pid, name = player_identity(profile, row.get('name'))
         _require(pid == profile)
-        return PointEntry(None, row['rank'], _number(row.get('point')), name, pid, stamp, now)
+        return PointEntry(None, row['rank'], _number(row.get('point')), name, pid, stamp, now, detail=_detail(event.server, row))
 
     return client.read(path, project=project, deadline=deadline)
 
@@ -158,11 +185,17 @@ def timeline_path(event, position):
     return _path(event, "v2") + f"/timeline?rank={position}"
 
 
+def snapshot_key(event, path):
+    # Region and event ID are in the path. A corrected period or phase must
+    # not inherit a previous observation, even when the URL stays the same.
+    return path, event.start_ms, event.end_ms, event.point_ranking_status
+
+
 def timeline_page(client, event, position, deadline, *, before=None, limited=None, turn=None):
     path = timeline_path(event, position)
     url = path + (f"&before={before}" if before else "")
     return client.read(url, deadline=deadline, background=True, limited=limited,
-                       turn=turn, project=partial(_timeline, event, position, before))
+                       turn=turn, cache_key=snapshot_key(event, url), project=partial(_timeline, event, position, before))
 
 
 def timeline(client, event, position, deadline, *, pages=4, limited=None, before=None):

@@ -88,7 +88,9 @@ def project(stamp, board, *, players=None, details=False):
         rank = board.display_ranks[index] if index < len(board.display_ranks) else None
         if type(rank) is not int or not 1 <= rank <= index + 1:
             rank = None
-        detail = board.player_details[index] if details and index < len(board.player_details) else None
+        # Position reports need details for only a handful of rows per observation.
+        include = index + 1 in details if isinstance(details, frozenset) else details
+        detail = board.player_details[index] if include and index < len(board.player_details) else None
         if detail and detail.get('profileId') not in (None, profile):
             detail = None
         states = getattr(board, 'value_states', ())

@@ -10,14 +10,15 @@ from dataclasses import replace
 
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, population_blocks
+from ..domain.ranking_insights import Occupant
 from ..domain.ranking_tables import position_blocks
 from .arena_metrics import bounds, cutoff_series, last_stamp, report_row
 
 
-def _event_scores(reader, data, positions):
+def _event_scores(reader, data, positions, owners):
     if data.server != reader.request.region:
         raise PublicQueryError('invalid_source', '活动区服不一致。')
-    samples = reader.observations.read(data, None, deadline=reader.deadline)
+    samples = reader.observations.read(data, None, deadline=reader.deadline, details=frozenset(positions))
     if not samples and reader.current is not None and reader.current.event_id == data.event_id:
         current = getattr(reader.observations, 'current', None)
         if current and reader.active():
@@ -39,22 +40,27 @@ def _event_scores(reader, data, positions):
         if not data.start_ms <= f.stamp <= data.end_ms or f.legacy_archive:
             continue
         values = {}
-        for item in f.rows.values():
+        for profile, item in f.rows.items():
             p = item.position
             if p in scores:
                 values[p] = None if p in values or f.unreliable else item.comparison_score()
+                if values[p] is not None and (p, f.stamp) not in owners:
+                    owners[p, f.stamp] = Occupant(profile, item, f.stamp)
+                else:
+                    owners[p, f.stamp] = None
         for p in positions:
             scores[p][f.stamp] = values.get(p)
     return scores
 
 
-def _scores(reader, data, period, band, archives=None):
+def _scores(reader, data, period, band, owners, archives=None):
     r = reader.request
     if r.arena:
         scores = cutoff_series(reader.repository, r.region, data, band, r.positions, reader.deadline,
-                               archives=archives, archived=period.end <= reader.repository.public_queries.clock()*1000)
+                               owners=owners, archives=archives,
+                               archived=period.end <= reader.repository.public_queries.clock()*1000)
     else:
-        scores = _event_scores(reader, data, r.positions)
+        scores = _event_scores(reader, data, r.positions, owners)
     if r.mode == 'periods' and r.window.day:
         try:
             lo, hi = bounds(r, period, period.end, None)
@@ -86,6 +92,7 @@ def historical_report(reader, answer, items):
     if not selected:
         raise PublicQueryError('not_found', '没有符合条件的往期榜单。')
     archive, populations = defaultdict(list), defaultdict(list)
+    people = defaultdict(dict)
     anchor = None
     limited = False
     for period, data, boards in selected:
@@ -117,7 +124,9 @@ def historical_report(reader, answer, items):
                 else:
                     if limited and not isinstance(batch.get((period.identity, band)), dict):
                         continue
-                    scores = _scores(reader, data, period, band, batch)
+                    owners = {}
+                    scores = _scores(reader, data, period, band, owners, batch)
+                    people[board][period.identity] = owners
                     if last_stamp(scores) is None:
                         continue
                     archive[board].append((period, scores))
@@ -141,7 +150,7 @@ def historical_report(reader, answer, items):
         if not r.final and values[0][0].identity != selected[0][0].identity:
             continue
         blocks = period_blocks(values, r.positions, r.region, arena=r.arena, final=r.final,
-                               day=r.window.day, order=order)
+                               day=r.window.day, order=order, people=people[board])
         if len(r.positions) == 1:
             board = replace(board, title=f'{board.title}  T{r.position}')
         sections.append(report_row(board, last_stamp(values[0][1]), blocks))
@@ -161,7 +170,8 @@ def trend_report(reader, answer, data, period, boards):
         if not reader.active():
             break
         try:
-            scores = _scores(reader, data, period, band)
+            owners = {}
+            scores = _scores(reader, data, period, band, owners)
         except PublicQueryError as exc:
             if exc.status == 'rate_limited' and sections:
                 break
@@ -174,7 +184,7 @@ def trend_report(reader, answer, data, period, boards):
         if not subset:
             continue
         start, end = min(subset), max(subset)
-        blocks = position_blocks(scores, start, end, r.region, arena=r.arena, opening=period.start)
+        blocks = position_blocks(scores, start, end, r.region, arena=r.arena, opening=period.start, owners=owners)
         if blocks:
             sections.append(report_row(board, end, blocks))
     if not sections:

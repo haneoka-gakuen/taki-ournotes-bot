@@ -120,11 +120,17 @@ def _value(series, at):
     return _at(series, at)[1]
 
 
-def period_blocks(items, positions, region, *, arena, final, day, order=()):
+def period_blocks(items, positions, region, *, arena, final, day, order=(), people=None):
     """Compare at equal elapsed time unless the user explicitly requests the last observation."""
     if not items:
         return ()
     unit = '季' if arena else '期'
+    players = []
+
+    def occupant(period, p, stamp, score):
+        person = (people or {}).get(period.identity, {}).get((p, stamp))
+        return (person,) if person and person.entry.score == score else ()
+
     base, first = items[0]
     finish = max((_last(s) or 0 for s in first.values()), default=0)
     elapsed = finish - base.start
@@ -132,21 +138,25 @@ def period_blocks(items, positions, region, *, arena, final, day, order=()):
         rows = []
         for period, scores in items:
             end = period.start+elapsed
-            values = []
+            values, group = [], []
             for p in positions:
                 series = scores[p]
                 stop = _last(series) if final or day else end
-                values.append(number(_value(series, stop) if stop and stop <= period.end else None))
+                stamp, score = _at(series, stop) if stop and stop <= period.end else (None, None)
+                values.append(number(score))
+                group.extend(occupant(period, p, stamp, score))
+            players.append(tuple(group))
             rows.append((f'第{period.identity}{unit}', *values))
         label = f'各{unit}末次观测' if final else f'第{day}天' if day else f'开场后 {elapsed//HOUR}h{elapsed%HOUR//60000:02}m'
         return (Block(label + (' · AP' if arena else ' · 总分'),
-                      ('赛季' if arena else '活动', *(f'T{p}' for p in positions)), tuple(rows)),)
+                      ('赛季' if arena else '活动', *(f'T{p}' for p in positions)), tuple(rows), players=tuple(players)),)
     p = positions[0]
     rows, periods = [], []
     for period, scores in items:
         last = _last(scores[p])
         if last is None:
             continue
+        players.append(occupant(period, p, last, scores[p][last]))
         periods.append((period.identity, period.start, last, scores[p]))
         label = f'第{period.identity}{unit}'
         when = period.start + elapsed
@@ -163,7 +173,7 @@ def period_blocks(items, positions, region, *, arena, final, day, order=()):
     cols += ('观测时间', '末次 AP' if arena else '末次总分')
     if not final:
         cols += ('同期',)
-    result = [Block(f'T{p} · ' + ('各季末次观测' if arena else '各期末次观测'), cols, tuple(rows))]
+    result = [Block(f'T{p} · ' + ('各季末次观测' if arena else '各期末次观测'), cols, tuple(rows), players=tuple(players))]
     if final:
         result.extend(_axis(_editions({k: s[t] for k, _, t, s in periods}, unit, order),
                             '末次 AP 走势' if arena else '末次总分走势'))

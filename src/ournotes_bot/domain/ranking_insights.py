@@ -5,11 +5,30 @@
 # Effects: None.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
+from .player_watch import Entry
 from .ranking_changes import DAY, HOUR
 from .regions import REGIONS
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Occupant:
+    """Public identity from an exact score observation, never a history token."""
+    profile: str | None
+    entry: Entry
+    stamp: int
+
+
+def occupants_at(owners, scores, start, stop):
+    result = []
+    for pos, series in scores.items():
+        stamp = next((t for t in reversed(series) if start <= t <= stop and series[t] is not None), None)
+        person = owners.get((pos, stamp))
+        if person and person.entry.score == series[stamp]:
+            result.append(person)
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -24,6 +43,9 @@ class Block:
     positions: tuple[int, ...] = ()
     rank_axis: bool = False
     include_zero: bool = False
+    # Parallel to rows. The header group describes the end of a fixed interval table.
+    players: tuple[tuple[Occupant, ...], ...] = field(default=(), repr=False)
+    leaders: tuple[Occupant, ...] = field(default=(), repr=False)
 
     def lines(self):
         yield self.title

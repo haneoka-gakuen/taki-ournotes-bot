@@ -5,7 +5,10 @@ from math import hypot, log10, ceil, floor
 
 from ..domain.point_lines import HOUR, DAY
 from ..domain.regions import REGIONS
-from .haneoka_theme import Canvas, lines
+from .haneoka_theme import lines
+from .night_board import Sheet, measure
+from .ranking_identity import draw_identity, identity_layout
+from .ranking_pillow import _Artwork
 from .html_sheet import HtmlSheet
 from .image_output import canvas_budget, encode_image, reclaim_after_render
 from .song_art import wash
@@ -17,10 +20,10 @@ PALETTE = ('#ff928d', '#fdd267', '#93e8cd', '#86cbff', '#c8adff', '#ff99cf',
            '#65ddd6', '#ffa977', '#a9db84')
 
 
-def point_sheet(event, tiers):
+def point_sheet(event, tiers, players, files):
     model = dict(server=event.server, id=event.event_id, title=event.title, start=event.start_ms,
-                 end=event.end_ms, rows=[asdict(row) for row in tiers])
-    return HtmlSheet('point-lines', model, {}, WIDTH)
+                 end=event.end_ms, rows=[dict(asdict(row), **players[row.position]) for row in tiers])
+    return HtmlSheet('point-lines', model, files, WIDTH)
 
 
 def _stamp(region, t, fmt='%m/%d %H:%M'):
@@ -108,8 +111,28 @@ def _number(n):
     return f'{n:,}' if n is not None else '—'
 
 
+def _metrics(row, separate, region):
+    fields = []
+    if row['forecast'] is not None:
+        fields.append((f"预测终榜 PT  {row['forecast']:,}", GOLD))
+    if row['gain'] is not None:
+        fields.append((f"日增  {row['gain']:+,}", MINT))
+    if row['speed'] is not None:
+        fields.append((f"时速  {row['speed']:+,}", MUTED))
+    if separate and row['observed']:
+        fields.append(('更新  '+_stamp(region, row['observed']), MUTED))
+    out = []
+    while fields:
+        label, color = fields.pop(0)
+        if fields and measure(label, 40, True)+measure(fields[0][0], 40, True)+32 <= 1100:
+            out.append([(label, color, False), (*fields.pop(0), True)])
+        else:
+            out.append([(label, color, True)])
+    return out
+
+
 @reclaim_after_render
-def render_lines(model):
+def render_lines(model, files=None):
     region = REGIONS[model['server']]
     rows = [dict(row, color=PALETTE[i % len(PALETTE)]) for i, row in enumerate(model['rows'])]
     single = len(rows) == 1
@@ -118,18 +141,28 @@ def render_lines(model):
     separate = len(times) > 1
     title = lines(model['title'], WIDTH-100, 45, True)
     header = 298 + 60*len(title)
-    daily = any(r['gain'] is not None for r in rows)
-    hourly = any(r['speed'] is not None for r in rows)
-    second = prediction or daily or hourly
-    details = prediction or (daily and hourly)
-    row_height = (154 if details else 113) + (49 if separate else 0)
-    current_x = 652 if second else 1153
+    art = _Artwork(files or {}, {})
+    rank_width = max(170, *(max(measure('T'+str(r['position']), 47, True),
+                                 measure('并列 '+str(r.get('rank') or ''), 36))+20 for r in rows))
+    x = 70 + rank_width
+    score_width = max(350, *(measure(_number(r['score']), 61, True)+24 for r in rows))
+    available = 1153-x-score_width
+    wide = available < 375 or any(
+        measure('ID '+row['profileId'], 39)+12 > available
+        for row in rows if row.get('profileId'))
+    right = 1153 if wide else 1153-score_width
+    for row in rows:
+        row['stats'] = _metrics(row, separate, region)
+        row['body'] = identity_layout(row if wide else dict(row, thumbnail=None), right-x)
+        row['content'] = max(row['body'][0], 226 if row.get('thumbnail') and not wide else 0)
+        row['height'] = row['content'] + 58*len(row['stats']) + (78 if wide else 0) + 36
     charted = [r for r in rows if sum(v is not None for _, v in r['samples']) >= 2]
     groups = [[r for r in rows[i:i+4] if r in charted] for i in range(0, len(rows), 4)]
     groups = [g for g in groups if g]
-    height = header + len(rows)*row_height + (118+558*len(groups) if groups else 0) + 20
+    height = header + sum(r['height'] for r in rows) + (118+558*len(groups) if groups else 0) + 20
     with canvas_budget(WIDTH, height):
-        c = Canvas(WIDTH, height)
+        sheet = Sheet(height)
+        c = sheet.canvas
         try:
             c.box((0, 0, WIDTH, height), BASE, 0)
             wash(c, (0, 0, WIDTH, header-82), (HEAD, '#343856', '#242941'))
@@ -145,27 +178,35 @@ def render_lines(model):
                 c.text(47, y, '开始  '+_stamp(region, model['start']), 40, MUTED)
             c.text(1153, y, '截止  '+_stamp(region, model['end']), 40, MUTED, align='right')
             c.text(47, header-42, '档位', 41, MUTED, True)
-            c.text(current_x, header-42, '当前 PT', 41, WHITE, True, 'right')
-            if second:
-                label = '预测终榜 PT' if prediction else '近 24h 增量' if daily else '时速 PT/h'
-                c.text(1153, header-42, label, 41, GOLD if prediction else MINT, True, 'right')
+            c.text(x, header-42, '玩家', 41, MUTED, True)
+            c.text(1153, header-42, '当前 PT', 41, WHITE, True, 'right')
+            y = header
             for i, row in enumerate(rows):
-                y = header+i*row_height
-                c.box((0, y, WIDTH, y+row_height-1), STRIPE if i%2 == 0 else '#1e2039', 0)
-                tint = row['color']
-                c.box((42, y+42, 59, y+row_height-42), tint, 8)
-                c.text(82, y+row_height/2, 'T'+str(row['position']), 51, WHITE, True)
-                c.text(current_x, y+54, _number(row['score']), 61, WHITE, True, 'right')
-                if second:
-                    expected = row['forecast'] if prediction else row['gain'] if daily else row['speed']
-                    c.text(1153, y+54, _number(expected), 61, GOLD if prediction else MINT, True, 'right')
-                if details and row['speed'] is not None:
-                    c.text(652, y+115, f"时速  +{row['speed']:,}", 39, MUTED, align='right')
-                if prediction and row['gain'] is not None:
-                    c.text(1153, y+115, f"日增  +{row['gain']:,}", 39, MINT, align='right')
-                if separate and row['observed']:
-                    c.text(current_x, y+row_height-29, '更新  '+_stamp(region, row['observed']), 38, MUTED, align='right')
-            y = header+len(rows)*row_height
+                body, h = row['content'], row['height']
+                c.box((0, y, WIDTH, y+h-1), STRIPE if i%2 == 0 else '#1e2039', 0)
+                c.box((38, y+22, 51, y+h-22), row['color'], 6)
+                cy = y + 15 + body/2
+                p, rank = row['position'], row.get('rank')
+                if p <= 100 and rank == p:
+                    sheet.place(65+rank_width/2, cy, p, rank, WHITE, width=150, size=45)
+                else:
+                    tied = rank and rank != p
+                    c.text(70, cy-23 if tied else cy, 'T'+str(p), 47, WHITE, True)
+                    if tied:
+                        c.text(70, cy+32, f'并列 {rank}', 36, MUTED)
+                draw_identity(sheet, art, row, row['body'], x, right, cy)
+                bottom = y + 15 + body
+                score_y = bottom+34 if wide else cy
+                if row.get('thumbnail') and not wide:
+                    score_y = cy-74
+                    art.paste(sheet, row['thumbnail'], 895, cy-30, 258, 145)
+                c.text(1153, score_y, _number(row['score']), 61, WHITE, True, 'right')
+                bottom += 78 if wide else 0
+                for fields in row['stats']:
+                    for label, color, anchor in fields:
+                        c.text(1153 if anchor else 70, bottom+27, label, 40, color, True, 'right' if anchor else 'left')
+                    bottom += 58
+                y += h
             if groups:
                 c.text(46, y+65, '档线走势', 48, WHITE, True)
                 if prediction:

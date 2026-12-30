@@ -10,7 +10,7 @@ from datetime import datetime
 
 from ..domain.query_images import MAX_IMAGE_EDGE
 from ..domain.regions import REGIONS
-from .cutoff_html import _card, _exact, _requests, _slots
+from .cutoff_html import _card, _exact, _identity, _requests, _slots
 from .html_sheet import HtmlSheet
 from .ranking_insights import artwork, layout
 from .ranking_html_assets import attach, region_hours, resolve
@@ -52,10 +52,10 @@ def _block_groups(blocks, limit):
             start, size = 0, 126 + rows[0][1]
             for i, (_, h) in enumerate(rows[1:]):
                 if i > start and size+h > limit:
-                    pieces.append((replace(block, rows=block.rows[start:i]), size))
+                    pieces.append((replace(block, rows=block.rows[start:i], players=block.players[start:i]), size))
                     start, size = i, 126+rows[0][1]
                 size += h
-            pieces.append((replace(block, rows=block.rows[start:]), size))
+            pieces.append((replace(block, rows=block.rows[start:], players=block.players[start:]), size))
         else:
             pieces = [(block, need)]
         for item, size in pieces:
@@ -143,6 +143,15 @@ def periods(answer):
             if period.identity not in seen:
                 seen.add(period.identity)
                 yield period, rows
+
+
+def report_profiles(answer):
+    for row in answer.sections:
+        for block in row.measurement.blocks:
+            for group in (block.leaders, *block.players):
+                for person in group:
+                    if person.entry.detail:
+                        yield person.entry.detail
 
 
 def profiles(answer):
@@ -262,11 +271,23 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
     def clock(stamp, fmt='%m/%d %H:%M'):
         return datetime.fromtimestamp(stamp / 1000, region.tz).strftime(fmt)
 
+    # Only the composite artwork goes to the browser. Avoid shipping each portrait twice.
+    media = {}
+    report_art = resolve(media, _requests((dict(d, cards=[]) for d in report_profiles(answer)), catalogs), load)
+
+    def prepare(person):
+        detail = person.entry.detail or {}
+        links = (detail.get('profileCard') or {}).get('thumbnailUrls', ())
+        thumb = next((thumbnails[url] for url in links if thumbnails.get(url)), None)
+        return dict(profileId=person.profile, name=person.entry.name, thumbnail=attach(media, thumb),
+                    **_identity(dict(detail, cards=[]), catalogs, report_art))
+
     def section(row):
         changed = row.deck_changed
         recent = None
         measured = _measurements(row.measurement, region, answer.mode == 'speed', 'PT' if answer.points else 'AP')
-        measured.update(artwork(row.measurement.blocks, files))
+        measured.update(artwork(row.measurement.blocks, files, prepare=prepare, media=media,
+                                region=answer.region, unit='PT' if answer.points else 'AP' if answer.arena else '分'))
         gains = () if resting else row.gains
         if personal and row.entry:
             if resting:

@@ -133,9 +133,10 @@ main.arena .entry {--line:222px}
 .arena .streak i.plus {color:var(--band)}
 /* PT has no deck or profile image. Use that space for names and values. */
 main.arena .points .entry {--score:465px; --rail:188px; --line:187px}
-.points .record {grid-template-rows:auto auto; grid-template-areas:"face name" "face pid"; row-gap:8px}
-.points .record .traits {display:none}
-.points .record .name {font-size:54px}
+.points .record {grid-template-rows:auto auto auto; grid-template-areas:"face name" "face pid" "stats stats"; row-gap:8px}
+.points .record .traits:empty {display:none}
+.points .record .traits {font-size:38px; flex-wrap:wrap}
+.arena .points .record .name {font-size:54px; line-height:1.25; display:block; overflow-wrap:anywhere; overflow:visible}
 .points .record .pid {font-size:40px}
 .points .values {grid-template-rows:auto auto auto; row-gap:4px}
 .points .values .streak:not(:has(.plus,.minus,.flat)),.points .gap:has(span:empty) {display:none}

@@ -113,7 +113,7 @@ def render_sheet(sheet) -> bytes:
     """Render a single captured song or Arena roster without resolving any URLs."""
     if sheet.template == 'point-lines':
         from .point_lines import render_lines
-        return render_lines(sheet.model)
+        return render_lines(sheet.model, sheet.assets)
     return paint(sheet, card_face)
 
 

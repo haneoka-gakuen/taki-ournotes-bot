@@ -10,7 +10,7 @@ from math import ceil
 
 from ..domain.ranking_changes import DAY, HOUR, hourly_gains
 from ..domain.regions import REGIONS
-from .night_board import INK, MUTED, number, rank_suffix, stamp
+from .night_board import INK, MUTED, number, rank_suffix, stamp, wrap
 from .ranking_html_assets import region_hours
 
 BAND_COLORS = ('#5ac7f3', '#ff83ab', '#fea090', '#bba8ff', '#6ee5af')
@@ -198,8 +198,14 @@ def _race(sheet):
             label = ('并列 ' if tied else '') + number(r.net_rank)
             values.extend((_change(r.net), _cell(label, RISE if r.net_rank == 1 else INK)))
         values.append(_change(None if r.position == result.target else r.gap))
+        profile = profiles.get(r.position)
+        traits = []
+        if profile and profile.profile_id:
+            traits.append('ID ' + profile.profile_id)
+        if profile and profile.level:
+            traits.append(f'等级 {profile.level}')
         rows.append(dict(position=r.position, rank=r.rank, suffix=rank_suffix(r.rank), cells=values,
-                         new=r.entry == 'new' and bool(r.name), player=names))
+                         new=r.entry == 'new' and bool(r.name), player=names, traits=traits))
     if timed:
         times = [('竞速时段', _span((result.start_ms, result.end_ms), sheet.region, seconds=True))]
     else:
@@ -308,6 +314,13 @@ def arena_panel(sheet):
         panel['columns'] = [(key, round(width * (WIDTH - 40) / total)) for key, width in panel['columns']]
         label, _ = panel['columns'][-1]
         panel['columns'][-1] = label, WIDTH - 40 - sum(n for _, n in panel['columns'][:-1])
+    if panel['panel'] == 'race' and panel['rows'][0].get('player'):
+        for row in panel['rows']:
+            player = dict(sheet.players).get(row['position'])
+            width = panel['columns'][1][1] - (136 if player and player.avatar else 36)
+            parts = [row['cells'][1]['text'], *row.get('traits', ())]
+            count = sum(len(wrap(text, width, 40)) for text in parts) + int(row['new'])
+            row['height'] = max(panel['rowHeight'], count*49+24)
     return panel
 
 

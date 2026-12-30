@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from math import ceil
 
+from ..domain.ranking_insights import clock
 from .night_board import BASE, CYAN, DOWN, INK, LINE, MUTED, PALETTE, RAIL, ROW, UP, Sheet, measure, tones, wrap
 from .ranking_html_assets import attach
+from .ranking_identity import draw_identity, identity_layout
+from .ranking_pillow import _Artwork
 
 WIDTH = 1680
 _BODY = WIDTH - 80
@@ -37,12 +40,62 @@ def _columns(block):
     return tuple(bonus+w for w in widths)
 
 
-def _table(block):
+def _group(block, i):
+    if not i:
+        return block.leaders
+    return block.players[i-1] if i <= len(block.players) else ()
+
+
+def _inline(block):
+    return any(block.players) and (block.columns[0] == '档位' or block.columns[:2] == ('位置', '昵称'))
+
+
+def _metrics(columns, cells):
+    result, line, width = [], [], 0
+    for label, value in zip(columns, cells):
+        size = measure(label, 42) + measure(value, 45, True) + 86
+        if width+size > _BODY and line:
+            result.append(line)
+            line, width = [], 0
+        line.append((label, value))
+        width += size
+    return [*result, line]
+
+
+def _profile_rows(block, index, prepare=None):
+    for person in _group(block, index):
+        entry = person.entry
+        # Reserve the full layout during pagination, before resolving optional assets.
+        detail = entry.detail or {}
+        row = prepare(person) if prepare else dict(
+            name=entry.name, profileId=person.profile, playerLevel=9999 if detail.get('rankExp') is not None else None,
+            totalPower=detail.get('totalPower'), thumbnail=bool(detail.get('profileCard')),
+            favorite={'art': detail.get('favoriteMemberCardId')})
+        box = identity_layout(row, 910, size=52)
+        wide = not _inline(block) and measure(f'{entry.score:,} AP', 55, True) > 450
+        yield person, row, box, box[0]+28+(78 if wide else 0)
+
+
+def _table(block, prepare=None):
     widths = _columns(block)
     rows = []
+    if _inline(block):
+        offset = 2 if block.columns[1] == '昵称' else 1
+        rows.append(((), 84))
+        for i, row in enumerate(block.rows, 1):
+            info = next(_profile_rows(block, i, prepare), None)
+            label = row[1] if offset == 2 and row[1] != '—' else ''
+            fallback = wrap(label, 910, 52, True)
+            height = info[-1] if info else max(96, len(fallback)*64+24)
+            metrics = _metrics(block.columns[offset+1:], row[offset+1:])
+            score = row[offset]
+            extra = 78 if measure(score, 55, True) > 450 else 0
+            rows.append(((row[0], fallback, info, score, metrics, extra), height+len(metrics)*68+extra+10))
+        return (offset,), rows
     for row in (block.columns, *block.rows):
         cells = [wrap(v, w-28, _SIZE, True) or ('',) for w, v in zip(widths, row)]
-        rows.append((cells, _STEP*max(map(len, cells))+20))
+        extra = sum(h for *_, h in _profile_rows(block, len(rows), prepare))
+        rows.append((cells, _STEP*max(map(len, cells))+20+extra))
     return widths, rows
 
 
@@ -92,10 +145,48 @@ def _chart(c, block, y):
         c.draw.ellipse(c.xy(x-13, at-13, x+13, at+13), PALETTE[0 if gap > 0 else 1], BASE, 3)
 
 
-def _draw_table(c, block, widths, rows, y):
+def _draw_positions(c, block, offset, rows, y, art, region):
+    c.rect(0, y, WIDTH, y+84, RAIL)
+    c.text(54, y+42, block.columns[0], 43, MUTED)
+    c.text(248, y+42, '末次玩家' if offset == 1 else '玩家', 43, MUTED)
+    c.text(1624, y+42, block.columns[offset], 43, MUTED, align='right')
+    y += 84
+    for i, ((position, fallback, info, score, metrics, extra), height) in enumerate(rows[1:]):
+        if i % 2:
+            c.rect(0, y, WIDTH, y+height, ROW)
+        body = height - len(metrics)*68 - 10 - extra
+        cy = y+body/2
+        if info:
+            _draw_people(c, [info], art, y, region, score=score, extra=extra)
+        else:
+            c.text(54, cy, position, 46, CYAN, True)
+            c.paragraph(248, cy, fallback, 52, 64, INK, True)
+            c.text(1624, y+body+34 if extra else cy, score, 55, INK, True, 'right')
+        y += body+extra
+        for fields in metrics:
+            x = 54
+            for label, value in fields:
+                c.text(x, y+30, label, 42, MUTED)
+                x += measure(label, 42)+22
+                color = UP if value.startswith('+') else DOWN if value.startswith('-') else INK
+                c.text(x, y+30, value, 45, color, True)
+                x += measure(value, 45, True)+64
+            y += 68
+        y += 10
+
+
+def _draw_table(c, block, widths, rows, y, prepare, art, region, unit):
+    if _inline(block):
+        return _draw_positions(c, block, widths[0], rows, y, art, region)
     for i, (cells, height) in enumerate(rows):
         if not i or i % 2 == 0:
             c.rect(0, y, WIDTH, y+height, RAIL if not i else ROW)
+        people = list(_profile_rows(block, i, prepare))
+        cell_height = height - sum(h for *_, h in people)
+        if not i and people:
+            c.rect(0, y, WIDTH, y+height-cell_height, BASE)
+            _draw_people(c, people, art, y, region, unit=unit)
+            y += height - cell_height
         x = 40
         for k, (cell, w) in enumerate(zip(cells, widths)):
             value = cell[0]
@@ -103,43 +194,67 @@ def _draw_table(c, block, widths, rows, y):
             left = k == 0 or block.columns[k] in ('昵称', '活动', '观测时间', '变动')
             tone = MUTED if not i or value == '—' else (
                 UP if value.startswith('+') else DOWN if value.startswith('-') else INK)
-            c.paragraph(x+w/2 if center else x+14 if left else x+w-14, y+height/2, cell, _SIZE, _STEP, tone,
+            c.paragraph(x+w/2 if center else x+14 if left else x+w-14, y+cell_height/2, cell, _SIZE, _STEP, tone,
                         bool(i), 'center' if center else 'left' if left else 'right')
             x += w
+        y += cell_height
+        if i and people:
+            _draw_people(c, people, art, y, region, unit=unit)
+            y += height - cell_height
+
+
+def _draw_people(c, group, art, y, region, *, score=None, extra=0, unit=''):
+    for person, row, box, height in group:
+        entry = person.entry
+        value = score if score is not None else f'{entry.score:,} {unit}'.strip()
+        below = score is None and measure(f'{entry.score:,} AP', 55, True) > 450
+        cy = y + (height - (78 if below else 0))/2
+        p = entry.position
+        if p <= 100 and entry.rank == p:
+            c.place(129, cy, p, entry.rank, CYAN, width=158, size=45)
+        else:
+            tied = entry.rank and entry.rank != p
+            c.text(38, cy-23 if tied else cy, f'T{p}', 43, CYAN, True)
+            if tied:
+                c.text(38, cy+30, f'并列 {entry.rank}', 37, MUTED)
+        draw_identity(c, art, row, box, 248, 1158, cy)
+        score_y = y+height-44 if below else y+height+34 if extra else cy-26
+        c.text(1624, score_y, value, 55, INK, True, 'right')
+        c.text(1624, cy if extra or below else cy+35, clock(person.stamp, region, '%m/%d %H:%M'), 42, MUTED, align='right')
         y += height
 
 
-def layout(blocks):
+def layout(blocks, prepare=None):
     sections = []
     for block in blocks:
         if block.curves:
             sections.append((block, None, None, 688 if block.columns else 614))
         elif block.rows:
-            widths, rows = _table(block)
+            widths, rows = _table(block, prepare)
             sections.append((block, widths, rows, 126 + sum(height for _, height in rows)))
     return sections
 
 
-def draw(c, sections, top):
+def draw(c, sections, top, prepare=None, art=None, region=None, unit=''):
     for block, widths, rows, height in sections:
         c.rect(0, top, WIDTH, top+height, BASE)
         c.line(40, top+1, WIDTH-40, LINE, 3)
         c.text(52, top+55, block.title, 46, CYAN, True)
         if rows:
-            _draw_table(c, block, widths, rows, top+106)
+            _draw_table(c, block, widths, rows, top+106, prepare, art, region, unit)
         else:
             _chart(c, block, top+106)
         top += height
 
 
-def artwork(blocks, files):
-    sections = layout(blocks)
+def artwork(blocks, files, *, prepare=None, region=None, media=None, unit=''):
+    sections = layout(blocks, prepare)
     height = sum(s[-1] for s in sections)
     if not height:
         return {}
     canvas = Sheet(height, width=WIDTH)
     try:
-        draw(canvas, sections, 0)
+        draw(canvas, sections, 0, prepare, _Artwork(media or {}, {}), region, unit)
         return dict(insights=attach(files, canvas.image), insightHeight=height)
     finally:
         canvas.image.close()

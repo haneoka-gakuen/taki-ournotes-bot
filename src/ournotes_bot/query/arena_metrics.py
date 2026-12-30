@@ -10,13 +10,13 @@ import time
 
 from ..domain.arena_history import ARENA_CUTOFF_RANKS
 from ..domain.public_queries import ArenaRequest, PublicQueryError
-from ..domain.ranking_insights import Block, clock
+from ..domain.ranking_insights import Block, clock, occupants_at
 from ..domain.ranking_tables import cutoff_changes, cutoff_rates, player_tables
 from ..domain.watch_activity import MINUTE, Measurement, speed_table
 from ..domain.watch_records import Board, Standing
 from .arena_history import _collect, _rank_scores
 from .ranking_positions import KEY_POSITIONS
-from .watch_arena import arena_pages, arena_race_frames
+from .watch_arena import arena_pages, arena_race_frames, public_occupants
 
 
 def report_row(board, at, blocks):
@@ -30,7 +30,7 @@ def bounds(request, period, last, default=60):
         raise PublicQueryError('invalid_arguments', str(exc)) from exc
 
 
-def cutoff_series(repository, region, season, band, positions, deadline, *, pages=None, archives=None, archived=False):
+def cutoff_series(repository, region, season, band, positions, deadline, *, pages=None, archives=None, archived=False, owners=None):
     """Never merge a displayed tie with a different rank in the public time series."""
     source = repository.public_queries
     now = int(source.clock()*1000)
@@ -72,7 +72,8 @@ def cutoff_series(repository, region, season, band, positions, deadline, *, page
                 pages[band, first] = exc
     live, series, errors = _collect(source, region, band, [season], positions, (), 'lines',
                                     season['startAt'] if local_only else None, through if local_only else None,
-                                    0, getattr(repository, 'arena_history', None), None, now, pages)
+                                    0, getattr(repository, 'arena_history', None),
+                                    public_occupants(source, region, owners), now, pages)
     if not archive and any(code == 'rate_limited' for _, code in errors):
         raise PublicQueryError('rate_limited', '激奏榜线来源限流，请稍后重试。')
     timeline = series[sid]
@@ -85,6 +86,10 @@ def cutoff_series(repository, region, season, band, positions, deadline, *, page
         local = {t: row for t, row in timeline.items() if season['startAt'] <= t <= stop}
         merged, _, _ = _rank_scores(p, local, saved, now, local.keys(), any(v is not None for v in saved.values()))
         scores[p] = merged
+        if owners is not None and slot:
+            key = (p, slot.row.observed_ms)
+            if slot.score is None or merged.get(key[1]) != slot.score:
+                owners.pop(key, None)
     return scores
 
 
@@ -94,7 +99,7 @@ def last_stamp(scores):
 
 def _fixed(reader, answer, data, period, boards, pages, explicit):
     r = reader.request
-    rows, stamps, sections = [], [], []
+    rows, stamps, sections, players = [], [], [], []
     archives = None
     fetch = getattr(reader.repository.public_queries, 'arena_timelines', None)
     limited = any(isinstance(p, PublicQueryError) and p.status == 'rate_limited' for p in pages.values())
@@ -107,8 +112,9 @@ def _fixed(reader, answer, data, period, boards, pages, explicit):
         if not reader.active():
             break
         try:
+            owners = {}
             scores = cutoff_series(reader.repository, r.region, data, band, KEY_POSITIONS, reader.deadline,
-                                   pages=pages or None, archives=archives,
+                                   pages=pages or None, archives=archives, owners=owners,
                                    archived=period.end <= reader.repository.public_queries.clock()*1000)
         except PublicQueryError as exc:
             if exc.status == 'rate_limited':
@@ -124,15 +130,17 @@ def _fixed(reader, answer, data, period, boards, pages, explicit):
         if end is None or end <= start:
             continue
         stamps.append(end)
+        group = occupants_at(owners, scores, start, end)
         if r.mode == 'hourly':
+            players.append(group)
             rows.append((board.title, *cutoff_rates(scores, start, stop)))
         else:
             blocks = cutoff_changes(scores, start, end, r.region)
             if blocks:
-                sections.append(report_row(board, end, blocks))
+                sections.append(report_row(board, end, [replace(b, leaders=group) for b in blocks]))
     if rows and any(v != '—' for row in rows for v in row[1:]):
         cols = ('乐队', *(f'T{p}' for p in KEY_POSITIONS))
-        blocks = [Block('档线时速 · AP/h', cols, tuple(rows))]
+        blocks = [Block('档线时速 · AP/h', cols, tuple(rows), players=tuple(players))]
         if len(set(stamps)) > 1:
             blocks.append(Block('各团观测', ('乐队', '末次观测'), tuple(
                 (row[0], clock(stamp, r.region, '%m/%d %H:%M:%S')) for row, stamp in zip(rows, stamps))))
@@ -156,6 +164,20 @@ def reference_key(reader, r, data, band, frames, selected):
     return None
 
 
+def with_players(blocks, frames, selected, owners):
+    # The summary lists the selected finishers first, then any earlier participants.
+    end = frames[-1]
+    players = []
+    for p, key in sorted(selected.items()):
+        person = owners.get((p, end.stamp))
+        entry = end.rows.get(key)
+        if person and entry and person.entry.score == entry.score and entry.position == p:
+            players.append((person,))
+        else:
+            players.append(())
+    return (replace(blocks[0], players=tuple(players)), *blocks[1:]) if blocks else ()
+
+
 def speed_report(reader, answer, data, period, boards):
     r = reader.request
     fixed = r.mode != 'race' and not r.bands and not r.include_all
@@ -172,8 +194,10 @@ def speed_report(reader, answer, data, period, boards):
     for board, band in boards:
         if not reader.active():
             break
+        owners = {}
         frames, positions = arena_race_frames(reader.repository, r.region, data, band, duration, reader.deadline,
-                                              positions=range(1, 101), snapshot=pages.get((band, 1)), bounds=explicit)
+                                              positions=range(1, 101), snapshot=pages.get((band, 1)), bounds=explicit,
+                                              owners=owners)
         if len(frames) < 2:
             continue
         selected = {p: k for p, k in positions.items() if p <= 10}
@@ -187,6 +211,7 @@ def speed_report(reader, answer, data, period, boards):
             label = '　'.join(filter(None, (answer.filter_label, r.window.label(60), '末次前十　区间 AP 变化')))
             if table.limited:
                 label += f'　最近 {len(table.rows)} 段'
+            table = replace(table, blocks=with_players(table.blocks, frames, selected, owners))
             row = Standing(board, None, frames[-1].stamp, None, measurement=table)
             return replace(answer, filter_label=label, period=period, sections=(row,))
         reference = reference_key(reader, r, data, band, frames, positions)
@@ -195,7 +220,7 @@ def speed_report(reader, answer, data, period, boards):
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=r.mode == 'speed',
                                race=r.mode == 'race', reference=reference, detail=bool(r.bands))
         if blocks:
-            rows.append(report_row(board, frames[-1].stamp, blocks))
+            rows.append(report_row(board, frames[-1].stamp, with_players(blocks, frames, selected, owners)))
     if not rows:
         raise PublicQueryError('no_history', '暂无可比较的前十观测。')
     title = {'hourly': '时速表', 'speed': '分速表', 'race': '前十竞速' if r.bands else '五团竞速概览'}[r.mode]

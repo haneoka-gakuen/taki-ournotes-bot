@@ -26,6 +26,12 @@ def low_sheet_headroom():
             return False
         stats = dict(line.split() for line in (root / 'memory.stat').read_text().splitlines())
         used = sum(int(stats[k]) for k in ('anon', 'shmem', 'kernel'))
+        # Anonymous pages pushed into swap can fault back during rendering.
+        # Eviction alone should not re-enable a deferred retry.
+        try:
+            used += int((root / 'memory.swap.current').read_text().strip())
+        except OSError:
+            pass  # Swap accounting is optional on cgroup v2.
         # Reserve room for a full sheet, crop, encoder, captured game data
         # and foreground work. Do not charge the filesystem cache twice.
         return limit - used < 384 * _MIB

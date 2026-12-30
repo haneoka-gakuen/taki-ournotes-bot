@@ -561,8 +561,17 @@ class Event10BonusTests(unittest.TestCase):
         mib = 1024 * 1024
         files = {'cgroup': '0::/system.slice/test.service', 'memory.high': str(1600*mib),
                  'memory.max': 'max', 'memory.stat': f'anon {1216*mib}\nfile {512*mib}\nshmem 0\nkernel 0'}
+        def read_file(p):
+            if p.name not in files:
+                raise FileNotFoundError(p.name)
+            return files[p.name]
         with patch.object(heap.sys, 'platform', 'linux'), \
-             patch.object(heap.Path, 'read_text', lambda p: files[p.name]):
+             patch.object(heap.Path, 'read_text', read_file):
+            files['memory.swap.current'] = '0'
+            self.assertFalse(heap.low_sheet_headroom())
+            files['memory.swap.current'] = str(128*mib)
+            self.assertTrue(heap.low_sheet_headroom())
+            del files['memory.swap.current']
             self.assertFalse(heap.low_sheet_headroom())
             files['memory.stat'] += '\nkernel 4096'
             self.assertTrue(heap.low_sheet_headroom())

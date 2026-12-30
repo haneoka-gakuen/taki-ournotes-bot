@@ -4291,6 +4291,18 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         names = {t['function']['name'] for t in bodies[-2]['tools']}
         self.assertTrue({'guide_search', 'guide_read', 'activity_schedule'} <= names, names)
 
+    def test_real_shows_remain_public_alongside_game_guide_titles(self):
+        from ournotes_bot.application.chat_topics import addressed_public_check, requires_public_source
+        from ournotes_bot.application.guide_directory import ARTICLES
+        for question in ('主办方确认今晚演出中途取消了吗？', 'MyGO 演唱会演出中可以拍照吗？',
+                         '今晚演出中途临时调整了吗？'):
+            self.assertTrue(requires_public_source(question), question)
+            self.assertEqual(addressed_public_check(question, [], 'u', 'm').kind, 'direct')
+        for _, title, _ in ARTICLES.values():
+            self.assertFalse(requires_public_source(f'帮我查一下《{title}》'), title)
+        self.assertFalse(requires_public_source('演出中的随机数与种子怎么计算？'))
+        self.assertFalse(requires_public_source('日服演出中怎么发动技能？'))
+
     async def test_public_guide_boundaries(self):
         from ournotes_bot.application import guide_reader
         from ournotes_bot.domain.model_calls import ToolCall
@@ -4298,7 +4310,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         with patch.object(guide_reader, 'public_response') as get:
             for seq, question in enumerate(('别联网，只按现有资料说说活动 pt 攻略', '别读 Haneoka 攻略',
-                                             '不要访问羽丘的攻略'), 1):
+                                             '不要访问羽丘的攻略', '不要使用羽丘攻略',
+                                             '不准参考 Haneoka 的攻略', '别用攻略', '不用攻略'), 1):
                 self.client.request.side_effect = [
                     self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
                     self.result('只按已有资料回答')]
@@ -4309,7 +4322,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.client.request.side_effect = [
                 self.result(calls=(ToolCall('search', 'guide_search', '{"query":"《我编造的活动pt研究》"}'),)),
                 self.result('我查到了这篇正文')]
-            plan, _ = await self.prepare_native('/聊 读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代', seq=4)
+            plan, _ = await self.prepare_native('/聊 读 Haneoka《我编造的活动pt研究》，不要用其他攻略替代', seq=8)
+            self.assertIn('guide_read', {t['function']['name'] for t in bodies[-2]['tools']})
             self.assertIn('还不能确认', plan['parts'][0]['text'])
             self.assertNotIn('/guides/', plan['parts'][0]['text'])
             lookup = guide_reader.GuideLookup()

@@ -1109,7 +1109,7 @@ def _carried_rule(task, question):
 
 
 def _redundant_search(task, cache, key, args):
-    """Stop rephrasing solved fields after two identical, still-visible reads."""
+    """Skip reordered terms for solved fields only after two equal, still-visible hits."""
     if (not cache or len(cache) != 2 or key in cache or args.get('followup') or args.get('mode')
             or not task.turn_planned or not task.verified_knowledge or task.delivered or task.targets
             or task.turn_cancelled or task.turn_corrected or task.turn_evidence_rejected
@@ -1137,8 +1137,12 @@ def _redundant_search(task, cache, key, args):
     def mentions(word, label):
         return re.search(r'(?<![a-z0-9])' + re.escape(word) + r'(?![a-z0-9])', label) if word.isascii() else word in label
 
-    for query in (first[0], second[0], key[0]):
-        words = query.casefold().split()
+    # A label alone is not proof of a duplicate query. Different terms or
+    # combinations can rank a new passage even if both earlier hits agreed.
+    terms = [sorted(q.casefold().split()) for q in (first[0], second[0], key[0])]
+    if terms[-1] not in terms[:2]:
+        return False
+    for words in terms:
         if not words or any(not re.fullmatch(r'[a-z]{2,}|[\u3400-\u9fff]{2,}', word)
                             or not any(mentions(word, label) for label in done)
                             or any(word in label for label in missing) for word in words):

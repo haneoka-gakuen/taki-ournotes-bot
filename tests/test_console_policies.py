@@ -7213,6 +7213,32 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item['status'] for item in observations], ['query_entity_mismatch','ok'])
         self.assertEqual(observations[1]['data']['items'][0]['entity_ref'], 'song:100001')
 
+    def test_new_search_terms_in_solved_labels_can_find_a_missing_passage(self):
+        from types import SimpleNamespace
+        from ournotes_bot.application.chat_agent import _redundant_search
+        from ournotes_bot.domain.knowledge import KnowledgeScope
+
+        scope = KnowledgeScope(server='jp')
+        proof = SimpleNamespace(scope=scope, chunks=(SimpleNamespace(chunk_id='first'),))
+        rows = [dict(label=label, knowledge=True, entity_refs=[], fields=[])
+                for label in ('春祭 基础奖励', '夜场 额外奖励', '秋祭 领取限制')]
+        task = SimpleNamespace(
+            turn_planned=True, verified_knowledge={('春祭', '', 'first'), ('夜场', '', 'first')},
+            delivered=False, targets=(), turn_cancelled=False, turn_corrected=False,
+            turn_evidence_rejected=False, priority_only=False, input_limited=False, plan_server='jp',
+            requirements=rows, knowledge_chunks={'first'},
+            coverage=lambda: dict(items=[dict(row, complete=i < 2) for i, row in enumerate(rows)]))
+        cache = {('春祭 夜场', scope, 'revision'): proof, ('基础奖励 额外奖励', scope, 'revision'): proof}
+
+        def skip(query):
+            return _redundant_search(task, cache, (query, scope, 'revision'), {})
+
+        self.assertTrue(skip('夜场 春祭'))
+        self.assertFalse(skip('基础'))
+        self.assertFalse(skip('夜场 基础奖励'))
+        self.assertFalse(skip('领取限制'))
+        self.assertFalse(skip('夜场 春祭 周末'))
+
     async def test_one_knowledge_hit_leaves_other_object_and_condition_open(self):
         self.catalog()
         NativeRuntimeTests.reviewed_fixture(self, '红色夹具：合成曲100001只在彩排时使用甲规则。')

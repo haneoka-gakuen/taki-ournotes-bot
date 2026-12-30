@@ -831,7 +831,7 @@ class TotalRankingHistory:
             points.append(replace(point, break_before=True) if broken else point)
             previous = stamp
             broken = False
-        warnings = ['综合榜异常时间或冲突观测已排除，缺口断线。'] if len(points) != total else []
+        warnings = ['综合榜异常时间或冲突观测已排除。'] if len(points) != total else []
         if calibrated:
             warnings.append('部分历史时间按 HTTP Date 与来源相对年龄校准，含秒精度及网络误差。')
         return HistoryView(tuple(points), '；'.join(warnings), total)

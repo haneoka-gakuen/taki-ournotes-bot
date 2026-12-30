@@ -135,7 +135,8 @@ def _chart(c, block, y):
         previous = None
         for j, (t, value, broken) in enumerate(path):
             x, at = coord(t, value)
-            if previous and not broken:
+            # Only fixed ranks span missing reports. Player paths keep their breaks.
+            if previous and (block.positions or not broken):
                 c.draw.line(c.xy(*previous, x, at), color, max(1, c.px(6)))
             if broken or j == len(path)-1 or path[j+1][2]:
                 c.draw.ellipse(c.xy(x-9, at-9, x+9, at+9), color)
@@ -302,7 +303,7 @@ def overview_artwork(result, files, window):
             for j, point in enumerate(line):
                 x = left + (right-left)*(point.observed_ms-start)/(end-start)
                 at = y + (162 if high == low else 100 + (high-point.ap)*124/(high-low))
-                if previous and not point.break_before:
+                if previous:
                     c.draw.line(c.xy(*previous, x, at), color, c.px(6))
                 if j == 0 or point.break_before or j == len(line)-1 or line[j+1].break_before:
                     c.draw.ellipse(c.xy(x-8, at-8, x+8, at+8), color)

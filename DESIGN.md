@@ -13,7 +13,7 @@
 | 按效果找编号 | [技能表](deploy/html-renderer/templates/member-list/skill-table.css) | 图标、名称、满级原文和编号一起读。对齐相似效果的秒数、倍率和触发条件 |
 | 看一份档案或卡牌详情 | [角色](deploy/html-renderer/templates/character/)、[成员卡](deploy/html-renderer/templates/member-detail/)、[留影卡](deploy/html-renderer/templates/support-detail/) | 先认人或卡，再读属性和技能。五团保留各自的主视觉、字形和装饰，技能等级与数值的对应关系一致 |
 | 查时间和奖励 | [活动](deploy/html-renderer/templates/event/)、[卡池](deploy/html-renderer/templates/gacha/)、[一图流](src/ournotes_bot/rendering/activity_infographic.py) | 截止时间贴着对应事项。招募和兑换各列期限，奖励和领取门槛对齐 |
-| 比排名和分数 | [榜线](deploy/html-renderer/templates/cutoff/)、[激奏](deploy/html-renderer/templates/arena-rank/) | 名次、玩家和分数沿行读，数字沿列比。区服、时区和观测范围放在榜头，缺测处断线 |
+| 比排名和分数 | [榜线](deploy/html-renderer/templates/cutoff/)、[激奏](deploy/html-renderer/templates/arena-rank/) | 名次、玩家和分数沿行读，数字沿列比。区服、时区和观测范围放在榜头，按同一档位连接有效观测 |
 | 学一条指令 | [指令帮助](src/ournotes_bot/domain/command_help.py) | 用真实指令给出最短可用的例子。常用参数靠近指令，低频选项留在对应帮助里 |
 
 新图没有直接先例，就按玩家的动作选参照。例如新增玩家战绩图，身份区参考角色档案，成绩区参考查曲的难度列。共用一个标题，不叠两套外框。跨系列改风格时，先把同一份内容的新旧稿并排给维护者看，确认后再推广。
@@ -38,7 +38,7 @@
 
 | 情况 | 处理 |
 | --- | --- |
-| 榜线有缺测 | 榜头保留观测范围，图中断线。不在图底解释取数顺序、重试次数和断线算法 |
+| 榜线有缺测 | 榜头保留观测范围。PT、综合榜和激奏榜的固定档位实线跨缺测连接，不补点。单曲、个人轨迹和预测线保留各自的断点规则 |
 | 切换到旧缓存、缺图或部分读取失败 | 保留已知结果、必要来源和缺项含义。零仍是零，未知按图种约定留空或标明。缓存和渲染诊断留给日志或 `/数据状态` |
 | 数值带条件 | 把「生命值 700 以上」和对应加成放在一起。保留游戏原文、等级和单位，不能让条件变成页脚小字 |
 | 需要用户操作 | 沿用能直接发送的指令，例如有待发结果时给 `/继续`。静态图不画假按钮。无结果时说清没查到什么，有可行下一步再给提示 |

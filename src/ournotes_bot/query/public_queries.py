@@ -304,7 +304,8 @@ def _plots(result):
                 label = f'第{trend.season_id}季'
             elif kind == 'race' and names.get(trend.position):
                 label += ' ' + names[trend.position]
-            points = tuple((p.elapsed_ms if elapsed else p.observed_ms, p.ap, p.break_before) for p in trend.points)
+            points = tuple((p.elapsed_ms if elapsed else p.observed_ms, p.ap, kind == 'race' and p.break_before)
+                           for p in trend.points)
             curves.append(RankingLine(label, points, kind == 'race' and trend.position == result.target))
         start = 0 if elapsed else min((t.start_ms for t in trends if t.start_ms is not None), default=None)
         end = (max((p[0] for line in curves for p in line.points), default=None) if elapsed else

@@ -14,7 +14,7 @@ from .haneoka_theme import Canvas, prepared_render_assets
 from .catalog_layout import card_face, card_level
 from .image_output import encode_image
 from .event_cutoff_visuals import CutoffPage, _header_layout, _lines, _text
-from .cutoff_trends import COLORS, segments, coordinates
+from .cutoff_trends import COLORS, coordinates
 
 
 def render_total(answer, assets, preview_label='', *, catalogs=({}, {}), load=None):
@@ -114,7 +114,7 @@ def _render_total(answer, assets, preview_label, member, art):
 def _plot(canvas,draw,answer,top):
     view=answer.total_history
     points=[point for point in view.points if any(s is not None for s in point.scores)]
-    caption='综合榜历史走势 · 缺采与异常处断线' if len(points)!=1 else '综合榜历史 · 仅1个观测点，尚不足形成曲线'
+    caption='综合榜历史走势' if len(points)!=1 else '综合榜历史 · 仅1个观测点，尚不足形成曲线'
     _text(draw,[caption],38,top+10,20,v.ACCENT)
     if not points:
         _text(draw,['暂无综合榜历史；从启用采样后积累。'],38,top+120,20,v.MUTED)
@@ -130,14 +130,13 @@ def _plot(canvas,draw,answer,top):
         _,y=coordinates(first,value,(first,last,low,high),box)
         _text(draw,[str(value)],35,y-10,16,v.MUTED)
         draw.line((210,y,670,y),fill=v.BORDER,width=1)
-    native=ImageDraw.Draw(canvas);scale=1
+    native=ImageDraw.Draw(canvas)
     for i,rank in enumerate(answer.ranks):
-        for segment in segments(view,i):
-            xy=[coordinates(t,s,(first,last,low,high),box) for t,s in segment]
-            xy=[(x*scale,y*scale) for x,y in xy]
-            if len(xy)>1:native.line(xy,fill=COLORS[i],width=2*scale)
-            for x,y in xy[::max(1,len(xy)//12)]:
-                radius=(2+i)*scale
-                native.rectangle((x-radius,y-radius,x+radius,y+radius),outline=COLORS[i],width=scale)
+        xy=[coordinates(p.time_ms,p.scores[i],(first,last,low,high),box)
+            for p in points if p.scores[i] is not None]
+        if len(xy)>1:native.line(xy,fill=COLORS[i],width=2)
+        for x,y in xy[::max(1,len(xy)//12)]:
+            radius=2+i
+            native.rectangle((x-radius,y-radius,x+radius,y+radius),outline=COLORS[i],width=1)
         _text(draw,[f'T{rank}'],210+i*88,top+34,16,COLORS[i])
     _text(draw,['始 '+answer.total_time_label(first),'末 '+answer.total_time_label(last)],210,top+288,18,v.MUTED,25)

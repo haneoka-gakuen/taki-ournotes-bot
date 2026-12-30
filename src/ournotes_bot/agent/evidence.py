@@ -96,3 +96,41 @@ def read_progress(call, output, scope, site_reading):
     if call.name == 'site_read':
         return ReadProgress(site_reading or None)
     return ReadProgress((status, '', ''))
+
+
+class BatchKnowledge:
+    """Successful reads reusable only inside one admitted, serial knowledge group.
+
+    Keys are exact validated arguments, including server, date, section and offset.
+    The host rechecks every lease and the whole approved set before a replay.
+    Never index another tool, an incomplete result or a failed lookup.
+    """
+
+    def __init__(self):
+        self._issued = {}
+
+    def remember(self, call, response):
+        if call.name not in ('knowledge_search', 'knowledge_read'):
+            return
+        output, leases = response
+        if output.get('status') != 'ok':
+            return
+        single = output.get('_knowledge_lease')
+        proofs = (single,) if single else output.get('_knowledge_leases', ())
+        if not proofs or not all(p.chunks and p in leases for p in proofs):
+            return
+        version = proofs[0].approved_set_revision
+        if version and all(p.approved_set_revision == version for p in proofs):
+            self._issued[call.name, call.arguments] = version, output, leases
+
+    def replay(self, call, *, check, revision):
+        hit = self._issued.get((call.name, call.arguments))
+        if hit is None:
+            return None
+        version, output, leases = hit
+        # Checking refreshes the host's view, including withdrawal and rollback floors.
+        check(leases)
+        if version != revision():
+            return None
+        # Projection consumes private keys. Each call needs its own result mapping.
+        return dict(output), leases

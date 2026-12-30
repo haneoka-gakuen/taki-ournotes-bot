@@ -37,6 +37,14 @@ class AIClient:
         self.reasoning_effort = reasoning_effort
         self.openai_proxy = openai_proxy
 
+    @classmethod
+    def from_settings(cls, settings):
+        """Compatibility query and notice transport. Never borrow a host profile."""
+        if not settings.ai_api_key:
+            return None
+        return cls(settings.ai_base_url, settings.ai_api_key, settings.ai_model,
+                   settings.ai_reasoning_effort, settings.ai_openai_proxy)
+
     def request(self, system_prompt: str, query: str, *, timeout: float = 12.0,
                 max_tokens: int = 180) -> ModelResponse:
         if not self.base_url.startswith("https://"):

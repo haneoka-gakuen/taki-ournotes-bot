@@ -396,8 +396,8 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
     infographic = ActivityInfographic(repository) if settings.data_source == 'haneoka' else None
     reply_sequencer = ReplySequencer(enabled=settings.reply_order)
     contexts = ContextStore()
-    notice_ai = (AIClient(settings.ai_base_url, settings.ai_api_key, settings.ai_model, settings.ai_reasoning_effort, settings.ai_openai_proxy)
-                 if settings.ai_api_key else None)
+    seen_c2c_ids: deque[tuple[str, str]] = deque(maxlen=256)
+    notice_ai = AIClient.from_settings(settings) if settings.update_notices else None
     if settings.update_notices and notice_ai is None:
         logger.warning("更新通知缺少 AI_API_KEY；只能复用已经生成的群公告")
     notifier = (UpdateNotifier(config.CONFIG_ROOT, settings.cache_file.with_name("update-notices.sqlite3"),
@@ -474,8 +474,17 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
 
         async def on_c2c_message_create(self, message: C2CMessage) -> None:
             commands = split_commands(message.content)
-            if commands:
-                await self._reply_commands(message, message.author.user_openid, False, commands)
+            if not commands:
+                return
+            user = message.author.user_openid
+            message_id = getattr(message, "id", None)
+            if isinstance(user, str) and user.strip() and isinstance(message_id, str) and message_id.strip():
+                # Claim before the first await, even if the query fails or delivery is uncertain.
+                key = (user, message_id)
+                if key in seen_c2c_ids:
+                    return
+                seen_c2c_ids.append(key)
+            await self._reply_commands(message, user, False, commands)
 
     async def song_traits_loop() -> None:
         while True:

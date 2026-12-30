@@ -12,7 +12,7 @@
 | 后端和共享协议 | 公共请求校验、投递与许可调度 | 直接装入聊天执行器。模型和聊天实例由个人组合入口装配 |
 | 纯查询、命令、自然查询解析和答复准备 | 查询契约、只读数据、共享附件元数据 | 直接或经辅助模块加载个人运行时、聊天执行器、媒体下载或模型客户端 |
 
-两个入口共用后端。检查器沿辅助模块和包初始化文件追踪导入。只有 `_build_backend` 中 `if query_only` 的个人分支可以装配 `AIQueryParser` 和 `configure_personal`。后端的主动接话额度、观察和聊天状态路由在处理请求时才分别导入 `ServiceError` 或 `status`。移到文件顶层会影响纯查询进程。调整这些分支或路由时，同步核对检查器中的 `personal_wiring` 和两种入口的装配测试。
+两个入口共用后端。检查器沿辅助模块和包初始化文件追踪导入。`_build_backend` 的个人分支使用 `HostedQueryParser` 并按需导入 `configure_personal`。纯查询使用 `LocalQueryParser`，两个入口都不装配兼容门面 `AIQueryParser`。后端的主动接话额度、观察和聊天状态路由在处理请求时才分别导入 `ServiceError` 或 `status`。移到文件顶层会影响纯查询进程。调整这些分支或路由时，同步核对检查器中的 `personal_wiring` 和两种入口的装配测试。
 
 附件元数据由 [domain/chat_images.py](../src/ournotes_bot/domain/chat_images.py) 校验，协议可以解析当前附件和引用附件。媒体下载在 `sources.chat_images`。共享的 `domain.model_calls` 是值契约，`application.model_execution` 提供许可和调度。判断是否启动模型还要检查实际入口、模型许可和请求次数。
 

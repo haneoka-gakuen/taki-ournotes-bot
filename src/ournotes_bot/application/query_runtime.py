@@ -5,10 +5,11 @@
 import time
 from functools import partial
 
-from ..data import DataError
+from ..data import DataError, normalize
 from ..domain.regions import CURRENT_REGION
 from ..domain.query_cancellation import music_deadline
 from ..domain.model_calls import ModelError, require
+from ..query.entity_lexicon import source_songs
 from .backend_protocol import ProtocolError
 from . import replies
 
@@ -19,6 +20,17 @@ async def run_local_parser(backend, work, content, repository):
         return await backend.gate.run(backend.parser.prepare_native_local, content, repository)
     finally:
         music_deadline.reset(token)
+
+
+def published_song_title(backend, question):
+    """Routing hint only. The parser must still verify the current scoped view."""
+    needle = normalize(question)
+    try:
+        return bool(needle and source_songs(backend.query_repository(), needle))
+    except (DataError, OSError, ValueError, KeyError, TypeError):
+        # This optional exact-title hint runs for unrelated Legacy questions too.
+        # Required catalog reads still fail closed in current_repository().
+        return False
 
 
 def _public_song_query(content):

@@ -62,7 +62,7 @@ def parse_field_question(question, repository):
         return QuerySpec(intent, EntityRef(intent, int(ident)), field="skills", skill_kind=skill_kind)
     patterns = (
         ("notes", r"(.+?)(?:有)?多少\s*(?:个)?\s*(?:Notes?|音符)"),
-        ("notes", r"(.+?)(?:的)?(?:Notes?|物量|音符数)(?:是多少|有多少|多少|是什么)?"),
+        ("notes", r"(.+?)(?:的)?(?:Notes?(?:\s*数(?:量)?)?|物量|音符数(?:量)?)(?:\s*(?:是多少|有多少|多少|是什么))?"),
         ("level", r"(.+?)(?:的)?(?:等级|难度等级)(?:是多少|多少|是什么)?"),
         ("level", r"(.+?)(?:是)?几级"),
         ("color", r"(.+?)(?:是)?(?:什么|啥)(?:颜色|属性)"),

@@ -62,9 +62,12 @@ def run_local(args, settings):
                                 data_source=settings.data_source, haneoka_token_file=settings.haneoka_token_file)
     from .sources.cutoff_history import configure_sources
     configure_sources(repository, settings)
-    ai_parser = AIQueryParser(settings)
+    ai_parser = None
     def answer(message: str) -> str | None:
+        nonlocal ai_parser
         if is_ai_request(message):
+            if ai_parser is None:
+                ai_parser = AIQueryParser(settings)
             return ai_parser.answer(message, repository)
         with alias_scope(enabled=repository.data_source == 'haneoka'):
             return handle_command(message, repository.capture_query_view())

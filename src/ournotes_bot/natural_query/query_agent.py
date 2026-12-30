@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from threading import RLock
 from time import monotonic
@@ -110,6 +110,26 @@ class Observation:
     allowed: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ModelDispatch:
+    """Choose a single owner. Only compatibility callers may spend JSON quota."""
+    hosted: bool = False
+    attempts: int = 0
+    repairs: int = 0
+
+    @classmethod
+    def select(cls, mode, *, native, configured=False, scoped=False):
+        if mode != 'model':
+            return cls()
+        if native:
+            return cls(hosted=True)
+        if not configured:
+            return cls()
+        if scoped:
+            return cls(attempts=2)
+        return cls(attempts=MAX_MODEL_CALLS, repairs=MAX_REPAIRS)
+
+
 @dataclass
 class AgentState:
     question: str
@@ -129,6 +149,7 @@ class AgentState:
     natural_mode: str = 'model'
     parse_origin: str = 'local'
     expires_at: float = 0
+    dispatch: ModelDispatch = ModelDispatch()
 
 
 @dataclass(frozen=True)
@@ -171,6 +192,7 @@ class DeferredModel:
     """Local resolution completed; application schedules model work outside QueryGate."""
     state: AgentState
     tracked: bool
+    scope: object = field(default_factory=CURRENT_QUERY_SCOPE.get, repr=False)
 
 
 class QueryAgent:
@@ -312,12 +334,16 @@ class QueryAgent:
             self.metrics.increment_many(changes)
         return outcome
 
+    def _dispatch(self, native=False):
+        return ModelDispatch.select(CURRENT_POLICY.get().natural_query, native=native,
+                                    configured=self.ai_enabled, scoped=CURRENT_QUERY_SCOPE.get() is not None)
+
     def _run(self, content: str, repository: SongRepository, *, defer_model=False, native=False):
         question = query_text(content)
         tracked = is_ai_request(content)
         started = self.clock()
         state = AgentState(question, started, started + TOTAL_BUDGET_SECONDS,
-                           natural_mode=CURRENT_POLICY.get().natural_query)
+                           natural_mode=CURRENT_POLICY.get().natural_query, dispatch=self._dispatch(native))
         state.expires_at = min(started+600, CURRENT_CONTENT_DEADLINE.get() or started+600)
         if tracked:
             self.metrics.increment("ask_total")
@@ -397,7 +423,7 @@ class QueryAgent:
         try:
             meta = parse_meta_question(question, repository)
         except MetaError as exc:
-            if native and state.natural_mode == 'model' and exc.status == 'invalid_argument':
+            if state.dispatch.hosted and exc.status == 'invalid_argument':
                 return DeferredModel(state, tracked)
             code = OutcomeCode.UNSUPPORTED if exc.status == 'unsupported_field' else OutcomeCode.INVALID_ARGUMENTS
             return self._finish_terminal(state, code, str(exc), cache=False)
@@ -418,13 +444,13 @@ class QueryAgent:
             return outcome
 
         cached = self._cache_get(question)
-        if cached is not None and not (native and state.natural_mode == 'model'
+        if cached is not None and not (state.dispatch.hosted
                                       and cached.code == OutcomeCode.UNKNOWN_ENTITY
                                       and mentions_outside_catalog(question)):
             return self._from_cache(state, cached, repository)
 
         if mentions_outside_catalog(question):
-            if native and state.natural_mode == 'model':
+            if state.dispatch.hosted:
                 return DeferredModel(state, tracked)  # May be a subjective comparison, not an ON entity lookup.
             return self._finish_terminal(
                 state, OutcomeCode.UNKNOWN_ENTITY, UNKNOWN_ENTITY,
@@ -467,7 +493,7 @@ class QueryAgent:
             self._remember_state(state)
             return outcome
 
-        if (not self.ai_enabled and not native) or state.natural_mode != 'model':
+        if not state.dispatch.hosted and not state.dispatch.attempts:
             return self._finish_terminal(
                 state, OutcomeCode.NOT_CONFIGURED,
                 ('本群 /问 仅允许本地解析，请使用明确条件或直接指令。' if state.natural_mode == 'local'
@@ -475,15 +501,25 @@ class QueryAgent:
                 cache=False,
             )
 
-        if defer_model or native:
+        if defer_model or state.dispatch.hosted:
             return DeferredModel(state, tracked)
         return self.run_model(state, repository, tracked)
 
     def resume(self, deferred, repository):
         state = deferred.state
-        if self.clock() >= (state.expires_at or state.started_at + 600):
-            return self._finish_terminal(state, OutcomeCode.TEMPORARY_FAILURE, '上次请求已过期，请重新查询。', cache=False)
-        state.deadline = self.clock() + 30
+        # Never promote a host deferral to a compatibility call. Claim once
+        # before doing any work and release the cache lock before any IO.
+        with self._lock:
+            if (state.processing_route != 'local' or not state.dispatch.attempts
+                    or deferred.scope != CURRENT_QUERY_SCOPE.get() or not self._dispatch().attempts):
+                terminal = TerminalOutcome(OutcomeCode.NOT_CONFIGURED, '当前执行许可不可用；请稍后重新查询。')
+                return AgentOutcome(terminal.message, terminal, replace(state, final_code=terminal.code))
+            now = self.clock()
+            expires_at = state.expires_at or state.started_at + 600
+            if now >= expires_at:
+                return self._finish_terminal(state, OutcomeCode.TEMPORARY_FAILURE, '上次请求已过期，请重新查询。', cache=False)
+            state.processing_route = 'model'
+            state.deadline = min(now + 30, expires_at)
         return self.record_outcome(self.run_model(state, repository, deferred.tracked), deferred.tracked)
 
     def run_model(self, state, repository, tracked):
@@ -636,10 +672,10 @@ class QueryAgent:
 
     def _model_data(self, state: AgentState, question: str, prompt: str, metric: str,
                     tracked: bool) -> tuple[dict | None, TerminalOutcome | None]:
-        if state.natural_mode != 'model':
+        maximum = min(state.dispatch.attempts, self._dispatch().attempts)
+        if not maximum:
             return None, TerminalOutcome(OutcomeCode.NOT_CONFIGURED, '当前策略不允许模型解析。')
         remaining = state.deadline - self.clock()
-        maximum = 2 if CURRENT_QUERY_SCOPE.get() is not None else MAX_MODEL_CALLS
         if (remaining <= 0 or state.model_calls >= maximum
                 or state.steps >= MAX_STEPS):
             return None, TerminalOutcome(
@@ -651,6 +687,10 @@ class QueryAgent:
             grant = start() if start is not None else None
         except AIClientError:
             return None, TerminalOutcome(OutcomeCode.NOT_CONFIGURED, '当前执行许可不可用；请稍后重新查询。')
+        active = CURRENT_EXECUTION_CHECK.get()
+        if (self.clock() >= state.deadline or active is not None and not active()
+                or CURRENT_POLICY.get().natural_query != 'model'):
+            return None, TerminalOutcome(OutcomeCode.TEMPORARY_FAILURE, '请求已结束，请重新查询。')
         try:
             available = self.quota.reserve(self.daily_limit)
         except QuotaUnavailable:
@@ -788,7 +828,9 @@ class QueryAgent:
         }
 
     def _can_repair(self, state: AgentState) -> bool:
-        return (CURRENT_QUERY_SCOPE.get() is None and state.repairs < MAX_REPAIRS and state.model_calls < MAX_MODEL_CALLS
+        budget = self._dispatch()
+        return (state.repairs < min(state.dispatch.repairs, budget.repairs)
+                and state.model_calls < min(state.dispatch.attempts, budget.attempts)
                 and state.tool_executions < MAX_TOOL_EXECUTIONS
                 and state.steps < MAX_STEPS and self.clock() < state.deadline)
 

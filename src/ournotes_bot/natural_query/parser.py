@@ -59,3 +59,14 @@ class LocalQueryParser:
 
     def sweep(self):
         self._agent.sweep()
+
+
+class HostedQueryParser(LocalQueryParser):
+    """The personal backend delegates unresolved requests to its own runtime.
+
+    Only prepare_native_local may defer. An incidental call to answer or
+    prepare_local stays local, even when compatibility AI settings exist.
+    """
+
+    def prepare_native_local(self, content, repository):
+        return self._agent.run(content, repository, defer_model=True, native=True)

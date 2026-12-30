@@ -265,6 +265,31 @@ class QueryRefactorTests(unittest.TestCase):
         quota = json.loads(self.settings.ai_quota_file.read_text(encoding="utf-8"))
         self.assertEqual(quota["used"], 2)
 
+    def test_deferred_request_keeps_one_model_owner(self) -> None:
+        from ournotes_bot.domain.query_policy import CURRENT_POLICY, ExecutionPolicy
+        from ournotes_bot.natural_query.query_agent import DeferredModel
+
+        parser = AIQueryParser(self.settings)
+        question = "/问 展示迷星叫 EXPERT 完整谱面资料"
+        hosted = parser.prepare_native_local(question, self.repo)
+        pending = parser.prepare_local(question, self.repo)
+        self.assertIsInstance(hosted, DeferredModel)
+        self.assertIsInstance(pending, DeferredModel)
+        with patch.object(parser, "_request", side_effect=TimeoutError("fixture")) as model:
+            parser.resume_model(hosted, self.repo)
+            token = CURRENT_POLICY.set(ExecutionPolicy(natural_query="local"))
+            try:
+                parser.resume_model(pending, self.repo)
+            finally:
+                CURRENT_POLICY.reset(token)
+            self.assertFalse(self.settings.ai_quota_file.exists())
+            model.assert_not_called()
+            current = parser.prepare_local(question, self.repo)
+            for _ in range(2):
+                parser.resume_model(current, self.repo)
+            model.assert_called_once()
+            self.assertEqual(json.loads(self.settings.ai_quota_file.read_text())["used"], 1)
+
     def test_invalid_structured_arguments_are_repaired_once(self) -> None:
         parser = AIQueryParser(self.settings)
         question = "/问 展示迷星叫 EXPERT 完整谱面资料"

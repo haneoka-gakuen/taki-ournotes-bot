@@ -23,6 +23,9 @@ class ChatRecovery:
         # Old readers cannot revoke derivatives of an original with no verified timestamp.
         if work.quote_turn_only:
             return ()
+        # A configuration failure can be sent, but has no answer to project.
+        if work.model_snapshot is None and not any(reply.business_status=='success' for reply in work.prepared):
+            return ()
         context=work.participating_history
         if work.proactive is None:
             row=self.store.db.execute('SELECT context FROM runs WHERE id=?',(work.delivery,)).fetchone()

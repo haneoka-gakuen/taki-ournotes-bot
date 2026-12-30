@@ -53,9 +53,11 @@ class AttemptPlan:
     no_more_web: bool
     can_read_chapter: bool
 
-    def tools(self, registry, *, focus_knowledge, chapter_lookup, proactive_evidence):
+    def tools(self, registry, *, focus_knowledge, chapter_lookup, proactive_evidence, starter=None):
         """Restrict only the supplied registry. Never grant tools missing from it."""
         active = {self.required: registry[self.required]} if self.required else registry
+        if starter is not None and not self.required and not self.final:
+            active = {name: registry[name] for name in starter if name in registry}
         if focus_knowledge and not self.required and 'knowledge_search' in registry:
             active = {'knowledge_search': registry['knowledge_search']}
         if self.web_only:

@@ -55,6 +55,8 @@ class FieldTests(unittest.TestCase):
 
     def test_documented_question_word_order_stays_local(self):
         for question, expected in (("迷星叫 EX 多少 Note", "768 Notes"),
+                                   ("迷星叫 的 EXPERT Note 数是多少", "768 Notes"),
+                                   ("迷星叫EX的音符数量是多少", "768 Notes"),
                                    ("迷星叫EX有多少个音符", "768 Notes"),
                                    ("迷星叫是什么颜色", "绀碧"),
                                    ("迷星叫是什么属性", "绀碧")):

@@ -19,8 +19,7 @@ def configure_personal(backend, args, settings):
     backend.knowledge.observe()
     backend.model_runtime = ModelRuntime(backend, Path(args.state_dir)/'usage-v1.sqlite3')
     if settings.update_notices:
-        notice_ai = AIClient(settings.ai_base_url, settings.ai_api_key, settings.ai_model,
-                            settings.ai_reasoning_effort, settings.ai_openai_proxy) if settings.ai_api_key else None
+        notice_ai = AIClient.from_settings(settings)
         reports = NoticeReports(CONFIG_ROOT, settings.cache_file.with_name('update-notices.sqlite3'), args.app_id,
                                 source=Path(os.getenv('OURNOTES_RELEASE_SOURCE', str(RELEASE_SOURCE))), ai_client=notice_ai)
         backend.notices = NoticeGateway(backend, reports)

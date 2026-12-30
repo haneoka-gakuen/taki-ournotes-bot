@@ -19,12 +19,12 @@ from ..domain.chat_memory import SCOPE_FIELDS
 from ..domain.model_calls import ModelError, Usage, ProviderAction, require
 from ..domain.knowledge import KnowledgeError
 from ..domain.query_policy import public_query_access
-from ..natural_query.query_agent import DeferredModel, AgentOutcome, AgentState, query_text
+from ..natural_query.query_agent import DeferredModel, AgentOutcome, AgentState, ModelDispatch, query_text
 from ..natural_query.on_query import public_information_command
 from ..natural_query.query_validation import OutcomeCode
 from ..natural_query.native_tools import TOOLS, validate_call, execute, scope_for
 from ..sources.model_provider import NativeClient, request_body
-from .query_runtime import QueryRuntime, check_query_work, confirmed_page, run_local_parser
+from .query_runtime import QueryRuntime, check_query_work, confirmed_page, published_song_title, run_local_parser
 from ..sources.errors import ChartDataError
 from .site_lookup import SiteLookup
 from .model_config import ModelConfiguration
@@ -318,6 +318,12 @@ class Hooks:
 
     def commit_decision(self, state, decision):
         return self._runtime.agent.proactive.commit_decision(self._owner(state), decision)
+
+    def quote_page_absent(self, state, message_id):
+        """An existing hidden page cannot be bypassed by finding an older ACK."""
+        work = self._owner(state)
+        pages = self._runtime.backend.conversations
+        return (pages.scope(work.request), message_id) not in pages.anchors
 
     def quoted_page(self):
         anchor = self._current().anchor
@@ -736,6 +742,18 @@ class ModelRuntime:
         return await QueryRuntime(self.backend).followup(work,context,operation,
                                                         validate=self.check,failure=failure)
 
+    def _claim_model(self, work):
+        """One host scheduler and one ledger identity, before the first await."""
+        request = work.request
+        require(ModelDispatch.select(request.policy.natural_query, native=True).hosted, 'policy_denied')
+        if work.model_error:
+            raise ModelError(work.model_error)
+        require(work.model_snapshot is not None and
+                (work.model_subject is not None or work.proactive is not None), 'model_not_configured')
+        require(not work.native_claimed, 'multiple_ai_requests')
+        work.native_claimed = True
+        return self._chat_principal(work)
+
     async def prepare(self,work,content):
         question=query_text(content)
         if getattr(work,'chat',False):
@@ -750,28 +768,36 @@ class ModelRuntime:
             # These requests need evidence/chat orchestration rather than the old
             # parser's blanket rejection of rules, explanations or corrections.
             previous_chat=getattr(work.anchor.context,'chat_topic','') if work.anchor else ''
-            model_first=bool(re.search(r'公告|站内|去.*(?:Haneoka|MoeNotes|羽丘).*找',question,re.I)
-                             or chat_topic(question,previous_chat) or LIGHT_CHAT.fullmatch(question)
-                             or CONVERSATIONAL.search(question) or not LOCAL_QUERY_HINT.search(question))
-            if (not model_first or public_information_command(question) is not None
-                    or re.match(r'^[/／]?查(?:\s|$)',content.strip())
-                    or getattr(self.backend.settings,'chat_engine','legacy')=='agent' and replies.is_ai_request(content)):
+            command = replies.command_text(content)
+            direct = bool(re.match(r'^[/／]?查(?:\s|$)', command))
+            query_only = bool(direct
+                              or replies.is_ai_request(command) and (
+                                  self.agent is not None or getattr(self.backend.settings, 'chat_engine', 'legacy') == 'agent'
+                                  or re.match(r'^[/／]?(?:查|列出|展示|song\s|chart\s)', question, re.I)))
+            # Tool restrictions and the source to consult first are independent.
+            # /问 查最新公告 still forbids social tools, but does not need a song view.
+            if direct or public_information_command(question) is not None:
+                local_first = True
+            elif re.search(r'公告|站内|去.*(?:Haneoka|MoeNotes|羽丘).*找', question, re.I):
+                # An explicit catalog command can contain a title such as 公告.
+                local_first = bool(re.match(r'^[/／]?(?:查曲|查歌|查谱面?|song|chart)\s', question, re.I))
+            elif query_only:
+                local_first = True
+            elif chat_topic(question, previous_chat) or LIGHT_CHAT.fullmatch(question) or CONVERSATIONAL.search(question):
+                local_first = False
+            else:
+                local_first = bool(LOCAL_QUERY_HINT.search(question) or published_song_title(self.backend, question))
+            if local_first:
                 # Revalidate current business data before parsing entities/executing.
                 repository=await self.current_repository(work, content=content)
                 outcome=await run_local_parser(self.backend, work, content, repository)
                 if isinstance(outcome,replies.PreparedReply): return outcome
                 if not isinstance(outcome,DeferredModel):
                     return await self.backend.gate.run(partial(replies.prepare_reply,log_content=False,outcome=outcome),content,repository,self.backend.parser)
+                require(outcome.state.dispatch.hosted, 'policy_denied')
             if work.request.policy.natural_query!='model': return failure('policy_denied')
             if restricted_anchor: return failure('context_expired')
-            if work.model_error: return failure(work.model_error)
-            require(work.model_snapshot is not None and (work.model_subject is not None or work.proactive is not None),'model_not_configured')
-            require(not work.native_claimed,'multiple_ai_requests')
-            work.native_claimed=True
-            user=self.usage.key('user',work.model_subject)
-            group=self.usage.key('group',work.request.conversation_id) if work.request.kind=='group' else None
-            query_only=bool(re.match(r'^[/／]?查(?:\s|$)',content.strip()) or
-                            getattr(self.backend.settings,'chat_engine','legacy')=='agent' and replies.is_ai_request(content))
+            user, group = self._claim_model(work)
             async def operation(deadline):
                 work.model_started_at=time.monotonic()
                 return await self.routed(work,lambda end:self.run(work,question,history,leases,user,group,end,query_only=query_only),deadline)
@@ -812,12 +838,7 @@ class ModelRuntime:
             require(bool(question or work.request.attachments or work.request.quoted_text
                          or work.request.quote_hint or work.missing_anchor),'invalid_argument')
             question=question or ('[图片]' if work.request.attachments else '[引用消息]')
-            require(work.request.policy.natural_query=='model','policy_denied')
-            if work.model_error: raise ModelError(work.model_error)
-            require(work.model_snapshot is not None and (work.model_subject is not None or work.proactive is not None),'model_not_configured')
-            require(not work.native_claimed,'multiple_ai_requests')
-            work.native_claimed=True
-            user, group = self._chat_principal(work)
+            user, group = self._claim_model(work)
             async def operation(deadline):
                 # A reviewed replacement may close the work just after it receives a slot.
                 if work.proactive is not None:

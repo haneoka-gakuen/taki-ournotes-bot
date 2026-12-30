@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import tempfile
 import unittest
@@ -616,6 +617,114 @@ class ReplyPipelineTests(unittest.TestCase):
         self.assertEqual(send.await_args.kwargs["msg_type"], 0)
         self.assertEqual(send.await_args.kwargs["openid"], "fake-user")
         self.assertNotIn("secret-value", " ".join(log.output))
+
+
+class PrivateReplayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.robot = SimpleNamespace(name="fixture")
+                self._refresh_task = Mock()
+                self._song_traits_task = self._context_expiry_task = Mock(done=Mock(return_value=False))
+
+            def run(client, **kwargs):
+                self.client = client
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        cache = Path(temp.name) / "cache.json"
+        self.quota = cache.with_name("quota.json")
+        settings = Settings("fixture", "", BASE, cache, 6, ai_api_key="fixture",
+                            ai_quota_file=self.quota, qq_gateway_host="", update_notices=False)
+        repo = SongRepository(BASE, cache)
+        repo.songs = [Song(id=100001, title="迷星叫", titles=("迷星叫",), band="MyGO!!!!!",
+                           composer="", lyricist="", arranger="", start_at="", jacket_url="",
+                           charts=(Chart("EXPERT", 25, 25.0, 768, ""),), localized={})]
+        repo.event_cutoffs = SimpleNamespace(history=True)
+        self.parser = AIQueryParser(settings)
+        self.parser._request = Mock(side_effect=TimeoutError("fixture"))
+        with patch("botpy.Client", FakeClient), \
+             patch("ournotes_bot.platforms.qq.qq.AIQueryParser", return_value=self.parser):
+            run_bot("fixture", "", repo, settings)
+        self.send = AsyncMock(return_value={"id": "receipt"})
+
+    def message(self, mid="m", user="u", content="/问 展示迷星叫 EXPERT 完整谱面资料"):
+        return SimpleNamespace(id=mid, author=SimpleNamespace(user_openid=user), content=content,
+                               _api=SimpleNamespace(post_c2c_message=self.send))
+
+    async def test_model_timeout_then_reconnect_and_replay(self):
+        await self.client.on_ready()
+        await self.client.on_c2c_message_create(self.message())
+        await self.client.on_ready()
+        await self.client.on_c2c_message_create(self.message())
+        self.parser._request.assert_called_once()
+        self.assertEqual(json.loads(self.quota.read_text())["used"], 1)
+        self.send.assert_awaited_once()
+        self.assertIn("暂不可用", self.send.await_args.kwargs["content"])
+
+    async def test_overlap_and_missing_receipt_do_not_repeat_work(self):
+        from ournotes_bot.ai_client import ModelResponse
+
+        self.parser._request = Mock(return_value=ModelResponse(
+            {"action": "call_tool", "capability": "chart.get",
+             "arguments": {"query": "迷星叫", "difficulty": "EXPERT"}}, {"total_tokens": 17}))
+        self.send.return_value = None
+        receive = self.client.on_c2c_message_create
+        with patch("ournotes_bot.application.replies.load_chart_score", return_value=None):
+            await asyncio.gather(receive(self.message()), receive(self.message()))
+            await receive(self.message())
+        self.parser._request.assert_called_once()
+        self.assertEqual(json.loads(self.quota.read_text())["used"], 1)
+        metrics = next(iter(self.parser.metrics_snapshot()["days"].values()))
+        self.assertEqual((metrics["ask_total"], metrics["ai_success"], metrics["ai_total_tokens"]), (1, 1, 17))
+        self.send.assert_awaited_once()
+
+    async def test_repeated_commands_in_one_message_keep_their_sequence(self):
+        for _ in range(2):
+            await self.client.on_c2c_message_create(self.message(content="/继续\n/继续"))
+        self.assertEqual([c.kwargs["msg_seq"] for c in self.send.await_args_list], [1, 2])
+        self.parser._request.assert_not_called()
+
+    async def test_private_keys_are_separate_from_group_and_other_users(self):
+        receive = self.client.on_c2c_message_create
+        self.client._reply_commands = AsyncMock()
+        await receive(self.message())
+        await receive(self.message(content="/继续"))
+        await receive(self.message("other"))
+        await receive(self.message(user="other"))
+        group = self.message()
+        group.group_openid = "group"
+        await self.client.on_group_at_message_create(group)
+        await self.client.on_group_at_message_create(group)
+        self.assertEqual([(c.args[1], c.args[2], c.args[0].id)
+                          for c in self.client._reply_commands.await_args_list],
+                         [("u", False, "m"), ("u", False, "other"),
+                          ("other", False, "m"), ("group", True, "m")])
+
+    async def test_incomplete_keys_bypass_replay_window(self):
+        self.client._reply_commands = AsyncMock()
+        without_id = self.message()
+        del without_id.id
+        for _ in range(2):
+            await self.client.on_c2c_message_create(without_id)
+        self.assertEqual(self.client._reply_commands.await_count, 2)
+        for value in (None, "", " "):
+            for message in (self.message(mid=value), self.message(user=value)):
+                self.client._reply_commands.reset_mock()
+                for _ in range(2):
+                    await self.client.on_c2c_message_create(message)
+                self.assertEqual(self.client._reply_commands.await_count, 2)
+
+    async def test_private_window_evicts_oldest_without_refreshing_duplicates(self):
+        self.client._reply_commands = AsyncMock()
+        receive = self.client.on_c2c_message_create
+        for index in range(256):
+            await receive(self.message(str(index)))
+        await receive(self.message("0"))
+        self.assertEqual(self.client._reply_commands.await_count, 256)
+        await receive(self.message("256"))
+        await receive(self.message("0"))
+        self.assertEqual(self.client._reply_commands.await_count, 258)
 
 
 class CatalogRefreshScheduleTests(unittest.IsolatedAsyncioTestCase):

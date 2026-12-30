@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from .ai_client import AIClient, ModelResponse
+from .ai_client import AIClient, AIClientError, ModelResponse
 from .natural_query.ai_quota import DailyQuota
 from .commands import CommandResult
 from .config import Settings
@@ -37,9 +37,9 @@ class AIQueryParser(LocalQueryParser):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         self._quota = DailyQuota(settings.ai_quota_file or settings.cache_file.with_name("ai-quota.json"))
-        self._client = AIClient(settings.ai_base_url, settings.ai_api_key, settings.ai_model, settings.ai_reasoning_effort, settings.ai_openai_proxy)
+        self._client = AIClient.from_settings(settings)
         self._agent = QueryAgent(
-            ai_enabled=bool(settings.ai_api_key),
+            ai_enabled=self._client is not None,
             daily_limit=settings.ai_daily_limit,
             quota=self._quota,
             metrics=self._metrics,
@@ -62,4 +62,6 @@ class AIQueryParser(LocalQueryParser):
 
     def _request(self, query: str, system_prompt: str = SYSTEM_PROMPT,
                  timeout: float = 12.0) -> ModelResponse:
+        if self._client is None:
+            raise AIClientError("AI client not configured")
         return self._client.request(system_prompt, query, timeout=timeout)

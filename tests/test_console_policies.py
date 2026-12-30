@@ -2279,11 +2279,58 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.backend.conversations.anchors),1)
         self.repo.current_query_view.assert_not_called()
 
+    async def test_legacy_unavailable_song_hint_does_not_block_an_unrelated_lookup(self):
+        from ournotes_bot.data import DataError
+        self.reviewed_fixture()
+        self.client.request.side_effect=self.knowledge_responses()
+        with patch('ournotes_bot.application.query_runtime.source_songs',side_effect=DataError('fixture')) as hint:
+            plan,attempts=await self.prepare_native('/问 红色标记')
+        hint.assert_called_once()
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertIn('红色标记',plan['parts'][0]['text'])
+        self.assertEqual(len(attempts),2)
+        self.assertEqual(self.client.request.await_count,2)
+
+    async def test_explicit_notice_lookup_skips_song_view_but_still_requires_permissions(self):
+        from datetime import datetime,timezone
+        from ournotes_bot.data import DataError
+        self.repo.current_query_view.side_effect=DataError('fixture')
+        notices=Mock()
+        notices.read.return_value=dict(source='Haneoka',server='jp',language='ja',
+            observed_at=datetime.now(timezone.utc).isoformat(),rows=[])
+        self.client.request.side_effect=self.site_responses([
+            ('site_search',dict(resource='notices',server='jp',query=''))],text='没有公告。')
+        with patch('ournotes_bot.application.site_lookup.Notices',return_value=notices):
+            plan,attempts=await self.prepare_native('/问 查最新公告')
+        self.repo.current_query_view.assert_not_called()
+        self.assertEqual(plan['parts'][0]['business_status'],'success')
+        self.assertIn('公告页面',plan['parts'][0]['text'])
+        self.assertEqual(len(attempts),2)
+        self.assertEqual(self.client.request.await_count,2)
+        self.event(plan,'intent');self.event(plan,'ack')
+        plan,attempts=await self.prepare_native('/问 查曲 公告',seq=2)
+        self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
+        self.assertFalse(attempts)
+        self.assertEqual(self.client.request.await_count,2)
+
     async def test_local_query_does_not_reserve_or_call_model(self):
         plan,attempts=await self.prepare_native('/问 合成曲100001 EX Note')
         self.assertFalse(attempts);self.client.request.assert_not_awaited()
         self.assertIn('200',plan['parts'][0]['text'])
         self.assertEqual(self.backend.model_runtime.usage.summary()['attempts'],0)
+
+    async def test_legacy_ask_title_uses_verified_catalog_without_model(self):
+        self.repo.songs = [replace(self.repo.songs[0], title='白昼航线', titles=('白昼航线',))]
+        with patch('ournotes_bot.application.replies.load_chart_score', return_value=None):
+            for seq, alias in enumerate(('/问', '/ask', '/查'), 1):
+                plan, attempts = await self.prepare_native(alias + ' 白昼航线', seq=seq)
+                self.assertEqual(attempts, [])
+                self.assertEqual(plan['parts'][0]['business_status'], 'success')
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+        self.assertEqual(self.repo.current_query_view.call_count, 3)
+        self.client.request.assert_not_awaited()
+        self.assertEqual(self.backend.model_runtime.usage.summary()['attempts'], 0)
 
     def capture_native_bodies(self):
         bodies=[]
@@ -3219,6 +3266,26 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
     def result(self,text=None,calls=(),items=()):
         from ournotes_bot.domain.model_calls import AttemptResult,Usage
         return AttemptResult('ok',Usage(10,0,2,None,12,'known'),calls,text,output_items=items)
+
+    async def test_missing_chat_configuration_can_be_delivered_without_memory_or_charges(self):
+        from ournotes_bot.domain.model_calls import ModelError
+
+        runtime = self.backend.model_runtime
+        cases = (
+            ('/聊 你好', 'model_not_configured', 'AI 问答尚未配置；可以继续使用直接查询指令'),
+            ('立希，你好', 'model_configuration', 'AI 暂时不可用，请稍后重试'),
+        )
+        for seq, (question, code, message) in enumerate(cases, 1):
+            with self.subTest(code=code), patch.object(runtime.config, 'snapshot', side_effect=ModelError(code)):
+                plan, attempts = await self.prepare_native(question, seq=seq)
+                self.assertTrue(plan['send_allowed'])
+                self.assertEqual([(p['business_status'], p['text']) for p in plan['parts']], [(code, message)])
+                self.assertEqual(attempts, [])
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+                self.assertFalse(self.backend.ledger.projection_rows(plan['delivery_id']))
+                self.assertFalse(runtime.agent.store.recent(Request_scope()))
+        self.client.request.assert_not_awaited()
 
     async def test_named_band_duration_ranking_reads_the_scoped_song_metrics(self):
         from ournotes_bot.domain.meta_query import MetaError, MetaSnapshot, MetaSong, MetaSource
@@ -6321,6 +6388,66 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn('保留三天', str(results[1]['data']))
         self.event(plan, 'intent'); self.event(plan, 'ack')
 
+    async def test_same_document_page_is_rechecked_across_turns_and_sections(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        service, _ = self._autonomy_knowledge([
+            ('local-guide', '日服资料', '## 甲节\n甲节合成标记。\n## 乙节\n乙节其他内容。', ('jp',)),
+        ])
+        self.backend.knowledge = service
+        bodies = self.capture_native_bodies()
+
+        def read(call_id, section):
+            args = dict(document_id='local-guide', server='jp', section=section)
+            return self.result(calls=(ToolCall(call_id, 'knowledge_read', json.dumps(args)),))
+
+        with patch.object(service, 'read_document_scopes', wraps=service.read_document_scopes) as lookup:
+            self.client.request.side_effect = [
+                read('page-a', '甲节'), read('again-a', '甲节'), read('page-b', '乙节'), self.result('读完两节了。'),
+            ]
+            first, _ = await self.prepare_native('/聊 请查一下日服资料的甲节和乙节')
+            self.event(first, 'intent')
+            self.event(first, 'ack')
+            outs = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+            self.assertEqual([item['status'] for item in outs], ['ok', 'ok', 'ok'])
+            self.assertIn('甲节合成标记', outs[0]['data'])
+            self.assertEqual(outs[0]['data'], outs[1]['data'])
+            self.assertIn('乙节其他内容', outs[2]['data'])
+            self.assertEqual(lookup.call_count, 2)
+            self.client.request.side_effect = [read('next-b', '乙节'), self.result('读过乙节了。')]
+            second, _ = await self.prepare_native('/聊 再查一次日服资料的乙节', seq=2)
+            self.event(second, 'intent')
+            self.event(second, 'ack')
+            self.assertEqual(lookup.call_count, 3)
+
+    async def test_hidden_quote_page_is_not_reconstructed_from_retained_chat(self):
+        self.backend.reference_profiles = frozenset({'fixture'})
+        self.client.request.return_value = self.result('蓝色合成标记的加成为17%。')
+        first, _ = await self.prepare_native('/聊 请答复这次演示。')
+        self.event(first, 'intent')
+        self.event(first, 'ack')
+        mid = 'accepted-' + first['request_id'][:8]
+        pages = self.backend.conversations
+        key, = (value.snapshot_id for (_, message), value in pages.anchors.items() if message == mid)
+        snapshot = pages.snapshots[key]
+        self.assertTrue(snapshot.chat)
+        self.assertFalse(snapshot.ranking_owner)
+        # Simulate a retained row that outlived access to the corresponding display page.
+        pages.snapshots[key] = replace(snapshot, ranking_owner='synthetic-other-context')
+        raw = self.request('native2', 2)
+        raw.update(trigger='quoted_reply', quoted_text='错误预览54%', reference={
+            'message_id': mid, 'adapter_profile_version': 'fixture'})
+        with patch.object(self, 'request', return_value=raw):
+            reply, attempts = await self.prepare_native('/聊 这条引用说了什么？', seq=2)
+        self.event(reply, 'intent')
+        self.event(reply, 'ack')
+        self.assertEqual(attempts, [])
+        self.client.request.assert_awaited_once()
+        part, = reply['parts']
+        self.assertEqual(part['business_status'], 'quote_unavailable')
+        self.assertNotIn('蓝色合成标记', part['text'])
+        self.assertNotIn('错误预览', part['text'])
+
     async def test_knowledge_read_scope_revocation_and_onestep_followup(self):
         from ournotes_bot.domain.model_calls import ToolCall
         service, root = self._autonomy_knowledge([
@@ -8606,19 +8733,36 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('请只复述原文，并查一下加成双倍是真的吗？', '确实是双倍', False, miss),
             (query, gloss, True, gloss),
             (query, gloss.replace('双倍', '三倍'), True, miss),
-            ('请只复述这条引用的原文', '双倍', False, '双倍'),
+            ('请只复述这条引用的原文', '双倍', False, '我无法确认原消息，只能看到本轮预览。「双倍」'),
         ), 1):
             with self.subTest(question=question, draft=draft):
                 raw = dict(self.request('native' + str(seq), seq), trigger='quoted_reply', quoted_text='双倍',
                            reference=dict(message_id='unseen-' + str(seq), adapter_profile_version='fixture'))
                 search = self.call('knowledge_search', query='绝无收录的孤岛', server='jp', version=None, date=None)
+                self.client.request.reset_mock()
                 self.client.request.side_effect = ([self.result(calls=(search,))] if lookup else []) + [self.result(draft)]
                 with patch.object(self, 'request', return_value=raw):
                     plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
                 self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
                 self.assertTrue(self.event(plan, 'ack')['recorded'])
-                self.assertEqual(len(attempts), 1 + lookup)
+                if question == '请只复述这条引用的原文':
+                    self.client.request.assert_not_awaited()
+                    self.assertEqual(attempts, [])
+                else:
+                    self.assertEqual(len(attempts), 1 + lookup)
+                    self.assertEqual(self.client.request.await_count, 1 + lookup)
                 self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
+
+    def test_quoted_value_requires_exact_owner_and_no_retraction(self):
+        from ournotes_bot.application.chat_agent import literal_reply
+        query='只提取引用里的红牌加成是多少？'
+        for statement in ('红牌加成13%。','红牌的加成是\n13%。','红牌加成为13%。'):
+            self.assertEqual(literal_reply('立希，'+query,statement,200),'原文写的是「13%」')
+        regions='日服红牌加成为13%。\n国际服红牌加成为18%。'
+        self.assertEqual(literal_reply('只提取引用里国际服红牌加成多少？',regions,200),'原文写的是「18%」')
+        for statement in (regions,'蓝牌的红牌的加成是13%。','红牌的加成是13%。其实不是这个数。',
+                          '红牌加成是13%。这个是假的。','红牌加成是13%。刚才记混了。'):
+            self.assertEqual(literal_reply(query,statement,200),'我没法从引用里确定唯一的对应数值，请标出要读的那一句')
 
     async def test_unplanned_amounts_need_the_requested_field_even_with_a_site_footer(self):
         self.catalog()
@@ -8667,20 +8811,28 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         for seq, (mid, question, draft, expected) in enumerate((
             ('native1', '红牌的加成是多少？', '双倍。', '没查到能确认的资料'),
             ('unseen', '红牌的加成是多少？', '红牌加成是双倍。', '没查到能确认的资料'),
-            ('native1', '请只复述这条引用的原文', '蓝牌的加成是13%。', '蓝牌的加成是13%'),
+            # With P23 the verified original can be quoted verbatim without a model call.
+            ('native1', '请只复述这条引用的原文', '红牌加成是双倍。', '「蓝牌的加成是13%。」'),
+            ('native1', '引用写的加成是13%，这是真的吗？', '确实是13%。', '没查到能确认的资料'),
         ), 2):
             with self.subTest(mid=mid, question=question):
                 raw = dict(self.request('native' + str(seq), seq), trigger='quoted_reply',
                            quoted_text='红牌加成是双倍。',
                            reference=dict(message_id=mid, adapter_profile_version='fixture'))
                 call = self.call('knowledge_search', query='绝无收录的孤岛', server='jp', version=None, date=None)
+                self.client.request.reset_mock()
                 self.client.request.side_effect = [self.result(calls=(call,)), self.result(draft)]
                 with patch.object(self, 'request', return_value=raw):
                     plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
                 self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
                 self.assertTrue(self.event(plan, 'ack')['recorded'])
-                self.assertEqual(len(attempts), 2)
-                self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
+                if question == '请只复述这条引用的原文':
+                    self.client.request.assert_not_awaited()
+                    self.assertEqual(attempts, [])
+                    self.assertEqual(plan['parts'][0]['text'], expected)
+                else:
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(plan['parts'][0]['text'].rstrip('。'), expected)
 
     async def test_mixed_calendar_or_directions_cannot_ground_an_unrelated_percentage(self):
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
@@ -17272,6 +17424,33 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.backend.lookup(raw['request_id'],'e1')['send_allowed'])
                 with self.assertRaisesRegex(ProtocolError,'inactive_delivery'):
                     self.event(plan,'intent')
+
+    async def test_failed_quote_retains_independent_question_and_revocation(self):
+        from ournotes_bot.domain.chat_images import ImageError,parse_attachments
+        agent=self.backend.model_runtime.agent
+        bodies=self.capture_native_bodies()
+        self.backend.reference_profiles=frozenset({'fixture'})
+        scope=Request_scope()
+        mid='quoted-image'
+        stamp=int(self.now*1000)-1000
+        key=json.dumps(scope,sort_keys=True,separators=(',',':'))
+        agent.images.remember(key,mid,'u2',stamp,parse_attachments(self.attachments))
+        self.attachments=[]
+        self.reference=dict(message_id=mid,adapter_profile_version='fixture')
+        raw={**self.request('native1',1),'quote_hint':'image','quoted_text':'合成预览可能是888888分。'}
+        self.client.request.return_value=self.result('节奏是声音长短和强弱的安排。')
+        agent.image_loader.load_many.side_effect=ImageError('image_not_available')
+        with patch.object(self,'request',return_value=raw):
+            plan,attempts=await self.prepare_native('/聊 这张成绩图里我得了几分？另外，什么是节奏？')
+        self.assertEqual(len(attempts),1)
+        self.assertIn('读不到',plan['parts'][0]['text'])
+        self.assertIn('声音长短',plan['parts'][0]['text'])
+        self.assertIn('什么是节奏',str(bodies[-1]['input']))
+        self.assertNotIn('888888',str(bodies[-1]['input']))
+        self.assertNotIn('我得了几分',str(bodies[-1]['input']))
+        agent.image_loader.load_many.assert_awaited_once()
+        agent.store.delete_messages(scope,[mid])
+        self.assertFalse(self.backend.lookup(raw['request_id'],'e1')['send_allowed'])
 
     async def test_chat_prefix_with_only_attachment_uses_vision(self):
         self.client.request.return_value=self.result('这是图像说明。')

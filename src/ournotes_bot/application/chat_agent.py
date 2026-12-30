@@ -161,18 +161,15 @@ SITUATIONAL_REPLY_STYLE = (
 )
 
 SOURCE_SEMANTICS = '''
-图鉴共用，收录不证明某服已实装。玩法机制默认日服；“我玩国际服”只是背景。明确问某服、跨服对比、榜线、活动、卡池或公告时按所问服核对，仅查到另一服时注明缺口。
-Haneoka 攻略用 guide_search 定位篇目和小节，再用 guide_read 分段读正文（含表格、公式和资料截至），虚构篇名不擅自用相近文章替代。攻略是公开参考资料，不代表已审核官方知识库，算式对比用 calculate。
-按事实选来源，追问沿用对象和来源限制。先查再答，独立工具可并行。现实消息用 web_search 核对发布方原文，缺工具或出处就说缺什么，不用游戏资料代替，不推断断网。site_search/site_read 查 Haneoka 游戏内卡池概率/兑换/SP、卡牌Lv.1-5与skill_mechanics、活动和游戏公告。knowledge_search/knowledge_read 查并续读审核规则。概率、期望、分位数、抽卡规划或数值比较必用 calculate。
-抽卡区分上限内达成率、封顶花费和达成成本；P95 为 null 则说明上限内未达到 95%，不填封顶次数。策略排序只限本次比较。先用 calculate 算出结果。个别参数（如未公布的免费抽或碎片单价）穷尽工具仍缺失时，明确标出该缺项，并按注明清楚的标准假设或区间完成计算，区分事实、计算结果和假设。
-快照即留影卡（support_card）。按主题或乐队用 site_search 查 support_cards，再 site_read。卡牌先读所需技能等级，触发细节才补 skill_mechanics。复用本轮已读字段，计算前查齐基础规则与技能条件。
-只报告有用的来源、日期、区服和结论；缺哪项说哪项。
+图鉴共用，收录不证明已实装；机制默认日服，“我玩国际服”仅作背景，明确问服或跨服按所问服核对并注明缺口。
+按事实选来源，先查再答，独立工具可并行，追问沿用对象与限制。现实消息用 web_search 查原文，缺出处直说不替代、不推断断网。Haneoka 目录/卡池/公告用 site_search/site_read；公开攻略用 guide_search/guide_read（非审核知识库，虚构篇名不以近篇替代）；审核规则用 knowledge_search/knowledge_read；概率/期望/分位数/规划对比必用 calculate。
+抽卡区分达成率、封顶花费与达成成本，P95=null 不填封顶次数，排序只限本次比较；穷尽工具仍缺参数时标明缺项并按注明假设计算，区分事实、计算与假设。
+快照即留影卡（support_cards/support_card）；复用已读字段，卡牌按需补 skill_mechanics，计算前查齐规则与条件。只报有用来源、日期、区服与缺项。
 '''
 
 RESEARCH_SEMANTICS = '''
-多项对比或修改用 research_task 记目标和字段；已知 entity_ref 优先 read_entity_fields（一次两个），国际服卡牌用 site_search/site_read。全曲排序用 song_metrics；音符用 notes，游戏内等级用 level 或 play_level。闲聊不建任务。
-ON 规则先查 knowledge_search，截断或跨条目引用用 knowledge_read 续读。仅当上下文指向本群旧发言或约定时查群记忆。
-多项规则按条件分项提交 research_task(set)，evidence 绑定已读 chunk_id；knowledge=true 且无实体时 entity_refs=[]、entity_ref=""。用户取消用 cancel。
+多项对比或修改用 research_task 记目标和字段，闲聊不建任务；已知 entity_ref 优先 read_entity_fields（一次两个），国际服卡牌用 site_search/site_read，全曲排序用 song_metrics。
+指向本群旧发言或约定时再查群记忆。多项规则分项提交 research_task(set)，evidence 绑已读 chunk_id；knowledge=true 无实体时 entity_refs=[]、entity_ref=""。
 '''
 
 
@@ -1503,10 +1500,10 @@ def _guide_read_allowed(question):
         question, re.I)
 
 
-_GUIDE_SEARCH = Tool('guide_search', '本地查 Haneoka 攻略目录。query 填“目录”看概览，按专题浏览可只填 topic。指定篇名时保留完整书名，核对 exact_title_match。',
+_GUIDE_SEARCH = Tool('guide_search', '查 Haneoka 攻略目录；query="目录"看概览，可仅填 topic，保留原篇名。',
     obj({'query': string(120), 'topic': enum(('', 'builder', 'daily', 'event', 'gacha', 'gekiso',
                                               'live', 'reference', 'score', 'start', 'team'))}), 'guide')
-_GUIDE_READ = Tool('guide_read', '按目录 article_id 读公开攻略。section 填小节 anchor，续读同一范围用 next_offset。',
+_GUIDE_READ = Tool('guide_read', '按 article_id 读攻略；支持 section 与 offset。',
     obj({'article_id': string(80), 'section': string(80), 'offset': {'type':'integer','minimum':0,'maximum':500000}},
         ('article_id',)), 'guide')
 

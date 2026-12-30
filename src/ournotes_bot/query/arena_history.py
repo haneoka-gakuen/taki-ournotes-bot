@@ -573,6 +573,13 @@ def _race(result, season, timeline, live, begin, end, duration, target, max_gap,
         if historical_only:
             rows.append(ArenaRow(p, name=slot.row.name, observed_ms=end, state="stale" if live else "historical"))
             continue
+        # Stored race samples have anonymous keys and may have no display name.
+        # Only the matching live observation carries a public player label.
+        public = live.get(p)
+        if (identity and public and public.profile and public.row.observed_ms == end
+                and public.score == slot.score and public.row.rank == slot.row.rank
+                and public.row.name and not slot.row.name):
+            slot = replace(slot, row=replace(slot.row, name=public.row.name))
         initial = frames.get(begin, {}).get(identity)
         start_ap = initial.score if initial else None
         entry = "missing_start" if start_ap is None else "new" if initial.row.position > 10 else None

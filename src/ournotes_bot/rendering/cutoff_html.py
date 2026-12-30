@@ -220,8 +220,9 @@ def _event_page(answer, boards, *, assets, load, server_label, catalogs, catalog
 
 def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, timezone_label=None,
                   catalogs=({}, {}), song_bands=None, load_profile=None, catalog=None):
+    budget = profile_budget()
     if answer.point_board is not None:
-        yield _point_sheet(answer.event, answer.point_board)
+        yield _point_sheet(answer.event, answer.point_board, catalogs, load, load_profile, budget)
         if not answer.boards and not answer.total:
             return
     boards = ((answer.total,) if answer.total else ()) + answer.boards
@@ -230,34 +231,47 @@ def cutoff_sheets(answer, *, assets, load, server_label, display_time=None, time
     # Standard challenges fit on one sheet, including four full top-100 tables.
     per_page = 4 if len(answer.ranks) > 40 else max(4, 204 // len(answer.ranks))
     count = (len(visible) + per_page - 1) // per_page
-    budget = profile_budget()
     for i in range(count):
         yield _event_page(answer, visible[i * per_page:(i + 1) * per_page], assets=assets, load=load, catalogs=catalogs,
                           catalog=catalog, song_bands=song_bands, server_label=server_label, load_profile=load_profile, budget=budget,
                           pages=f"{i + 1}/{count}" if count > 1 else "")
 
 
-def _point_sheet(event, result):
+def _point_sheet(event, result, catalogs, load, load_profile, budget):
+    files = {}
+    profiles, details = dict(result.profiles), dict(result.details)
+    # PT has no score deck. Only the favourite card belongs to the public profile.
+    requests = _requests((dict(d, cards=[]) for d in details.values()), catalogs)
+    refs = ((r.position, (profiles.get(r.position), ('points', event.event_id, r.observed_ms),
+                         _thumbnails(details.get(r.position, {})))) for r in result.rows)
+    art, photos = roster_profiles(files, event.server, _profile_order(refs, result.target), load_profile,
+                                  False, lambda: resolve(files, requests, load), budget)
+    players = {}
+    for row in result.rows:
+        p = row.position
+        info = details.get(p, {})
+        uid = profiles.get(p)
+        players[p] = dict(profileId=uid, name=row.name or "", rank=row.rank,
+                          thumbnail=photos.get((uid, _thumbnails(info))),
+                          **_identity(dict(info, cards=[]), catalogs, art))
     if result.lines:
         from .point_lines import point_sheet
-        return point_sheet(event, result.lines)
+        return point_sheet(event, result.lines, players, files)
     from .arena_panels import position_summary
 
     region = REGIONS[event.server]
     heading, changes = position_summary(result, event.server, event.end_ms, event=True)
-    profiles = dict(result.profiles)
     rows = []
     for row in result.rows:
         gap, gains = changes[row.position]
-        rows.append(dict(position=row.position, rank=row.rank, suffix=rank_suffix(row.rank),
-                         profileId=profiles.get(row.position), name=row.name or "", score=_exact(row.ap),
-                         gap=_exact(gap), gains=[_exact(v) for v in gains], cards=[], favorite=None))
+        rows.append(dict(position=row.position, suffix=rank_suffix(row.rank), **players[row.position],
+                         score=_exact(row.ap), gap=_exact(gap), gains=[_exact(v) for v in gains]))
     board = dict(title="累计 PT", rows=rows, song=None, status="")
     return _sheet(dict(arena=True, eventPoints=True, pages="", filter="", **heading,
                        event=dict(id=event.event_id, title=event.title, start=event.start_ms, end=event.end_ms),
                        server=event.server, region=region.label, zone=region_hours(region), timezone=region.zone_label,
                        positions=[r.position for r in result.rows], selection=result.target, boards=[board],
-                       mode={"lines": "detail", "board": "list"}.get(result.view, result.view), notes=[]), {})
+                       mode={"lines": "detail", "board": "list"}.get(result.view, result.view), notes=[]), files)
 
 
 def build_cutoff(answer, **options) -> HtmlSheet | None:

@@ -1,8 +1,10 @@
 """Public activity PT windows and timelines, separate from Arena and song storage."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import re
 
+from ...domain.player_watch import player_detail
+from .arena_profiles import profile_pages
 from ...domain.public_queries import PublicQueryError
 from ..json_validation import decode_json
 from ..moenotes_events import player_identity
@@ -20,6 +22,15 @@ class PointEntry:
     observed_ms: int
     server_ms: int
     maximum: int | None = None
+    detail: dict | None = field(default=None, repr=False, compare=False)
+
+
+def _detail(region, row):
+    detail = player_detail(row)
+    pages = profile_pages(region, row.get('profileCard'))
+    if pages:
+        detail['profileCard'] = {'thumbnailUrls': list(pages)}
+    return detail
 
 
 def _require(ok):
@@ -89,7 +100,8 @@ def _window(event, first, clock, started, snapshot, data):
         profile, name = player_identity(row.get("profileId"), row.get("name"))
         _require(rank is not None)
         value = _number(row.get("point"))
-        result.append(PointEntry(position, rank, value, name, profile, at, observation.server_ms, maximum))
+        result.append(PointEntry(position, rank, value, name, profile, at, observation.server_ms, maximum,
+                                 _detail(event.server, row) if profile and not historical else None))
     if historical:
         # Refresh once when a previously current cache entry crosses the boundary.
         # A page already old on arrival keeps its normal cache lifetime.
@@ -136,7 +148,7 @@ def player(client, event, profile, deadline):
             _require(now < event.end_ms and now-stamp <= 600000)
         pid, name = player_identity(profile, row.get('name'))
         _require(pid == profile)
-        return PointEntry(None, row['rank'], _number(row.get('point')), name, pid, stamp, now)
+        return PointEntry(None, row['rank'], _number(row.get('point')), name, pid, stamp, now, detail=_detail(event.server, row))
 
     return client.read(path, project=project, deadline=deadline)
 

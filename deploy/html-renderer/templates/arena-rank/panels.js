@@ -67,7 +67,8 @@ async function drawArenaPanel(d, main) {
         if (d.panel === 'race' && !j) return position(row.position, row.rank, row.suffix)
         if (row.player && j === 1) {
           return '<div class="av-player">' + playerFace(row) + '<div><span dir="auto">' +
-            safe(cell.text) + '</span>' + (row.new ? '<b>新进前十</b>' : '') + '</div></div>'
+            safe(cell.text) + '</span>' + (row.new ? '<b>新进前十</b>' : '') +
+            (row.traits || []).map(t => '<div class="av-trait">' + safe(t) + '</div>').join('') + '</div></div>'
         }
         return '<div>' + text(cell, 'av-number') + '</div>'
       }).join('')

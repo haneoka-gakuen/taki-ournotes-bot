@@ -322,12 +322,17 @@ def _quoted_unit_matches(field, value, unit):
     return True
 
 
-def _independent_correction(source, field, value_clause, unit):
-    """Allow only two standalone sentences with disjoint, explicit dimensions."""
+def _independent_correction(source, field, value):
+    """An exact confirmation or an unrelated correction leaves the value intact."""
+    value_clause, unit = value[0], value['unit']
     sentences = [s.strip() for s in source.strip().removesuffix('。').split('。')]
     if len(sentences)!=2 or value_clause not in sentences or _QUOTE_REVISION.search(value_clause):
         return False
     sentences.remove(value_clause)
+    if re.fullmatch(r'确实为\s*' + re.escape(value['number']) + r'\s*' + re.escape(unit), sentences[0]):
+        return True
+    if re.fullmatch(r'(?:这|该数值)是(?:属性|数值|倍率)修正后的(?:结果|数值)', sentences[0]):
+        return True
     correction = re.fullmatch(
         r'([\u4e00-\u9fff]{2,6}(?:时间|时长|倍率|倍数|系数|加成))'
         r'(?:写错了?|记错了?|有误)[，,]\s*应(?:该|当)?(?:是|为)\s*[+-]?\d+(?:\.\d+)?\s*(秒|分钟|倍)',
@@ -388,7 +393,7 @@ def _quote_value(target, source):
         return
     value = selected[0]
     if (_QUOTE_REVISION.search(source)
-            and not _independent_correction(source, name, value[0], value['unit'])):
+            and not _independent_correction(source, name, value)):
         return
     return value['number'] + value['unit']
 

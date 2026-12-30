@@ -10350,6 +10350,61 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 [other + '持续时间暂定12秒，冷却时间35秒。'], link=0)
             self.assertEqual((n, done), (0, 0), answer)
 
+    def test_compound_condition_with_scope_or_quoted_owner(self):
+        labels = ['汐音触发条件', '汐音持续时间', '汐音冷却时间']
+        for name, second, intro in (('汐音', '汐音', ''), ('「汐音」', '汐音', '同时'),
+                                    ('日服汐音', '日服汐音', '同时'), ('日服汐音', '汐音', '同时')):
+            source = (name + '持续时间为12秒，仅当持有徽章且合奏达到3次时才触发，冷却时间为35秒。'
+                      + second + '触发条件为' + intro + '持有徽章且合奏达到3次。')
+            tagged = ['日服' + label for label in labels]
+            for fields in ((labels, tagged) if name == second == '日服汐音' else (labels,)):
+                with self.subTest(source=source, fields=fields):
+                    answer, n, done = self._known_reply('查日服汐音的触发条件、持续时间和冷却时间',
+                                                        fields, [source], link=0)
+                    self.assertEqual((n, done), (3, 3), answer)
+                    self.assertEqual(answer.count('持有徽章'), 1, answer)
+
+    def test_conflicting_timers_are_not_quoted_with_the_same_condition(self):
+        first = '汐音持续时间为12秒，仅当持有徽章且合奏达到3次时才触发，冷却时间为35秒。'
+        last = first.replace('12秒', '20秒').replace('35秒', '50秒')
+        extra = '汐音触发条件为同时持有徽章且合奏达到3次。'
+        for text in (first + last, last + first, first + extra + last):
+            for fields in (['触发条件'], ['触发条件', '持续时间', '冷却时间']):
+                with self.subTest(text=text, fields=fields):
+                    answer, _, _ = self._known_reply('查日服汐音的' + '、'.join(fields),
+                        ['汐音' + k for k in fields], [text], link=0)
+                    self.assertNotRegex(answer, r'(12|20|35|50)秒')
+
+    def test_unsettled_timer_cannot_be_replaced_by_repeating_the_field(self):
+        for field, pending, number in (('持续时间', '未定', '20秒'),
+                                       ('持续时间', '暂定12秒', '20秒'),
+                                       ('冷却时间', '为暂定8秒', '35秒')):
+            source = f'汐音{field}{pending}，{field}{number}。'
+            with self.subTest(source=source):
+                answer, n, done = self._known_reply(f'日服汐音的{field}是多少？',
+                                                    ['汐音' + field], [source], link=0)
+                self.assertEqual((n, done), (0, 0), answer)
+                self.assertIn('没查到', answer)
+                self.assertNotIn('秒', answer)
+
+    def test_pending_duration_keeps_confirmed_neighbor(self):
+        for pending in ('暂定', '未定', '为暂定12秒', '暂定12秒，仅在独奏时触发'):
+            with self.subTest(pending=pending):
+                answer, n, done = self._known_reply('查日服汐音的持续时间和冷却时间',
+                    ['汐音持续时间', '汐音冷却时间'], ['汐音持续时间' + pending + '，冷却时间35秒。'], link=0)
+                self.assertEqual((n, done), (1, 1), answer)
+                self.assertIn('35秒', answer)
+                self.assertNotIn('12秒', answer)
+
+    def test_literal_confirmation_preserves_only_the_confirmed_value(self):
+        from ournotes_bot.application.chat_agent import literal_reply
+        question = '只提取引用里的红牌加成是多少？'
+        for note in ('确实为13%', '这是属性修正后的结果'):
+            self.assertEqual(literal_reply(question, '红牌加成13%。' + note + '。', 200), '原文写的是「13%」')
+        for note in ('确实为18%', '修正后为18%', '修正为18%', '之前的结果有误', '实为18%'):
+            answer = literal_reply(question, '红牌加成13%。' + note + '。', 200)
+            self.assertNotIn('13%', answer)
+
     def test_matching_conditions_must_keep_the_entire_compound_predicate(self):
         question = '查日服汐音的触发条件、持续时间和冷却时间'
         labels = ['汐音触发条件', '汐音持续时间', '汐音冷却时间']
@@ -10365,6 +10420,34 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     if count == 3:
                         self.assertNotIn('没查到', answer)
                         self.assertEqual(answer.count('持有徽章'), 1, answer)
+
+    def test_regional_timer_exceptions_without_a_copula_do_not_reuse_the_default(self):
+        question = '日服和国际服的云影持续时间分别是多少？'
+        labels = ['日服云影持续时间', '国际服云影持续时间']
+        for area, other in (('日服', '国际服'), ('国际服', '日服')):
+            for note in (f'唯独{area}云影持续时间15秒', f'{area}：15秒', f'{area}：15秒（实测）'):
+                for separator in ('。', '，', '/'):
+                    source = '两服云影持续时间为12秒' + separator + note + '。'
+                    with self.subTest(source=source):
+                        text, n, done = self._known_reply(question, labels, source.split('/'), link=0, server='common')
+                        self.assertEqual((n, done), (1, 1), text)
+                        self.assertIn(other + '：云影持续时间为12秒', text)
+                        self.assertIn(area + '云影持续时间没查到', text)
+        for note in ('唯独日服夜灯持续时间15秒', '唯独日服云影冷却时间15秒', '日服：15次'):
+            text, n, done = self._known_reply(question, labels, ['两服云影持续时间为12秒。' + note], link=0, server='common')
+            self.assertEqual((n, done), (2, 2), text)
+
+    def test_release_milestones_are_not_skill_requirements(self):
+        question = '查日服云影的生效条件、持续时间和冷却时间'
+        labels = ['云影生效条件', '云影持续时间', '云影冷却时间']
+        for when, expected in [('维护结束后', 2), ('更新完成后', 2), ('上线后', 2), ('装备挂饰后', 3), ('独奏时', 3)]:
+            with self.subTest(when=when):
+                src = f'云影在{when}生效。云影持续时间为12秒，冷却时间为35秒。'
+                text, n, done = self._known_reply(question, labels, [src], link=0)
+                self.assertEqual((n, done), (expected, expected), text)
+                self.assertEqual(when in text, expected == 3, text)
+                self.assertIn('12秒', text)
+                self.assertIn('35秒', text)
 
     def test_timed_effects_keep_their_own_subject_and_exceptions(self):
         question = '查日服映光的触发条件、持续时间和冷却时间'

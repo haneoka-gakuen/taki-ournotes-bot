@@ -275,11 +275,13 @@ _EFFECT_EXCEPTION = re.compile(r'[\w ]{1,16}时(?:不|不会|无法)(?:触发|�
 _TIMING_PENDING = re.compile(r'暂定|拟定|待定|未定|尚未确定|预计|暂估|预估')
 
 
-# A pending duration is not a value. Elide only a whole numeric field
-# before an explicit, adjacent timer, keeping its owner and regional prefix.
+# Remove only a pending field, retaining its owner for the next explicit
+# timer or a positive, ownerless predicate followed by that timer.
 _PENDING_TIMER = re.compile(
-    r'(?:持续|冷却)(?:时间|时长)\s*(?:' + _TIMING_PENDING.pattern + r')\s*(?:为|是)?\s*'
-    r'\d+(?:\.\d+)?\s*(?:秒|分钟|小时|回合)\s*[,，]\s*(?=(?:持续|冷却)(?:时间|时长))')
+    r'(?P<timer>持续|冷却)(?:时间|时长)\s*(?:为|是)?\s*(?:' + _TIMING_PENDING.pattern + r')\s*'
+    r'(?:(?:为|是)?\s*\d+(?:\.\d+)?\s*(?:秒|分钟|小时|回合))?\s*[,，]\s*'
+    r'(?=(?:(?:仅|只有)?(?:在|当)[\w +.%≥≤-]{1,36}?(?:时|后)(?:才)?触发\s*[,，]\s*)?'
+    r'(?!(?P=timer))(?:持续|冷却)(?:时间|时长))')
 
 
 def _effect_name(name):
@@ -297,7 +299,7 @@ def _effect_clause(part):
     if rule := _CONDITIONAL_EFFECT.fullmatch(part):
         if not re.search(r'如果|假设|可能|传闻|据说|例如|说明|提示|预计|取消|不再|另行|未定', part):
             # A notice taking effect after maintenance is not a skill condition.
-            if rule['verb'] == '生效' and rule['condition'].endswith(('维护', '更新', '版本上线')):
+            if rule['verb'] == '生效' and re.search(r'(?:维护|更新|上线)(?:结束|完成)?$', rule['condition']):
                 return '', ''
             return _effect_name(rule['owner']), '' if rule['negative'] else rule['verb'] + '条件'
     return '', ''
@@ -583,7 +585,10 @@ _DAY = r'(?:\d{4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\
 # restrictions such as “只有日服可领取” attached to their original claim.
 _CONTRAST_LEAD = r'(?:例外(?:情况)?\s*(?:[:：]|是|为)|但(?:是)?|不过)\s*'
 _CONTRAST_UNIT = r'(?:次|张|枚|个|[％%倍点秒层]|分钟|小时|回合)'
-_CONTRAST_VALUE = r'[为是:：]\s*(?:[+-]?\d+(?:\.\d+)?\s*' + _CONTRAST_UNIT + '|' + _DAY + ')'
+_TIMER_NOTE = r'(?:\s*[(（][^）)\n]{1,40}[）)])?'
+_TIMER_AMOUNT = r'\d+(?:\.\d+)?\s*(?:秒|分钟|小时|回合)'
+_CONTRAST_VALUE = (r'(?:持续|冷却)(?:时间|时长)\s*' + _TIMER_AMOUNT +
+                   r'|[为是:：]\s*(?:[+-]?\d+(?:\.\d+)?\s*' + _CONTRAST_UNIT + '|' + _DAY + ')')
 _REGIONAL_CONTRAST = re.compile(
     r'(?:' + _CONTRAST_LEAD + r')?(?:仅|唯独|只有)\s*'
     r'(?=(?:日服|国际服)[^，,。;；!！\n]{0,40}(?:' + _CONTRAST_VALUE + '|'
@@ -591,6 +596,7 @@ _REGIONAL_CONTRAST = re.compile(
     r'|' + _CONTRAST_LEAD + r'(?=日服|国际服)')
 _SENTENCE_BREAK = re.compile(
     r'[,，]\s*(?=' + _REGIONAL_CONTRAST.pattern + ')|'
+    r'[,，]\s*(?=(?:日服|国际服)\s*[:：]\s*' + _TIMER_AMOUNT + _TIMER_NOTE + r'(?=$|[,，。；;!！]))|'
     r'[,，]\s*(?=(?:更正|勘误)[:：]\s*(?:日服|国际服))|'
     r'[,，]\s*(?=(?:日服|国际服)\s*(?:例外|除外)(?=$|[,，。；;]))|'
     r'[。;!；！]+|[,，]\s*(?=(?:两服|双服)[^，,。;；!！\n]{2,40}' + _ACTION + r'(?=[，,。;；!！]|$))'
@@ -1530,7 +1536,8 @@ def _scope_parts(sentence):
     return '', sentence
 
 
-_BARE_EXCEPTION = re.compile(r'(日服|国际服)[:： ]*(?:除外|例外|不适用|[为是]\s*[+-]?\d+(?:\.\d+)?\s*(' + _CONTRAST_UNIT + '))')
+_BARE_EXCEPTION = re.compile(
+    r'(日服|国际服)[:： ]*(?:除外|例外|不适用|(?:[为是]|[:：](?=\s*' + _TIMER_AMOUNT + r'))\s*[+-]?\d+(?:\.\d+)?\s*(' + _CONTRAST_UNIT + ')' + _TIMER_NOTE + ')')
 
 
 def _limited_default(fact, note, server):
@@ -2868,18 +2875,24 @@ def _consistent_measures(label, excerpt, question):
                                for field in fields if field.strip().endswith(('触发时间', '生效时间')))
 
 
-def _condition_key(text, label):
+def _condition_key(text, label, server):
     """Compare the full conjunction, without altering the selected quotation."""
     if not label.endswith('触发条件'):
         return text
     # Treat plain adjacent timers only as context. Keep exceptions, limits,
     # names, polarity and numbers in the comparison.
     owner = _normalize_label(label[:-4]).removesuffix('的')
-    body = text.removeprefix(owner)
-    if not owner or body == text:
+    # Normalize only the already selected region and an exact owner.
+    region = {'jp': '日服', 'intl': '国际服'}.get(server)
+    if region:
+        owner = owner.removeprefix(region)
+    scoped = text.removeprefix(region) if region else text
+    start = re.match(r'^(.+?)(?=触发条件|(?:持续|冷却)(?:时间|时长)|仅(?:当|在))', scoped)
+    if not start or not owner or _effect_name(start[1]) != owner:
         return text
+    body = scoped[start.end():]
     timer = r'(?:持续|冷却)(?:时间|时长)(?:为|是)?\d+(?:\.\d+)?(?:秒|分钟|小时|回合)'
-    explicit = re.fullmatch(r'触发条件为同时([\w +.%≥≤-]+且[\w +.%≥≤-]+)', body)
+    explicit = re.fullmatch(r'触发条件为(?:同时)?([\w +.%≥≤-]+且[\w +.%≥≤-]+)', body)
     condition = re.fullmatch(r'(?:' + timer + r',)?仅(?:当|在)([\w +.%≥≤-]+且[\w +.%≥≤-]+)时才触发'
                              r'(?:,' + timer + r')?', body)
     if match := explicit or condition:
@@ -2944,9 +2957,12 @@ def _scope_claim(sources, label, entity, question, ids, server, *, projection=Fa
                     value = _region_quote(value, target)
             normalized = re.sub(r'^(日服|国际服):\s*', r'\1', _normalize_label(value))
             if content is not None and normalized != content:
-                if section == prior_section and _condition_key(normalized, label) == _condition_key(content, label):
-                    # Prefer the joint sentence so its timers and condition are quoted once.
-                    if match and match[1] is chunk and ',' in content and ',' not in normalized:
+                if (section == prior_section and match and match[1] is chunk
+                        and _condition_key(normalized, label, effective) == _condition_key(content, label, effective)):
+                    # Matching predicates do not establish agreement on accompanying timers.
+                    if ',' in content:
+                        if ',' in normalized:
+                            return None
                         continue
                 elif _supersedes_default(previous, prior_section, excerpt, section, question):
                     continue

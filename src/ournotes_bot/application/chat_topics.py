@@ -247,8 +247,10 @@ def _local_context(text):
     if _GAME_CONTEXT.search(text):
         return True
     return (
-        re.search(r'haneoka|羽丘', text, re.I) and re.search(r'攻略|机制解析|《|「|guides?/', text, re.I)
-        and not _OFFLINE_SHOW.search(text))
+        not _OFFLINE_SHOW.search(text) and (
+            ('演出中' in text and '演出攻略' in text)
+            or (re.search(r'haneoka|羽丘', text, re.I)
+                and re.search(r'攻略|机制解析|《|「|guides?/', text, re.I))))
 
 
 def requires_public_source(text):

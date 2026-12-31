@@ -121,7 +121,7 @@ def stage(view, load=None):
     requests = attribute_requests(view) if load else {}
     if not requests:
         return _stage(view, {})
-    with prepared_render_assets(requests.items(), load) as artwork:
+    with prepared_render_assets(requests.items(), load, synchronous=True) as artwork:
         return _stage(view, artwork)
 
 

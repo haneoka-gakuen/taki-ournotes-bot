@@ -1535,7 +1535,8 @@ class CombinedPointsTests(unittest.TestCase):
         frames += [Frame(NOW-i*minute, {uid: Entry(1, 1, 19999, '玩家1')}, False)
                    for i in (10, 5)]
         store = self.repo.point_experiment = SimpleNamespace(frames=Mock(side_effect=
-            lambda event, rows, end, *, start, include_all: [f for f in frames if start <= f.stamp <= end]))
+            lambda event, rows, end, *, start, include_all, top_endpoint, current_at:
+                [f for f in frames if start <= f.stamp <= end]))
         answer = resolve_command('/查榜线 PT 查睡觉 T1 25分', self.repo).watch
         self.assertEqual(answer.status, 'success', answer.text)
         self.assertEqual(store.frames.call_args.kwargs['start'], self.current.start_ms)

@@ -25,7 +25,7 @@ def attach(files, image):
     return register_artwork(files, image, source="ranking")
 
 
-def resolve(files, requests, load):
+def resolve(files, requests, load, *, synchronous=False):
     if not load:
         return {}
 
@@ -36,7 +36,7 @@ def resolve(files, requests, load):
     paths = {}
     items = list(requests.items())
     for i in range(0, len(items), 12):
-        with prepared_render_assets(items[i:i + 12], acquire) as images:
+        with prepared_render_assets(items[i:i + 12], acquire, synchronous=synchronous) as images:
             for (url, _), image in images.items():
                 paths[url] = attach(files, image.getvalue() if isinstance(image, BytesIO) else image)
     return paths

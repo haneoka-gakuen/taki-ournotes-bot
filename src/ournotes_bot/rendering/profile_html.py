@@ -68,7 +68,7 @@ def build_stage(arena, load=None):
     if not any(b.current or b.upcoming for b in arena.bands) or arena.status == '已结束':
         return None
     files = {}
-    attributes = resolve(files, attribute_requests(arena), load)
+    attributes = resolve(files, attribute_requests(arena), load, synchronous=True)
     # The existing reviewed song asset is the official ALL mark as well. Do not
     # substitute a card type, five separate colours or the original-song rule.
     all_attribute = None

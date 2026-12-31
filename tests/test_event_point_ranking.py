@@ -1296,6 +1296,22 @@ class CombinedPointsTests(unittest.TestCase):
                     answer = resolve_command('/查榜线 PT ' + command, self.repo).watch
                     self.assertEqual(answer.status, 'no_history' if swap else 'success', answer.text)
 
+    def test_current_pt_slot_conflict_is_not_a_flat_interval(self):
+        for occupant in ('aligned', 'missing', 'different'):
+            with self.subTest(occupant=occupant), tempfile.TemporaryDirectory() as root:
+                store = self._store_pt_pages(root, [])
+                page = self.repo.public_queries.event_point_page(self.current, 1, self.source.deadline())
+                for offset in range(-30, 1, 5):
+                    rows = [SimpleNamespace(profile=row.profile, position=row.position, rank=row.rank,
+                                            value=row.value, observed_ms=NOW+offset*60_000) for row in page]
+                    if offset == 0 and occupant != 'aligned':
+                        rows[0].profile = '8000010001' if occupant == 'different' else None
+                    store.record(self.current, {}, [(1, rows)])
+                for command in ('查睡觉 T1 25分', '竞速 -a', '稼动 T1 1小时'):
+                    answer = resolve_command('/查榜线 PT ' + command, self.repo).watch
+                    expected = 'no_history' if occupant == 'different' else 'success'
+                    self.assertEqual(answer.status, expected, answer.text)
+
     def test_pt_mixed_timestamp_page_is_never_stored_as_one_frame(self):
         from ournotes_bot.domain.player_watch import Entry
 

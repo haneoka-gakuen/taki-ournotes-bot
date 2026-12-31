@@ -14124,7 +14124,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         runtime = self.backend.model_runtime
         runtime.capabilities.vision.return_value = VisionCapability(4096, 'low', 'fixture')
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=29500))
         quoted = {**self.attachments[0], 'id': 'quoted',
                   'url': 'https://multimedia.nt.qq.com.cn/download?fileid=fixture-quote'}
         raw = {**self.request('reply', 2), 'quote_hint': 'image', 'quoted_attachments': [quoted]}
@@ -14154,7 +14154,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         self.client.request.return_value = self.result('我看到了。')
         raw = {**self.request('native1', 1), 'quote_hint': 'image', 'quoted_attachments': quoted}
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=28000))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=25500))
         with patch.object(self, 'request', return_value=raw):
             plan, attempts = await self.prepare_native('taki你觉得画面好看吗')
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
@@ -14192,7 +14192,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_capabilities import VisionCapability
         self.backend.model_runtime.capabilities.vision.return_value = VisionCapability(4096, 'high', 'fixture')
         quoted, self.attachments = self.attachments, []
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=28000))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=25500))
         raw = {**self.request('native1', 1), 'quote_hint': 'image', 'quoted_attachments': quoted}
         with patch.object(self, 'request', return_value=raw):
             plan, attempts = await self.prepare_native('taki这幅画的作者是谁')
@@ -16109,7 +16109,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     # A repeated catalog lookup must consume the weighted quota before the
     # six-call ceiling. Keep its payload independent of the user-facing menu.
-    @patch.dict('ournotes_bot.commands.HELP_TEXTS', {'zh': '游戏资料查询示例。\n' * 135})
+    @patch.dict('ournotes_bot.commands.HELP_TEXTS', {'zh': '游戏资料查询示例。\n' * 180})
     async def test_staged_weighted_quota_closes_early_without_losing_generation(self):
         from ournotes_bot.domain.model_calls import ToolCall
         self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,provider='openai',wire_profile='openai-responses-v1'))

@@ -1181,7 +1181,10 @@ class ProactiveChat:
         metadata = {}
         if mode=='reply':
             require(isinstance(value['text'],str) and 0<len(value['text'].strip())<=4000,'model_protocol_error')
-            if not work.continuation:
+            if '<TAKI_SKIP>' in value['text']:
+                mode = 'skip'
+                metadata['reason'] = 'skip_marker'
+            elif not work.continuation:
                 reply_key = _echo_key(value['text'])
                 if reply_key and reply_key == _echo_key(work.request.body):
                     mode = 'skip'

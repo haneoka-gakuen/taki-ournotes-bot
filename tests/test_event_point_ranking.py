@@ -1050,13 +1050,15 @@ class CombinedPointsTests(unittest.TestCase):
     def test_private_history_entrypoint_no_legacy_mix(self):
         from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
         from ournotes_bot.domain.public_queries import PublicQueryError
+        end_row = [0, 1, 1, '19999']
+
         def fetch(q, deadline):
             self.assertEqual(q['uids'], ['8000000001'])
             self.assertEqual(q['region'], 'jp')
             return {k:q[k] for k in ('version','region','eventId','startAtMs','endAtMs','throughMs')} | dict(
                 finalAtMs=q['endAtMs']+300000,fromMs=q['fromMs'],watermark=2,nextCursor=None,frames=[
                     dict(seq=1,observedAtMs=NOW-5000,status='complete',rowCount=100,identityCount=100,rows=[[0,1,1,'19000']]),
-                    dict(seq=2,observedAtMs=NOW,status='complete',rowCount=100,identityCount=100,rows=[[0,1,1,'19999']])])
+                    dict(seq=2,observedAtMs=NOW,status='complete',rowCount=100,identityCount=100,rows=[end_row])])
         self.repo.pt_history=PtHistoryReader('https://example.invalid','a'*32,{'jp'},fetch=fetch)
         self.repo.point_experiment=Mock()
         answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
@@ -1064,10 +1066,49 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(answer.sections[0].measurement.dots,((NOW,999),))
         self.repo.point_experiment.frames.assert_not_called()
         self.assertFalse(any('/timeline' in p for p in self.calls))
+        for end_row in ([0, 1, 1, '19800'], [0, 2, 1, '19999'], [0, 2, 2, '19800']):
+            with self.subTest(end_row=end_row):
+                answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+                self.assertEqual(answer.status, 'no_history', answer.text)
+                self.repo.point_experiment.frames.assert_not_called()
         self.repo.pt_history._fetch=Mock(side_effect=PublicQueryError('rate_limited','来源限流，请稍后重试。'))
         answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
         self.assertEqual(answer.status,'rate_limited')
         self.repo.point_experiment.frames.assert_not_called()
+
+    def test_private_history_truncated_chunk_stops_without_retry_or_legacy(self):
+        from http.client import HTTPResponse
+        from io import BytesIO
+        from unittest.mock import patch
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+
+        sock = Mock()
+        sock.makefile.return_value = BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n')
+        response = HTTPResponse(sock)
+        response.begin()
+        self.repo.pt_history = PtHistoryReader('https://example.invalid', 'a'*32, {'jp'})
+        self.repo.point_experiment = Mock()
+        with patch('ournotes_bot.sources.haneoka.pt_history.build_opener') as opener:
+            opener.return_value.open.return_value = response
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+            opener.return_value.open.assert_called_once()
+        self.repo.point_experiment.frames.assert_not_called()
+
+    def test_pt_race_requires_history_beyond_current_uids(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-110, 1, 18000, True), (-80, 1, 18500, True), (-45, 1, 19000, True)])
+            fetch = Mock()
+            self.repo.pt_history = PtHistoryReader('https://example.invalid', 'a'*32, {'jp'}, fetch=fetch)
+            for window, count in (('12/29 13:00-14:00', 10), ('-a', 11), ('全部', 11)):
+                with self.subTest(window=window):
+                    answer = resolve_command('/查榜线 PT 竞速 ' + window, self.repo).watch
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertEqual(len(answer.sections[0].measurement.blocks[0].rows), count)
+                    fetch.assert_not_called()
 
     def test_private_history_unsupported_commands_keep_basic_legacy(self):
         from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
@@ -1218,6 +1259,21 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertIsNone(dict(board.lines[0].samples)[NOW-300_000])
             answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
             self.assertEqual(answer.status, 'no_history', answer.text)
+
+            dated = resolve_command('/查榜线 PT 时速表 12/29 14:01-15:02', self.repo).watch
+            self.assertEqual(dated.status, 'no_history', dated.text)
+
+    def test_pt_custom_hourly_checks_continuity_per_position(self):
+        hour = 3_600_000
+        self.point_history({
+            1: [(-hour, 18000), (-2*hour, 19000)],
+            2: [(-2*hour, 10000)],
+            3: [(-hour, 19997), (-2*hour, 19997)],
+            10: [(-hour, 18990), (-2*hour, 17990)],
+        })
+        answer = resolve_command('/查榜线 PT 时速表 2小时', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(answer.sections[0].measurement.blocks[0].rows[0], ('—', '—', '0', '+1,000'))
 
     def test_pt_mixed_timestamp_page_is_never_stored_as_one_frame(self):
         from ournotes_bot.domain.player_watch import Entry

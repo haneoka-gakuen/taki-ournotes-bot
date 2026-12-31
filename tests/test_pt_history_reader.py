@@ -46,6 +46,19 @@ class PtHistoryReaderTests(unittest.TestCase):
         self.assertTrue(rows[1].unreliable); self.assertTrue(rows[2].unreliable); self.assertFalse(rows[2].rows)
         self.assertEqual(rows[-1].rows['1000'].detail,{'x':1})
 
+    def test_partial_position_unknown_still_checks_rank(self):
+        def fetch(q, _):
+            return page(q, [frame(1, TARGET.observed_ms, [[0, None, rank, '99']], 'partial')])
+
+        rank = TARGET.rank
+        entry = self.read(fetch)[0].rows[TARGET.profile]
+        self.assertIsNone(entry.position)
+        self.assertEqual(entry.score, TARGET.value)
+        rank = 2
+        with self.assertRaises(PublicQueryError) as error:
+            self.read(fetch)
+        self.assertEqual(error.exception.status, 'no_history')
+
     def test_bad_scope_watermark_and_bounds_fail_closed(self):
         for change in ({'region':'tw'}, {'version':2}, {'fromMs':START+1}, {'throughMs':START+1}, {'watermark':0}, {'frames':[frame(1,START,[[0,None,1,'9']])]}, {'frames':[frame(1,START,[[0,1,1,'9']],status=[])]}):
             with self.subTest(change=change), self.assertRaises(PublicQueryError):

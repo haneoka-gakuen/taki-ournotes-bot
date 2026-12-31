@@ -177,6 +177,7 @@ class _Observed:
     context_generation: int
     image: bool
     addressed: bool
+    observation: bytes
 
 
 @dataclass
@@ -378,6 +379,14 @@ class ProactiveController:
             return next((row.message for row in reversed(group.rows)
                          if row.message.message_id==group.target_id),None)
 
+    def matches_target(self, scope, message_id, observation):
+        """Reject changed ingress before allocating an evaluation or cancelling the real target."""
+        group = self.groups.get(scope)
+        return bool(group and (group.active or group.dirty or group.deferred_at is not None)
+                    and message_id == group.target_id and any(
+                        row.message.message_id == message_id and row.observation == observation
+                        for row in reversed(group.rows)))
+
     def addressed_quote(self, scope, message_id):
         group = self.groups.get(scope)
         if group is None or not group.policy.available:
@@ -417,7 +426,7 @@ class ProactiveController:
         return None
 
     def observe(self, scope, message, *, addressed=False, is_bot=False, turn='advance',
-                plain_text=True, image=False):
+                plain_text=True, image=False, observation=b''):
         if turn not in ('advance','supplement','interjection','closed','answered','waiting'):
             raise ValueError('proactive_turn_invalid')
         self.sweep()
@@ -437,7 +446,7 @@ class ProactiveController:
         group.seen[message.message_id] = now
         while len(group.seen) > self.max_messages * 4:
             group.seen.popitem(last=False)
-        size = len(json.dumps(asdict(message), ensure_ascii=False).encode('utf-8'))
+        size = len(json.dumps(asdict(message), ensure_ascii=False).encode('utf-8')) + len(observation)
         if size > self.group_bytes:
             # An omitted new message must invalidate the old answer, not wake a
             # model with a misleadingly complete older scene.
@@ -446,7 +455,7 @@ class ProactiveController:
             return False
         group.rows.append(_Observed(message, now, size,
                                     plain_text and not addressed and turn not in ('closed','answered','waiting'),
-                                    group.context_generation, image, addressed))
+                                    group.context_generation, image, addressed, observation))
         while (len(group.rows) > self.max_messages
                or sum(row.size for row in group.rows) > self.group_bytes):
             group.rows.pop(0)

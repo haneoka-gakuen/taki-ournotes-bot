@@ -341,8 +341,13 @@ class ChatStore:
     def generated(self,run_id,text):
         with self.db: self.db.execute("UPDATE runs SET visible=?,status='generated' WHERE id=?",(text,run_id))
 
-    def finish(self,run_id,status):
-        with self.db: self.db.execute('UPDATE runs SET status=? WHERE id=?',(status,run_id))
+    def finish(self,run_id,status,discard_generated=False):
+        with self.db:
+            if discard_generated:
+                # Expiry before staging leaves no projection for recovery to discard.
+                self._drop_audit(run_id)
+            else:
+                self.db.execute('UPDATE runs SET status=? WHERE id=?',(status,run_id))
 
     def _purge(self,scope,message_ids):
         removed=set(message_ids)
@@ -712,6 +717,9 @@ class ChatStore:
         # Also remove an explicit-chat audit copy of this uncommitted answer.
         # Do not open a nested transaction: callers may be deleting or projecting.
         self.db.execute('DELETE FROM chat_final_candidates WHERE delivery=? AND part=?',(delivery,part))
+        self._drop_audit(delivery)
+
+    def _drop_audit(self,delivery):
         self.db.execute('DELETE FROM events WHERE run_id=?',(delivery,))
         self.db.execute('DELETE FROM runs WHERE id=?',(delivery,))
         self.db.execute('DELETE FROM memory_run_sources WHERE run_id=?',(delivery,))

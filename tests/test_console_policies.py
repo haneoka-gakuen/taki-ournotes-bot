@@ -6064,6 +6064,28 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.text for row in rows if row.role=='assistant'],[plan['parts'][0]['text']])
         self.assertEqual(self.client.request.await_count,1)
 
+    async def test_missing_chat_configuration_can_be_delivered_without_memory_or_charges(self):
+        from ournotes_bot.domain.model_calls import ModelError
+
+        runtime = self.backend.model_runtime
+        missing = 'AI 问答尚未配置；可以继续使用直接查询指令'
+        cases = (('/聊 你好', 'model_not_configured', missing),
+                 ('立希，你好', 'model_not_configured', missing),
+                 ('立希，你好', 'model_configuration', 'AI 暂时不可用，请稍后重试'))
+        for seq, (question, code, message) in enumerate(cases, 1):
+            with (self.subTest(question=question, code=code),
+                  patch.object(runtime.config, 'snapshot', side_effect=ModelError(code))):
+                plan, attempts = await self.prepare_native(question, seq=seq)
+                self.assertTrue(plan['send_allowed'])
+                self.assertEqual([(p['business_status'], p['text']) for p in plan['parts']], [(code, message)])
+                self.assertEqual(attempts, [])
+                self.event(plan, 'intent')
+                self.assertEqual(self.event(plan, 'ack')['status'], 'finished')
+                self.assertFalse(runtime.usage.request_view(plan['request_id']))
+                self.assertFalse(self.backend.ledger.projection_rows(plan['delivery_id']))
+                self.assertFalse(runtime.agent.store.recent(Request_scope()))
+        self.client.request.assert_not_awaited()
+
     async def test_permission_denial_and_unknown_usage_do_not_retry_legacy(self):
         from ournotes_bot.domain.model_calls import AttemptResult
         self.client.request.return_value=AttemptResult('error',error_code='provider_unavailable')
@@ -6094,6 +6116,63 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.backend.lookup(plan['request_id'],'e1')['send_allowed'])
         with self.assertRaises(ProtocolError): self.event(plan,'intent')
         self.backend.finish(self.backend.works[plan['delivery_id']],'aborted')
+
+    async def test_expired_chat_generation_is_discarded_before_staging(self):
+        agent = self.backend.model_runtime.agent
+        self.client.request.return_value = self.result('已过期的答复')
+        prepare = self.backend.prepare_command
+
+        async def expire(work, command):
+            reply = await prepare(work, command)
+            saved = agent.store.db.execute('SELECT visible FROM runs WHERE id=?', (work.delivery,)).fetchone()
+            self.assertEqual(saved[0], '已过期的答复')
+            work.content_deadline = 0
+            return reply
+
+        with (patch.object(self.backend, 'prepare_command', side_effect=expire),
+              patch.object(agent.recovery, 'stage') as stage):
+            with self.assertRaisesRegex(AssertionError, 'native stopped: expired'):
+                await self.prepare_native('/聊 排练哪一段')
+        stage.assert_not_called()
+        self.assertIsNone(agent.store.db.execute('SELECT 1 FROM runs WHERE visible=?', ('已过期的答复',)).fetchone())
+
+    async def test_chat_draft_expiry_survives_clock_rollback_and_blocks_intent(self):
+        self.client.request.return_value = self.result('先练这段')
+        plan, _ = await self.prepare_native('/聊 先练哪段')
+        work = self.backend.works[plan['delivery_id']]
+        self.assertIsNone(work.prepared[0].evidence_deadline)
+        store = self.backend.model_runtime.agent.store
+        row = self.backend.ledger.by_delivery(work.delivery)
+        self.assertTrue(self.backend.live(row, 'e1'))
+        with patch.object(store, 'clock', return_value=store.final_candidate(work.delivery, '0')['expires']):
+            self.assertFalse(self.backend.live(row, 'e1'))
+        self.assertFalse(self.backend.live(row, 'e1'))
+        with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+            self.event(plan, 'intent')
+        self.assertIsNone(self.backend.ledger.parts(work.delivery)[0]['attempt'])
+        self.assertIsNone(store.final_candidate(work.delivery, '0'))
+
+    async def test_chat_expiry_during_ack_keeps_receipt_without_recovering_answer(self):
+        self.client.request.return_value = self.result('先练最后一段')
+        plan, _ = await self.prepare_native('/聊 排练哪一段')
+        work = self.backend.works[plan['delivery_id']]
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        live = self.backend.live
+
+        def expire_after_live(*args, **kwargs):
+            allowed = live(*args, **kwargs)
+            work.content_deadline = 0
+            return allowed
+
+        with patch.object(self.backend, 'live', new=expire_after_live):
+            ack = self.event(plan, 'ack')
+        self.assertEqual((ack['status'], ack['duplicate'], ack['send_allowed']), ('expired', False, False))
+        self.assertTrue(self.event(plan, 'ack')['duplicate'])
+        self.assertEqual(self.backend.ledger.parts(work.delivery)[0]['receipt'], 'success')
+        self.assertEqual(self.backend.ledger.projection_rows(work.delivery)[0]['state'], 'blocked')
+        store = self.backend.model_runtime.agent.store
+        self.assertIsNone(store.final_candidate(work.delivery, '0'))
+        self.assertFalse(any(row['role']=='assistant' for row in store.recent(work.request.scope)))
 
     async def test_scope_isolation_and_store_expiry_do_not_touch_usage(self):
         from ournotes_bot.application.backend_protocol import Request
@@ -13888,6 +13967,36 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plan['parts'][0]['text'], response.removesuffix('。'))
                 self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_targeted_memory_delete_never_falls_back_to_clear(self):
+        from unittest.mock import AsyncMock
+        from ournotes_bot.application.backend import create_app
+
+        app = create_app(self.backend, 'x'*32)
+        handler = next(r.handler for r in app.router.routes() if r.method == 'POST'
+                       and r.resource.canonical == '/v1/admin/chat/groups/{gid}/memory')
+        request = Mock(method='POST', match_info={'gid':'g1'}, headers={'X-Taki-Epoch':'e1'}, json=AsyncMock())
+        store = self.backend.model_runtime.agent.store
+        scope = Request_scope()
+        plan, _ = await self.prepare_native('/聊 你好')
+        self.event(plan, 'intent')
+        reply_id = self.event(plan, 'ack')['parts'][0]['message']
+        before = store.status(scope)
+        self.assertEqual(before['messages'], 2)
+        invalid = ((None, 'chat_memory_limit'), ([], 'chat_memory_limit'), (reply_id, 'chat_memory_limit'),
+                   ({}, 'chat_memory_limit'), ([None], 'chat_memory_message_id'), ([reply_id, ' '], 'chat_memory_message_id'))
+        for ids, code in invalid:
+            with self.subTest(ids=ids):
+                request.json.return_value = dict(action='delete', message_ids=ids)
+                with self.assertRaisesRegex(ProtocolError, code):
+                    await handler(request)
+                self.assertEqual(store.status(scope), before)
+        request.json.return_value = dict(action='delete', message_ids=[reply_id])
+        self.assertEqual(json.loads((await handler(request)).text)['status'], 'deleted')
+        self.assertEqual([m['message_id'] for m in store.recent(scope)], ['native1'])
+        request.json.return_value = dict(action='clear')
+        self.assertEqual(json.loads((await handler(request)).text)['status'], 'cleared')
+        self.assertFalse(store.recent(scope))
+
     async def test_memory_tools_restart_and_delete_cancel_pending_reply(self):
         from ournotes_bot.application.chat_context import ChatContext
         from ournotes_bot.domain.model_calls import ToolCall
@@ -14695,6 +14804,24 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(initial,'intent');self.event(initial,'ack');self.now+=.01
         value=self.observation('先看第一部分',seq=2);self.tick+=1.6
         return value
+
+    def test_stale_followup_cannot_cancel_another_speakers_active_candidate(self):
+        pro = self.agent.proactive
+        old = Request.parse(self.observation('再讲讲'), 'fixture', 'app', self.now)
+        self.current_user = 'u2'
+        current = Request.parse(self.observation('这段已经练熟了', seq=2), 'fixture', 'app', self.now)
+        self.tick += 2
+        self.assertIsNone(pro.candidate(replace(current, quoted_text='另一条引用')))
+        candidate = pro.candidate(current)
+        self.assertIsNotNone(candidate)
+        # The delayed speaker may still have a follow-up window on a different policy.
+        with patch.object(pro.followups, 'match', return_value=object()):
+            self.assertIsNone(pro.candidate(old))
+        self.assertTrue(pro.controller.valid(candidate[0]))
+        stale = [e['request_id'] for e in self.backend.diagnostics.group_events('g1')
+                 if e['data'].get('status') == 'proactive_candidate_stale']
+        self.assertCountEqual(stale, [old.request_id, current.request_id])
+        self.client.request.assert_not_called()
 
     async def test_other_speaker_keeps_generation_but_revokes_unreviewed_send(self):
         value=await self.continuation_fixture()
@@ -16706,7 +16833,8 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             plan_version=1,gateway_epoch='e1',event='ack',part_id=addressed['parts'][0]['id'],attempt_id='a1',
             result='failure',message_id=None))
         bodies=ChatAgentTests.capture_native_bodies(self)
-        value=self.observation('id不正确',seq=2);value['quoted_text']='6273939'
+        value = dict(self.request('observed2', 2), body='id不正确', trigger='observation', quoted_text='6273939')
+        self.assertTrue(self.agent.proactive.observe(Request.parse(value, 'fixture', 'app', self.now)))
         self.tick+=1.6
         marker = self.approved_voice_fixture()
         async def respond(profile, body, **_):

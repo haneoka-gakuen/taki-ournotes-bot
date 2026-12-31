@@ -155,6 +155,8 @@ class Work:
     query_region: Region | None = None
     ranking_owner: str | None = None
     preference_reply: replies.PreparedReply | None = None
+    chat_final_expires: float | None = None
+    chat_expired: bool = False
 
     @property
     def quote_turn_only(self):
@@ -244,6 +246,20 @@ class Backend:
         return {'stores_closed': True,
                 'pending_terminations': sum(work.terminal_pending for work in self.works.values())}
 
+    def chat_content_expired(self, work):
+        if not work.chat or not work.prepared:
+            return False
+        # A staged answer and its source have separate clocks. Never revive
+        # either after a clock change. Local failure notices carry no answer.
+        if not work.chat_expired:
+            if work.chat_final_expires is not None:
+                work.chat_expired = (time.monotonic() >= work.content_deadline
+                                     or self.model_runtime.agent.store.clock() >= work.chat_final_expires)
+            else:
+                work.chat_expired = (time.monotonic() >= work.content_deadline
+                                     and any(reply.business_status == 'success' for reply in work.prepared))
+        return work.chat_expired
+
     def expire(self):
         self.diagnostics.expire(self.clock())
         self.conversations.sweep()
@@ -256,7 +272,9 @@ class Backend:
             context_deadline = self.contexts.deadline(work.key)
             if not work.active:
                 continue
-            if self.clock() >= work.request.timestamp_ms/1000+WINDOW:
+            if self.chat_content_expired(work):
+                self.finish(work, 'expired', reason='chat_content_expired')
+            elif self.clock() >= work.request.timestamp_ms/1000+WINDOW:
                 self.finish(work, 'expired', reason='reply_window_expired')
             elif work.lease is not None and time.monotonic() >= context_deadline:
                 self.finish(work, 'expired', reason='context_expired')
@@ -290,7 +308,9 @@ class Backend:
                                   0, self.clock(), outcome=work.terminal_reason)
         if self.model_runtime and self.model_runtime.agent:self.model_runtime.agent.proactive.finish(work)
         if work.chat and self.model_runtime and self.model_runtime.agent:
-            self.model_runtime.agent.audit(self.model_runtime.agent.store.finish,work.delivery,status)
+            agent = self.model_runtime.agent
+            discard_generated = work.terminal_reason == 'chat_content_expired' and work.chat_final_expires is None
+            agent.audit(agent.store.finish, work.delivery, status, discard_generated)
         self.permissions.abort(work)
         work.ended.set()
         work.prepared = ()
@@ -307,9 +327,11 @@ class Backend:
             self.conversations.invalidate(work.key, lineage)
 
     def persist_termination(self, work):
+        expired = work.terminal_reason == 'chat_content_expired'
         try:
             self.ledger.finish(work.delivery, work.terminal_status,
-                               allow_late_context=work.proactive is None and work.terminal_reason!='chat_route_changed')
+                               allow_late_context=(work.proactive is None and not expired
+                                                   and work.terminal_reason != 'chat_route_changed'))
         except sqlite3.Error as exc:
             if work.terminal_since is None:
                 work.terminal_since = self.clock()
@@ -321,6 +343,10 @@ class Backend:
             return
         work.terminal_pending = False
         work.terminal_retry_at = None
+        if expired and work.chat_final_expires is not None:
+            # Discard the blocked draft once the ledger can no longer revive it on a late ACK.
+            agent = self.model_runtime.agent
+            agent.audit(agent.recovery.recover, work.delivery)
         if work.task is None or work.task.done():
             self.works.pop(work.delivery, None)
 
@@ -884,6 +910,9 @@ class Backend:
             parts = [replace(p, context=ReadOnlyContext(p.text, p.parse_origin, p.evidence))
                      if p.context is None and p.business_status!='processing_hint' else p for p in parts]
             work.prepared = tuple(parts)
+            if self.chat_content_expired(work):
+                self.finish(work, 'expired', reason='chat_content_expired')
+                return
             complete = list(parts)
             if parts and isinstance(parts[-1].context, replies.DeliveryCursor):
                 complete.extend(parts[-1].context.remaining)
@@ -892,8 +921,12 @@ class Backend:
             require(len(parts) <= QQ_PASSIVE_REPLY_LIMIT, 'send_budget', 422)
             require(self.retained_bytes() <= self.byte_capacity, 'byte_capacity', 503)
             projections=self.model_runtime.agent.recovery.stage(work) if work.chat and parts else ()
+            if projections:
+                work.chat_final_expires = min(expires for _, _, expires in projections)
             self.ledger.prepared(work.delivery, len(parts), start=int(work.hint),projections=projections)
-            if not parts:
+            if self.chat_content_expired(work):
+                self.finish(work, 'expired', reason='chat_content_expired')
+            elif not parts:
                 self.finish(work, 'finished')
             else:
                 if work.hermes_send_deadline is not None:
@@ -971,6 +1004,8 @@ class Backend:
         if work and not work.chat and not self.contexts.active(work.lease):
             return False
         if work and work.chat and getattr(self.settings,'chat_engine','legacy')!='agent':
+            return False
+        if work and self.chat_content_expired(work):
             return False
         if work and work.story_versions and not self.model_runtime.agent.story_valid(work.story_versions):
             return False
@@ -1076,6 +1111,11 @@ class Backend:
                 if not (work and work.proactive is not None and work.continuation
                         and self.live(row, payload['gateway_epoch'], sending=False)):
                     payload = {**payload, 'allow_context': False}
+            if work and (work.terminal_reason == 'chat_content_expired' or self.chat_content_expired(work)):
+                payload = {**payload, 'allow_context': False}
+                if work.active:
+                    self.finish(work, 'expired', reason='chat_content_expired')
+                    live = False
             try:
                 changed = self.ledger.ack(delivery, part_id, payload['attempt_id'], payload['result'], payload['message_id'],
                     allow_context=payload.get('allow_context') is not False,now=self.clock())
@@ -1526,7 +1566,12 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                 require(type(revision) is int and agent.store.status(scope)['revision']==revision,'chat_memory_conflict',409)
             require(isinstance(value,dict) and (set(value)=={'action'} and value['action']=='clear' or
                     set(value)=={'action','message_ids'} and value['action']=='delete'),'chat_memory_action')
-            result=agent.forget(scope,value['message_ids'] if value['action']=='delete' else None)
+            # Only an explicit clear may use the whole-conversation sentinel.
+            ids=value.get('message_ids')
+            if value['action']=='delete':
+                require(isinstance(ids,list) and ids,'chat_memory_limit')
+                require(all(identity(mid) for mid in ids),'chat_memory_message_id')
+            result=agent.forget(scope,ids)
             await backend.model_runtime.hermes.await_cleanup(scope=scope)
             return json(result)
         except ValueError as exc:raise ProtocolError(str(exc)) from None

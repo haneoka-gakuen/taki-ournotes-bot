@@ -202,9 +202,13 @@ _PUBLIC_SUBJECT = re.compile(
     r'[线線]下活[动動]|展[会會览覽]|漫展|[见見]面[会會]|首映|首播|[发發]售|末班[车車]|通[关關]时间|航班|天[气氣]|[气氣]象|'
     r'(?<![a-z])live(?![a-z])', re.I)
 _OFFLINE_SHOW = re.compile(r'演唱[会會]|巡演|公演|音[乐樂][节節]|[开開][演票]|票[价價务務]|售票|主[办辦]方|[场場][馆館]')
+_OFFICIAL_NOTICE = re.compile(
+    r'(?:只|仅|僅)(?:按|依[据據]|根[据據]|看|查|以).{0,6}(?:官[网網]|官方).{0,4}(?:公告|通告|通知|原文|声明|聲明)|'
+    r'(?:按|从|從|去|到|查).{0,4}官[网網]公告')
+_GAME_LABEL = re.compile(r'日服|[国國][际際]服|遊戲|游戏')
 _GAME_CONTEXT = re.compile(
     r'(?i:live\s*boost|(?:活动|挑战)\s*pt)|(?:跳过|试炼|重复|普通|单人|联机)演出|演出(?:入门|中的?随机数|的达成|结算)|'
-    r'日服|[国國][际際]服|遊戲|游戏|帮助|活动(?:门票|奖励|加成)|(?:自由|[协協]力|挑[战戰]|多人|激奏|排位)演出|'
+    r'帮助|活动(?:门票|奖励|加成)|(?:自由|[协協]力|挑[战戰]|多人|激奏|排位)演出|'
     r'演出(?:得分|分(?=$|[\s？?！!。，,、]|[数數]|怎么算|怎么加|如何|还是|還是|吗|嗎|呢)|[奖獎][励勵]|[记記][录錄]|[评評]价|次[数數]|跳[过過])|卡池|留影|招募|抽卡|'
     r'判定|谱面|[组配]队|技能|[剧劇]情|台[词詞]|同人|[关關]卡|(?:[乐樂]曲|歌曲).{0,6}(?:等级|难度)')
 _VERIFY = re.compile(r'核[实實对對]|求[证證]|查[证證]|[确確][认認]|了解|[查搜](?:一?[下查搜]|[询詢])')
@@ -243,8 +247,12 @@ _PRIVATE_OR_OPINION = re.compile(
 def _local_context(text):
     if _PRIVATE_OR_OPINION.search(text):
         return True
+    notice = _OFFICIAL_NOTICE.search(text)
+    if notice and (private_context(text) or avoid_spoilers(text) or _SITE.search(text)
+                   or re.search(r'羽丘|攻略|[机機]制解析|[组組配][队隊]|激奏|[拨撥]片|清火', text)):
+        return True
     text = _REDIRECT.sub('', text)
-    if _GAME_CONTEXT.search(text):
+    if _GAME_CONTEXT.search(text) or (not notice and _GAME_LABEL.search(text)):
         return True
     return (
         not _OFFLINE_SHOW.search(text) and (
@@ -264,7 +272,7 @@ def requires_public_source(text):
     text = _REDIRECT.sub('',text)
     if _SITE.search(text) and not (_PUBLISHER.search(text) or _PUBLIC_SUBJECT.search(text)):
         return False
-    if _SEARCH_DIRECTIVE.search(text):
+    if _SEARCH_DIRECTIVE.search(text) or _OFFICIAL_NOTICE.search(text):
         return True
     if _PUBLISHER.search(text) or _PUBLIC_SEARCH.search(text):
         return bool(_QUESTION.search(text) or _VERIFY.search(text) or re.search(r'查|搜|看看|找一下',text))

@@ -21995,7 +21995,9 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 ('高松灯的声优是谁？', '高松燈 キャスト 公式'),
                 ('羊宫妃那、高松燈和 MyGO 的主唱是什么关系？','MyGO 高松燈 キャスト 公式'),
                 ('群里说 MyGO 巡演延期了，主办方有公告吗？','MyGO 公演 延期 公式'),
-                ('只按官网公告核实，星屿游戏维护延期到几点？', '星屿游戏 官网 维护延期公告')), 1):
+                ('只按官网公告核实，星屿游戏维护延期到几点？', '星屿游戏 官网 维护延期公告'),
+                ('别用 Haneoka，按官网公告核实 MyGO 巡演延期到几点？', 'MyGO 公演 延期 公式'),
+                ('群里说 MyGO 巡演延期了，只按官网公告核实，主办方有公告吗？', 'MyGO 公演 延期 公式')), 1):
             self.client.request.side_effect = [
                 self.result(calls=(ToolCall('check','web_search',json.dumps({'query':query})),)),
                 native, self.result('查到了公开的演职员表。')]
@@ -22016,16 +22018,38 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, [])
         self.client.request.assert_not_called()
 
+    async def test_explicit_rejected_source_without_web_stops_before_tool_selection(self):
+        self.web_result()
+        self.backend.model_runtime.capabilities.web = Mock(return_value=None)
+        plan, attempts = await self.prepare_native('/聊 别用 Haneoka，按官网公告核实 MyGO 巡演延期到几点？')
+        self.assertEqual(plan['parts'][0]['business_status'], 'source_unavailable')
+        self.assertEqual(attempts, [])
+        self.client.request.assert_not_called()
+
+    async def test_official_group_rumor_without_web_stops_before_tool_selection(self):
+        self.web_result()
+        self.backend.model_runtime.capabilities.web = Mock(return_value=None)
+        plan, attempts = await self.prepare_native('/聊 群里说 MyGO 巡演延期了，只按官网公告核实，主办方有公告吗？')
+        self.assertEqual(plan['parts'][0]['business_status'], 'source_unavailable')
+        self.assertEqual(attempts, [])
+        self.client.request.assert_not_called()
+
     def test_official_notice_overrides_only_generic_game_labels(self):
         from ournotes_bot.application.chat_topics import addressed_public_check, requires_public_source
 
         for text in ('只按官网公告核实，星屿游戏维护延期到几点？', '只按官网公告核实，日服游戏维护延期到几点？',
-                     '僅依據官方聲明，國際服遊戲維護到幾點？'):
+                     '僅依據官方聲明，國際服遊戲維護到幾點？',
+                     '别用 Haneoka，按官网公告核实 MyGO 巡演延期到几点？',
+                     '不用羽丘攻略，按官网公告核实 MyGO 巡演延期到几点？',
+                     '群里说 MyGO 巡演延期了，只按官网公告核实，主办方有公告吗？'):
             self.assertTrue(requires_public_source(text), text)
             self.assertEqual(addressed_public_check(text, [], 'u', 'm').kind, 'direct', text)
         for text in ('请查 Haneoka 攻略，激奏每日拨片怎么刷新？', '羽丘官网的配队工具怎么用？',
                      '只按官网公告核实，星屿游戏维护延期到几点？另外激奏每日拨片怎么刷新？',
-                     '你觉得星屿游戏官网公告写得怎么样？', '星屿游戏维护延期到几点？'):
+                     '你觉得星屿游戏官网公告写得怎么样？', '星屿游戏维护延期到几点？',
+                     '只按官网公告核实，群里说好看完 MyGO 公演在哪等？',
+                     '只按官网公告核实，群聊的暗号是什么？',
+                     '只按官网公告核实，群里说星屿游戏维护延期到几点？'):
             self.assertFalse(requires_public_source(text), text)
             self.assertFalse(addressed_public_check(text, [], 'u', 'm').kind, text)
 

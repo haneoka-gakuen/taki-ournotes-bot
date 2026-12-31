@@ -247,11 +247,12 @@ _PRIVATE_OR_OPINION = re.compile(
 def _local_context(text):
     if _PRIVATE_OR_OPINION.search(text):
         return True
+    text = _REDIRECT.sub('', text)
     notice = _OFFICIAL_NOTICE.search(text)
-    if notice and (private_context(text) or avoid_spoilers(text) or _SITE.search(text)
+    if notice and ((private_context(text) and not public_event_question(text))
+                   or avoid_spoilers(text) or _SITE.search(text)
                    or re.search(r'羽丘|攻略|[机機]制解析|[组組配][队隊]|激奏|[拨撥]片|清火', text)):
         return True
-    text = _REDIRECT.sub('', text)
     if _GAME_CONTEXT.search(text) or (not notice and _GAME_LABEL.search(text)):
         return True
     return (

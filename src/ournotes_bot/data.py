@@ -384,6 +384,8 @@ class SongRepository:
         self.activity_announcements = ActivityAnnouncements()
         from .sources.haneoka.public_queries import PublicQueries
         self.public_queries = PublicQueries()
+        from .sources.haneoka.pt_history import PtHistoryReader
+        self.pt_history = PtHistoryReader.configured()
         self.metadata: dict[str, Any] = {}
         self._detail_cards: dict[int, Card] = {}
         self._detail_support_cards: dict[int, SupportCard] = {}

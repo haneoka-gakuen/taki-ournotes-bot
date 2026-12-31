@@ -990,6 +990,37 @@ class CombinedPointsTests(unittest.TestCase):
             store.record(self.current, {}, [(first, page)])
         return store
 
+    def test_private_history_entrypoint_no_legacy_mix(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        def fetch(q, deadline):
+            self.assertEqual(q['uids'], ['8000000001'])
+            self.assertEqual(q['region'], 'jp')
+            return {k:q[k] for k in ('version','region','eventId','startAtMs','endAtMs','throughMs')} | dict(
+                finalAtMs=q['endAtMs']+300000,fromMs=q['fromMs'],watermark=2,nextCursor=None,frames=[
+                    dict(seq=1,observedAtMs=NOW-5000,status='complete',rowCount=100,identityCount=100,rows=[[0,1,1,'19000']]),
+                    dict(seq=2,observedAtMs=NOW,status='complete',rowCount=100,identityCount=100,rows=[[0,1,1,'19999']])])
+        self.repo.pt_history=PtHistoryReader('https://example.invalid','a'*32,{'jp'},fetch=fetch)
+        self.repo.point_experiment=Mock()
+        answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
+        self.assertEqual(answer.status,'success',answer.text)
+        self.assertEqual(answer.sections[0].measurement.dots,((NOW,999),))
+        self.repo.point_experiment.frames.assert_not_called()
+        self.assertFalse(any('/timeline' in p for p in self.calls))
+        self.repo.pt_history._fetch=Mock(side_effect=PublicQueryError('rate_limited','来源限流，请稍后重试。'))
+        answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
+        self.assertEqual(answer.status,'rate_limited')
+        self.repo.point_experiment.frames.assert_not_called()
+
+    def test_private_history_unsupported_commands_keep_basic_legacy(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+        self.repo.pt_history = PtHistoryReader('https://example.invalid','a'*32,{'jp'},fetch=Mock())
+        answer = resolve_command('/查榜线 PT 查岗 T1', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.repo.pt_history._fetch.assert_not_called()
+        resolve_command('/查榜线 PT 稼动 T101 1小时', self.repo)
+        self.repo.pt_history._fetch.assert_not_called()
+
     def test_missing_target_in_observed_page_breaks_pt_rest(self):
         offsets = (-30, -25, -20, -15, -12.5, -10, -5)
         with tempfile.TemporaryDirectory() as root:

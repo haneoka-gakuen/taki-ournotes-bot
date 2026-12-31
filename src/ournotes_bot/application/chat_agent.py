@@ -4283,11 +4283,20 @@ class ChatAgent:
                                 if next_bound<=next_limit:
                                     break
                         if (call_idx == len(calls)-1 and next_bound > next_limit and explicit_text
-                                and not staged and not next_lookup and visible_card_fields
-                                and (work.knowledge_scope_leases or proofs)
-                                and 'calculate' in registry and not focus_knowledge):
-                            for names in (('knowledge_search','knowledge_read','read_entity_fields','site_read','calculate'),
-                                          ('calculate',)):
+                                and not staged and not next_lookup and not focus_knowledge):
+                            subsets = ()
+                            if (call.name in ('guide_search','guide_read') and output['status']=='ok'
+                                    and 'guide_read' in registry):
+                                subsets = (
+                                    ('guide_search','guide_read','knowledge_search','knowledge_read',
+                                     'site_search','site_read','calculate'),
+                                    ('guide_read','knowledge_search','calculate'),
+                                    ('guide_read',),
+                                )
+                            if visible_card_fields and (work.knowledge_scope_leases or proofs) and 'calculate' in registry:
+                                subsets += (('knowledge_search','knowledge_read','read_entity_fields','site_read','calculate'),
+                                            ('calculate',))
+                            for names in subsets:
                                 reduced = {name:registry[name] for name in names if name in registry}
                                 next_bound = runtime.input_bound(work,projected,[tool.wire() for tool in reduced.values()])
                                 if next_bound <= next_limit:

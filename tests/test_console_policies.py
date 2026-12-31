@@ -636,6 +636,37 @@ class WeightedUsageTests(unittest.TestCase):
                           ('clarify_term','{"term":"x","answer":"invented"}')]:
             with self.assertRaises(ModelError): validate_call(ToolCall('c',name,args))
 
+    def test_tool_schema_wire_keeps_host_validation_strict(self):
+        from ournotes_bot.domain.model_calls import ModelError, ToolCall
+        from ournotes_bot.natural_query.native_tools import TOOLS, validate_call
+
+        for tool in TOOLS.values():
+            with self.subTest(tool=tool.name):
+                original = json.dumps(tool.schema)
+                function = tool.wire()['function']
+                self.assertEqual(json.dumps(tool.schema), original)
+                self.assertEqual((function['name'], function['description']), (tool.name, tool.description))
+                self.assertNotRegex(json.dumps(function['parameters'], separators=(',', ':')),
+                                    r'"(?:additionalProperties|maxLength|maxItems|minItems|minimum|maximum)":|"required":\[\]')
+        params = TOOLS['song_metrics'].wire()['function']['parameters']
+        self.assertEqual(params['required'], ['queries'])
+        query = params['properties']['queries']['items']
+        self.assertNotIn('required', query)
+        self.assertEqual(query['properties']['resource_server'], {'type': 'string', 'enum': ['jp', 'intl']})
+        value = query['properties']['filters']['items']['properties']['value']
+        self.assertEqual(value['anyOf'], [{'type': 'number'}, {'type': 'string'},
+                                          {'type': 'array', 'items': {'type': ['integer', 'string']}}])
+
+        site = dict(resource='songs', server='jp', query='x' * 80, page=10)
+        self.assertEqual(validate_call(ToolCall('s', 'site_search', json.dumps(site)))[1], site)
+        for name, args in (
+                ('site_search', dict(site, extra=True)), ('site_search', dict(site, query='x' * 81)),
+                ('site_search', dict(site, page=0)), ('site_search', dict(site, page=11)),
+                ('site_search', dict(site, server='other')), ('song_metrics', {}),
+                ('song_metrics', {'queries': []}), ('song_metrics', {'queries': [{}] * 5})):
+            with self.subTest(name=name, args=args), self.assertRaisesRegex(ModelError, 'tool_arguments_invalid'):
+                validate_call(ToolCall('c', name, json.dumps(args)))
+
     def test_invalid_unicode_and_unsupported_thinking_preserve_known_usage(self):
         from ournotes_bot.sources.model_provider import decode_attempt,usage_from
         payload={'usage':{'prompt_tokens':20,'prompt_cache_hit_tokens':0,'completion_tokens':10},
@@ -4792,6 +4823,50 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(lookup.read('event-points', section=' #tradeoff ', deadline=float('inf')),
                              lookup.read('event-points', section='tradeoff', deadline=float('inf')))
 
+    def test_public_guide_compact_browse_preserves_articles_and_topic_counts(self):
+        from collections import Counter
+        from ournotes_bot.application.guide_reader import ARTICLES, GuideLookup
+
+        lookup = GuideLookup()
+        for topic in ('gekiso', 'event', 'gacha', ''):
+            with self.subTest(topic=topic):
+                if topic:
+                    result = lookup.search(topic=topic)
+                    keys = [key for key, (category, _, _) in ARTICLES.items() if category == topic]
+                else:
+                    result = lookup.search(query='目录')
+                    keys = list(ARTICLES)[:6]
+                    self.assertEqual({row['topic']: row['count'] for row in result['topics']},
+                                     Counter(category for category, _, _ in ARTICLES.values()))
+                self.assertEqual(result['status'], 'ok')
+                self.assertEqual(result['search_mode'], 'directory')
+                self.assertIsNone(result['index_updated_at'])
+                self.assertEqual(result['candidates'], [
+                    dict(article_id=key, title=ARTICLES[key][1], topic=ARTICLES[key][0],
+                         url=f'https://haneoka.org/zh-CN/guides/{key}/', matched_sections=[], sections=[])
+                    for key in keys])
+                self.assertLess(len(json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode()), 2000)
+
+    def test_public_guide_directory_only_on_open_or_missing_section(self):
+        from ournotes_bot.application.guide_reader import ARTICLES, GuideLookup
+
+        key = 'event-points'
+        directory = [dict(anchor=a, heading=h) for a, h, _ in ARTICLES[key][2]]
+        lookup = GuideLookup(max_chunk_chars=70)
+        self.assertEqual(lookup.search(key, deadline=0)['candidates'][0]['sections'], directory)
+        with self.guide_http(return_value=self.guide_response()) as get:
+            first = lookup.read(key, deadline=float('inf'))
+            self.assertEqual(first['sections'], directory)
+            self.assertGreater(first['next_offset'], 0)
+            for page in (lookup.read(key, section='tables', deadline=float('inf')),
+                         lookup.read(key, offset=first['next_offset'], deadline=float('inf'))):
+                self.assertEqual(page['status'], 'ok')
+                self.assertEqual(page['sections'], [])
+            for section in ('unknown', 'cost'):
+                self.assertEqual(lookup.read(key, section=section, deadline=float('inf')),
+                                 dict(status='section_not_found', sections=directory))
+            get.assert_called_once()
+
     def test_public_guide_numeric_heading_drift_requires_unique_match(self):
         from ournotes_bot.application import guide_reader
 
@@ -4906,6 +4981,38 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.event(plan, 'intent'); self.event(plan, 'ack')
         self.assertNotIn((self.backend.model_runtime.agent.context.scope(work.request),'u1'),
                          self.backend.model_runtime.agent.knowledge_scopes)
+
+    async def test_public_guide_crowded_turn_keeps_first_fitting_tool_set(self):
+        NativeRuntimeTests.reviewed_fixture(self)
+        runtime = self.backend.model_runtime
+        original = runtime.input_bound
+        bodies = self.capture_native_bodies()
+        read = self.tool_step('guide_read', article_id='event-points', section='tables')
+        cases = (
+            (self.tool_step('guide_search', topic='event'),
+             ['guide_search', 'guide_read', 'knowledge_search', 'knowledge_read', 'site_search', 'site_read', 'calculate']),
+            (read, ['guide_read', 'knowledge_search', 'calculate']),
+            (read, ['guide_read']),
+            (read, []),
+        )
+        for seq, (step, expected) in enumerate(cases, 1):
+            def crowded(work, messages, tools, **kwargs):
+                if messages and messages[-1]['role'] == 'tool' and len(tools) > len(expected):
+                    return work.model_snapshot.profile.max_input_tokens
+                return original(work, messages, tools, **kwargs)
+
+            with (self.subTest(expected=expected), patch.object(runtime, 'input_bound', side_effect=crowded),
+                  self.guide_http(return_value=self.guide_response())):
+                self.current_user = f'guide-{seq}'
+                bodies.clear()
+                self.client.request.side_effect = [step, self.result('先看两队的基础分。')]
+                plan, attempts = await self.prepare_native('/聊 读 Haneoka 活动 pt 攻略，比较高加成队与高分队', seq=seq)
+                self.assertEqual(len(attempts), 2, plan['parts'])
+                result, = [json.loads(m['content']) for m in bodies[1]['messages'] if m['role'] == 'tool']
+                self.assertEqual(result['status'], 'ok')
+                self.assertEqual([t['function']['name'] for t in bodies[1].get('tools', [])], expected)
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
 
     async def test_mechanic_guide_input_budget_preserves_only_visible_reads(self):
         from ournotes_bot.application import chat_agent, guide_reader
@@ -7022,6 +7129,18 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kr3_out['status'], 'scope_mismatch')
         self.assertNotIn('日服第二段详细规则', json.dumps(kr3_out, ensure_ascii=False))
         self.event(third, 'intent'); self.event(third, 'ack')
+
+    async def test_casual_chat_compact_wire_schemas_fit_input_budget(self):
+        bodies = self.capture_native_bodies()
+        plan, _ = await self.prepare_native('/聊 你好')
+        body, = bodies
+        schemas = {t['function']['name']: t['function']['parameters'] for t in body['tools']}
+        self.assertNotIn('required', schemas['guide_search'])
+        self.assertEqual(schemas['guide_read']['required'], ['article_id'])
+        work = self.backend.works[plan['delivery_id']]
+        self.assertLess(self.backend.model_runtime.input_bound(work, body['messages'], body['tools']), 23000)
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
 
     async def test_casual_chat_single_call_zero_tools_and_compact_bound(self):
         bodies = self.capture_native_bodies()
@@ -14005,7 +14124,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
         runtime = self.backend.model_runtime
         runtime.capabilities.vision.return_value = VisionCapability(4096, 'low', 'fixture')
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=29500))
         quoted = {**self.attachments[0], 'id': 'quoted',
                   'url': 'https://multimedia.nt.qq.com.cn/download?fileid=fixture-quote'}
         raw = {**self.request('reply', 2), 'quote_hint': 'image', 'quoted_attachments': [quoted]}
@@ -14035,7 +14154,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         self.client.request.return_value = self.result('我看到了。')
         raw = {**self.request('native1', 1), 'quote_hint': 'image', 'quoted_attachments': quoted}
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=28000))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=25500))
         with patch.object(self, 'request', return_value=raw):
             plan, attempts = await self.prepare_native('taki你觉得画面好看吗')
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
@@ -14073,7 +14192,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_capabilities import VisionCapability
         self.backend.model_runtime.capabilities.vision.return_value = VisionCapability(4096, 'high', 'fixture')
         quoted, self.attachments = self.attachments, []
-        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=28000))
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=25500))
         raw = {**self.request('native1', 1), 'quote_hint': 'image', 'quoted_attachments': quoted}
         with patch.object(self, 'request', return_value=raw):
             plan, attempts = await self.prepare_native('taki这幅画的作者是谁')
@@ -15990,7 +16109,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     # A repeated catalog lookup must consume the weighted quota before the
     # six-call ceiling. Keep its payload independent of the user-facing menu.
-    @patch.dict('ournotes_bot.commands.HELP_TEXTS', {'zh': '游戏资料查询示例。\n' * 135})
+    @patch.dict('ournotes_bot.commands.HELP_TEXTS', {'zh': '游戏资料查询示例。\n' * 180})
     async def test_staged_weighted_quota_closes_early_without_losing_generation(self):
         from ournotes_bot.domain.model_calls import ToolCall
         self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,provider='openai',wire_profile='openai-responses-v1'))

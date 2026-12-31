@@ -974,7 +974,7 @@ def handle_command(content: str, repository: SongRepository,
         return tr(locale, "songs") + "\n" + "\n".join(
             f"{index:02d}. ID {song.id}  {localized_text(song, 'title', locale)} · {localized_text(song, 'band', locale)}  " + " / ".join(f"{chart.level:g}" for chart in song.charts)
             + "\n" + describe_song(song) for index, song in enumerate(visible, 1)
-        ) + "\n" + page_notice("songs", parsed[1], page, len(matches), locale) + "\n" + tr(locale, "song_list_actions")
+        ) + "\n" + page_notice("songs", parsed[1], page, len(matches), locale)
 
     if parsed and parsed[0] == "chart":
         query = parsed[1]

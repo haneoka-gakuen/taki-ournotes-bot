@@ -261,6 +261,11 @@ def _check_condition_references(input_data, *, contextual):
 
 
 def run_engine(input_data, directory, fetch=public_get):
+    scores, _ = _engine_result(input_data, directory, fetch, previous=None)
+    return scores
+
+
+def _engine_result(input_data, directory, fetch, previous):
     if not CONTEXTUAL_ORDINARY_ENGINE_SHA256.intersection((ENGINE_SHA256, PREVIOUS_ENGINE_SHA256)):
         # If only legacy pins are configured, fail before downloading.
         _check_pinned_engine_conditions(input_data, ENGINE_SHA256)
@@ -278,10 +283,18 @@ def run_engine(input_data, directory, fetch=public_get):
     # supported current pin must not grant capability to its fallback.
     _check_pinned_engine_conditions(input_data, binary.stem)
     script = Path(__file__).with_name('activity_infographic_engine.cjs')
+    # Keep the serialized form single-byte even when the master contains emoji.
+    # Hash exactly what Node reads, including chart order and the release identity.
+    payload = json.dumps(input_data, separators=(',', ':')).encode('ascii')
+    key = binary.stem, sha256(script.read_bytes()).digest(), sha256(payload).digest()
+    check_cancelled()
+    if previous is not None and previous[0] == key:
+        return decode_json(previous[1]), previous
     deadline = time.monotonic() + 180
     environment = {'SystemRoot': os.environ['SystemRoot']} if os.name == 'nt' and 'SystemRoot' in os.environ else {}
     with TemporaryFile(dir=directory) as stdin, TemporaryFile(dir=directory) as stdout:
-        stdin.write(json.dumps(input_data, ensure_ascii=False).encode())
+        stdin.write(payload)
+        del payload
         stdin.seek(0)
         with subprocess.Popen([node, str(script), str(binary)], stdin=stdin, stdout=stdout,
                               stderr=subprocess.DEVNULL, env=environment, **(
@@ -302,7 +315,7 @@ def run_engine(input_data, directory, fetch=public_get):
         raw = stdout.read(96_001)
     if len(raw) > 96_000:
         raise ChartDataError('activity scoring response too large')
-    return decode_json(raw)
+    return decode_json(raw), (key, raw)
 
 
 class ScoreUnavailable(ChartDataError):
@@ -403,9 +416,10 @@ def _trial_tracks(master, period, detail):
 
 
 class InfographicSource:
-    def __init__(self, directory, *, judged_times, fetch=public_get, solve=run_engine):
+    def __init__(self, directory, *, judged_times, fetch=public_get, solve=run_engine, score_cache=None):
         self.judged_times = judged_times
         self.directory, self.fetch, self.solve = Path(directory), fetch, solve
+        self.score_cache = score_cache
 
     def _get(self, url, limit, identity=None):
         check_cancelled()
@@ -521,6 +535,7 @@ class InfographicSource:
         check_cancelled()
         check_headers(headers, identity)
         master = decode_json(raw)
+        del raw
         pinned = master.get('identity') if isinstance(master, dict) else None
         if (not isinstance(pinned, dict) or master.get('schema') != 'haneoka-team-builder-data-v1'
                 or any(pinned.get(key) != identity[key] for key in ('server', 'releaseId', 'sourceId'))):
@@ -609,7 +624,12 @@ class InfographicSource:
         if len(payload['members']) < 5 or len(payload['snaps']) < 5:
             raise ChartDataError('activity cards pending')
         check_cancelled()
-        scores = self.solve(payload, self.directory, self.fetch)
+        candidate = None
+        if self.score_cache is not None and self.solve is run_engine:
+            scores, candidate = _engine_result(payload, self.directory, self.fetch,
+                                               self.score_cache.get(identity['server']))
+        else:
+            scores = self.solve(payload, self.directory, self.fetch)
         check_cancelled()
         if not isinstance(scores, list) or len(scores) != len(song_ids):
             raise ChartDataError('mismatched activity score results')
@@ -640,5 +660,9 @@ class InfographicSource:
         simulation = Simulation(*inventory, len(characters), max(player['characterRanks'].values()),
                                 max(player['bandItems'].values()), player['vipRank'],
                                 len(player['musicMemory']), len(player['characterMemory']))
+        # Store only fully validated proofs, never an intermediate time-limited
+        # solution. Two resource servers, at most 96 KB of JSON each, no master.
+        if candidate is not None and scores and all(row['proven'] for row in scores):
+            self.score_cache[identity['server']] = candidate
         return InfographicData(event, exchange, tuple(scores), master, identity, marks,
                                inventory, trial_tracks, simulation)

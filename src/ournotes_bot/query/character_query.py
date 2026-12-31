@@ -110,7 +110,7 @@ class Roster:
         return None
 
 
-def _directory(people, catalog, *, candidate=False, notes=()):
+def _directory(people, catalog, *, candidate=False, selection_required=False, notes=()):
     people = tuple(sorted(people, key=lambda p: (p.band_id if p.band_id is not None else 999, p.order, p.id)))
     bands = {p.band for p in people}
     title = '角色候选' if candidate else '角色目录'
@@ -118,7 +118,7 @@ def _directory(people, catalog, *, candidate=False, notes=()):
         title += ' · ' + next(iter(bands))
     rows = (InfoRow(_display_name(p), (f'角色 ID {p.id}',), p.face_url or p.image_url,
                     f'/查角色 {p.id}', label=' · '.join(v for v in (p.band if candidate else '',text_value(p.fields.get('bandPart', {}))) if v),
-                    group=p.band,
+                    group=p.band, selection=selection_required,
                     image_kind='square' if p.face_url else 'portrait') for p in people)
     return answer((InfoView(title, f'按乐队排列 · 共 {len(people)} 位', rows=tuple(rows), footer=(*footer(catalog, shared=True), *notes),
                             layout='directory',
@@ -166,6 +166,7 @@ def _select(query, people, catalog):
     valid_ids = {str(p.id): p.id for p in people}
     names, bands, parts = set(), set(), set()
     missing = []
+    ambiguous_name = False
     while words:
         field = None
         if marker := FILTER_FIELD.fullmatch(words[0]):
@@ -193,6 +194,8 @@ def _select(query, people, catalog):
         if not match:
             return _no_results(catalog, '没有找到符合条件的角色。')
         stop, kind, ids = match
+        if kind == '角色' and len(ids) > 1:
+            ambiguous_name = True
         (names if kind == '角色' else bands).update(ids)
         words = words[stop:]
 
@@ -214,7 +217,7 @@ def _select(query, people, catalog):
         return _no_results(catalog, '没有找到符合条件的角色。', notes=notes)
     if len(matches) == 1:
         return _detail(matches[0], catalog, notes)
-    return _directory(matches, catalog, candidate=bool(names), notes=notes)
+    return _directory(matches, catalog, candidate=bool(names), selection_required=ambiguous_name, notes=notes)
 
 
 def execute_character(query, repository):

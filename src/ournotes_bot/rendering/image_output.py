@@ -63,6 +63,14 @@ def _release_image_memory(pixels: int) -> None:
         pass
 
 
+def reclaim_canvas(pixels: int) -> None:
+    """Account for a large canvas even if a render reused encoded bytes."""
+    if getattr(_render_state, "depth", 0):
+        _render_state.pixels = max(_render_state.pixels, pixels)
+    else:
+        _release_image_memory(pixels)
+
+
 def reclaim_after_render(render):
     """Wait for drawing handles to leave scope before reclaiming large canvases."""
     @wraps(render)
@@ -301,8 +309,4 @@ def encode_image_result(image: Image.Image, *, close_input: bool = False,
             working.close()
         if close_input:
             image.close()
-            pixels = original[0] * original[1]
-            if getattr(_render_state, "depth", 0):
-                _render_state.pixels = max(_render_state.pixels, pixels)
-            else:
-                _release_image_memory(pixels)
+            reclaim_canvas(original[0] * original[1])

@@ -623,6 +623,84 @@ class Event10BonusTests(unittest.TestCase):
             files.clear()
             self.assertFalse(heap.low_sheet_headroom())
 
+    def test_score_retry_stores_only_complete_validated_proofs(self):
+        from ournotes_bot.sources.haneoka import activity_infographic as scoring
+
+        identity = {'server': 'jp'}
+        cards = {str(i): {'id': i, 'catalogMetadata': {'releasedAt': [1000]}} for i in range(1, 6)}
+        master = dict(identity=identity, members=cards, snapshots=cards,
+                      masterCharacterRoster=dict(identity=identity, rows=[
+                          dict(id=i, isNonPlayable=False) for i in range(1, 26)]),
+                      progression={'characterRanks': [{'rank': 1}]},
+                      runtimeRules={'tables': {'vipRankBonuses': {'rows': [{'vipBonusType': 7, 'vipRank': 1}]}}},
+                      bandItems={'1': {'bandItemId': 1, 'levels': [{'level': 1}]}})
+        cache = {}
+        source = scoring.InfographicSource('.', judged_times=Mock(), score_cache=cache)
+        source._chart = source._resource = Mock(return_value={})
+        team = ['m'+key for key in cards]
+        rows = [dict(songId=i, members=team, snaps=['s'+key for key in cards],
+                     order=team, proven=i == 1, score=100) for i in (1, 2)]
+        args = (SimpleNamespace(event_id='10', start=1000), {}, None, identity, ('1', '2'), master)
+        with patch.object(scoring, '_engine_result', return_value=(rows, 'candidate')):
+            source._score(*args)
+            self.assertEqual(cache, {})
+            rows[1].update(proven=True, score=0)
+            with self.assertRaises(scoring.ChartDataError):
+                source._score(*args)
+            self.assertEqual(cache, {})
+            rows[1].update(score=100)
+            source._score(*args)
+            self.assertEqual(cache, {'jp': 'candidate'})
+
+    def test_preview_rechecks_pixels_and_saved_bytes_and_promotes_fresh_data(self):
+        from ournotes_bot.application import activity_infographic as app
+
+        live = Mock(foreground_active=False)
+        live.event.return_value = SimpleNamespace(server='tw', event_id='10', title='fixture',
+            start_ms=1000, end_ms=99_000_000, metadata_version='v1', songs=())
+        source = Mock()
+        data = source.capture.return_value
+        data.event = {'eventType': 1}
+        data.extras.pending = True
+        clock = Mock(return_value=100)
+        pixels = b'first'
+        encoded = []
+
+        def render(period, data, *, load, reuse):
+            previous = reuse(pixels)
+            if previous:
+                return previous
+            encoded.append(pixels)
+            return b'\xff\xd8' + pixels + b'\xff\xd9'
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(app, 'event_opening_unconfirmed', return_value=False), \
+             patch.object(app, 'event_display_period', side_effect=lambda raw, *_: raw), \
+             patch.object(app, 'low_sheet_headroom', return_value=False), \
+             patch.object(app, 'render_infographic', render):
+            worker = app.ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                                             source=source, render=render, clock=clock)
+            store = worker.stores['tw']
+            def refresh(**kwargs):
+                clock.return_value += 901
+                return worker.refresh(server='tw', **kwargs)['code']
+
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(encoded, [b'first'])
+            pixels = b'new'
+            self.assertEqual(refresh(), 'preview')
+            store.publish(store.period(), b'\xff\xd8modified\xff\xd9', preview=True)
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(store.image(store.period()), b'\xff\xd8new\xff\xd9')
+            self.assertEqual(refresh(rebuild=True), 'preview')
+            data.extras.pending = False
+            data.identity = {'server': 'intl', 'releaseId': 'v1', 'sourceId': 'm1'}
+            self.assertEqual(refresh(), 'ready')
+            self.assertTrue(store.ready(store.period()))
+            self.assertEqual(source.capture.call_count, 6)
+            self.assertEqual(encoded, [b'first', b'new', b'new', b'new'])
+
     def test_ready_image_revision_rebuild_and_curated_png(self):
         import json
         from ournotes_bot.application.activity_infographic import ActivityInfographic

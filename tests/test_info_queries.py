@@ -76,7 +76,51 @@ class CurrentSource:
         raise AssertionError('Activity information must never read player rankings')
 
 
+def captured_commands(answer):
+    def commands(rows):
+        for row in rows:
+            if row.command:
+                yield row.command
+            yield from commands(row.children)
+    return [command for view in answer.views for command in commands(view.rows)]
+
+
 class InformationQueryTests(unittest.TestCase):
+    def test_successful_catalogs_never_append_per_id_commands_in_caption_or_fallback(self):
+        from unittest.mock import patch
+        from ournotes_bot.application.replies import render_prepared_inner, fallback_cursor
+        from ournotes_bot.commands import resolve_command, handle_command
+
+        repo = Repository(catalog(activities=(activity(10, '新活动'), activity(9, '上一期')),
+                                  gachas=(gacha(10, '本期池'), gacha(9, '旧池')),
+                                  characters=(person(1, '高松灯'), person(2, '千早爱音'))))
+        cases = (('/查活动 列表', 'zh', '活动 ID 10', '/查活动 10'),
+                 ('/event all', 'en', '活动 ID 9', '/查活动 9'),
+                 ('/イベント all', 'ja', '活动 ID 9', '/查活动 9'),
+                 ('/查卡池 列表', 'zh', '卡池 ID 10', '/查卡池 10'),
+                 ('/查角色', 'zh', '角色 ID 1', '/查角色 1'),
+                 ('/查角色 高松灯 千早爱音', 'zh', '角色 ID 2', '/查角色 2'))
+        for command, locale, fact, suggestion in cases:
+            with self.subTest(command=command), patch('time.time', return_value=NOW), \
+                 patch('ournotes_bot.application.replies.visual_asset', return_value=None):
+                result = resolve_command(command, repo)
+                self.assertEqual(result.status, 'success')
+                text = handle_command(command, repo, resolved=result)
+                self.assertIn(fact, text)
+                self.assertNotIn(suggestion, text)
+                prepared = render_prepared_inner(text, result, repo, locale)
+                parts = prepared.pages or (prepared,)
+                self.assertTrue(all(part.image for part in parts))
+                self.assertTrue(all(suggestion not in part.image_caption for part in parts))
+                fallback = '\n'.join(part.text for image in parts for part in fallback_cursor(image).remaining)
+                self.assertIn(fact, fallback)
+                self.assertNotIn(suggestion, fallback)
+                with patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('fixture')):
+                    failed = render_prepared_inner(text, result, repo, locale)
+                self.assertIsNone(failed.image)
+                self.assertIn(fact, failed.text)
+                self.assertNotIn(suggestion, failed.text)
+
     def test_dated_info_reorders_unquoted_servers_only(self):
         from ournotes_bot.commands import split_commands
 
@@ -127,8 +171,10 @@ class InformationQueryTests(unittest.TestCase):
                 self.assertEqual(tuple(row.command for row in result.views[0].rows), ('/查活动 5', '/查活动 2'))
         result = resolve_command('/查活动 5', repo).activity
         self.assertEqual(result.views[0].layout, 'activity-summary')
-        for value in ('档位1：+10%', '/查卡池 18'):
+        for value in ('档位1：+10%', '关联池'):
             self.assertIn(value, result.text)
+        self.assertIn('/查卡池 18', captured_commands(result))
+        self.assertNotIn('/查卡池 18', result.text)
         self.assertNotIn('夹具材料', result.text)
         self.assertNotIn('完成一场演出', result.text)
         for suffix in ('加成', '奖励', '任务', '卡池'):
@@ -388,11 +434,12 @@ class InformationQueryTests(unittest.TestCase):
         for query in ('jp', '1'):
             with self.subTest(query=query):
                 result = execute_activity(query, repo, now=NOW)
-                self.assertIn('/查卡池 18', result.text)
-                self.assertNotIn('/查卡池 19', result.text)
+                self.assertIn('/查卡池 18', captured_commands(result))
+                self.assertNotIn('/查卡池 18', result.text)
+                self.assertNotIn('/查卡池 19', captured_commands(result))
         result = execute_activity('en', repo, now=NOW)
         self.assertIn('Haneoka intl', result.text)
-        self.assertNotIn('/查卡池 18', result.text)
+        self.assertNotIn('/查卡池 18', captured_commands(result))
 
     def test_activity_keeps_disabled_song_without_link_and_stale_time_without_reminder(self):
         from dataclasses import replace
@@ -405,10 +452,10 @@ class InformationQueryTests(unittest.TestCase):
         result = execute_activity('当前', repo)
         self.assertIn('歌曲 ID 101', result.text)
         self.assertIn('单曲榜未开放或尚未采集', result.text)
-        self.assertNotIn('/查榜线 jp', result.text)
+        self.assertFalse(any(cmd.startswith('/查榜线 jp') for cmd in captured_commands(result)))
         self.assertNotIn('清 CP', activity_time_reply(result, 'end'))
 
-    def test_activity_image_caption_exposes_real_links_and_keeps_continuation_progress(self):
+    def test_activity_image_caption_omits_related_commands_and_keeps_continuation_progress(self):
         from dataclasses import replace
         from unittest.mock import patch
 
@@ -421,10 +468,12 @@ class InformationQueryTests(unittest.TestCase):
         with patch('ournotes_bot.application.replies.visual_asset', return_value=None):
             prepared = render_prepared_inner(result.activity.text, result, repo, 'zh')
         self.assertTrue(prepared.image)
-        self.assertEqual(prepared.image_caption, '/查榜线 jp 锁定活动1')
+        self.assertEqual(prepared.image_caption, ' ')
+        self.assertNotIn('/查榜线 jp 锁定活动1', prepared.text)
+        self.assertIn('歌曲 ID 101', prepared.text)
         batch = expand_replies([replace(prepared, image=None, pages=(prepared,) * 7)])
         self.assertEqual(len(batch), 5)
-        self.assertIn('/查榜线 jp 锁定活动1', batch[-1].image_caption)
+        self.assertNotIn('/查榜线 jp 锁定活动1', batch[-1].image_caption)
         self.assertIn('图片 5/7；/继续', batch[-1].image_caption)
         self.assertEqual(len(batch[-1].context.remaining), 2)
 
@@ -529,8 +578,8 @@ class InformationQueryTests(unittest.TestCase):
                         available_relations=frozenset({'bonus_cards','pickup_cards'}))
         repo=Repository(catalog(activities=(record,),cards=(card(7),),support_cards=(card(7,support=True),)))
         result=execute_activity('1',repo,now=NOW)
-        self.assertEqual(result.text.count('/查卡 7'),1)
-        self.assertEqual(result.text.count('/查留影卡 7'),1)
+        self.assertEqual(captured_commands(result).count('/查卡 7'),1)
+        self.assertEqual(captured_commands(result).count('/查留影卡 7'),1)
         member=next(r for r in result.views[0].rows if r.command=='/查卡 7')
         self.assertEqual(member.image_kind,'portrait')
         self.assertEqual(member.tags,('加成','奖励','展示'))
@@ -543,7 +592,8 @@ class InformationQueryTests(unittest.TestCase):
     def test_partly_known_up_cards_remain_visible_with_incomplete_notice(self):
         record=gacha(1,'卡池',pickup_cards=(CardRef(2,7),),available_relations=frozenset({'featured_cards'}))
         result=execute_gacha('1',Repository(catalog(gachas=(record,),cards=(card(7),))),now=NOW)
-        self.assertIn('/查卡 7',result.text)
+        self.assertIn('/查卡 7', captured_commands(result))
+        self.assertNotIn('/查卡 7', result.text)
         self.assertIn('部分 UP 标记未确认',result.text)
         self.assertNotIn('没有标记 UP 卡',result.text)
         self.assert_same_text(result)
@@ -598,10 +648,12 @@ class InformationQueryTests(unittest.TestCase):
     def test_real_empty_arguments_use_roster_current_pools_and_current_activity(self):
         repo = Repository(catalog(characters=(person(1, '高松灯'),),
                                   gachas=(gacha(1, '当前池'), gacha(2, '未来池', start=NOW + 1))))
-        self.assertIn('/查角色 1', execute_character('  ', repo).text)
+        self.assertIn('角色 ID 1', execute_character('  ', repo).text)
+        self.assertNotIn('/查角色 1', execute_character('  ', repo).text)
         result = execute_gacha('  ', repo, now=NOW)
-        self.assertIn('/查卡池 1', result.text)
-        self.assertNotIn('/查卡池 2', result.text)
+        self.assertIn('/查卡池 1', captured_commands(result))
+        self.assertNotIn('/查卡池 1', result.text)
+        self.assertNotIn('/查卡池 2', captured_commands(result))
         live, source = self._current_repository(activity(1, '当前活动'))
         result = execute_activity('  ', live, now=NOW)
         self.assertEqual(result.status, 'success')
@@ -616,7 +668,8 @@ class InformationQueryTests(unittest.TestCase):
         result = execute_character('', repo)
         self.assertEqual(repo.captures, 1)
         self.assertEqual(len(result.views), 1)
-        self.assertIn('/查角色 3', result.text)
+        self.assertIn('/查角色 3', captured_commands(result))
+        self.assertNotIn('/查角色 3', result.text)
         self.assert_same_text(result)
 
     def test_character_id_and_builtin_alias_use_same_profile(self):
@@ -697,13 +750,15 @@ class InformationQueryTests(unittest.TestCase):
             result = execute_character(term, repo)
             self.assertEqual(result.views[0].title, '若叶睦')
             self.assertIn('艺名\nMortis', result.text)
-            self.assertIn('/查卡 角色=若叶睦', result.text)
+            self.assertIn('/查卡 角色=若叶睦', captured_commands(result))
+            self.assertNotIn('/查卡 角色=若叶睦', result.text)
 
     def test_character_ambiguous_partial_keeps_candidates(self):
         repo = Repository(catalog(characters=(person(1, '高松灯'), person(2, '高桥测试'))))
         result = execute_character('高', repo)
         self.assertIn('/查角色 1', result.text)
         self.assertIn('/查角色 2', result.text)
+        self.assertTrue(all(row.selection for row in result.views[0].rows))
         self.assertEqual(result.views[0].layout, 'directory')
         self.assertTrue(all(row.group == 'MyGO!!!!!' for row in result.views[0].rows))
 
@@ -743,9 +798,36 @@ class InformationQueryTests(unittest.TestCase):
         repo = Repository(catalog(characters=(person(1, '高松灯'),), cards=(member, member), support_cards=(support, support)))
         result = execute_character('1', repo)
         self.assertNotIn('张', result.text)
-        self.assertIn('/查卡 角色=高松灯', result.text)
-        self.assertIn('/查留影卡 角色=高松灯', result.text)
+        self.assertIn('/查卡 角色=高松灯', captured_commands(result))
+        self.assertNotIn('/查卡 角色=高松灯', result.text)
+        self.assertIn('/查留影卡 角色=高松灯', captured_commands(result))
+        self.assertNotIn('/查留影卡 角色=高松灯', result.text)
+        self.assertNotIn('成员卡', result.text.splitlines())
+        self.assertNotIn('留影卡', result.text.splitlines())
         self.assert_same_text(result)
+
+    def test_character_fallback_omits_empty_link_titles(self):
+        from unittest.mock import patch
+        from ournotes_bot.application.replies import fallback_cursor, prepare_reply
+        from ournotes_bot.query.contracts.info import InfoRow, row_text
+
+        repo = Repository(catalog(characters=(person(1, '高松灯'),)))
+        with patch('ournotes_bot.application.replies.visual_asset', return_value=None):
+            reply = prepare_reply('/查角色 高松灯', repo, None)
+        self.assertTrue(reply.image)
+        fallback = '\n'.join(part.text for part in fallback_cursor(reply).remaining)
+        with patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('fixture')):
+            failed = prepare_reply('/查角色 高松灯', repo, None)
+        self.assertIsNone(failed.image)
+        for text in (fallback, failed.text):
+            self.assertIn('角色 ID 1', text)
+            self.assertNotIn('成员卡', text.splitlines())
+            self.assertNotIn('留影卡', text.splitlines())
+        self.assertEqual(row_text(InfoRow('成员卡', ('3 张',), command='/查卡 高松灯', kind='links')),
+                         '成员卡\n3 张')
+        self.assertEqual(row_text(InfoRow('可抽 每张 1%', kind='links')), '可抽 每张 1%')
+        self.assertEqual(row_text(InfoRow('候选', command='/查角色 1', kind='links', selection=True)),
+                         '候选\n/查角色 1')
 
     def test_character_incomplete_links_do_not_claim_exact_count(self):
         repo = Repository(catalog(characters=(person(1, '高松灯'),), cards=(card(1, people=(), complete=False),)))
@@ -851,8 +933,9 @@ class InformationQueryTests(unittest.TestCase):
         detail = execute_gacha('12', repo, now=NOW)
         self.assertIn('已确认 UP 卡 1 张，部分 UP 标记未确认', detail.text)
         self.assertIn('有展示条件', detail.text)
-        self.assertEqual(detail.text.count('/查活动 4'), 1)
-        self.assertNotIn('/查活动 5', detail.text)
+        self.assertEqual(captured_commands(detail).count('/查活动 4'), 1)
+        self.assertNotIn('/查活动 5', captured_commands(detail))
+        self.assertNotIn('/查活动 4', detail.text)
         self.assertIn('来源分类：fixture', detail.text)
         stars = gacha(14, '星钻池', category='stars')
         tickets = gacha(15, '票券池', category='ticket')
@@ -905,11 +988,11 @@ class InformationQueryTests(unittest.TestCase):
         repo = Repository(catalog(gachas=(gacha(1, '混合池', pickup_cards=refs),),
             cards=(card(7, title='成员标题'),), support_cards=(card(7, support=True, title='留影标题'),)))
         result = execute_gacha('1', repo, now=NOW)
-        self.assertEqual(result.text.count('/查卡 7'), 1)
-        self.assertEqual(result.text.count('/查留影卡 7'), 1)
+        self.assertEqual(captured_commands(result).count('/查卡 7'), 1)
+        self.assertEqual(captured_commands(result).count('/查留影卡 7'), 1)
         self.assertIn('成员标题', result.text)
         self.assertIn('留影标题', result.text)
-        self.assertLess(result.text.index('/查卡 7'), result.text.index('/查留影卡 7'))
+        self.assertLess(captured_commands(result).index('/查卡 7'), captured_commands(result).index('/查留影卡 7'))
 
     def test_gacha_mixed_pickups_use_typed_card_sources_and_keep_rates(self):
         from ournotes_bot.domain.info_catalog import GachaPoolSize, GachaPrize
@@ -984,8 +1067,10 @@ class InformationQueryTests(unittest.TestCase):
         repo = Repository(catalog(activities=(record,), cards=(card(7),)))
         result = execute_activity('1', repo, now=NOW)
         self.assertEqual(repo.captures, 1)
-        self.assertIn('/查卡 7', result.text)
-        self.assertIn('/查曲 101', result.text)
+        self.assertIn('/查卡 7', captured_commands(result))
+        self.assertNotIn('/查卡 7', result.text)
+        self.assertIn('/查曲 101', captured_commands(result))
+        self.assertNotIn('/查曲 101', result.text)
         self.assertNotIn('/查榜线', result.text)
         self.assertIn('关联歌曲', result.text)
         self.assertNotIn('不据此判断是否为挑战歌曲', result.text)
@@ -1002,9 +1087,11 @@ class InformationQueryTests(unittest.TestCase):
         cards=[r for r in entry.children if r.kind=='card']
         self.assertEqual([r.image_kind for r in cards],['portrait','wide'])
         self.assertEqual([r.label for r in cards],['PT','兑换'])
-        self.assertNotIn('/查卡 8',result.text)
-        self.assertIn('/查卡 7',result.text)
-        self.assertIn('/查留影卡 7',result.text)
+        self.assertNotIn('/查卡 8', captured_commands(result))
+        self.assertIn('/查卡 7', captured_commands(result))
+        self.assertNotIn('/查卡 7', result.text)
+        self.assertIn('/查留影卡 7', captured_commands(result))
+        self.assertNotIn('/查留影卡 7', result.text)
         self.assertIn('卡牌奖励关联不完整',result.text)
         self.assert_same_text(result)
 
@@ -1034,7 +1121,8 @@ class InformationQueryTests(unittest.TestCase):
         self.assertNotIn('挑战歌曲总榜', execute_activity('当前', repo).text)
         source.value = replace(source.value, total_ranking_enabled=True)
         answer = execute_activity('当前', repo)
-        self.assertIn('/查榜线 jp 锁定活动1 总榜', answer.text)
+        self.assertIn('/查榜线 jp 锁定活动1 总榜', captured_commands(answer))
+        self.assertNotIn('/查榜线 jp 锁定活动1 总榜', answer.text)
         self.assertNotIn('T100', answer.text)
         self.assertTrue(any(p.image and '挑战歌曲总榜' in p.text for p in render_info(answer)))
         self.assertNotIn('挑战歌曲总榜', execute_activity('加成', repo).text)
@@ -1055,11 +1143,12 @@ class InformationQueryTests(unittest.TestCase):
         self.assertNotIn('/查榜线', result.text)
         event = EventSnapshot('jp', '4', total.title, 'end', (NOW - 2000)*1000, (NOW - 100)*1000, ())
         source.total_rankings.history.events.return_value = (event,)
-        self.assertIn('/查榜线 jp id4 总榜', execute_activity('4', repo, now=NOW).text)
+        self.assertIn('/查榜线 jp id4 总榜', captured_commands(execute_activity('4', repo, now=NOW)))
+        self.assertNotIn('/查榜线 jp id4 总榜', execute_activity('4', repo, now=NOW).text)
         wrong = replace(event, start_ms=event.start_ms - 1000)
         for candidates in ((wrong,), (wrong, event), (event, event)):
             source.total_rankings.history.events.return_value = candidates
-            self.assertNotIn('/查榜线', execute_activity('4', repo, now=NOW).text)
+            self.assertFalse(any(cmd.startswith('/查榜线') for cmd in captured_commands(execute_activity('4', repo, now=NOW))))
         self.assertEqual(source.calls, [])
         source.total_rankings.archived.assert_not_called()
         source.total_rankings.history.latest.assert_not_called()
@@ -1069,10 +1158,12 @@ class InformationQueryTests(unittest.TestCase):
         repo, source = self._current_repository(record)
         result = execute_activity('当前', repo)
         self.assertEqual(source.calls, ['jp'])
-        self.assertIn('/查榜线 jp 锁定活动1', result.text)
+        self.assertIn('/查榜线 jp 锁定活动1', captured_commands(result))
+        self.assertNotIn('/查榜线 jp 锁定活动1', result.text)
         self.assertIn('歌曲 ID 101', result.text)
         self.assertNotIn('歌曲ID=', result.text)
-        self.assertIn('/查卡 7', result.text)
+        self.assertIn('/查卡 7', captured_commands(result))
+        self.assertNotIn('/查卡 7', result.text)
         self.assert_same_text(result)
 
     def test_current_activity_does_not_repeat_live_challenge_as_static_related_song(self):
@@ -1080,11 +1171,13 @@ class InformationQueryTests(unittest.TestCase):
         repo, _ = self._current_repository(record)
         result = execute_activity('当前', repo)
         self.assertEqual(result.text.count('歌曲 ID 101'), 1)
-        self.assertIn('/查榜线 jp 锁定活动1', result.text)
+        self.assertIn('/查榜线 jp 锁定活动1', captured_commands(result))
+        self.assertNotIn('/查榜线 jp 锁定活动1', result.text)
         self.assertIn('歌曲 ID 101', result.text)
         self.assertNotIn('歌曲ID=', result.text)
-        self.assertNotIn('/查曲 101', result.text)
-        self.assertIn('/查曲 102', result.text)
+        self.assertNotIn('/查曲 101', captured_commands(result))
+        self.assertIn('/查曲 102', captured_commands(result))
+        self.assertNotIn('/查曲 102', result.text)
         self.assert_same_text(result)
 
     def test_current_activity_uses_same_snapshot_art_only_after_event_identity_matches(self):
@@ -1109,12 +1202,12 @@ class InformationQueryTests(unittest.TestCase):
         record = activity(1, '旧复刻', start=NOW - 1000, bonus_cards=(CardRef(2, 7),),
                           available_relations=frozenset({'bonus_cards'}))
         repo, _ = self._current_repository(record)
-        self.assertNotIn('/查卡 7', execute_activity('当前', repo).text)
+        self.assertNotIn('/查卡 7', captured_commands(execute_activity('当前', repo)))
 
     def test_current_activity_matching_window_wrong_id_does_not_attach_cards(self):
         record = activity(2, '另一活动', bonus_cards=(CardRef(2, 7),), available_relations=frozenset({'bonus_cards'}))
         repo, _ = self._current_repository(record)
-        self.assertNotIn('/查卡 7', execute_activity('当前', repo).text)
+        self.assertNotIn('/查卡 7', captured_commands(execute_activity('当前', repo)))
 
 
 class ActivityAnnouncementTests(unittest.TestCase):

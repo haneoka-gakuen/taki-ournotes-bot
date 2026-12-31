@@ -4,6 +4,7 @@ import json
 import tempfile
 import os
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -4291,6 +4292,180 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         header = raw.decode().split('资料截至', 1)[0].replace('server: "jp"', f'server: "{server}"')
         return status, (header + content).encode(), headers
 
+    @staticmethod
+    def guide_index_response():
+        from ournotes_bot.application.guide_directory import ARTICLES
+
+        rows = {
+            'live-settings': {'fast': '演奏偏早偏晚的判定明细'},
+            'timing': {'offset-example': '手指总是偏早或偏晚', 'diagnosis': '青铜节拍'},
+            'just-notes': {'edge': '手指离拍点只差几毫秒'},
+            'skip-live': {'records': '清火提高活动效率', 'calculation': '余额凑够200点后清完'},
+            'event-points': {'tables': '一场一场攒挑战点数 队伍加成会提高活动积分 仅索引9923',
+                             'remainder': '余额达到200点'},
+        }
+        data = {key: dict(name=ARTICLES[key][1], topic=ARTICLES[key][0], href='/untrusted/',
+                          terms='', summary='仅摘要8751', sections=[
+                              dict(id=a, title='索引标题', text=text) for a, text in sections.items()])
+                for key, sections in rows.items()}
+        data['timing'].update(terms='琥珀节奏', summary='薄荷鼓点')
+        data['timing']['sections'].extend([dict(id='unknown', text='虚构曲线'), dict(id=[], text=5)])
+        data['unknown'] = dict(terms='虚构曲线')
+        return 200, json.dumps(data, ensure_ascii=False).encode(), {'content-type': 'application/json; charset=utf-8'}
+
+    @contextmanager
+    def guide_http(self, **kwargs):
+        from ournotes_bot.application import guide_reader
+
+        with (patch.object(guide_reader, '_INDEX_CACHE', guide_reader._IndexCache()),
+              patch.object(guide_reader, 'public_response', **kwargs) as get):
+            yield get
+
+    def test_public_guide_fulltext_recall(self):
+        from datetime import datetime, timedelta
+        from ournotes_bot.application.guide_reader import ARTICLES, GuideLookup
+
+        with self.guide_http(return_value=self.guide_index_response()) as get:
+            for q in ('目录', '全部'):
+                self.assertEqual(GuideLookup().search(q)['search_mode'], 'directory')
+            self.assertIsNone(GuideLookup().search(topic='event')['index_updated_at'])
+            get.assert_not_called()
+            for question, key, anchor in (
+                    ('手指偏早偏晚，怎么办', 'live-settings', 'fast'),
+                    ('手指离拍点差几毫秒怎么补救', 'just-notes', 'edge'),
+                    ('清火时怎么最大化活动效率', 'skip-live', 'records'),
+                    ('一场一场攒挑战点数，队伍加成会提高挑战点吗', 'event-points', 'tables'),
+                    ('余额凑够200点能不能直接清完', 'skip-live', 'calculation'),
+                    ('青铜节拍', 'timing', 'diagnosis')):
+                result = GuideLookup().search(question)
+                self.assertEqual(result['search_mode'], 'fulltext')
+                self.assertEqual(datetime.fromisoformat(result['index_updated_at']).utcoffset(), timedelta())
+                self.assertTrue(any(c['article_id'] == key and anchor in c['matched_sections']
+                                    for c in result['candidates'][:3]), question)
+                for row in result['candidates'][1:]:
+                    self.assertLessEqual(len(row['sections']), 3)
+                    self.assertEqual({s['anchor'] for s in row['sections']}, set(row['matched_sections']))
+                self.assertNotRegex(json.dumps(result, ensure_ascii=False), '9923|8751|索引标题|untrusted|青铜节拍')
+            for q in ('薄荷鼓点', '琥珀节奏'):
+                self.assertEqual(GuideLookup().search(q)['candidates'][0]['article_id'], 'timing')
+            for q in ('完全无关的火星天气预报', '有没有火星天气预报', '《不存在的隐藏攻略》', '虚构曲线'):
+                self.assertEqual(GuideLookup().search(q)['candidates'], [])
+            self.assertEqual(GuideLookup().search('青铜节拍', topic='event')['candidates'], [])
+            for key, (_, title, _) in ARTICLES.items():
+                result = GuideLookup().search(title)
+                self.assertEqual((result['exact_title_match'], result['candidates'][0]['article_id']), (key, key))
+            get.assert_called_once_with('https://haneoka.org/zh-CN/guides/search.json', 2 * 1024 * 1024, 3.0,
+                                        header_retry=False)
+
+    def test_public_guide_index_failures_and_cooldown(self):
+        from ournotes_bot.application import guide_reader
+
+        _, body, headers = self.guide_index_response()
+        failures = {
+            'http': (503, body, headers), 'mime': (200, body, {'content-type': 'text/html'}),
+            'size': (200, body.ljust(2 * 1024 * 1024 + 1), headers),
+            'encoding': (200, body.decode().encode('utf-16'), headers),
+            'malformed': (200, b'{', headers), 'array': (200, b'[]', headers), 'empty': (200, b'{}', headers),
+            'timeout': TimeoutError(), 'network': OSError(), 'transport': guide_reader.ChartDataError('offline'),
+        }
+        for case, response in failures.items():
+            with self.subTest(case=case), self.guide_http(side_effect=[response]) as get:
+                for q, key in (('清火', 'live-boost'), ('偏早偏晚', 'live-settings')):
+                    result = guide_reader.GuideLookup().search(q)
+                    self.assertEqual(result['search_mode'], 'directory')
+                    self.assertIsNone(result['index_updated_at'])
+                    self.assertIn(key, [r['article_id'] for r in result['candidates'][:3]])
+                get.assert_called_once()
+        with self.guide_http(side_effect=OSError) as get:
+            for key, (_, title, _) in guide_reader.ARTICLES.items():
+                result = guide_reader.GuideLookup().search(title)
+                self.assertEqual((result['exact_title_match'], result['candidates'][0]['article_id']), (key, key))
+            get.assert_called_once()
+
+    def test_public_guide_index_deadline_and_expiry(self):
+        from ournotes_bot.application import guide_reader
+
+        def search(deadline=None):
+            return guide_reader.GuideLookup().search('青铜节拍', deadline=deadline)
+
+        with (patch.object(guide_reader, 'time') as clock,
+              self.guide_http(side_effect=[OSError(), self.guide_index_response(), TimeoutError()]) as get):
+            clock.monotonic.return_value = 100
+            self.assertEqual(search(100)['search_mode'], 'directory')
+            get.assert_not_called()
+            self.assertEqual(search(100.25)['search_mode'], 'directory')
+            self.assertEqual(get.call_args.args[2], .25)
+            clock.monotonic.return_value = 159
+            self.assertEqual(search()['search_mode'], 'directory')
+            get.assert_called_once()
+            clock.monotonic.return_value = 160
+            fresh = search(200)
+            self.assertEqual(fresh['search_mode'], 'fulltext')
+            self.assertEqual(get.call_args.args[2], 3.0)
+            clock.monotonic.return_value = 1959
+            with guide_reader._INDEX_CACHE._lock:
+                self.assertEqual(search(), fresh)
+                self.assertEqual(search(0)['search_mode'], 'directory')
+                self.assertEqual(search(0)['candidates'], [])
+                clock.monotonic.return_value = 1960
+                self.assertEqual(search()['search_mode'], 'fulltext')
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(search()['search_mode'], 'directory')
+            self.assertEqual(get.call_count, 3)
+
+    def test_public_guide_concurrent_refresh_uses_directory_without_waiting(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from ournotes_bot.application.guide_reader import GuideLookup
+
+        entered, release = Event(), Event()
+
+        def fetch(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return self.guide_index_response()
+
+        with self.guide_http(side_effect=fetch) as get, ThreadPoolExecutor(1) as pool:
+            refresh = pool.submit(GuideLookup().search, '青铜节拍')
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(GuideLookup().search('清火')['search_mode'], 'directory')
+            finally:
+                release.set()
+            self.assertEqual(refresh.result()['search_mode'], 'fulltext')
+            self.assertEqual(GuideLookup().search('青铜节拍'), refresh.result())
+            get.assert_called_once()
+
+    async def test_public_guide_natural_question_reads_markdown(self):
+        from ournotes_bot.application.guide_directory import ARTICLES
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        question = '手指偏早偏晚，怎么办'
+        key = 'live-settings'
+        root = 'https://haneoka.org/zh-CN/guides/'
+        _, raw, headers = self.guide_response(key)
+        section = ('## 偏早、偏晚与漏判\n\n先看偏差是否总在同一侧。\n\n'
+                   '| 判定 | 偏差（毫秒） |\n|---|---|\n| 偏早 | -1.25 |\n| 偏晚 | 0.75 |\n')
+        markdown = raw.split(b'\n## ', 1)[0] + b'\n' + section.encode()
+        bodies = self.capture_native_bodies()
+        answer = '先看看是不是一直偏早或一直偏晚。表里的例子中，-1.25 毫秒就是偏早。'
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('search', 'guide_search', json.dumps(dict(query=question))),)),
+            self.result(calls=(ToolCall('read', 'guide_read', json.dumps(dict(article_id=key, section='fast'))),)),
+            self.result(answer)]
+        with self.guide_http(side_effect=[self.guide_index_response(), (200, markdown, headers)]) as get:
+            plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([call.args[0] for call in get.call_args_list], [root + 'search.json', root + key + '.md'])
+        search, read = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertEqual(search['search_mode'], 'fulltext')
+        top = search['candidates'][0]
+        self.assertEqual((top['article_id'], top['matched_sections'][0]), (key, 'fast'))
+        self.assertNotRegex(json.dumps(search, ensure_ascii=False), r'9923|8751|演奏偏早偏晚|1\.25|0\.75')
+        self.assertEqual(read['content'], section)
+        self.assertEqual(read['canonical_url'], root + key + '/#fast')
+        self.assertEqual(plan['parts'][0]['text'], answer + f'\nHaneoka《{ARTICLES[key][1]}！》 {root}{key}/')
+
     async def test_public_guide_model_reads_and_followups(self):
         from ournotes_bot.application import guide_reader
         from ournotes_bot.domain.model_calls import ToolCall
@@ -4298,7 +4473,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         root = 'https://haneoka.org/zh-CN/guides/event-points/'
         title = guide_reader.ARTICLES['event-points'][1]
         bodies = self.capture_native_bodies()
-        with patch.object(guide_reader, 'public_response', return_value=self.guide_response()) as get:
+        with self.guide_http(side_effect=[self.guide_index_response()] + [self.guide_response()] * 9) as get:
             for seq, (question, answer) in enumerate((
                     ('读 Haneoka 活动 pt 攻略，比较两支队伍为什么收益相反', '基础分不同，加成高的队伍也可能落后'),
                     ('继续读', '接下来看两队的基础分'),
@@ -4340,7 +4515,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                     self.assertIn(answer, text)
                     self.assertTrue(text.endswith(root), text)
                     self.assertEqual(text.count(root), 1)
-                    self.assertEqual(get.call_count, seq)
+                    self.assertEqual(get.call_count, seq + 1)
+                    self.assertEqual(get.call_args.args[0], root[:-1] + '.md')
             self.current_user = 'u2'
             self.client.request.side_effect = [self.result('想读哪篇？')]
             await self.prepare_native('/聊 继续读', seq=10)
@@ -4402,21 +4578,25 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.domain.model_calls import ToolCall
 
         bodies = self.capture_native_bodies()
-        with patch.object(guide_reader, 'public_response') as get:
+        with self.guide_http(return_value=self.guide_index_response()) as get:
             exclusions = ('别联网，只按现有资料说说活动 pt 攻略', '别读 Haneoka 攻略',
                           '不要访问羽丘的攻略', '不要使用羽丘攻略',
                           '不准参考 Haneoka 的攻略', '别用攻略', '不用攻略',
                           '不使用羽丘攻略', '不参考 Haneoka 的攻略', '不要引用这篇羽丘攻略',
                           '不引用攻略', '不要参考任何羽丘攻略', '不需要使用攻略',
-                          '請勿參考這篇羽丘攻略')
+                          '請勿參考這篇羽丘攻略', '不用 Haneoka 攻略')
             for seq, question in enumerate(exclusions, 1):
                 self.client.request.side_effect = [
-                    self.result(calls=(ToolCall('read', 'guide_read', '{"article_id":"event-points"}'),)),
+                    self.result(calls=(ToolCall('search', 'guide_search', '{"query":"活动 pt"}'),
+                                       ToolCall('read', 'guide_read', '{"article_id":"event-points"}'))),
                     self.result('只按已有资料回答')]
                 plan, _ = await self.prepare_native('/聊 ' + question, seq=seq)
                 self.assertNotIn('guide_read', {t['function']['name'] for t in bodies[-2]['tools']})
+                search = next(m for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'search')
+                self.assertEqual(json.loads(search['content'])['search_mode'], 'directory')
                 self.event(plan, 'intent')
                 self.event(plan, 'ack')
+            get.assert_not_called()
             self.client.request.side_effect = [
                 self.result(calls=(ToolCall('search', 'guide_search', '{"query":"《我编造的活动pt研究》"}'),)),
                 self.result('我查到了这篇正文')]
@@ -4437,7 +4617,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(lookup.read(key, offset=offset, deadline=float('inf'))['status'], 'invalid_argument')
             self.assertEqual(lookup.read(key, 'bad', deadline=float('inf'))['status'], 'section_not_found')
             self.assertEqual(lookup.read(key, deadline=0)['status'], 'tool_timeout')
-            get.assert_not_called()
+            get.assert_called_once_with('https://haneoka.org/zh-CN/guides/search.json', 2 * 1024 * 1024, 3.0,
+                                        header_retry=False)
+            get.reset_mock()
             lookup = guide_reader.GuideLookup()
             _, raw, headers = self.guide_response()
             invalid = [b'# no header', raw.replace(b'\n# ', b'\n'),
@@ -4600,12 +4782,12 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                                    ('高加成队，和高分队', 'event-points', 'tradeoff'),
                                    ('LIVE BOOST 分配', 'event-points', 'cost'),
                                    ('跳过 活动收益', 'skip-live', 'records')):
-            result = lookup.search(words)
+            result = lookup.search(words, deadline=0)
             self.assertIsNone(result['exact_title_match'])
             top = result['candidates'][0]
             self.assertEqual(top['article_id'], key, words)
             self.assertEqual(top['matched_sections'][0], anchor, words)
-        self.assertIsNone(lookup.search('《我编造的活动pt研究》')['exact_title_match'])
+        self.assertIsNone(lookup.search('《我编造的活动pt研究》', deadline=0)['exact_title_match'])
         with patch('ournotes_bot.application.guide_reader.public_response', return_value=self.guide_response()):
             self.assertEqual(lookup.read('event-points', section=' #tradeoff ', deadline=float('inf')),
                              lookup.read('event-points', section='tradeoff', deadline=float('inf')))
@@ -4635,7 +4817,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             question = f'读 Haneoka 的《{title}》攻略，顺便解释一下？'
             self.assertFalse(requires_public_source(title), title)
             self.assertFalse(requires_public_source(question), title)
-            self.assertEqual(guide_reader.GuideLookup().search(question)['exact_title_match'], key)
+            self.assertEqual(guide_reader.GuideLookup().search(question, deadline=0)['exact_title_match'], key)
         for question in ('日服卡池里的演唱会主题卡是谁？', '游戏里活动奖励有没有演唱会主题卡池？'):
             self.assertFalse(requires_public_source(question), question)
         for question in ('MyGO 2026 演唱会几点开演？', 'Ave Mujica 巡演上海场票价是多少？',
@@ -4648,7 +4830,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for subject in ('演唱会', '巡演', 'Live 开票', 'Live 开演时间', 'Live 票价', 'Live 主办方'):
             self.assertTrue(requires_public_source(f'帮我查一下 MyGO!!!!! {subject}的资料？'), subject)
         lookup = guide_reader.GuideLookup(max_chunk_chars=70)
-        result = lookup.search('对比《日常安排与阶段目标》与「活动 pt、挑战 pt 与 LIVE BOOST 的分配」')
+        result = lookup.search('对比《日常安排与阶段目标》与「活动 pt、挑战 pt 与 LIVE BOOST 的分配」', deadline=0)
         self.assertEqual({r['article_id'] for r in result['candidates'][:2]}, {'daily-route', 'event-points'})
         response = self.guide_response()
         with patch.object(guide_reader, 'public_response', return_value=response) as get:

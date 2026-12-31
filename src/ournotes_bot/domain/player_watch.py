@@ -6,8 +6,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from .ranking_scores import exceeds_score_limit
+
+
+def public_profile_id(value) -> str | None:
+    """Keep the public decimal ID losslessly, never coerce floats or booleans."""
+    if type(value) is int:
+        value = str(value)
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) and int(value) > 0 else None
 
 
 @dataclass(frozen=True, slots=True, repr=False)

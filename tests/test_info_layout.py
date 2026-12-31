@@ -48,7 +48,7 @@ class InformationLayoutTests(unittest.TestCase):
         self.assertEqual(drawn.count('显示 99'),2)
         self.assertIn('积分：0',visible);self.assertIn('积分：未获取',visible)
 
-    def test_roster_keeps_band_headers_and_names_but_commands_only_in_text(self):
+    def test_roster_keeps_band_headers_and_names_without_related_commands(self):
         rows=tuple(InfoRow(f'角色{i}',(f'角色 ID {i}',),image_url=f'synthetic:{i}',
                           command=f'/查角色 {i}',group=f'乐队{i//5}') for i in range(25))
         view=InfoView('角色目录',rows=rows,layout='directory',presentation='character')
@@ -60,15 +60,15 @@ class InformationLayoutTests(unittest.TestCase):
         with Image.open(io.BytesIO(pages[0].image)) as im:self.assertLess(im.height,3000)
         for group in range(5):self.assertEqual(drawn.count(f'乐队{group}'),1)
         for row in rows:
-            self.assertEqual(pages[0].text.splitlines().count(row.command),1)
+            self.assertEqual(pages[0].text.splitlines().count(row.command),0)
             self.assertNotIn(row.command,drawn)
             self.assertIn(row.title,drawn)
         with patch.object(readable_pages,'MAX_IMAGE_EDGE',1200):parts=info_layout.render_info(self.answer(view))
         self.assertGreater(len(parts),1)
-        for row in rows:self.assertEqual(sum(p.text.splitlines().count(row.command) for p in parts),1)
-        self.assertEqual(tuple(cmd for page in parts for cmd in page.commands), tuple(row.command for row in rows))
+        for row in rows:self.assertEqual(sum(p.text.splitlines().count(row.command) for p in parts),0)
+        self.assertEqual(tuple(cmd for page in parts for cmd in page.choice_commands), ())
         for page in parts:
-            self.assertTrue(set(page.commands).issubset(page.text.splitlines()))
+            self.assertTrue(set(page.choice_commands).issubset(page.text.splitlines()))
 
     def test_profile_places_portrait_beside_facts_and_prose_below(self):
         rows=tuple(InfoRow(f'字段{i}',(f'资料{i}',),kind='fact') for i in range(10))+(InfoRow('简介',('完整介绍。',),kind='prose'),)
@@ -94,13 +94,13 @@ class InformationLayoutTests(unittest.TestCase):
         combined='\n'.join(p.text for p in pages)
         for row in rows:
             self.assertNotIn(row.command,drawn)
-            self.assertEqual(combined.splitlines().count(row.command),1)
+            self.assertEqual(combined.splitlines().count(row.command),0)
             self.assertIn(row.title,drawn)
         self.assertIn('3张',drawn)
         self.assertIn('5张',drawn)
 
     def test_character_candidates_hide_commands_and_keep_names_and_ids(self):
-        rows=tuple(InfoRow(f'候选角色{i}',(f'角色 ID {i}',),command=f'/查角色 {i}') for i in range(3))
+        rows=tuple(InfoRow(f'候选角色{i}',(f'角色 ID {i}',),command=f'/查角色 {i}', selection=True) for i in range(3))
         drawn=[];original=info_layout.Canvas.text
         def capture(canvas,x,y,value,*args,**kw):
             drawn.append(str(value));return original(canvas,x,y,value,*args,**kw)
@@ -111,7 +111,7 @@ class InformationLayoutTests(unittest.TestCase):
             self.assertIn(row.body[0],drawn)
             self.assertNotIn(row.command,drawn)
             self.assertIn(row.command,pages[0].text)
-        self.assertEqual(pages[0].commands, tuple(row.command for row in rows))
+        self.assertEqual(pages[0].choice_commands, tuple(row.command for row in rows))
 
     def test_profile_without_source_art_uses_full_width_instead_of_an_empty_column(self):
         view=InfoView('角色',rows=(InfoRow('基本资料',('角色 ID 1',),kind='fact'),),layout='character')
@@ -133,10 +133,10 @@ class InformationLayoutTests(unittest.TestCase):
     def answer(self, *views):
         return InfoAnswer(info_text(views), views=views)
 
-    def test_text_contract_keeps_labels_paragraphs_commands_and_notes(self):
+    def test_text_contract_keeps_labels_paragraphs_notes_without_optional_commands(self):
         view = InfoView('活动列表', '日服', rows=(InfoRow('活动一', ('首段', '第二段'),
             label='进行中', command='/查活动 1'),), footer=('资料来源 Haneoka',))
-        self.assertEqual(info_text((view,)), '活动列表\n日服\n活动一\n进行中\n首段\n第二段\n/查活动 1\n资料来源 Haneoka')
+        self.assertEqual(info_text((view,)), '活动列表\n日服\n活动一\n进行中\n首段\n第二段\n资料来源 Haneoka')
 
     def test_three_layouts_keep_original_width_and_fit_transport_budgets(self):
         for layout in ('list', 'detail', 'character'):
@@ -150,7 +150,7 @@ class InformationLayoutTests(unittest.TestCase):
                 self.assertEqual(im.width, 1080)
                 self.assertLessEqual(im.width * im.height, MAX_IMAGE_PIXELS)
             self.assertIn('第二段介绍。', pages[0].text)
-            self.assertIn('/查角色 1', pages[0].text)
+            self.assertNotIn('/查角色 1', pages[0].text)
 
     def test_overflow_preserves_every_complete_list_row_once(self):
         rows = tuple(InfoRow(f'条目 {i:02d}', (f'说明 {i:02d}',), command=f'/查卡池 {i:02d}') for i in range(30))
@@ -161,7 +161,7 @@ class InformationLayoutTests(unittest.TestCase):
             owners = [p for p in pages if row.title in p.text]
             self.assertEqual(len(owners), 1)
             self.assertIn(row.body[0], owners[0].text)
-            self.assertIn(row.command, owners[0].text)
+            self.assertNotIn(row.command, owners[0].text)
 
     def test_long_biography_splits_at_paragraphs_without_losing_text_or_shrinking(self):
         paragraphs = tuple(f'第{i:02d}段：这是角色资料中的完整介绍，包含足够长的文字用于验证分页。' * 3 for i in range(12))

@@ -1,6 +1,6 @@
 # L3
 # Input: Pure InfoAnswer views and an injected validated artwork loader.
-# Output: Image parts with fallback text and character commands for textual delivery.
+# Output: Image parts with fallback text and required selection commands for textual delivery.
 # Pos: Rendering / Information; activity, gacha and character layouts.
 # Effects: Pillow encoding and injected artwork loading only; no queries or QQ.
 """Information pages use the same typography and palette as card/song pages."""
@@ -19,7 +19,7 @@ LEFT, RIGHT = 54, 1026
 class InfoPage:
     text: str
     image: bytes
-    commands: tuple[str, ...] = ()
+    choice_commands: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,11 +68,11 @@ def _row(row, *, width=None, body=None, title=True, image=True, command=True, co
     text_h += len(command_lines) * 34 + (12 if command_lines and text_h else 0)
     art_h = _picture_size(row.image_kind)[1] if image and (row.image_url or force_image) else 0
     text = row_text(row) if body is None else "\n".join(v for v in (
-        row.title if title else "", row.label if title else "", *body_lines, row.command if command else "") if v)
+        row.title if title else "", row.label if title else "", *body_lines, row.command if command and row.selection else "") if v)
     return _Block(max(art_h, text_h, 40) + 40 + (60 if any(row.icons) else 0), text, title_lines, label_lines,
                   body_lines, command_lines, row.image_url if image else "", row.image_kind,
                   row.rarity, show_image=image and bool(row.image_url or force_image),attribute_url=row.attribute_url,icons=row.icons,game_icon=row.game_icon,
-                  hidden_commands=(row.command,) if row.command and not command and body is None else ())
+                  hidden_commands=(row.command,) if row.selection and row.command and not command and body is None else ())
 
 
 def _row_blocks(row, limit, *, force_image=False, show_command=True):
@@ -131,10 +131,10 @@ def _row_blocks(row, limit, *, force_image=False, show_command=True):
         addition = len(command) * 34 + 12
         if last.height + addition <= limit:
             result[-1] = replace(last, height=last.height + addition,
-                text=last.text + "\n" + row.command, command=command)
+                text=last.text + ("\n" + row.command if row.selection else ""), command=command)
         else:
-            result.append(_row(InfoRow(row.title, command=row.command), body=(), image=False, continued=True))
-    elif row.command:
+            result.append(_row(InfoRow(row.title, command=row.command, selection=row.selection), body=(), image=False, continued=True))
+    elif row.selection and row.command:
         result[-1] = replace(result[-1], text=result[-1].text+'\n'+row.command,
                              hidden_commands=(row.command,))
     return tuple(result)
@@ -392,7 +392,7 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
         view = answer.views[0]
         if view.characters:
             from .character_layout import render_character
-            commands = tuple(row.command for row in view.rows if row.command)
+            commands = tuple(row.command for row in view.rows if row.selection and row.command)
             if capture:
                 from .profile_html import build_character
                 sheet = build_character(view, locale)
@@ -432,7 +432,7 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
             view = answer.views[0]
             if view.arena.standings is None:
                 from .profile_html import build_stage
-                sheet = build_stage(view.arena)
+                sheet = build_stage(view.arena, art or load)
             else:
                 from .arena_rank_html import build_arena_rank
                 sheet = build_arena_rank(view, art, load_profile)

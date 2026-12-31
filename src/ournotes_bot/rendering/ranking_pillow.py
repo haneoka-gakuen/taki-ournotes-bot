@@ -14,6 +14,7 @@ from .image_output import canvas_budget, encode_image, reclaim_after_render
 from .night_board import DIM, INK, MUTED, Sheet, measure, number, wrap
 from .night_plot import _ticks
 from .ranking_intro import intro
+from .ranking_identity import record_fields
 
 _UP, _DOWN, _GRAY = '#83e7cd', '#ff9eaf', '#aebbd4'
 _BASE, _STRIPE = '#1c1b33', '#252541'
@@ -259,15 +260,8 @@ def _movement(c, row, x, y):
 def _player(c, row, x, y, width, dense, compact):
     favorite = row.get('favorite') or {}
     avatar = (89 if dense else 102) if favorite.get('art') or favorite.get('id') else 0
-    name = row.get('name')
-    ident = row.get('profileId')
-    level, power = row.get('playerLevel'), row.get('totalPower')
+    name, ident, traits = record_fields(row)
     gap = 35 if dense else 42
-    traits = []
-    if level is not None:
-        traits.append(f'等级 {level}')
-    if power is not None:
-        traits.append('综合力 ' + number(int(power)))
     labels = [('原', row.get('previous')), ('最高', row.get('best'))]
     visible = [(s, r) for s, r in labels if r is not None]
     lower = bool(visible) + bool(traits)
@@ -280,7 +274,7 @@ def _player(c, row, x, y, width, dense, compact):
         c.text(x + avatar, first, name, 36 if dense else 39, INK, True, width=width - avatar)
         first += gap
     if ident:
-        c.text(x + avatar, first, f'ID {ident}', 26 if dense else 29, MUTED, width=width - avatar)
+        c.text(x + avatar, first, ident, 26 if dense else 29, MUTED, width=width - avatar)
         first += gap
     if compact:
         x += width + 22

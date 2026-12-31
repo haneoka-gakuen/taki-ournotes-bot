@@ -54,7 +54,7 @@ def personal_history(periods, arena, *, score_limit=DEFAULT_SONG_SCORE_LIMIT):
             continue
         summary = (str(len(ranks)), 'T'+str(min(ranks)), str(sum(r <= 10 for r in ranks)),
                    str(sum(r <= 100 for r in ranks)))
-        result.append(Block(title + ' · 历届成绩', ('上榜次数', '最佳名次', '前十', '前百'), (summary,)))
+        result.append(Block(title + '　历届成绩', ('上榜次数', '最佳名次', '前十', '前百'), (summary,)))
         limit = score_limit if not arena and key else None
         labels, rows = [], []
         for i, (period, _) in enumerate(periods):
@@ -106,7 +106,7 @@ def population_blocks(items, region, *, order=()):
         cols = ('段位 AP', '人数', '占比', '比上季')
         if not any(row[-1] != '—' for row in rows):
             cols, rows = cols[:-1], [row[:-1] for row in rows]
-        result.append(Block(f'第{sid}季 · 段位分布', cols, tuple(rows)))
+        result.append(Block(f'第{sid}季　段位分布', cols, tuple(rows)))
     return tuple(result)
 
 
@@ -148,7 +148,7 @@ def period_blocks(items, positions, region, *, arena, final, day, order=(), peop
             players.append(tuple(group))
             rows.append((f'第{period.identity}{unit}', *values))
         label = f'各{unit}末次观测' if final else f'第{day}天' if day else f'开场后 {elapsed//HOUR}h{elapsed%HOUR//60000:02}m'
-        return (Block(label + (' · AP' if arena else ' · 总分'),
+        return (Block(label + ('　AP' if arena else '　总分'),
                       ('赛季' if arena else '活动', *(f'T{p}' for p in positions)), tuple(rows), players=tuple(players)),)
     p = positions[0]
     rows, periods = [], []
@@ -173,7 +173,7 @@ def period_blocks(items, positions, region, *, arena, final, day, order=(), peop
     cols += ('观测时间', '末次 AP' if arena else '末次总分')
     if not final:
         cols += ('同期',)
-    result = [Block(f'T{p} · ' + ('各季末次观测' if arena else '各期末次观测'), cols, tuple(rows), players=tuple(players))]
+    result = [Block(f'T{p}　' + ('各季末次观测' if arena else '各期末次观测'), cols, tuple(rows), players=tuple(players))]
     if final:
         result.extend(_axis(_editions({k: s[t] for k, _, t, s in periods}, unit, order),
                             '末次 AP 走势' if arena else '末次总分走势'))

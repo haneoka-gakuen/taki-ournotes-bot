@@ -31,6 +31,23 @@ FIXTURE = Path(__file__).parent / "fixtures/haneoka_catalog.json"
 
 
 class CatalogTests(unittest.TestCase):
+    def test_shared_tables_keep_catalog_fingerprint_and_publication_isolation(self):
+        def convert():
+            return source.convert(self.saved["documents"], self.saved["identities"]["jp"],
+                                  "2026-12-31T00:00:00+00:00")
+
+        songs, cards, supports = convert()
+        levels = cards[0].catalog["player_levels"]
+        self.assertIs(levels, supports[0].catalog["player_levels"])
+        self.assertIsNot(cards[0].catalog["level_curve"], supports[0].catalog["level_curve"])
+        self.assertIsNot(levels, convert()[1][0].catalog["player_levels"])
+        for rows in (cards, tuple(cards), cards[:1], tuple(cards[:1]), []):
+            records = (songs, rows, supports)
+            expected = hashlib.sha256()
+            for collection in records:
+                expected.update(repr(collection).encode("utf-8"))
+            self.assertEqual(source.CatalogRecords(records).fingerprint, expected.hexdigest())
+
     def test_authorized_prefetch_is_private_and_bound_to_live_catalog(self):
         from ournotes_bot.application.runtime_tasks import RuntimeTasks
         from ournotes_bot.domain.query_policy import CURRENT_PRIVATE_RESOURCE, public_query_access

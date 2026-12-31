@@ -1,12 +1,16 @@
 """显式聊天专用的 Haneoka 公开攻略只读检索与分段阅读，不写入知识库。"""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
+import math
 import re
+import threading
 import time
 
 from ..sources.errors import ChartDataError
 from ..sources.haneoka.transport import public_response
+from ..sources.json_validation import decode_json
 from .guide_directory import ARTICLES
 
 _ROOT = 'https://haneoka.org/zh-CN/guides/'
@@ -17,7 +21,7 @@ _TOPICS = {
     'start': '新手入门', 'team': '编队与培养',
 }
 _SHORT = {
-    'event-points': ('活动pt', '挑战pt', '活动积分'),
+    'event-points': ('活动pt', '挑战pt', '挑战点', '活动积分'),
     'just-window': ('扩窗', '扩判'), 'team-builder-manual': ('配队工具',),
     'team-builder-is-all-you-need': ('配队论文',), 'skip-live': ('跳过演出',),
     'daily-route': ('日常安排',), 'life-recovery': ('回复队',),
@@ -26,6 +30,146 @@ _SHORT = {
 
 def _fold(text):
     return re.sub(r'[\W_]+', '', text.casefold())
+
+
+_INDEX_LIMIT = 2 * 1024 * 1024
+_FILLER = re.compile(r'haneoka|我想知道|请问|一下|怎么(?:办)?|怎样|如何|什么|多少|'
+                     r'能不能|有没有|不能|可以|直接|完全|无关|攻略|指南|的')
+_NAMES = {key: _fold(title) for key, (_, title, _) in ARTICLES.items()}
+
+
+def _label_index():
+    labels = defaultdict(list)
+    for key, (_, _, chapters) in ARTICLES.items():
+        for anchor, heading, aliases in chapters:
+            for label in (heading, *aliases):
+                term = _fold(label)
+                if term and term not in ('国际服', '新手攻略'):
+                    labels[term[:2]].append((term, key, anchor))
+    return labels
+
+
+_LABELS = _label_index()
+
+
+def _matched_labels(folded, tokens):
+    matches = defaultdict(set)
+    for i in range(len(folded)):
+        for label, key, anchor in _LABELS.get(folded[i:i + 2], ()):
+            if (label == folded or label in tokens
+                    or not label.isascii() and len(label) >= 2 and folded.startswith(label, i)
+                    or i == 0 and len(folded) >= 3 and label.startswith(folded)):
+                matches[key].add(anchor)
+    return matches
+
+
+def _tokens(text):
+    for run in re.findall(r'[a-z0-9]{2,}|[\u3400-\u9fff]{2,}', text.casefold()):
+        if run.isascii():
+            yield run
+        else:
+            for i in range(len(run) - 1):
+                yield run[i:i + 2]
+
+
+@dataclass(frozen=True)
+class _SearchIndex:
+    articles: dict[str, dict[str, float]]
+    sections: dict[str, dict[str, dict[str, float]]]
+    idf: dict[str, float]
+    updated_at: str | None
+
+    def relevant(self, weights, hits, query_size):
+        if not hits:
+            return False
+        # A lone hit in a longer question must be both prominent and rare.
+        if len(hits) == 1 and query_size > 1:
+            token, = hits
+            return weights[token] >= 3.5 and self.idf[token] >= 3
+        # Two incidental body terms shouldn't surface an article for an unrelated sentence.
+        return len(hits) >= 3 or 2 * len(hits) >= query_size or any(weights[t] >= 3.5 for t in hits)
+
+
+def _build_index(source=None):
+    # Retain only lexical weights. URLs, titles and section labels always come from ARTICLES.
+    articles, sections, frequency = {}, {}, Counter()
+    used = False
+    for key, (_, title, chapters) in ARTICLES.items():
+        entry = source.get(key) if source else None
+        entry = entry if isinstance(entry, dict) else {}
+        rows = entry.get('sections')
+        texts = {s['id']: s['text'] for s in rows
+                 if isinstance(s, dict) and isinstance(s.get('id'), str)
+                 and isinstance(s.get('text'), str)} if isinstance(rows, list) else {}
+        terms = entry.get('terms')
+        weights = dict.fromkeys(_tokens(terms), 2.5) if isinstance(terms, str) else {}
+        summary = entry.get('summary')
+        if isinstance(summary, str):
+            weights.update(dict.fromkeys(_tokens(summary), 4.0))
+        used |= bool(weights)
+        sections[key] = {}
+        for anchor, heading, aliases in chapters:
+            text = texts.get(anchor, '')
+            used |= bool(text.strip())
+            # Saturate repeated body hits and normalize against a typical ~550-character section.
+            norm = 0.3 + 0.9 * len(text) / 550
+            scores = {t: 2.2 * n / (n + norm) for t, n in Counter(_tokens(text)).items()}
+            scores.update(dict.fromkeys(_tokens(' '.join((heading, *aliases))), 3.5))
+            sections[key][anchor] = scores
+            # A long article repeating a term in many sections gets only its strongest hit.
+            for token, score in scores.items():
+                weights[token] = max(weights.get(token, 0), score)
+        weights.update(dict.fromkeys(_tokens(' '.join((title, *_SHORT.get(key, ())))), 5.0))
+        frequency.update(weights.keys())
+        articles[key] = weights
+    if source is not None and not used:
+        raise ValueError('empty guide index')
+    idf = {t: 0.5 + math.log((len(articles) + 1) / (n + 0.5)) for t, n in frequency.items()}
+    return _SearchIndex(articles, sections, idf, datetime.now(timezone.utc).isoformat() if used else None)
+
+
+_DIRECTORY = _build_index()
+
+
+def _fetch_index(timeout):
+    status, raw, headers = public_response(_ROOT + 'search.json', _INDEX_LIMIT, timeout, header_retry=False)
+    mime = headers.get('content-type', '').partition(';')[0].strip().lower()
+    if status != 200 or mime != 'application/json' or len(raw) > _INDEX_LIMIT:
+        raise ValueError('invalid guide index response')
+    source = decode_json(raw.decode('utf-8'))
+    if not isinstance(source, dict):
+        raise ValueError('invalid guide index')
+    return _build_index(source)
+
+
+class _IndexCache:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._state = (_DIRECTORY, 0.0)
+
+    def get(self, deadline):
+        now = time.monotonic()
+        remaining = 3.0 if deadline is None else min(3.0, deadline - now)
+        if remaining <= 0:
+            return _DIRECTORY
+        index, expires = self._state
+        if now < expires or not self._lock.acquire(blocking=False):
+            return index
+        try:
+            # Another reader may have refreshed between the snapshot and acquisition.
+            index, expires = self._state
+            if now >= expires:
+                try:
+                    index = _fetch_index(remaining)
+                except (ChartDataError, OSError, ValueError, RecursionError):
+                    index = _DIRECTORY
+                self._state = (index, time.monotonic() + (1800 if index.updated_at else 60))
+            return index
+        finally:
+            self._lock.release()
+
+
+_INDEX_CACHE = _IndexCache()
 
 
 @dataclass(frozen=True)
@@ -141,59 +285,64 @@ class GuideLookup:
         return ''.join(f'\nHaneoka《{title}》 {url}' for title, url in self.read_links.values()
                        if url not in text)
 
-    def search(self, query: str = "", topic: str = "") -> dict:
+    def search(self, query: str = "", topic: str = "", *, deadline: float | None = None) -> dict:
         if not isinstance(query, str) or not (query.strip() or topic):
             return dict(status='invalid_argument')
         if self._remaining <= 0:
             return dict(status='tool_call_limit')
         self._remaining -= 1
-        folded = _fold(query)
-        if not query.strip() or not topic and query.strip().casefold() in ('guides', 'guide', '攻略', '机制解析', '目录', '全部'):
+        phrase = query.strip().casefold()
+        if not phrase or phrase in ('guides', 'guide', '攻略', '机制解析', '目录', '全部'):
             candidates = [dict(article_id=key, title=title, topic=category, url=_ROOT + key + '/',
                                matched_sections=[], sections=_directory(key))
                           for key, (category, title, _) in ARTICLES.items() if not topic or category == topic]
-            result = dict(status='ok', exact_title_match=None, candidates=candidates[:12 if topic else 6])
+            result = dict(status='ok', exact_title_match=None, candidates=candidates[:12 if topic else 6],
+                          search_mode='directory', index_updated_at=None)
             if not topic:
                 result['topics'] = [dict(topic=code, name=name, count=sum(r['topic'] == code for r in candidates))
                                     for code, name in _TOPICS.items()]
             return result
-        tokens = {t for t in re.split(r'[\W_的与和]+', query.casefold()) if len(t) >= 2}
+        index = _INDEX_CACHE.get(deadline)
+        folded = _fold(query)
+        lead = phrase.split(maxsplit=1)[0]
+        # Split before making bigrams so e.g. 怎么最大化 doesn't introduce a rare 么最 hit.
+        tokens = set(_tokens(_FILLER.sub(' ', phrase)))
+        labels = _matched_labels(folded, tokens)
         quoted = [_fold(t) for t in re.findall(r'[《「]([^》」]+)[》」]', query)]
         links = dict(_URL.findall(query))
         ranked = []
         exact = []
-        for key, (category, title, chapters) in ARTICLES.items():
-            if topic and category != topic:
+        for key, weights in index.articles.items():
+            if topic and ARTICLES[key][0] != topic:
                 continue
-            name = _fold(title)
+            name = _NAMES[key]
             named = name in quoted if quoted else name == folded
             if named:
                 exact.append(key)
-            hits = {t for t in tokens if t in name or any(t in term for term in _SHORT.get(key, ()))}
-            sections = {}
-            for anchor, heading, aliases in chapters:
-                labels = [_fold(term) for term in (heading, *aliases)]
-                matched = {t for t in tokens if any(t in label for label in labels)}
-                hits.update(matched)
-                linked = anchor == links.get(key)
-                phrase = any(len(label) >= 3 and label not in ('国际服', '新手攻略')
-                             and (label in folded or len(folded) >= 3 and folded in label) for label in labels)
-                if linked or phrase or matched:
-                    sections[anchor] = (linked, len(matched), phrase)
-            matches = sorted(sections, key=sections.get, reverse=True)
-            alias = any(term in folded for term in _SHORT.get(key, ()))
-            partial = (len(folded) >= 2 and folded in name
-                       or any(len(term) >= 3 and term in folded
-                              for term in map(_fold, re.split('[与、，]', title))))
-            direct = named or key in links or key == query
-            if not (direct or name in folded or alias or partial or matches or hits):
+            direct = named or key in links or key == phrase
+            short = any(term in folded for term in _SHORT.get(key, ()))
+            # A near match to a quoted title is never a substitute for the requested article.
+            if quoted and not (direct or short):
                 continue
-            score = (direct, name in folded, len(hits), alias, partial, len(matches))
-            ranked.append((score, key, matches))
+            hits = tokens & weights.keys()
+            if not (direct or short or key in labels or name in folded or index.relevant(weights, hits, len(tokens))):
+                continue
+            overlap = math.fsum(index.idf[t] * weights[t] for t in hits)
+            score = (direct, name in folded, overlap + 6 * short + 3 * (key in labels))
+            ranked.append((score, key))
         ranked.sort(key=lambda row: row[0], reverse=True)
         candidates = []
-        for score, key, matches in ranked[:6]:
-            category, title, _ = ARTICLES[key]
+        for score, key in ranked[:6]:
+            category, title, chapters = ARTICLES[key]
+            sections = {}
+            for anchor, heading, _ in chapters:
+                weights = index.sections[key][anchor]
+                overlap = math.fsum(index.idf[t] * weights[t] for t in tokens & weights.keys())
+                linked = anchor == links.get(key)
+                if linked or overlap or anchor in labels[key]:
+                    prefix = len(lead) >= 2 and heading.casefold().startswith(lead)
+                    sections[anchor] = (linked, overlap * (1.5 if prefix else 1) + 3 * (anchor in labels[key]))
+            matches = sorted(sections, key=sections.get, reverse=True)[:3]
             directory = _directory(key)
             # Keep full navigation for the top result and explicit requests. Long secondary
             # directories otherwise crowd the actual guide reads out of the model context.
@@ -202,7 +351,8 @@ class GuideLookup:
             candidates.append(dict(article_id=key, title=title, topic=category, url=_ROOT + key + '/',
                                    matched_sections=matches, sections=directory))
         return dict(status='ok', exact_title_match=exact[0] if len(exact) == 1 else None,
-                    candidates=candidates)
+                    candidates=candidates, search_mode='fulltext' if index.updated_at else 'directory',
+                    index_updated_at=index.updated_at)
 
     def read(self, article_id: str, section: str = "", offset: int = 0, *, deadline: float) -> dict:
         if (not isinstance(article_id, str) or not isinstance(section, str)

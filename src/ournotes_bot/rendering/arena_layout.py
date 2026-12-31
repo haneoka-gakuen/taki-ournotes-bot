@@ -49,7 +49,7 @@ def render_arena(view, load, load_profile):
     sheet = view.arena
     r = sheet.standings
     if r is None:
-        return stage(sheet)
+        return stage(sheet, load)
     panel = build_arena_panel(view)
     if panel is not None:
         return render_panel(sheet, panel, load, _portrait)

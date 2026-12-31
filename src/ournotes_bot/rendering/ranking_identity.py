@@ -1,29 +1,40 @@
 """Measured public ranking identities for the native PT and report tables."""
-from .night_board import INK, MUTED, measure, wrap
+from .night_board import INK, MUTED, measure, number, wrap
 
 
-def identity_layout(row, width, *, size=46):
-    face = 116 if (row.get('favorite') or {}).get('art') else 0
+def record_fields(row):
+    """Identity labels shared by the song ranking row and expanded reports."""
+    name = row.get('name')
+    uid = row.get('profileId')
+    level, power = row.get('playerLevel'), row.get('totalPower')
+    traits = []
+    if level is not None:
+        traits.append(f'等级 {level}')
+    if power is not None:
+        traits.append('综合力 ' + number(int(power)))
+    return name, f'ID {uid}' if uid else '', tuple(traits)
+
+
+def identity_layout(row, width, *, size=46, separate_uid=False):
+    favorite = row.get('favorite') or {}
+    face = 116 if favorite.get('art') or favorite.get('id') else 0
     photo = 244 if row.get('thumbnail') else 0
     available = width - (face+20 if face else 0)
-    uid = row.get('profileId')
-    details = []
-    if uid:
-        details.append('ID ' + uid)
-    if row.get('playerLevel'):
-        details.append(f"等级 {row['playerLevel']}")
-    if row.get('totalPower'):
-        details.append(f"综合力 {row['totalPower']:,}")
+    name, uid, traits = record_fields(row)
+    details = ((uid,) if uid else ()) + traits
     threshold = max([355] + [measure(v, 39)+8 for v in details])
     lowered = face and available < threshold
     stacked = photo and available-photo-22 < threshold
     if photo and not stacked:
         available -= photo+22
-    text = [(v, size, INK, True) for v in wrap(row.get('name'), available, size, True)]
+    text = [(v, size, INK, True) for v in wrap(name, available, size, True)]
     name_count = len(text)
     if lowered:
         available = width
     line = ''
+    if separate_uid and uid:
+        text.append((uid, 39, MUTED, False))
+        details = traits
     for item in details:
         combined = (line + '  ' + item).strip()
         if line and measure(combined, 39)+5 > available:

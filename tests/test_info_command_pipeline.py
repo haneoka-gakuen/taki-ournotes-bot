@@ -258,6 +258,18 @@ class InfographicPipelineTests(unittest.TestCase):
                 self.assertEqual(infographic.run_engine({'eventId': 6}, directory, fetch), [6])
                 with self.assertRaisesRegex(ChartDataError, 'activity scoring failed'):
                     infographic.run_engine({'fail': True}, directory, fetch)
+                payload = {'eventId': 6, 'charts': [{'title': '雪'}]}
+                rows, entry = infographic._engine_result(payload, directory, fetch, None)
+                rows.clear()
+                with patch.object(infographic.subprocess, 'Popen', side_effect=AssertionError('unexpected solver')):
+                    reused, _ = infographic._engine_result(payload, directory, fetch, entry)
+                    self.assertEqual(reused, [6])
+                payload['charts'][0]['title'] = '雨'
+                _, changed = infographic._engine_result(payload, directory, fetch, entry)
+                self.assertNotEqual(changed[0], entry[0])
+                runner.write_text("import json, sys\njson.load(sys.stdin)\nprint('[7]')\n", encoding='utf-8')
+                rows, _ = infographic._engine_result(payload, directory, fetch, changed)
+                self.assertEqual(rows, [7])
             self.assertEqual(list(directory.iterdir()), [directory / (checksum + '.wasm')])
             fetch.assert_called_once()
 
@@ -839,7 +851,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         for query, executor, command in cases:
             # The complete command straddles the first 1400-character group chunk.
             text = '文' * 1394 + '\n' + command + '\n' + '尾' * 200
-            views = (InfoView('结果', rows=(InfoRow('相关查询', command=command),)),)
+            views = (InfoView('结果', rows=(InfoRow('候选', command=command, selection=True),)),)
             answer = InfoAnswer(text, views=views)
             rendered = (InfoPage(text, b'image', (command,)),)
             for mode in ('upload_failure', 'render_failure', 'text_only'):
@@ -862,7 +874,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
                     execute.assert_called_once()
 
     def test_image_pages_keep_complete_per_page_fallback_and_continue_saved_bytes(self):
-        pages = tuple(SimpleNamespace(text=f'完整第{i}页', image=f'image{i}'.encode()) for i in range(8))
+        pages = tuple(InfoPage(f'完整第{i}页', f'image{i}'.encode()) for i in range(8))
         with patch('ournotes_bot.query.gacha_query.execute_gacha', return_value=self.answer) as execute, \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=pages):
             reply = _prepare_reply('/查卡池 历史', self.repo, self.parser)
@@ -876,7 +888,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
             self.assertEqual(next_reply.pages, cursor.remaining)
             execute.assert_called_once()
 
-    def test_gacha_image_captions_keep_only_confirmed_commands_on_their_pages(self):
+    def test_gacha_image_captions_omit_related_commands_on_every_page(self):
         rows = (
             InfoRow('卡池', command='/查卡池 12'),
             InfoRow('UP 成员卡', command='/查卡 7'),
@@ -885,14 +897,13 @@ class InfoCommandPipelineTests(unittest.TestCase):
         )
         views = (InfoView('卡池详情', rows=rows),)
         answer = InfoAnswer(info_text(views), views=views)
-        pages = (SimpleNamespace(text='卡池\n/查卡池 12\n/查活动 99', image=b'page1'),
-                 SimpleNamespace(text='UP\n/查卡 7\n/查留影卡 7\n/查活动 4', image=b'page2'))
+        pages = (InfoPage('卡池', b'page1'), InfoPage('UP', b'page2'))
         with patch('ournotes_bot.query.gacha_query.execute_gacha', return_value=answer), \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=pages):
             reply = _prepare_reply('/查卡池 12', self.repo, self.parser)
         first, last = _expand_replies([reply])
-        self.assertEqual(first.image_commands, ('/查卡池 12',))
-        self.assertEqual(last.image_commands, ('/查卡 7', '/查留影卡 7', '/查活动 4'))
+        self.assertEqual(first.image_commands, ())
+        self.assertEqual(last.image_commands, ())
         self.assertIn('图片 2/2', last.image_caption)
         self.assertNotIn('/查活动 99', first.image_caption)
         self.assertTrue(all(part.keep_text_lines for part in (first, last)))
@@ -928,7 +939,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         self.assertFalse(regional_command('/查活动时间'))
         self.assertEqual(resolve_command('/查角色卡', self.repo).parsed[0], 'cards')
 
-    def test_character_commands_reach_both_image_delivery_paths(self):
+    def test_character_related_commands_absent_from_both_image_delivery_paths(self):
         from ournotes_bot.application.backend import Backend
 
         commands = ('/查卡 角色=高松灯', '/查留影卡 角色=高松灯')
@@ -940,7 +951,8 @@ class InfoCommandPipelineTests(unittest.TestCase):
         with patch('ournotes_bot.query.character_query.execute_character', return_value=answer):
             reply = _prepare_reply('/查角色 tmr', self.repo, self.parser)
         self.assertTrue(reply.image)
-        self.assertEqual(reply.image_caption, '\n'.join(commands))
+        self.assertEqual(reply.image_caption, ' ')
+        self.assertTrue(all(cmd not in reply.text for cmd in commands))
         from ournotes_bot.application.replies import fallback_cursor
         text_pages = fallback_cursor(reply).remaining
         self.assertIn(note, '\n'.join(page.text for page in text_pages))
@@ -962,8 +974,8 @@ class InfoCommandPipelineTests(unittest.TestCase):
         plan = Backend.snapshot(backend, row, 'epoch')
         self.assertEqual(plan['parts'][0]['text'], reply.image_caption)
 
-    def test_character_caption_follows_its_saved_page_through_continuation(self):
-        rendered = tuple(InfoPage(f'正文 {i}\n/查角色 {i}', b'image', (f'/查角色 {i}',)) for i in range(7))
+    def test_character_caption_has_only_progress_through_continuation(self):
+        rendered = tuple(InfoPage(f'正文 {i}', b'image') for i in range(7))
         with patch('ournotes_bot.query.character_query.execute_character', return_value=self.answer) as execute, \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=rendered):
             reply = _prepare_reply('/查角色', self.repo, self.parser)
@@ -971,11 +983,12 @@ class InfoCommandPipelineTests(unittest.TestCase):
             self.assertEqual(len(first), 5)
             self.assertIn('/继续', first[-1].image_caption)
             remaining = _expand_replies([_prepare_followup(first[-1].context, parse_operation('/继续'), self.repo)])
-            self.assertEqual([p.image_caption.splitlines()[0] for p in (*first, *remaining)],
-                             [f'/查角色 {i}' for i in range(7)])
+            self.assertTrue(all('/查角色' not in p.image_caption for p in (*first, *remaining)))
+            self.assertEqual([p.text.splitlines()[0] for p in (*first, *remaining)],
+                             [f'正文 {i}' for i in range(7)])
             execute.assert_called_once()
 
-    def test_character_caption_over_budget_gets_a_text_reply(self):
+    def test_real_selection_caption_over_budget_gets_a_text_reply(self):
         commands = tuple(f'/查角色 {i}' for i in range(200))
         page = InfoPage('\n'.join(commands), b'image', commands)
         with patch('ournotes_bot.query.character_query.execute_character', return_value=self.answer), \

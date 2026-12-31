@@ -9,9 +9,10 @@ from dataclasses import replace
 import time
 
 from ..domain.arena_history import ARENA_CUTOFF_RANKS
+from ..domain.player_watch import public_profile_id
 from ..domain.public_queries import ArenaRequest, PublicQueryError
 from ..domain.ranking_insights import Block, clock, occupants_at
-from ..domain.ranking_tables import cutoff_changes, cutoff_rates, player_tables
+from ..domain.ranking_tables import cutoff_changes, cutoff_rates, player_keys, player_tables
 from ..domain.watch_activity import MINUTE, Measurement, speed_table
 from ..domain.watch_records import Board, Standing
 from .arena_history import _collect, _rank_scores
@@ -140,7 +141,7 @@ def _fixed(reader, answer, data, period, boards, pages, explicit):
                 sections.append(report_row(board, end, [replace(b, leaders=group) for b in blocks]))
     if rows and any(v != '—' for row in rows for v in row[1:]):
         cols = ('乐队', *(f'T{p}' for p in KEY_POSITIONS))
-        blocks = [Block('档线时速 · AP/h', cols, tuple(rows), players=tuple(players))]
+        blocks = [Block('档线时速　AP/h', cols, tuple(rows), players=tuple(players))]
         if len(set(stamps)) > 1:
             blocks.append(Block('各团观测', ('乐队', '末次观测'), tuple(
                 (row[0], clock(stamp, r.region, '%m/%d %H:%M:%S')) for row, stamp in zip(rows, stamps))))
@@ -164,18 +165,27 @@ def reference_key(reader, r, data, band, frames, selected):
     return None
 
 
-def with_players(blocks, frames, selected, owners):
-    # The summary lists the selected finishers first, then any earlier participants.
+def with_players(blocks, frames, selected, owners, *, include_all=False):
+    # Match the exact order in player_tables, including any previously
+    # observed participant still present at a different current position.
+    if not blocks:
+        return ()
     end = frames[-1]
     players = []
-    for p, key in sorted(selected.items()):
-        person = owners.get((p, end.stamp))
+    for key in player_keys(frames, selected, include_all):
         entry = end.rows.get(key)
-        if person and entry and person.entry.score == entry.score and entry.position == p:
+        person = owners.get((entry.position, end.stamp)) if entry else None
+        # Raw public IDs must bind exactly. Arena history otherwise supplies
+        # scoped token keys whose end-page identity has been validated by
+        # the store bridge; do not parse or expose those internal tokens.
+        public = public_profile_id(key)
+        if (person and (not public or public == person.profile)
+                and person.stamp == end.stamp and person.entry.position == entry.position
+                and person.entry.rank == entry.rank and person.entry.score == entry.score):
             players.append((person,))
         else:
             players.append(())
-    return (replace(blocks[0], players=tuple(players)), *blocks[1:]) if blocks else ()
+    return (replace(blocks[0], players=tuple(players)), *blocks[1:])
 
 
 def speed_report(reader, answer, data, period, boards):
@@ -220,7 +230,8 @@ def speed_report(reader, answer, data, period, boards):
         blocks = player_tables(frames, selected, r.region, include_all=r.include_all, intervals=r.mode == 'speed',
                                race=r.mode == 'race', reference=reference, detail=bool(r.bands))
         if blocks:
-            rows.append(report_row(board, frames[-1].stamp, with_players(blocks, frames, selected, owners)))
+            blocks = with_players(blocks, frames, selected, owners, include_all=r.include_all)
+            rows.append(report_row(board, frames[-1].stamp, blocks))
     if not rows:
         raise PublicQueryError('no_history', '暂无可比较的前十观测。')
     title = {'hourly': '时速表', 'speed': '分速表', 'race': '前十竞速' if r.bands else '五团竞速概览'}[r.mode]

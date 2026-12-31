@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import quote, urlsplit
 
+from ..domain.player_watch import public_profile_id as _player_id
+
 API = "https://api.bdon.moe/api/v1"
 META = "https://metadata.bdon.moe"
 ASSETS = "https://assets.bdon.moe"
@@ -109,13 +111,6 @@ def _ms(value) -> int | None:
 
 def source_timestamp(value) -> int | None:
     return _ms(value)
-
-
-def _player_id(value) -> str | None:
-    """Keep the public decimal ID losslessly, never coerce floats or booleans."""
-    if type(value) is int:
-        value = str(value)
-    return value if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) and int(value) > 0 else None
 
 
 def _player_name(value) -> str | None:

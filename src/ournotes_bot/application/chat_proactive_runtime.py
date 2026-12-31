@@ -32,6 +32,13 @@ from .persona import (contextual_just_evidence_route, explicit_evidence_route,
 from . import replies
 
 
+def _observation_key(request):
+    # Candidate delivery IDs are new. Everything the speaker provided, including
+    # the quoted source and attachments, must match the same gateway observation.
+    copy = replace(request, request_id='', trigger='observation', proactive_id='')
+    return sha256(f'{copy.gateway_epoch}/{copy.ingress_seq}/{copy.content_digest}'.encode()).digest()
+
+
 def _echo_key(text: str) -> str:
     folded = unicodedata.normalize('NFKC', text).casefold()
     return ' '.join(folded.split()).rstrip(' .!?。…')
@@ -459,7 +466,7 @@ class ProactiveChat:
             observed = self.controller.observe(scope,ChatMessage(request.message_id,request.user_id,
                 request.body,request.timestamp_ms,reply_to=reply_to,display_name=request.sender_name),
                 turn='advance' if turn=='shift' else turn,
-                image=bool(request.attachments),
+                image=bool(request.attachments), observation=_observation_key(request),
                 plain_text=not (request.attachments or request.reference or request.quote_hint or request.quoted_text
                                 or _WEB_URL.search(unicodedata.normalize('NFKC',request.body))))
             if observed and turn != 'advance':
@@ -515,10 +522,17 @@ class ProactiveChat:
 
     def candidate(self,request):
         if self.agent.audit_failures:return None
-        owner=self.continuation_owner(self.scope(request))
+        scope = self.scope(request)
+        observation = _observation_key(request)
+        # Configuring a different lane cancels its pending opportunity. A stale
+        # wake-up must never change the next speaker's lane, even transiently.
+        if not self.controller.matches_target(scope, request.message_id, observation):
+            self.control_event(request, 'proactive_candidate_stale')
+            return None
+        owner=self.continuation_owner(scope)
         if owner is not None and owner!=request.user_id:return None
         settings=self.settings(request.conversation_id)
-        followup=self.followups.match(self.scope(request),request.message_id) if settings['followup_enabled'] else None
+        followup=self.followups.match(scope,request.message_id) if settings['followup_enabled'] else None
         continuation=followup is not None
         if continuation:
             if not self.platform_allowed(request):
@@ -531,7 +545,10 @@ class ProactiveChat:
             policy=self.configured(request,snapshot)
             if policy is None:return None
         profile = snapshot.profile
-        scope = self.scope(request)
+        # Reconfiguration can invalidate a matching target after a policy change.
+        if not self.controller.matches_target(scope, request.message_id, observation):
+            self.control_event(request, 'proactive_candidate_stale')
+            return None
         lightweight = not continuation and self.uses_lightweight(request.conversation_id, profile, policy)
         if lightweight and (not request.body.strip() or request.attachments or request.quote_hint == 'image'
                             or not request.reference and (request.quote_hint or request.quoted_text)
@@ -681,12 +698,7 @@ class ProactiveChat:
             if target is None or target.message_id != request.message_id:
                 self.control_event(request, 'proactive_candidate_stale')
             return None
-        last=candidate.messages[-1]
-        reply_to = request.reference['message_id'] if request.reference else None
-        if (last.message_id,last.speaker_id,last.text,last.timestamp_ms,last.reply_to) != (
-                request.message_id,request.user_id,request.body,request.timestamp_ms,reply_to):
-            self.controller.cancel(self.scope(request));return None
-        followup=self.followups.match(self.scope(request),request.message_id)
+        followup=self.followups.match(scope,request.message_id)
         if followup is not None:candidate=replace(candidate,followup=followup,continuation=True)
         if lightweight or evidence_route:
             if addressed_evidence is not None and evidence_context_id:
@@ -720,7 +732,14 @@ class ProactiveChat:
         scope=self.scope(work.request);work.followup_generation=self.followups.changed(scope,work.request.user_id)
         self.addressed[scope]+=1;work.addressed_registered=True
         settings=self.settings(work.request.conversation_id)
-        if work.chat and settings['followup_enabled'] and self.platform_allowed(work.request):
+        try:
+            coalesce = work.chat and settings['followup_enabled'] and self.platform_allowed(work.request)
+        except ModelError as exc:
+            # Skip only the optional wait. Normal capture still reports the configuration failure.
+            if str(exc) not in ('model_not_configured','model_configuration'):
+                raise
+            coalesce = False
+        if coalesce:
             now=time.monotonic()
             work.chat_coalesce_until=now+settings['coalesce_seconds'];work.chat_coalesce_deadline=now+8
         if scope in self.controller.groups:self.controller.set_addressed(scope,True)

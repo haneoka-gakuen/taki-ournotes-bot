@@ -72,7 +72,7 @@ class PointExperiment:
         """Only reconstruct requested identities. Names and raw IDs never enter SQLite."""
         if not profiles or not self.path.is_file():
             return []
-        frames, disputed, top_times = {}, set(), set()
+        frames, observed_pages, disputed, top_times = {}, {}, set(), set()
         try:
             with closing(self._read()) as db:
                 db.execute('BEGIN')  # Discover relevant pages and read them from one snapshot.
@@ -103,6 +103,7 @@ class PointExperiment:
                          + ' WHERE p.' + bounds + ' AND p.first_pos IN (' + placeholders + ')')
                 for first, stamp, tags, payload, conflict in db.execute(query, (since, through, *sorted(pages))):
                     rows = frames.setdefault(stamp, {})
+                    observed_pages.setdefault(stamp, set()).add(first)
                     if first == 1:
                         top_times.add(stamp)
                     if conflict:
@@ -131,8 +132,23 @@ class PointExperiment:
             if not top_times:
                 return []
             through = max(top_times)
-        return [Frame(t, {p: row for p, row in rows.items() if row}, False, unreliable=t in disputed)
-                for t, rows in sorted(frames.items()) if t <= through]
+        # Discovery spans the whole window. Once a player moves, polls of
+        # their former page alone no longer say anything about their absence.
+        last_page = {}
+        result = []
+        for stamp, rows in sorted(frames.items()):
+            if stamp > through:
+                break
+            if (not rows and stamp not in disputed and not (include_all and stamp in top_times)
+                    and observed_pages[stamp].isdisjoint(last_page.values())):
+                continue
+            valid = {pid: row for pid, row in rows.items() if row}
+            if stamp not in disputed:
+                for pid, row in valid.items():
+                    if pid in profiles:
+                        last_page[pid] = (row.position-1)//100*100+1
+            result.append(Frame(stamp, valid, False, unreliable=stamp in disputed))
+        return result
 
     @staticmethod
     def _rank_conflicts(db, position, through):

@@ -1275,6 +1275,27 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertEqual(answer.status, 'success', answer.text)
         self.assertEqual(answer.sections[0].measurement.blocks[0].rows[0], ('—', '—', '0', '+1,000'))
 
+    def test_local_pt_ties_require_matching_known_slots_at_the_same_instant(self):
+        def fetch(*args):
+            status, body, headers = self.fetch(*args)
+            data = json.loads(body)
+            data['rows'][1].update(rank=1, point=19999)
+            return status, json.dumps(data).encode(), headers
+
+        self.repo.public_queries.fetch = fetch
+        for swap in (False, True):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as root:
+                store = self._store_pt_pages(root, [(-5, 1, 19000, False)])
+                page = self.repo.public_queries.event_point_page(self.current, 1, self.source.deadline())
+                rows = [SimpleNamespace(profile=row.profile, position=row.position, rank=row.rank,
+                                        value=row.value, observed_ms=NOW) for row in page]
+                if swap:
+                    rows[0].profile, rows[1].profile = rows[1].profile, rows[0].profile
+                store.record(self.current, {}, [(1, rows)])
+                for command in ('稼动 T1 1小时', '竞速 -a'):
+                    answer = resolve_command('/查榜线 PT ' + command, self.repo).watch
+                    self.assertEqual(answer.status, 'no_history' if swap else 'success', answer.text)
+
     def test_pt_mixed_timestamp_page_is_never_stored_as_one_frame(self):
         from ournotes_bot.domain.player_watch import Entry
 

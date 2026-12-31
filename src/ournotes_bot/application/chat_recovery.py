@@ -64,7 +64,9 @@ class ChatRecovery:
             expires = min(expires, self.store.clock()+oldest+60-self.runtime.backend.clock())
         staged=[]
         for position,reply in enumerate(work.prepared):
-            if reply.business_status!='success' or reply.image or not reply.text:continue
+            if reply.business_status!='success' or not reply.text:continue
+            # Chat illustrations carry the same text as their upload fallback.
+            if reply.image and reply.image_caption != reply.text:continue
             staged.append(self.store.stage_final(work.delivery,str(position),work.request.scope,reply.text,proof,
                 [dict(message_id=mid,timestamp_ms=stamp) for mid,stamp in sources.items()],reply_to,expires))
         return staged

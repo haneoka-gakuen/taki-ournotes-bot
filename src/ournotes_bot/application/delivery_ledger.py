@@ -204,6 +204,10 @@ class Ledger:
 
     def fallback(self, delivery, part_id):
         with self.db:
+            # The wire id changes, but the staged caption and its position do not.
+            # Move both ends of the existing foreign key in this transaction.
+            self.db.execute("PRAGMA defer_foreign_keys=ON")
+            self.db.execute("UPDATE projections SET part=? WHERE delivery=? AND part=?", (part_id+':f', delivery, part_id))
             self.db.execute("UPDATE parts SET mode='fallback',id=? WHERE delivery=? AND id=?", (part_id+':f', delivery, part_id))
 
     def intent(self, delivery, part_id, attempt):
@@ -238,10 +242,11 @@ class Ledger:
         return True
 
     def projection_rows(self,delivery=None):
-        return [dict(row) for row in self.db.execute('''SELECT p.*,s.receipt,s.message,s.attempt
+        return [dict(row) for row in self.db.execute('''SELECT p.delivery,CAST(s.position AS TEXT) AS part,
+            s.id AS wire_id,p.digest,p.expires,p.state,p.acknowledged,s.receipt,s.message,s.attempt
             FROM projections p JOIN parts s ON s.delivery=p.delivery AND s.id=p.part
             WHERE (? IS NULL OR p.delivery=?)''',(delivery,delivery))]
 
     def projection_done(self,delivery,part,state):
         require(state in ('done','blocked','expired','gap'),'projection_state')
-        with self.db:self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part=? AND state!='blocked'",(state,delivery,part))
+        with self.db:self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part IN (?,?) AND state!='blocked'",(state,delivery,part,part+':f'))

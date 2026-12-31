@@ -35,7 +35,7 @@ Koishi 迁移候选入口：[M0/M1 基线与门禁](KOISHI_MIGRATION_M0_M1.md) �
 - 启动：`main.py::main` → `Settings.from_env` → `SongRepository.load` → `platforms/qq/qq.py::run_bot`。命令行 `query` 走文字分支，不能验证 QQ 图文发送。
 - QQ：`run_bot` 内 `OurNotesClient.on_group_at_message_create` / `on_c2c_message_create` → `commands.py::split_commands` → `_reply_commands` → `prepare_commands` / `QueryGate.prepare` → `_prepare_reply`。群聊仅明确 @ 触发，回复由 `_deliver_reply` 在文字／图片说明中 @ 发令用户；兼容事件入口见 `register_group_message_parser`。
 - 直接查询：`commands.py::resolve_command` / `handle_command` → `SongRepository`；`_prepare_reply` 将同份结果交给 `_render_prepared` → `rendering/*_layout.py`（原卡面／彩蛋沿用旧入口） → `_deliver_reply` 上传发送。绘图失败退文字，发送结果不明不自动重发。
-- 普通问题和聊天别名由 `Backend.submit` → `ModelRuntime.prepare_chat` → `ChatAgent.run` 接纳。游戏工具经 `chat_native_tools.execute` 验证结构化参数，调用既有查询服务。
+- 普通问题和聊天别名由 `Backend.submit` → `ModelRuntime.prepare_chat` → `ChatAgent.run` 接纳。游戏工具经 `chat_native_tools.execute` 验证结构化参数，调用既有查询服务。需要图片时复用同次查询结果。
 
 ## 任务导航
 
@@ -71,7 +71,7 @@ Linux 受管更新器在安装／离线验证结束、停止旧服务之前自�
 | 成员卡、支援卡、稀有度 | `query/card_catalog.py::query_cards`、`parse_card_request`；`data.py::card_with_detail`、`support_card_with_detail`；`visuals.py::render_card`、`render_support_card` | `test_card_catalog.py`、`test_query.py`、`test_support_data.py`、`test_reply_pipeline.py`、`test_pr60_regressions.py` | [卡牌详情说明](更新说明-成员卡与支援卡查询.md) |
 | 成员技能反查 | `structured_query.py::matching_skills`、`cards_for`；`sources/yatta.py::build_skills`、`skill_description`；`SongRepository.member_skill_index_ready` | `test_support_data.py`、`test_ai_lexicon.py` | 同上；[昵称规范](../昵称词表维护规范.md) |
 | 歌曲条件、谱面与绘图 | `commands.py::song_matches`；`structured_query.py::songs_for`、`chart_for`；`platforms/qq/qq.py::_chart_image`；`sources/chart_data.py::load_chart_score`；`visuals.py::_draw_score`、`render_chart`；本地样图 `scripts/preview_visuals.py` | `test_query.py`、`test_chart_data.py`、`test_visuals.py`、`test_reply_pipeline.py` | [README 谱面说明](../README.md#谱面怎么看)、[第三方资料](../THIRD_PARTY.md) |
-| 聊天工具 | `application/chat_native_tools.py`、`chat_tool_validation.py`、`chat_agent.py` | `test_chat_tool_validation.py` | [查询规格](QUERY_SPEC.md) |
+| 聊天工具与查询图 | `application/chat_native_tools.py`、`chat_tool_validation.py`、`chat_agent.py` | `test_chat_tool_validation.py`、`test_chat_query_images.py` | [查询规格](QUERY_SPEC.md) |
 | 模型许可、费用与超时 | `application/model_runtime.py`、`model_execution.py` | `test_console_policies.py`、`test_stage5_limits.py` | [运行手册](CHAT_AGENT_RUNBOOK.md) |
 | 数据接入、缓存、别名 | `sources/yatta.py::fetch_json`、`build_data`、`build_support_cards`；`data.py::SongRepository.load`、`refresh`、`_save_cache`、`_load_cache`；`query/entity_lexicon.py::resolve_exact_alias`；`query_aliases.json` | `test_query.py`、`test_support_data.py`、`test_status.py`、`test_ai_lexicon.py` | [第三方资料](../THIRD_PARTY.md)、[昵称规范](../昵称词表维护规范.md) |
 | QQ 触发、回复顺序、媒体、固定图片彩蛋 | `platforms/qq/qq.py::register_group_message_parser`、`QueryGate`、`ReplySequencer`、`_prepare_reply`、`_deliver_reply`；`platforms/qq/menu.py::setup_menu`、`PANEL_ITEMS`、`GROUP_PANEL_ITEMS` | `test_media.py`、`test_multi_command.py`、`test_reply_order.py`、`test_reply_pipeline.py`、`test_menu.py` | [QQ 接入与验收](../LOCAL_QQ_TEST.md)；单聊与群聊面板分别维护，群聊项按中文 `/帮助` 覆盖 |
@@ -105,7 +105,7 @@ Linux 受管更新器在安装／离线验证结束、停止旧服务之前自�
 |---|---|
 | 卡牌/技能查询 | 已实现两类卡条件网格、精确ID详情、独立卡面及多维分类筛选；成员 BD 映射已核实，渐变框由项目绘制，属性／稀有度使用游戏原生图标；独立卡面保持来源原始尺寸。见 `structured_query.py::cards_for`、`support_cards_for` 与数据索引。 |
 | 谱面 | 已实现静态完整音符绘图和缺失回退；局部放大、播放模拟未实现。见 `render_chart`。 |
-| 直接查询与 AI 分工 | 直接查询和列表操作零模型。聊天 Agent 选择资料工具。 |
+| 直接查询与 AI 分工 | 直接查询和列表操作零模型。聊天 Agent 选择资料工具及可选配图。 |
 | 活动歌曲榜线、活动/卡池 | `/查榜线` 已实现四服当前／最近活动挑战歌曲 Top 100 观测及按活动 ID／名称查询本地历史，综合榜可按需补看 Haneoka 归档；`/查活动`、`/查卡池` 直查按区服选择目录和时间。星钻池与券池分别取用已核实的构成、限期和兑换条件。入口见 `activity_query.py`、`gacha_query.py`；榜线约束见 [专题](EVENT_CUTOFFS.md)。 |
 | 攻略资料与知识库 | 审核后入库是产品约束；正式审核库、采集和审核流程未实现，见 README 长期方向。未来回答须用可靠数据及审核资料，不能把规划写成已落地。 |
 

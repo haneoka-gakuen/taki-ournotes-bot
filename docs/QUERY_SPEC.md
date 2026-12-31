@@ -18,7 +18,7 @@
 | 资料目录 | `/查活动`、`/查卡池`、`/查角色` | `catalog_info` |
 | 歌曲榜线 | `/查榜线`、`/榜线` | `event_cutoff` |
 
-`/一图流 [区服]` 读取已发布的活动图。`/继续`、翻页、选择和详情使用确认送达的查询上下文。
+`/一图流 [区服]` 读取已发布的活动图。`/继续`、翻页、选择和详情使用确认送达的查询上下文。聊天配图不建立第二份指令列表。
 
 排查空结果时，请区分查询确实没有匹配、对象有歧义和资料缺失。卡牌解析错误目前统一显示为参数无效。
 
@@ -114,7 +114,7 @@
 
 ## 固定样例
 
-[直接指令](../tests/test_query_spec.py) · [条件解析](../tests/test_on_language.py) · [工具参数校验](../tests/test_chat_tool_validation.py)
+[直接指令](../tests/test_query_spec.py) · [条件解析](../tests/test_on_language.py) · [工具参数校验](../tests/test_chat_tool_validation.py) · [查询图与回执](../tests/test_chat_query_images.py)
 
 复现：按 [开发指南](DEV_GUIDE.md#开发与验证命令) 使用临时数据运行上述 unittest 文件，禁止真实模型和 QQ 连接。文档的支持结论必须有源码或固定样例依据；运行记录另绑定实际提交，不把本页当生产状态。
 

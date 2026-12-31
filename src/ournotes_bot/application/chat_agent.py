@@ -22,11 +22,12 @@ from ..domain.chat_memory import SCOPE_FIELDS, message_id, search_terms
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError, KnowledgeScope
 from ..domain.model_calls import ModelError, ToolCall, require
+from ..domain.query_policy import CURRENT_CONTENT_DEADLINE
 from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from .chat_native_tools import TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_native_tools import can_illustrate, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import execute_activity
 from ..query.continuation import catalog_version
@@ -66,7 +67,7 @@ from .persona import (DRAW_GUARANTEE, REPLY_STYLE, activity_schedule_regions, ac
                       chat_needs_evidence, contextual_just_evidence_route, explicit_evidence_route, lightweight_image_reference,
                       lightweight_needs_evidence, public_lookup_candidate, public_story_subject, referenced_story_question,
                       story_clarification, supplied_story_premise, unscoped_pity_question)
-from .replies import CHAT_TOO_LONG, PreparedReply, chat_command, chat_text
+from .replies import CHAT_TOO_LONG, PreparedReply, chat_command, chat_text, render_prepared
 
 logger=logging.getLogger(__name__)
 
@@ -1086,6 +1087,70 @@ def band_alias_reference():
             '单字或单字母别名须结合乐队语境，普通“家里”“做梦”等表达不能强行映射。'
             '词表只解释称呼，不证明游戏收录、活动安排、剧情或强度；具体事实仍用工具核实。'
             '未登记或有歧义的叫法需要简短澄清。')
+
+
+@dataclass
+class QueryImage:
+    """One optional illustration per addressed turn. No new query or send."""
+    attempted: bool = False
+    image: bytes | None = None
+    expires: float | None = None
+
+    async def render(self, backend, output, repository, deadline):
+        deadline = min(CURRENT_CONTENT_DEADLINE.get() or deadline, deadline)
+        if self.attempted or time.monotonic() >= deadline:
+            return False
+        self.attempted = True
+
+        def draw():
+            if time.monotonic() < deadline:
+                return render_prepared(output.texts[0], output.results[0], repository, 'zh')
+
+        # Stop waiting at the tool deadline. The backend keeps ownership of the
+        # worker (and its gate slot) until finish_thread drains the cancelled read.
+        token = CURRENT_CONTENT_DEADLINE.set(deadline)
+        try:
+            task = asyncio.create_task(backend.gate.run(draw))
+        finally:
+            CURRENT_CONTENT_DEADLINE.reset(token)
+        backend.tasks.add(task)
+        task.add_done_callback(backend.tasks.discard)
+        try:
+            done, _ = await asyncio.wait((task,), timeout=deadline - time.monotonic())
+            if not done:
+                return False
+            prepared = task.result()
+        except Exception as exc:
+            logger.warning('Chat query rendering failed: %s', type(exc).__name__)
+            return False
+        finally:
+            if not task.done():
+                task.cancel()
+        # A chat has one caption and one ACK. Never send a partial set of pages.
+        if not prepared or prepared.pages or not prepared.image or time.monotonic() >= deadline:
+            return False
+        self.image = prepared.image
+        self.expires = prepared.evidence_deadline
+        return True
+
+    def attach(self, reply):
+        if not self.image or reply.business_status != 'success':
+            return reply
+        expires = reply.evidence_deadline
+        if self.expires is not None:
+            if time.monotonic() >= self.expires:
+                return reply
+            expires = min(expires, self.expires) if expires is not None else self.expires
+        return replace(reply, image=self.image, image_commands=(chat_text(reply.text),), evidence_deadline=expires)
+
+
+def offer_query_images(registry):
+    # Only these typed tools return a captured result supported by render_prepared.
+    for name in ('song_search', 'chart_get', 'member_card_search', 'support_card_search',
+                 'catalog_info', 'event_cutoff'):
+        tool = registry[name]
+        schema = obj({**tool.schema['properties'], 'show_image': {'type': 'boolean'}}, tool.schema['required'])
+        registry[name] = replace(tool, schema=schema)
 
 
 def validate_chat_call(call,registry):
@@ -3003,6 +3068,10 @@ class ChatAgent:
                     work.entity_evidence=tuple(dict.fromkeys(inherited))
         work.chat_task.source_messages.update({row.message_id:row.timestamp_ms for row in getattr(work,'chat_additions',())})
         registry=dict(self.tools)
+        query_image = QueryImage()
+        if explicit_text and not standalone:
+            offer_query_images(registry)
+            messages[0]['content'] += '\n确需时用show_image配一图。正文独立作答，不列指令。'
         guide_lookup = GuideLookup() if work.proactive is None else None
         guide_read_allowed = guide_lookup is not None and _guide_read_allowed(user_question)
         if guide_lookup is not None:
@@ -4019,8 +4088,9 @@ class ChatAgent:
                     runtime.check(work,deadline,leases)
                     if work.chat_task.goal:
                         self.task_event(work,'result',**reply)
-                    return PreparedReply(text,parse_origin='model',processing_route='model',business_status=status,
-                                         evidence=leases,evidence_deadline=work.content_deadline if leases else None)
+                    reply = PreparedReply(text,parse_origin='model',processing_route='model',business_status=status,
+                                          evidence=leases,evidence_deadline=work.content_deadline if leases else None)
+                    return query_image.attach(reply) if not blocked and not task.turn_cancelled else reply
                 require(not final,'model_attempt_limit')
                 if final_attempt is None and not force_final:
                     candidate=uuid.uuid4().hex
@@ -4103,7 +4173,7 @@ class ChatAgent:
                                         for idx in run_indices))
                 def _exec_kwargs():
                     return dict(
-                        registry=active_registry, guide_lookup=guide_lookup, guide_read_allowed=guide_read_allowed,
+                        registry=active_registry, query_image=query_image, guide_lookup=guide_lookup, guide_read_allowed=guide_read_allowed,
                         web=web, user=user, group=group,
                         story_handles=story_handles, image_handles=image_handles, vision=vision,
                         fact_windows=fact_windows if fact_windows or story_fact and explicit_text else None,
@@ -4721,7 +4791,7 @@ class ChatAgent:
                 lines.append(f'[活动公告详情]({source_url})')
         return '\n'.join(lines), 'success'
 
-    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,guide_lookup=None,guide_read_allowed=False,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None,visible_knowledge=None,answer_server=''):
+    async def execute(self,work,call,question,site,leases,deadline,turn_deadline,*,registry=None,query_image=None,guide_lookup=None,guide_read_allowed=False,web=None,user=None,group=None,story_handles=None,image_handles=None,vision=None,meta_question=None,evidence_route='',just_card='',mechanic_server=None,activity_questions=(),activity_day=None,fact_windows=None,knowledge_cache=None,chapter_lookup=None,tool_trace=None,visible_knowledge=None,answer_server=''):
         runtime=self.runtime
 
         def rejected(result, reason=None):
@@ -4733,6 +4803,7 @@ class ChatAgent:
 
         try:
             tool,args=validate_chat_call(call,self.tools if registry is None else registry)
+            show_image = args.pop('show_image', False)
         except ModelError as exc:
             # Only model-generated call shape errors are recoverable. Never
             # echo arguments or exception text, and leave host gates fail-closed.
@@ -5206,11 +5277,21 @@ class ChatAgent:
                 output = await self.load_activity_evidence(work, tuple((region, selected) for region in regions))
                 output['answer'] = self.calendar_reply(output, '', None)[0]
             else:
+                draw = (show_image and query_image is not None and work.proactive is None
+                        and work.request.policy.natural_query == 'model' and not query_image.attempted)
+                if draw:
+                    owner_version = catalog_version(runtime.backend.query_repository().capture_catalog())
                 repository=await runtime.current_repository()
-                if work.entity_evidence:
-                    require(catalog_version(repository.capture_catalog())==work.entity_source_version,'query_source_changed')
+                if draw or work.entity_evidence:
+                    version = catalog_version(repository.capture_catalog())
+                    require(not work.entity_source_version or work.entity_source_version == version, 'query_source_changed')
                 query_text=meta_question if tool.kind=='meta' and meta_question is not None else question
                 output=await runtime.backend.gate.run(partial(execute,entity_evidence=work.entity_evidence),tool,args,chat_query_question(query_text),repository)
+                if draw and not isinstance(output, PreparedReply) and can_illustrate(tool, args, query_text, output):
+                    runtime.check(work, turn_deadline, leases)
+                    if await query_image.render(runtime.backend, output, repository, deadline):
+                        work.entity_source_version = version
+                        work.entity_owner_version = work.entity_owner_version or owner_version
                 if isinstance(output,PreparedReply):
                     output={'status':output.business_status or 'not_available','retryable':True}
                 elif tool.kind=='meta':

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from ..data import normalize
 from ..domain.model_calls import ModelError, require
 from ..domain.meta_query import MetaError, MetaQuerySpec
 from ..domain.knowledge import KnowledgeScope
@@ -361,6 +362,29 @@ class ToolOutput:
     texts: tuple[str,...]
     results: tuple
     status: str | None = None
+
+
+def can_illustrate(tool, args, question, output):
+    """An unfiltered catalog read can inform the model without sending a whole index."""
+    if len(output.results) != 1:
+        return False
+    result = output.results[0]
+    if result is None or result.status != 'success':
+        return False
+    if tool.kind == 'info':
+        # Empty event/gacha modes already require a grounded calendar request.
+        return args['kind'] in ('event', 'gacha') or (
+            args['kind'] == 'character' and bool(normalize(args['query'])))
+    if tool.kind == 'cutoff':
+        return result.cutoff is not None and not result.cutoff.request.numeric_only
+    if tool.kind not in CAPABILITIES:
+        return False
+    spec = result.spec
+    if spec.card_request is not None:
+        return spec.card_request.card_id is not None or any(spec.card_request.filters.conditions())
+    if spec.level is not None:
+        return extract_song_conditions(question).has_level
+    return bool(spec.subject or spec.song_query or spec.rarity or spec.skill_kind or normalize(spec.skill_query))
 
 
 def execute(tool,args,question,repository,*,entity_evidence:tuple[EntityEvidence,...]=()):

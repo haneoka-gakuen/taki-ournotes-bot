@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from ournotes_bot.data import Card, Chart, Skill, Song, SongRepository, SupportCard
-from ournotes_bot.application.chat_native_tools import TOOLS, execute, validate_call
+from ournotes_bot.application.chat_native_tools import TOOLS, can_illustrate, execute, validate_call
 from ournotes_bot.application.chat_tool_validation import (
     CAPABILITIES, EntityEvidence, OutcomeCode, validate_arguments,
 )
@@ -183,10 +183,27 @@ class ChatToolValidationTests(unittest.TestCase):
             with self.subTest(alias=alias):
                 if code == 'jp':
                     output = execute(tool, args, question, self.repo)
-                    self.assertEqual(output.results[0].status, "success")
+                    self.assertTrue(can_illustrate(tool, args, question, output))
                 else:
                     with self.assertRaisesRegex(ModelError, 'query_server_unsupported'):
                         execute(tool, args, question, self.repo)
+
+    def test_illustrations_require_a_grounded_subject_or_filter(self):
+        for name, args, question, expected in (
+            ('song_search', {}, '那首呢', False),
+            ('member_card_search', {'skill_query': ' '}, '今天好累', False),
+            ('support_card_search', {'page': 1}, '给我看看', False),
+            ('song_search', {'level_operator': 'gte', 'level': 1}, '那首呢', False),
+            ('song_search', {'level_operator': 'gte', 'level': 25}, '25级以上的歌曲', True),
+            ('member_card_search', {'query': '高松灯'}, '高松灯的成员卡', True),
+            ('support_card_search', {'query': '高松灯'}, '高松灯的留影卡', True),
+            ('member_card_search', {'colors': [1]}, '红色成员卡', True),
+        ):
+            with self.subTest(name=name, args=args):
+                tool = TOOLS[name]
+                output = execute(tool, args, question, self.repo)
+                self.assertEqual(output.results[0].status, 'success')
+                self.assertEqual(can_illustrate(tool, args, question, output), expected)
 
     def test_agent_source_identity_cannot_override_band_filter(self):
         self.repo.songs.append(replace(self.repo.songs[0],id=100002,title='别团的歌',titles=('别团的歌',),band='合成别团'))

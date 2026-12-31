@@ -158,8 +158,18 @@ def main():
     from ournotes_bot.query.contracts.info import InfoAnswer, InfoView, InfoRow, info_text
     from ournotes_bot.rendering.info_layout import render_info
     views = (InfoView('资料安装测试', rows=(InfoRow('完整结果', ('离线正文',), command='/查角色 1'),)),)
-    pages = render_info(InfoAnswer(info_text(views), views=views), load=lambda *a: None)
-    assert len(pages) == 1 and pages[0].image and '/查角色 1' in pages[0].text
+    answer = InfoAnswer(info_text(views), views=views)
+    pages = render_info(answer, load=lambda *a: None)
+    assert len(pages) == 1 and pages[0].image
+    assert '完整结果' in answer.text and '离线正文' in answer.text
+    assert '完整结果' in pages[0].text and '离线正文' in pages[0].text
+    assert '/查角色 1' not in answer.text and '/查角色 1' not in pages[0].text
+    assert not pages[0].choice_commands
+    choices = (InfoView('请选择', rows=(InfoRow('候选角色', command='/查角色 1', selection=True),)),)
+    choice_answer = InfoAnswer(info_text(choices), views=choices)
+    choice_pages = render_info(choice_answer, load=lambda *a: None)
+    assert len(choice_pages) == 1 and choice_pages[0].image
+    assert '/查角色 1' in choice_answer.text and '/查角色 1' in choice_pages[0].text
     print(json.dumps({"installed_version": distribution.version, "modules": len(modules),
                       "isolated": True, "network": False, "resources": True, "history": True,
                       "native_backend_ownership": True}))

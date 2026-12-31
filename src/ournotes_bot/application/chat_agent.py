@@ -4679,7 +4679,8 @@ class ChatAgent:
                 if work.proactive is not None or guide_lookup is None:
                     return rejected({'status':'tool_unregistered'})
                 if call.name == 'guide_search':
-                    return guide_lookup.search(**args), leases
+                    search = partial(guide_lookup.search, **args, deadline=deadline if guide_read_allowed else 0)
+                    return await finish_thread(search), leases
                 if not guide_read_allowed:
                     return rejected({'status':'tool_unregistered'})
                 runtime.check(work, turn_deadline, leases)

@@ -5,7 +5,10 @@ from html import escape
 from itertools import groupby
 
 from ..domain.regions import REGIONS
-from .html_sheet import HtmlSheet
+from .arena_stage import attribute_requests
+from .html_sheet import HtmlSheet, register_artwork
+from .night_assets import icon
+from .ranking_html_assets import resolve
 
 _BANDS = {1: '#3388BB', 2: '#881144', 3: '#FF7788', 4: '#AA22EE', 5: '#FFAA33'}
 _PROFILE = ('nickname', 'constellation', 'height', 'school', 'schoolClass', 'hobby',
@@ -53,21 +56,34 @@ def build_character(view, locale='zh'):
     return HtmlSheet('character', model, {}, 1440)
 
 
-def _round(entry):
+def _round(entry, attributes, all_attribute):
     if entry is None:
         return None
-    return dict(startAt=entry.start, endAt=entry.end, musicType=entry.attribute, missions=entry.missions)
+    return dict(startAt=entry.start, endAt=entry.end, musicType=entry.attribute, missions=entry.missions,
+                attributeImage=attributes.get(entry.attribute_url) or (all_attribute if entry.attribute == 99 else None))
 
 
-def build_stage(arena):
+def build_stage(arena, load=None):
     region = REGIONS[arena.region]
     if not any(b.current or b.upcoming for b in arena.bands) or arena.status == '已结束':
         return None
-    bands = [dict(id=b.band, name=escape(b.name), current=_round(b.current),
-                  next=[_round(item) for item in b.upcoming], hasRules=b.has_rules) for b in arena.bands]
+    files = {}
+    attributes = resolve(files, attribute_requests(arena), load, synchronous=True)
+    # The existing reviewed song asset is the official ALL mark as well. Do not
+    # substitute a card type, five separate colours or the original-song rule.
+    all_attribute = None
+    if any(round.attribute == 99 and not attributes.get(round.attribute_url)
+           for b in arena.bands for round in (b.current, *b.upcoming) if round):
+        mark = icon('song/assets/attr99.png', (120, 120))
+        if mark is not None:
+            with mark:
+                all_attribute = register_artwork(files, mark, source='stage')
+    bands = [dict(id=b.band, name=escape(b.name), current=_round(b.current, attributes, all_attribute),
+                  next=[_round(item, attributes, all_attribute) for item in b.upcoming], hasRules=b.has_rules)
+             for b in arena.bands]
     return HtmlSheet('stage', {
         'region': region.code, 'label': region.label, 'zone': region.zone_label,
         'offset': region.tz.utcoffset(None).total_seconds() / 3600,
         'solo': arena.solo, 'status': arena.status, 'bands': bands,
         'season': dict(season=arena.season, startAt=arena.start, endAt=arena.end),
-    }, {}, 1080, 2)
+    }, files, 1080, 2)

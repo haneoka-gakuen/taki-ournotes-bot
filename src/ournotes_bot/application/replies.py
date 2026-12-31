@@ -1323,7 +1323,14 @@ def render_prepared_inner(reply, result, repository, locale, candidate=None):
             if html_sheet.enabled():
                 capture = partial(_capture_ranking, arena=arena) if arena and arena.standings else _capture
                 options.update(capture=capture, art=_art_bytes, locale=locale)
-            rendered = render_info(answer, load=visual_asset, **options)
+            load = visual_asset
+            if len(answer.views) == 1 and arena and arena.standings is None and not arena.rosters:
+                # Stage marks are optional. Keep both renderers within the original zero-download budget.
+                from ..visuals import cached_visual_asset
+                load = cached_visual_asset
+                if 'art' in options:
+                    options['art'] = partial(cached_visual_asset, encoded=True)
+            rendered = render_info(answer, load=load, **options)
             for page in rendered:
                 page_reply = PreparedReply(page.text, page.image, complete_text=True, keep_text_lines=True)
                 commands = page.choice_commands

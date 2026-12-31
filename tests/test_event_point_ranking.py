@@ -76,6 +76,25 @@ class EventPointRankingTests(unittest.TestCase):
                 payload=frame(region); payload['rows'][0]['point']=bad
                 self.assertIsNone(decode_point_board(payload,e).score(1))
 
+    def test_additive_exact_pt_standalone_and_position_compatibility(self):
+        event = decode_event(event_row(), 'jp')
+        data = frame('jp')
+        data['rows'] = [
+            dict(rank=1, position=1, point=0, pointExact=None),
+            dict(rank=1, position=2, point=0, pointExact='0'),
+            dict(rank=3, position=3, point=0, pointExact='9007199254740993'),
+            dict(rank=4, point=8),
+        ]
+        board = decode_point_board(data, event)
+        self.assertEqual(board.scores, (None, 0, 9007199254740993, 8))
+        self.assertEqual(board.display_ranks, (1, 1, 3, 4))
+        self.assertEqual(board.value_states, ('null', 'value', 'value', 'value'))
+        data['rows'][0]['pointExact'] = 'invalid'
+        self.assertEqual(decode_point_board(data, event).value_states[0], 'invalid')
+        data['rows'][1]['position'] = 1
+        with self.assertRaises(SourceError):
+            decode_point_board(data, event)
+
     def test_command_and_source_actual_route_all_four_regions(self):
         with tempfile.TemporaryDirectory() as cache:
             urls=[]
@@ -243,6 +262,44 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertTrue(uri.path.endswith('/points/timeline'))
             page = dict(samples=[], nextBefore=None)
         return 200, json.dumps(page).encode(), {}
+
+    def test_additive_exact_pt_live_adapter_and_command(self):
+        client = self.repo.public_queries
+        serve = client.fetch
+        def new_dto(url, limit, timeout):
+            status, body, headers = serve(url, limit, timeout)
+            data = json.loads(body)
+            if '/points/ranking?' in url:
+                data['rows'][0].update(position=1, point=0, pointExact=None)
+                data['rows'][1].update(position=2, rank=1, point=0, pointExact='0')
+                data['rows'][2].update(position=3, point=0, pointExact='9007199254740993')
+            if '/points/search?' in url:
+                data['row'].update(position=2, rank=1, point=0, pointExact='0')
+            return status, json.dumps(data).encode(), headers
+        client.fetch = new_dto
+        rows = client.event_point_page(self.current, 1, self.source.deadline())
+        self.assertEqual([(r.position,r.rank,r.value) for r in rows[:3]],
+                         [(1,1,None),(2,1,0),(3,3,9007199254740993)])
+        player = client.event_point_player(self.current, '8000000001', self.source.deadline())
+        self.assertIsNone(player.position)
+        self.assertEqual((player.rank,player.value),(1,0))
+        result = resolve_command('/查榜线 PT 多档 T1 T2 T3', self.repo).cutoff
+        self.assertEqual([line.score for line in result.point_board.lines], [None,0,9007199254740993])
+
+    def test_additive_exact_pt_bad_position_fails_closed(self):
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        client = self.repo.public_queries
+        serve = client.fetch
+        for change in ({'position':2},{'position':True},{'pointExact':False},{'pointExact':'invalid'}):
+            def malformed(url, limit, timeout):
+                status, body, headers = serve(url, limit, timeout)
+                data = json.loads(body)
+                data['rows'][0].update(change)
+                return status,json.dumps(data).encode(),headers
+            client.cache.clear()
+            client.fetch = malformed
+            with self.subTest(change=change), self.assertRaises(PublicQueryError):
+                client.event_point_page(self.current, 1, self.source.deadline())
 
     def test_refresh_expired_pt_page_even_within_local_cache_lifetime(self):
         client = self.repo.public_queries
@@ -584,7 +641,8 @@ class CombinedPointsTests(unittest.TestCase):
 
     def test_pt_empty_experiment_samples_do_not_suppress_public_history(self):
         self.point_history({1: [(-60000, 18000), (-120000, 15000)]})
-        self.repo.point_experiment = SimpleNamespace(history=lambda *_: {1: ({NOW-30000: None}, {})})
+        from ournotes_bot.domain.point_lines import RecordedPoints
+        self.repo.point_experiment = SimpleNamespace(history=lambda *_: {1: RecordedPoints({NOW-30000: None}, {})})
         answer = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff
         self.assertEqual(answer.point_board.lines[0].score, 19999)
         samples = dict(answer.point_board.lines[0].samples)
@@ -973,6 +1031,624 @@ class CombinedPointsTests(unittest.TestCase):
         block, = answer.sections[0].measurement.blocks
         self.assertEqual([row[2] for row in block.rows], ['0'])
 
+    def _store_pt_pages(self, root, observations):
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        self.current = replace(self.current, start_ms=NOW-3*60*60_000)
+        store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+        self.assertTrue(store.bind(self.current))
+        for offset, first, score, missing in observations:
+            stamp = NOW+round(offset*60_000)
+            page = [SimpleNamespace(profile=str(8000000000+p+(10000 if p == 1 and missing else 0)),
+                                    position=p, rank=p, value=score if p == 1 else 10000-p,
+                                    observed_ms=stamp)
+                    for p in range(first, first+100)]
+            store.record(self.current, {}, [(first, page)])
+        return store
+
+    def test_private_history_entrypoint_no_legacy_mix(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        end_row = [0, 1, 1, '19999']
+
+        def fetch(q, deadline):
+            self.assertEqual(q['uids'], ['8000000001'])
+            self.assertEqual(q['region'], 'jp')
+            return {k:q[k] for k in ('version','region','eventId','startAtMs','endAtMs','throughMs')} | dict(
+                finalAtMs=q['endAtMs']+300000,fromMs=q['fromMs'],watermark=2,nextCursor=None,frames=[
+                    dict(seq=1,observedAtMs=NOW-5000,status='complete',rowCount=100,identityCount=100,rows=[[0,1,1,'19000']]),
+                    dict(seq=2,observedAtMs=NOW,status='complete',rowCount=100,identityCount=100,rows=[end_row])])
+        self.repo.pt_history=PtHistoryReader('https://example.invalid','a'*32,{'jp'},fetch=fetch)
+        self.repo.point_experiment=Mock()
+        answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
+        self.assertEqual(answer.status,'success',answer.text)
+        self.assertEqual(answer.sections[0].measurement.dots,((NOW,999),))
+        self.repo.point_experiment.frames.assert_not_called()
+        self.assertFalse(any('/timeline' in p for p in self.calls))
+        for end_row in ([0, 1, 1, '19800'], [0, 2, 1, '19999'], [0, 2, 2, '19800']):
+            with self.subTest(end_row=end_row):
+                answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+                self.assertEqual(answer.status, 'no_history', answer.text)
+                self.repo.point_experiment.frames.assert_not_called()
+        self.repo.pt_history._fetch=Mock(side_effect=PublicQueryError('rate_limited','来源限流，请稍后重试。'))
+        answer=resolve_command('/查榜线 PT 稼动 T1 1小时',self.repo).watch
+        self.assertEqual(answer.status,'rate_limited')
+        self.repo.point_experiment.frames.assert_not_called()
+
+    def test_private_history_truncated_chunk_stops_without_retry_or_legacy(self):
+        from http.client import HTTPResponse
+        from io import BytesIO
+        from unittest.mock import patch
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+
+        sock = Mock()
+        sock.makefile.return_value = BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n')
+        response = HTTPResponse(sock)
+        response.begin()
+        self.repo.pt_history = PtHistoryReader('https://example.invalid', 'a'*32, {'jp'})
+        self.repo.point_experiment = Mock()
+        with patch('ournotes_bot.sources.haneoka.pt_history.build_opener') as opener:
+            opener.return_value.open.return_value = response
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+            opener.return_value.open.assert_called_once()
+        self.repo.point_experiment.frames.assert_not_called()
+
+    def test_pt_race_requires_history_beyond_current_uids(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-110, 1, 18000, True), (-80, 1, 18500, True), (-45, 1, 19000, True)])
+            fetch = Mock()
+            self.repo.pt_history = PtHistoryReader('https://example.invalid', 'a'*32, {'jp'}, fetch=fetch)
+            for window, count in (('12/29 13:00-14:00', 10), ('-a', 11), ('全部', 11)):
+                with self.subTest(window=window):
+                    answer = resolve_command('/查榜线 PT 竞速 ' + window, self.repo).watch
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertEqual(len(answer.sections[0].measurement.blocks[0].rows), count)
+                    fetch.assert_not_called()
+
+    def test_private_history_unsupported_commands_keep_basic_legacy(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+        self.repo.pt_history = PtHistoryReader('https://example.invalid','a'*32,{'jp'},fetch=Mock())
+        answer = resolve_command('/查榜线 PT 查岗 T1', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.repo.pt_history._fetch.assert_not_called()
+        resolve_command('/查榜线 PT 稼动 T101 1小时', self.repo)
+        self.repo.pt_history._fetch.assert_not_called()
+
+    def test_missing_target_in_observed_page_breaks_pt_rest(self):
+        offsets = (-30, -25, -20, -15, -12.5, -10, -5)
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(o, 1, 19999, o == -12.5) for o in offsets])
+            answer = resolve_command('/查榜线 PT 查睡觉 T1 25分', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            data = answer.sections[0].measurement
+            self.assertEqual(dict(data.metrics)['未变时段'], '0')
+            self.assertEqual(len(data.paths), 2)
+            self.assertEqual(data.rows, ())
+
+    def test_missing_target_in_observed_page_breaks_pt_activity(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-10, 1, 19000, False), (-5, 1, 19500, True)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            data = answer.sections[0].measurement
+            self.assertEqual(dict(data.metrics)['变化次数'], '暂无')
+            self.assertEqual(dict(data.metrics)['PT 净变化'], '暂无')
+            self.assertEqual(data.rows, ())
+            self.assertEqual(data.dots, ())
+
+    def test_pt_conflicting_same_timestamp_is_not_a_measured_pair(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-10, 1, 19000, False), (-10, 1, 18500, False),
+                                               (-10, 1, 19000, False), (-5, 1, 19500, False)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            data = answer.sections[0].measurement
+            self.assertEqual(dict(data.metrics)['变化次数'], '1')
+            self.assertEqual(dict(data.metrics)['PT 净变化'], '+499')
+            self.assertEqual(data.dots, ((NOW, 499),))
+            # Conflicts stay isolated even if the first observation is replayed.
+            self.assertNotIn(b'8000000001', store.path.read_bytes())
+
+    def test_pt_unrelated_page_does_not_break_valid_target_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-5, 1, 19000, False), (-2.5, 101, None, False)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].measurement.dots, ((NOW, 999),))
+
+    def test_pt_old_page_rotation_after_promotion_does_not_break_activity(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-5, 1, 19000, False), (-10/3, 101, None, False)])
+            old_page = [SimpleNamespace(profile=str(8000000001 if p == 101 else 8000000000+p),
+                                        position=p, rank=p, value=10000-p, observed_ms=NOW-1400000)
+                        for p in range(101, 201)]
+            store.record(self.current, {}, [(101, old_page)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertIn((NOW, 999), answer.sections[0].measurement.dots)
+
+    def test_pt_conflicting_current_sample_does_not_resurrect_archived_score(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-5, 1, 19000, False), (0, 1, 19999, False),
+                                        (0, 1, 19800, False)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_pt_dated_rest_ignores_later_correction(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(o, 1, 20000, False) for o in range(-110, -79, 5)])
+            for command in ('查睡觉 T1 25分', '稼动 T1', 'T1vsT2', '竞速'):
+                with self.subTest(command=command):
+                    answer = resolve_command('/查榜线 PT '+command+' 12/29 13:00-14:00', self.repo).watch
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertEqual(answer.sections[0].observed, NOW-80*60_000)
+                    if command.startswith('查睡觉'):
+                        self.assertEqual(dict(answer.sections[0].measurement.metrics)['未变时段'], '1')
+
+    def test_pt_legacy_store_and_identical_page_replay(self):
+        import sqlite3
+        from contextlib import closing
+        from dataclasses import replace
+        from ournotes_bot.domain.player_watch import Entry
+
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-5, 1, 19000, False), (-5, 1, 19000, False)])
+            uid = '8000000001'
+            target = {uid: Entry(1, 1, 19999, '玩家1')}
+            with closing(sqlite3.connect(store.path)) as db, db:
+                self.assertEqual(db.execute('SELECT count(*) FROM players').fetchone()[0], 1)
+                self.assertEqual(db.execute('SELECT count(*) FROM player_conflicts').fetchone()[0], 0)
+                # Emulate the previously shipped schema; old rows and salt survive.
+                db.execute('DROP TABLE player_conflicts')
+                original = db.execute('SELECT * FROM players').fetchall()
+                salt = db.execute('SELECT * FROM salt').fetchall()
+            old = store.frames(self.current, target, NOW)
+            self.assertEqual(old[0].rows[uid].score, 19000)
+            self.assertFalse(old[0].unreliable)
+            self.assertTrue(store.bind(self.current))
+            with closing(sqlite3.connect(store.path)) as db:
+                self.assertEqual(db.execute('SELECT * FROM players').fetchall(), original)
+                self.assertEqual(db.execute('SELECT * FROM salt').fetchall(), salt)
+            for foreign in (replace(self.current, server='tw'), replace(self.current, event_id='11'),
+                            replace(self.current, start_ms=self.current.start_ms-1)):
+                self.assertFalse(store.bind(foreign))
+                self.assertEqual(store.frames(foreign, target, NOW), [])
+            self.assertEqual(store.frames(self.current, target, NOW, start=NOW-1000), [])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.sections[0].measurement.dots, ((NOW, 999),))
+
+    def test_pt_other_page_can_identify_player_at_same_observation(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-5, 1, 19000, True)])
+            stamp = NOW-5*60_000
+            page = [SimpleNamespace(profile='8000000001' if p == 101 else str(8000000000+p),
+                                    position=p, rank=p, value=19000 if p == 101 else 10000-p,
+                                    observed_ms=stamp)
+                    for p in range(101, 201)]
+            store.record(self.current, {}, [(101, page)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.sections[0].measurement.dots, ((NOW, 999),))
+
+    def test_pt_signed_endpoint_correction_remains_a_discontinuity(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_pages(root, [(-10, 1, 20000, False), (-5, 1, 19995, False),
+                                        (0, 1, 19999, False)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].measurement.dots, ((NOW, 4),))
+
+    def test_pt_single_local_sample_does_not_hide_public_hourly_history(self):
+        self.point_history({1: [(-300000, 19800), (-3600000, 17999)]})
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            store.record(self.current, {1: (NOW-300_000, 19800)})
+            answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertIn('+2,000', answer.text)
+
+    def test_pt_hourly_without_any_interval_is_not_success(self):
+        answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_pt_hourly_real_zero_is_a_measurement(self):
+        self.point_history({1: [(-3600000, 19999)]})
+        answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(answer.sections[0].measurement.blocks[0].rows[0][0], '0')
+
+    def test_pt_local_and_public_disagree_at_same_timestamp(self):
+        self.point_history({1: [(-300000, 19700), (-3600000, 17999)]})
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            store.record(self.current, {1: (NOW-300_000, 19800)})
+            board = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board
+            self.assertIsNone(dict(board.lines[0].samples)[NOW-300_000])
+            answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+
+            dated = resolve_command('/查榜线 PT 时速表 12/29 14:01-15:02', self.repo).watch
+            self.assertEqual(dated.status, 'no_history', dated.text)
+
+    def test_pt_custom_hourly_checks_continuity_per_position(self):
+        hour = 3_600_000
+        self.point_history({
+            1: [(-hour, 18000), (-2*hour, 19000)],
+            2: [(-2*hour, 10000)],
+            3: [(-hour, 19997), (-2*hour, 19997)],
+            10: [(-hour, 18990), (-2*hour, 17990)],
+        })
+        answer = resolve_command('/查榜线 PT 时速表 2小时', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(answer.sections[0].measurement.blocks[0].rows[0], ('—', '—', '0', '+1,000'))
+
+    def test_local_pt_ties_require_matching_known_slots_at_the_same_instant(self):
+        def fetch(*args):
+            status, body, headers = self.fetch(*args)
+            data = json.loads(body)
+            data['rows'][1].update(rank=1, point=19999)
+            return status, json.dumps(data).encode(), headers
+
+        self.repo.public_queries.fetch = fetch
+        for swap in (False, True):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as root:
+                store = self._store_pt_pages(root, [(-5, 1, 19000, False)])
+                page = self.repo.public_queries.event_point_page(self.current, 1, self.source.deadline())
+                rows = [SimpleNamespace(profile=row.profile, position=row.position, rank=row.rank,
+                                        value=row.value, observed_ms=NOW) for row in page]
+                if swap:
+                    rows[0].profile, rows[1].profile = rows[1].profile, rows[0].profile
+                store.record(self.current, {}, [(1, rows)])
+                for command in ('稼动 T1 1小时', '竞速 -a'):
+                    answer = resolve_command('/查榜线 PT ' + command, self.repo).watch
+                    self.assertEqual(answer.status, 'no_history' if swap else 'success', answer.text)
+
+    def test_current_pt_slot_conflict_is_not_a_flat_interval(self):
+        for occupant in ('aligned', 'missing', 'different'):
+            with self.subTest(occupant=occupant), tempfile.TemporaryDirectory() as root:
+                store = self._store_pt_pages(root, [])
+                page = self.repo.public_queries.event_point_page(self.current, 1, self.source.deadline())
+                for offset in range(-30, 1, 5):
+                    rows = [SimpleNamespace(profile=row.profile, position=row.position, rank=row.rank,
+                                            value=row.value, observed_ms=NOW+offset*60_000) for row in page]
+                    if offset == 0 and occupant != 'aligned':
+                        rows[0].profile = '8000010001' if occupant == 'different' else None
+                    store.record(self.current, {}, [(1, rows)])
+                for command in ('查睡觉 T1 25分', '竞速 -a', '稼动 T1 1小时'):
+                    answer = resolve_command('/查榜线 PT ' + command, self.repo).watch
+                    expected = 'no_history' if occupant == 'different' else 'success'
+                    self.assertEqual(answer.status, expected, answer.text)
+
+    def test_pt_mixed_timestamp_page_is_never_stored_as_one_frame(self):
+        from ournotes_bot.domain.player_watch import Entry
+
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            uid = '8000000001'
+            page = [SimpleNamespace(profile=uid, position=1, rank=1, value=19000, observed_ms=NOW-300_000),
+                    SimpleNamespace(profile='8000000002', position=2, rank=2, value=10000, observed_ms=NOW-299_000)]
+            store.record(self.current, {}, [(1, page)])
+            self.assertEqual(store.frames(self.current, {uid: Entry(1, 1, 19999, None)}, NOW), [])
+
+    def test_pt_historical_race_disputed_endpoint_not_used(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.player_watch import Entry, Frame
+
+        uid = '8000000001'
+        self.current = replace(self.current, start_ms=NOW-3*60*60_000)
+        frames = [Frame(NOW-110*60_000, {uid: Entry(1, 1, 19000, None)}, False),
+                  Frame(NOW-80*60_000, {uid: Entry(1, 1, 19900, None)}, False, unreliable=True)]
+        self.repo.point_experiment = SimpleNamespace(frames=lambda *a, **k: frames)
+        answer = resolve_command('/查榜线 PT 竞速 12/29 13:00-14:00', self.repo).watch
+        self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_pt_local_public_timeline_after_current_window_not_used(self):
+        self.point_history({1: [(0, 19999), (-3600000, 17999)]})
+        client = self.repo.public_queries
+        serve = client.fetch
+
+        def older_window(url, limit, timeout):
+            status, body, headers = serve(url, limit, timeout)
+            if '/points/ranking?' in url:
+                page = json.loads(body)
+                page.update(observedAtMs=NOW-300_000, fetchedAtMs=NOW-300_000)
+                body = json.dumps(page).encode()
+            return status, body, headers
+
+        client.fetch = older_window
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            store.record(self.current, {1: (NOW-300000, 19999)})
+            board = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board
+            self.assertEqual(board.lines[0].observed, NOW-300000)
+            self.assertNotIn(NOW, dict(board.lines[0].samples))
+
+    def test_pt_two_recent_local_points_do_not_hide_hourly_history(self):
+        self.point_history({1: [(-1800000, 19000), (-3600000, 18000)]})
+        fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            store.record(self.current, {1: (NOW-300_000, 19850)})
+            store.record(self.current, {1: (NOW, 19999)})
+            board = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board
+            self.assertEqual(board.lines[0].speed, 1999)
+            self.assertIn((NOW-1_800_000, 19000), board.lines[0].samples)
+            self.assertEqual(sum('/points/timeline?' in call.args[0] for call in fetch.call_args_list), 1)
+
+    def test_pt_local_hour_does_not_hide_day_history_when_day_is_available(self):
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        hour = 3_600_000
+        self.point_history({1: [(-i*hour, 19999-300*i) for i in range(3, 25)]})
+        self.current = replace(self.current, start_ms=NOW-48*hour)
+        fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)
+        with tempfile.TemporaryDirectory() as root:
+            store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+            self.assertTrue(store.bind(self.current))
+            for i in (2, 1, 0):
+                store.record(self.current, {1: (NOW-i*hour, 19999-300*i)})
+            line = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines[0]
+            self.assertEqual(line.speed, 300)
+            self.assertEqual(line.gain, 7200)
+            self.assertEqual(sum('/points/timeline?' in call.args[0] for call in fetch.call_args_list), 1)
+
+    def test_pt_local_missing_value_can_be_confirmed_by_public_history(self):
+        self.point_history({1: [(-1800000, 19000), (-3600000, 18000)]})
+        fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            for offset, score in ((-3600000, 18000), (-1800000, None), (0, 19999)):
+                store.record(self.current, {1: (NOW+offset, score)})
+            line = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines[0]
+            self.assertEqual(sum('/points/timeline?' in call.args[0] for call in fetch.call_args_list), 1)
+            self.assertEqual(dict(line.samples)[NOW-1800000], 19000)
+            self.assertEqual(line.speed, 1999)
+
+    def test_pt_continuous_local_hour_can_avoid_extra_public_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            for offset in (-3_600_000, -1_800_000, 0):
+                store.record(self.current, {1: (NOW+offset, 19999)})
+            line = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines[0]
+            self.assertEqual(line.speed, 0)
+            self.assertFalse(any(path.endswith('/timeline') for path in self.calls))
+
+    def test_pt_historical_race_finishes_at_last_top_page_not_deep_page(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-110, 1, 19000, False), (-80, 1, 19500, False)])
+
+            def deep(offset, present):
+                stamp = NOW+offset*60_000
+                return [SimpleNamespace(profile='8000000001' if p == 101 and present else str(8000000000+p),
+                                        position=p, rank=p, value=9000-p, observed_ms=stamp)
+                        for p in range(101, 201)]
+
+            # A historical sighting makes page 101 relevant, but its later
+            # lone poll is not a new top-ten board.
+            store.record(self.current, {}, [(101, deep(-100, True)), (101, deep(-70, False))])
+            answer = resolve_command('/查榜线 PT 竞速 12/29 13:00-14:00', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].observed, NOW-80*60_000)
+            # Even with a valid deep page, a disputed latest top page must not
+            # be silently replaced by the previous valid top observation.
+            first = [SimpleNamespace(profile=str(8000000000+p), position=p, rank=p,
+                                     value=19400 if p == 1 else 10000-p, observed_ms=NOW-80*60_000)
+                     for p in range(1, 101)]
+            store.record(self.current, {}, [(1, first)])
+            self.repo.public_queries.cache.clear()
+            answer = resolve_command('/查榜线 PT 竞速 12/29 13:00-14:00', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_pt_disputed_fixed_rank_cannot_be_revived_by_public_timeline(self):
+        self.point_history({1: [(-1800000, 19000), (-3600000, 18000)]})
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-60, 1, 18000, False), (-30, 1, 19000, False),
+                                               (-30, 1, 19500, False)])
+            for offset, score in ((-3600000, 18000), (-1800000, 19000), (0, 19999)):
+                store.record(self.current, {1: (NOW+offset, score)})
+            line = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines[0]
+            self.assertIsNone(dict(line.samples)[NOW-1800000])
+            self.assertIsNone(line.speed)
+
+    def test_pt_trial_only_same_time_dispute_is_not_a_score(self):
+        self.point_history({10000: [(-1800000, 9000), (-3600000, 8000)]})
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+            for offset, score in ((-3600000, 8000), (-1800000, 9000), (-1800000, 9500), (0, 10000)):
+                store.record(self.current, {10000: (NOW+offset, score)})
+            line = resolve_command('/查榜线 PT 单档 T10000', self.repo).cutoff.point_board.lines[0]
+            self.assertIsNone(dict(line.samples)[NOW-1800000])
+            self.assertIsNone(line.speed)
+
+    def test_pt_only_disputed_fixed_position_is_masked_and_zero_is_retained(self):
+        self.point_history({1: [(-1800000, 19000), (-3600000, 18000)],
+                            2: [(-1800000, 0), (-3600000, 0)]})
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [])
+
+            def page(offset, score, second):
+                return [SimpleNamespace(profile=str(8000000000+p), position=p, rank=p,
+                                        value=score if p == 1 else second if p == 2 else 0,
+                                        observed_ms=NOW+offset) for p in range(1, 101)]
+
+            store.record(self.current, {1: (NOW-3600000, 18000), 2: (NOW-3600000, 0)},
+                         [(1, page(-3600000, 18000, 0))])
+            store.record(self.current, {1: (NOW-1800000, 19000), 2: (NOW-1800000, 0)},
+                         [(1, page(-1800000, 19000, 0))])
+            store.record(self.current, {1: (NOW-1800000, 19500), 2: (NOW-1800000, None)},
+                         [(1, page(-1800000, 19500, None))])
+            lines = resolve_command('/查榜线 PT 多档 T1 T2', self.repo).cutoff.point_board.lines
+            self.assertIsNone(dict(lines[0].samples)[NOW-1800000])
+            self.assertIsNone(lines[0].speed)
+            self.assertEqual(dict(lines[1].samples)[NOW-1800000], 0)
+            self.assertEqual(lines[1].speed, 19998)
+
+    def test_pt_short_event_with_known_start_needs_no_impossible_hour(self):
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        self.current = replace(self.current, start_ms=NOW-20*60_000)
+        fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)
+        with tempfile.TemporaryDirectory() as root:
+            store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+            self.assertTrue(store.bind(self.current))
+            for offset, score in ((-19, 18000), (-10, 19000), (0, 19999)):
+                store.record(self.current, {1: (NOW+offset*60_000, score)})
+            line = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines[0]
+            self.assertIsNone(line.speed)
+            self.assertEqual(len(line.samples), 3)
+            self.assertFalse(any('/points/timeline?' in call.args[0] for call in fetch.call_args_list))
+
+    def test_pt_dispute_keeps_original_forecast_and_breaks_new_fit(self):
+        import sqlite3
+        from contextlib import closing
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        hour = 3_600_000
+        self.current = replace(self.current, start_ms=NOW-48*hour)
+        with tempfile.TemporaryDirectory() as root:
+            store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+            self.assertTrue(store.bind(self.current))
+            for i in range(25, 0, -1):
+                store.record(self.current, {1: (NOW-i*hour, 19999-300*i)})
+            raw = lambda db: db.execute('SELECT * FROM trials WHERE position=1 AND observed=?',
+                                         (NOW-hour,)).fetchone()
+            with closing(sqlite3.connect(store.path)) as db:
+                original = raw(db)
+                self.assertIsNotNone(original[4])
+            store.record(self.current, {1: (NOW-hour, 19700)})
+            store.record(self.current, {1: (NOW, 19999)})
+            history = store.history(self.current, {1: NOW})[1]
+            self.assertIsNone(history.samples[NOW-hour])
+            self.assertIn(NOW-hour, history.decisions)
+            self.assertNotIn(NOW, history.decisions)
+            with closing(sqlite3.connect(store.path)) as db:
+                self.assertEqual(raw(db), original)
+
+    def test_pt_watch_scope_and_sleep_threshold_use_event_units(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.player_watch import Entry, Frame
+        from ournotes_bot.rendering.player_watch import build_watch
+
+        minute = 60_000
+        uid = '8000000001'
+        self.current = replace(self.current, start_ms=NOW-3*1440*minute)
+        # A confirmed plateau older than 24h distinguishes an entire event
+        # from a one-day window. No missing time is counted.
+        frames = [Frame(NOW-(1500-i)*minute, {uid: Entry(1, 1, 19000, '玩家1')}, False)
+                  for i in range(0, 31, 5)]
+        frames += [Frame(NOW-i*minute, {uid: Entry(1, 1, 19999, '玩家1')}, False)
+                   for i in (10, 5)]
+        store = self.repo.point_experiment = SimpleNamespace(frames=Mock(side_effect=
+            lambda event, rows, end, *, start, include_all, top_endpoint, current_at:
+                [f for f in frames if start <= f.stamp <= end]))
+        answer = resolve_command('/查榜线 PT 查睡觉 T1 25分', self.repo).watch
+        self.assertEqual(answer.status, 'success', answer.text)
+        self.assertEqual(store.frames.call_args.kwargs['start'], self.current.start_ms)
+        self.assertEqual(answer.filter_label, 'PT 持平超过 25 分钟')
+        row = answer.sections[0]
+        self.assertEqual(row.measurement.metrics[0][1], '1')
+        sheet = build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={})
+        self.assertEqual(sheet.model['sections'][0]['metrics'][0], ('PT 持平超过 25 分钟', '1 段'))
+        answer = resolve_command('/查榜线 PT 稼动 T1 3小时 最近2次', self.repo).watch
+        self.assertEqual(answer.filter_label, '近 3 小时　最近 2 次')
+        self.assertEqual(store.frames.call_args.kwargs['start'], NOW-180*minute)
+
+        answer = resolve_command('/查榜线 PT 查岗 T1', self.repo).watch
+        block = answer.sections[0].measurement.blocks[0]
+        self.assertEqual(block.title, '观测变化')
+        self.assertEqual(block.columns, ('时段', '涨分次数', '平均间隔', '平均变化 PT'))
+        self.assertEqual(block.rows[0], ('近 1 小时', '0', '—', '—'))
+        self.assertEqual(block.rows[-1], ('本期', '0', '—', '—'))
+        self.assertNotRegex(answer.text, 'AP|赛季|·|•')
+
+    def _store_pt_observations(self, root, observations, *, minutes=180):
+        from dataclasses import replace
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        minute = 60_000
+        self.current = replace(self.current, start_ms=NOW-minutes*minute)
+        store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+        self.assertTrue(store.bind(self.current))
+        for offset, scores in observations:
+            page = [SimpleNamespace(profile=str(8000000000+p), position=p, rank=p,
+                                    value=score, observed_ms=NOW+offset*minute)
+                    for p, score in enumerate(scores, 1)]
+            store.record(self.current, {}, [(1, page)])
+        store.frames = Mock(wraps=store.frames)
+        return store
+
+    def test_whole_event_rest_beyond_private_window_preserves_zero_and_strict_threshold(self):
+        from ournotes_bot.sources.haneoka.pt_history import PtHistoryReader
+
+        fetch = Mock()
+        self.repo.pt_history = PtHistoryReader('https://example.invalid', 'a'*32, {'jp'}, fetch=fetch)
+        with tempfile.TemporaryDirectory() as root:
+            # A 30-minute zero plateau before the 72-hour private window counts.
+            # The recent plateau lasts exactly 25 minutes and does not count.
+            observations = [(offset, (0,)) for offset in range(-4500, -4469, 5)]
+            observations += [(offset, (19999,)) for offset in range(-25, 0, 5)]
+            store = self._store_pt_observations(root, observations, minutes=4*1440)
+            answer = resolve_command('/查榜线 PT 查睡觉 T1 25分', self.repo).watch
+            fetch.assert_not_called()
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(store.frames.call_args.kwargs['start'], self.current.start_ms)
+            self.assertEqual(answer.sections[0].measurement.rows, (('12/26', '12:01:40–12:31:40', '0:30:00'),))
+
+    def test_dated_pt_window_isolated_from_later_correction(self):
+        from ournotes_bot.rendering.player_watch import build_watch
+
+        # JP local 13:11:40–13:41:40: confirmed plateau. At 15:01:40
+        # the current T1 is corrected from 20,000 to 19,999 PT.
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_observations(root, [
+                (offset, (20000, 19000+i)) for i, offset in enumerate(range(-110, -79, 5))])
+            past = NOW-80*60_000
+            for command in ('查睡觉 T1 25分', '稼动 T1', 'T1vsT2', '竞速'):
+                with self.subTest(command=command):
+                    answer = resolve_command('/查榜线 PT '+command+' 12/29 13:00-14:00', self.repo).watch
+                    self.assertEqual(answer.status, 'success', answer.text)
+                    self.assertEqual(answer.sections[0].observed, past)
+                    self.assertEqual(store.frames.call_args.kwargs['include_all'], command == '竞速')
+                    if command != '竞速':
+                        self.assertEqual(answer.sections[0].entry.score, 20000)
+                    if command.startswith('查睡觉'):
+                        self.assertEqual(answer.sections[0].measurement.metrics[0][1], '1')
+                        model = build_watch(answer, catalogs=({}, {}), assets={}, load=None, thumbnails={}).model
+                        self.assertEqual(model['sections'][0]['metrics'][0], ('PT 持平超过 25 分钟', '1 段'))
+
+    def test_current_pt_correction_and_same_timestamp_confirmation(self):
+        # The correction within the requested window discards the older
+        # 20,000 sample. The identical archived/live endpoint is counted once.
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [
+                (-10, (20000,)), (-5, (19995,)), (0, (19999,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].observed, NOW)
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['变化次数'], '1')
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['PT 净变化'], '+4')
+        # A disagreement at the same timestamp is still a discontinuity.
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [
+                (-10, (19990,)), (-5, (19995,)), (0, (19998,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
+
+    def test_current_pt_window_appends_unarchived_latest_sample(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._store_pt_observations(root, [(-5, (19995,))])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertEqual(answer.sections[0].observed, NOW)
+            self.assertEqual(dict(answer.sections[0].measurement.metrics)['PT 净变化'], '+4')
+
     def test_sampling_rotates_and_tracks_identity_instead_of_position(self):
         from ournotes_bot.application.point_sampling import PointSampler
         from ournotes_bot.sources.point_experiment import PointExperiment
@@ -991,12 +1667,15 @@ class CombinedPointsTests(unittest.TestCase):
                 result = resolve_command('/查榜线 '+action, self.repo).watch
                 self.assertEqual(result.sections[0].profile, '8000000002')
                 self.assertEqual(result.sections[0].records[0].delta, 301)
-            for action in ('查睡眠 T1', '稼动 T2', 'PT 分速表', 'PT 时速表', 'T1vsT2', '竞速', 'PT 人数',
+            for action in ('查睡眠 T1', '稼动 T2', 'PT 分速表', 'T1vsT2', '竞速', 'PT 人数',
                            'PT 单档 T10 历史', 'PT id10 查岗 T10'):
                 result = resolve_command('/查榜线 '+action, self.repo).watch
                 self.assertEqual(result.status, 'success', (action, result.text))
                 self.assertIn('PT', result.text)
                 self.assertNotRegex(result.text, '赛季|AP|·|•')
+            # Only five minutes of actual observations: no valid hourly rate.
+            answer = resolve_command('/查榜线 PT 时速表', self.repo).watch
+            self.assertEqual(answer.status, 'no_history', answer.text)
 
 
 if __name__=='__main__':unittest.main()

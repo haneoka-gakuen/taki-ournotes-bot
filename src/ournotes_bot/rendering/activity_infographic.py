@@ -1,5 +1,6 @@
 # L3: Regional, single-image activity guide, including verified scoreless previews.
 import logging
+from hashlib import sha256
 
 from ..domain.activity_guide import (
     MEMBER, SUPPORT, bonus_levels, formations, full_bonus_targets, guide_tracks,
@@ -11,7 +12,7 @@ from ..domain.trial_route import trial_steps
 from .guide_canvas import GOLD, InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
 from .guide_rewards import missions, rewards, shop, special_rewards, stickers
 from .haneoka_theme import font, lines
-from .image_output import encode_image, reclaim_after_render
+from .image_output import encode_image, reclaim_after_render, reclaim_canvas
 from .song_art import LINE, NIGHT, SOFT, TEXT, attribute, band_mark, fit, mark, wash
 
 logger = logging.getLogger(__name__)
@@ -190,19 +191,15 @@ def _bonus_rows(c):
                     c.draw_card(details, x, y, width, height, f'#{entry.id}')
         else:
             center = 380 if all(roles.values()) else 190 if roles[MEMBER] else 530
-            if target[0] in ('band-all', 'attribute-all'):
+            if target[0] == 'attribute-all':
+                # full_bonus_targets proves the complete, unconstrained axis
+                # and equal full rank curves. Use the existing game ALL mark.
+                c.attribute_mark(99, center-34, cy, 68)
+            elif target[0] == 'band-all':
                 for j, entry in enumerate(sorted(roles[MEMBER] or roles[SUPPORT], key=lambda row: row.id)):
                     cx = center+(j-2)*(130 if all(roles.values()) else 56)
-                    if target[0] == 'band-all':
-                        w = 121 if all(roles.values()) else 54
-                        c.art(bands[str(entry.id)].get('logo') or entry.image, cx-w//2, cy-42, w, 84, fallback=entry.name)
-                    else:
-                        size = 68 if all(roles.values()) else 50
-                        url = c.data.attribute(entry.id)
-                        if url:
-                            c.artwork.append((url, (size, size), cx-size//2, cy-size//2, 0, ''))
-                        else:
-                            attribute(c, entry.id, cx-size//2, cy, size)
+                    w = 121 if all(roles.values()) else 54
+                    c.art(bands[str(entry.id)].get('logo') or entry.image, cx-w//2, cy-42, w, 84, fallback=entry.name)
             elif target[0] == 'band':
                 entry = (roles[MEMBER] or roles[SUPPORT])[0]
                 band_mark(c, entry.name, center-92, cy, 184, 76, entry.id)
@@ -373,8 +370,17 @@ def _pools(c):
             c.y += 24
 
 
+def _sheet_digest(image, height):
+    """Fingerprint the finished RGB rows without copying the entire canvas."""
+    digest = sha256(f'{image.mode}:{image.width}:{height}:'.encode())
+    for top in range(0, height, 128):
+        with image.crop((0, top, image.width, min(top + 128, height))) as strip:
+            digest.update(strip.tobytes())
+    return digest.digest()
+
+
 @reclaim_after_render
-def render_infographic(period, data, *, load):
+def render_infographic(period, data, *, load, reuse=None):
     canvas = InfographicCanvas(data, load, REGIONS[period.server])
     try:
         canvas.overview(period)
@@ -391,7 +397,13 @@ def render_infographic(period, data, *, load):
         _pools(canvas)
         canvas.reserve(38)
         canvas.paint_artwork()
-        sheet = canvas.image.crop((0, 0, 1080, canvas.y+38))
+        height = canvas.y + 38
+        if reuse is not None:
+            reclaim_canvas(canvas.image.width * canvas.image.height)
+            previous = reuse(_sheet_digest(canvas.image, height))
+            if previous is not None:
+                return previous
+        sheet = canvas.image.crop((0, 0, 1080, height))
     finally:
         canvas.image.close()
     # ImageDraw also owns the full backing store. Drop it before the JPEG

@@ -76,6 +76,13 @@ class InfographicCanvas(Canvas):
         elif fallback:
             self._fallback(x, y, w, h, fallback)
 
+    def attribute_mark(self, value, x, cy, size):
+        url = self.data.attribute(value)
+        if url:
+            self.artwork.append((url, (size, size), x, cy-size//2, 0, ('attribute', value)))
+        else:
+            attribute(self, value, x, cy, size)
+
     def _fallback(self, x, y, w, h, label):
         size = min(h, 30)
         rows = lines(label, w, size)
@@ -92,6 +99,8 @@ class InfographicCanvas(Canvas):
                 image = assets[url, size]
                 if image is not None:
                     self.paste(image, x, y, *size, contain=True, radius=radius)
+                elif isinstance(fallback, tuple) and fallback[0] == 'attribute':
+                    attribute(self, fallback[1], x, y+size[1]/2, size[0])
                 elif fallback:
                     self._fallback(x, y, *size, fallback)
         for badge, right, bottom in self.badges:

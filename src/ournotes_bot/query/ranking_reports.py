@@ -189,6 +189,6 @@ def trend_report(reader, answer, data, period, boards):
             sections.append(report_row(board, end, blocks))
     if not sections:
         raise PublicQueryError('no_history', '所选时段暂无对应档位的观测。')
-    title = f'单档走势 · T{r.position}' if len(r.positions) == 1 else '多档走势'
+    title = f'单档走势　T{r.position}' if len(r.positions) == 1 else '多档走势'
     return replace(answer, mode='periods', period=period, sections=tuple(sections), title=title,
                    filter_label=r.window.label().replace('整季', '全程'))

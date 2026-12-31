@@ -199,7 +199,7 @@ class RankingInsightsTests(TestCase):
                          'invalid_arguments')
         blocks = report((frame(-30, 300), frame(-25, 330), frame(-5, 310), frame(0, 300)),
                         mode='main').measurement.blocks
-        self.assertEqual(blocks[0].rows[0], ('1', '1', '—', '+10'))
+        self.assertEqual(blocks[0].rows[-1], ('本季', '1', '1', '—', '+10'))
 
     def test_duel_aliases_follow_people_across_a_swap_and_stop_at_a_break(self):
         one, two = '11000000001', '11000000002'
@@ -484,6 +484,34 @@ class RankingOptionsTests(TestCase):
         self.assertEqual(fixed.sections[0].measurement.blocks[0].rows[0][4], '+60')
         self.assertNotIn('人11', fixed.text)
 
+    def test_hourly_summary_attaches_only_exact_current_player_rows(self):
+        ids = tuple(str(11000000000 + i) for i in range(1, 12))
+        def at(minute, order):
+            return Frame(NOW+minute*MINUTE, {
+                uid: Entry(p, p, 2000-10*p+60*(minute == 0), '选手'+uid[-2:])
+                for p, uid in enumerate(order, 1)}, True)
+        # Previous T10 falls to T11. The include-all summary still has the
+        # exact public identity and power for that row, after the top ten.
+        frames = (at(-60, ids), at(-5, ids), at(0, (*ids[:9], ids[10], ids[9])))
+        answer = resolve_command('/查激奏榜线 MyGO 时速表 60分 -a', arena_repository(frames)).watch
+        block = answer.sections[0].measurement.blocks[0]
+        self.assertEqual(len(block.players), len(block.rows))
+        self.assertEqual([p[0].profile for p in block.players], [*ids[:9], ids[10], ids[9]])
+        self.assertEqual(block.players[-1][0].entry.detail['totalPower'], 252100)
+        self.assertEqual(block.rows[-1][0], 'T11')
+        from ournotes_bot.query.arena_metrics import with_players
+        actual = block.players[-1][0]
+        selected = {i: k for i, k in enumerate((*ids[:9], ids[10]), 1)}
+        mismatch = replace(actual, entry=replace(actual.entry, rank=10))
+        rebuilt = with_players((block,), frames, selected, {(11, NOW): mismatch}, include_all=True)[0]
+        self.assertEqual(rebuilt.players, ((),)*11)
+        stale = replace(actual, stamp=NOW-1)
+        rebuilt = with_players((block,), frames, selected, {(11, NOW): stale}, include_all=True)[0]
+        self.assertEqual(rebuilt.players, ((),)*11)
+        unrelated = replace(actual, profile='11000000999')
+        rebuilt = with_players((block,), frames, selected, {(11, NOW): unrelated}, include_all=True)[0]
+        self.assertEqual(rebuilt.players, ((),)*11)
+
     def test_nearby_players_have_a_separate_identity_and_adjacent_gap(self):
         from ournotes_bot.query.arena_history import read_arena
         ids = ('11000000001', '11000000002')
@@ -664,6 +692,31 @@ class WatchActivityTests(TestCase):
         row = report(frames, mode='main', period=replace(PERIOD, start=NOW-50*MINUTE))
         self.assertEqual([v for _, v in row.measurement.metrics[-4:]], ['暂无']*4)
 
+    def test_watch_observed_change_counts_respect_windows_and_missing_pairs(self):
+        frames = tuple(frame(i, value, 1) for i, value in (
+            (-1430, 1000), (-1425, 1040), (-180, 1100), (-175, 1120),
+            (-65, 1130), (-60, 1135), (-55, 1150), (-50, 1150),
+            (-45, 1145), (-40, None), (-35, 1140), (-30, 1150),
+            (-5, 1190), (0, 1200)))
+        query = '/查激奏榜线 查岗 MyGO T1'
+        answer = resolve_command(query, arena_repository(frames)).watch
+        block = answer.sections[0].measurement.blocks[0]
+        self.assertEqual(block.title, '观测变化')
+        self.assertEqual(block.columns, ('时段', '涨分次数', '掉分次数', '平均间隔', '平均变化 AP'))
+        # Exclude the pair crossing the -60 minute boundary and never treat
+        # the missing frame or the 25-minute observation gap as a change.
+        self.assertEqual(block.rows, (
+            ('近 1 小时', '3', '1', '0:10:00', '+7.5'),
+            ('近 3 小时', '5', '1', '0:07:30', '+9.2'),
+            ('近 12 小时', '5', '1', '0:07:30', '+9.2'),
+            ('近 24 小时', '6', '1', '0:07:30', '+14'),
+            ('本季', '6', '1', '0:07:30', '+14')))
+        quiet = report((frame(-5, 1000), frame(0, 1000)), mode='main').measurement.blocks[0]
+        self.assertEqual(quiet.rows[0][1:], ('0', '0', '—', '—'))
+        missing = report((frame(-5, None), frame(0, 1000)), mode='main').measurement.blocks[0]
+        self.assertEqual(missing.rows[0][1:], ('—', '—', '—', '—'))
+        self.assertNotIn('·', answer.text)
+
     def test_reentry_preserves_record_but_never_invents_an_adjacent_change(self):
         frames = (frame(0, 1000), frame(5, 1100), frame(10, 1100), Frame(NOW+15*MINUTE, {}, True),
                   frame(20, 1300))
@@ -817,6 +870,10 @@ class WatchActivityTests(TestCase):
                 record_arena_sample(path, 'bot', 'app', 'jp', 1, page, now)
             table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
             self.assertEqual([r[1] for r in table.rows], ['+30', '-50'])
+            # End-page scope token is private; the visible identity must still
+            # come from the raw, validated current row rather than the token.
+            self.assertEqual(table.blocks[0].players[0][0].profile, PLAYER)
+            self.assertEqual(table.blocks[0].players[0][0].entry.name, '星灯')
             self.assertEqual(len(store.player_frames('jp', 1, season, {PLAYER})), 1)
             for region, band, sid in [('tw', 1, 2), ('jp', 2, 2), ('jp', 1, 3)]:
                 self.assertFalse(store.player_frames(region, band, dict(season, seasonId=sid), {PLAYER}))
@@ -834,6 +891,21 @@ class WatchActivityTests(TestCase):
             table = resolve_command('/查激奏榜线 分速表 MyGO', repo).watch.sections[0].measurement
             self.assertEqual([r[1] for r in table.rows], ['暂无', '暂无'])
             self.assertNotIn(PLAYER.encode(), path.read_bytes())
+
+    def test_live_race_conflict_with_equal_score_and_rank_rejects_wrong_identity(self):
+        frames = (frame(-5, 1000, 1), frame(0, 1010, 1))
+        repo = arena_repository(frames)
+        prior, _ = repo.arena_history.exchange.return_value
+        disputed = arena_repository((frame(0, 1010, 1, profile='11000000999'),)).arena_history.exchange.return_value[0]
+        with TemporaryDirectory() as root, patch('ournotes_bot.sources.arena_store.arena_free_bytes', return_value=2**35):
+            path = Path(root) / 'arena.db'
+            now = NOW + MINUTE
+            repo.arena_history = ArenaHistory(path, scope=('bot', 'app', 'x', 'y', 'z'),
+                access='public', enabled=True, min_free_mb=0, clock=lambda: now/1000)
+            for page in (prior, disputed):
+                record_arena_sample(path, 'bot', 'app', 'jp', 1, page, now)
+            answer = resolve_command('/查激奏榜线 MyGO 时速表', repo).watch
+            self.assertEqual(answer.status, 'no_history')
 
     def test_observed_empty_page_breaks_all_three_measurements(self):
         frames = (frame(-10, 1100, 1), frame(-5, None), frame(0, 1500, 1))

@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 from ..domain.player_watch import Entry, Frame
-from ..domain.point_lines import active_points, hourly_speed
+from ..domain.point_lines import active_points, continuous_window, hourly_speed
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, personal_history
 from ..domain.ranking_insights import Block, Occupant, occupants_at, signed
@@ -104,12 +104,18 @@ def _fixed(reader, event, answer):
             blocks.extend(replace(b, leaders=occupants_at(owners, group, start, end))
                           for b in cutoff_changes(group, start, end, r.region))
         else:
-            values = tuple(rates[p] for p in group) if rates else cutoff_rates(group, start, end)
+            if rates:
+                values = tuple(rates[p] for p in group)
+            else:
+                windows = {p: continuous_window(series, start, end) for p, series in group.items()}
+                values = cutoff_rates(windows, start, end)
             blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (values,),
                                 players=(occupants_at(owners, group, start, end),)))
-    if limited:
-        if not any(v != '—' for block in blocks for row in block.rows for v in row):
+    if not any(v != '—' for block in blocks for row in block.rows for v in row):
+        if limited:
             raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
+        raise PublicQueryError('no_history', '暂无该时段的 PT 观测。')
+    if limited:
         answer = replace(answer, status='partial')
     return _report(answer, 'PT 分速表' if r.mode == 'speed' else 'PT 时速表', end, blocks, r.window.label(60))
 
@@ -193,25 +199,63 @@ def _history(reader, answer, profile):
     raise PublicQueryError('no_history', '暂无符合条件的活动 PT 榜记录。')
 
 
+def _disagrees(previous, current):
+    if previous is None:
+        return False
+    return (previous.score != current.score or previous.rank != current.rank
+            or previous.position is not None and current.position is not None
+            and previous.position != current.position)
+
+
 def _frames(reader, event, targets, start, end):
     last = targets[0].observed_ms
     rows = {e.profile: _entry(e) for e in targets}
     if len(rows) != len(targets) or any(e.observed_ms != last for e in targets):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
-    store = getattr(reader.repository, 'point_experiment', None)
+    remote = getattr(reader.repository, 'pt_history', None)
+    remote_start, remote_end = max(start, event.start_ms), min(end, last)
+    # Projecting current UIDs cannot recover former top-ten occupants.
     past_race = reader.request.mode == 'race' and end < last
+    include_all = past_race or reader.request.include_all
+    # Head-only history is an optional source for short, live advanced queries.
+    # Choose the legacy source before any read for unsupported scope. In particular,
+    # basic 查岗 and deep/archived commands must not lose their previous behavior.
+    if (not include_all and remote is not None and event.server in remote.regions
+            and reader.request.mode in ('race', 'duel', 'rest', 'activity')
+            and event.point_ranking_status == 'collecting'
+            and event.start_ms <= reader.repository.public_queries.clock()*1000 < event.end_ms
+            and 0 <= remote_end-remote_start <= 72*3_600_000
+            and all(type(e.position) is int and 1 <= e.position <= 100 for e in targets)):
+        # Stored identity frames form a single evidence stream; never splice in
+        # current public windows or the local experiment after a remote read.
+        frames = remote.frames(event, targets, remote_start, remote_end, reader.deadline)
+        if reader.request.mode == 'race' and (not frames or
+                {e.position for e in frames[-1].rows.values() if e.position and e.position <= 10} != set(range(1, 11))):
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
+        return _continuous_points(frames)
+    store = getattr(reader.repository, 'point_experiment', None)
     frames = store.frames(event, rows, min(end, last), start=start,
-                          include_all=past_race or reader.request.include_all) if store else []
+                          include_all=include_all, top_endpoint=past_race, current_at=last) if store else []
+    unreliable = False
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
-        if any(k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
-               for k, v in rows.items()):
+        unreliable = prior.unreliable or any(
+            _disagrees(prior.rows.get(k), v)
+            for k, v in rows.items())
+        if unreliable:
             frames = []
-    if not past_race:
-        frames.append(Frame(last, rows, False))
+    # Corrections after a dated window must not invalidate observations inside it.
+    if start <= last <= end:
+        frames.append(Frame(last, rows, False, unreliable=unreliable))
+    return _continuous_points(frames)
+
+
+def _continuous_points(frames):
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}
     for i in range(len(frames)-1, -1, -1):
+        if frames[i].unreliable:
+            continue
         for k, entry in frames[i].rows.items():
             if k in seen and entry.score > seen[k]:
                 return frames[i+1:]
@@ -268,7 +312,8 @@ def _execute(reader):
             targets.append(_target(reader, event, *r.opponent, pages))
     last = targets[0].observed_ms
     if r.mode in ('duel', 'rest', 'activity'):
-        start, end = bounds(r, period, last, default=60 if r.mode == 'duel' else 1440)
+        default = 60 if r.mode == 'duel' else 1440 if r.mode == 'activity' else None
+        start, end = bounds(r, period, last, default=default)
     elif r.mode != 'race':
         start, end = period.start, last
     frames = [f for f in _frames(reader, event, targets, start, end) if f.stamp <= end]
@@ -276,6 +321,8 @@ def _execute(reader):
         raise PublicQueryError('no_history', '暂无该时段的连续 PT 观测。')
     if r.mode == 'race':
         finish = frames[-1]
+        if finish.unreliable:
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
         selected = {e.position: key for key, e in finish.rows.items() if e.position and e.position <= 10}
         if not selected:
             raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
@@ -288,8 +335,8 @@ def _execute(reader):
         # Historical frame keys can be anonymous. They are for comparison only.
         owners = {(p, last): Occupant(key, finish.rows[key], last) for p, key in selected.items()
                   if finish.stamp == last}
-        return _report(answer, 'PT 前十竞速', finish.stamp, with_players(blocks, frames, selected, owners),
-                       r.window.label(60))
+        blocks = with_players(blocks, frames, selected, owners, include_all=r.include_all)
+        return _report(answer, 'PT 前十竞速', finish.stamp, blocks, r.window.label(60))
     if r.mode == 'duel':
         keys = [e.profile for e in targets]
         blocks = duel(frames, keys, None, r.region, allow_zero=True)
@@ -300,15 +347,22 @@ def _execute(reader):
                          for i, k in enumerate(keys))
         return replace(answer, sections=sections, filter_label=r.window.label(60))
     row = summarize(BOARD, frames, targets[0].profile, period, mode=r.mode, region=r.region, arena=True,
-                    event_points=True, hours=r.hours, rest_minutes=r.rest_minutes)
+                    event_points=True, hours=None if r.window.dated else r.hours, rest_minutes=r.rest_minutes)
     data = row.measurement
     data = replace(data, metrics=tuple((_label(k), _label(v)) for k, v in data.metrics),
                    columns=tuple(map(_label, data.columns)), rows=data.rows[:r.recent], blocks=tuple(_blocks(data.blocks)))
     records = row.records
     if r.mode == 'records':
         records = tuple(replace(c, changes=()) for c in r.filters.apply(records, period.start, r.region))
+    label = r.filters.label
+    if r.mode in ('rest', 'activity'):
+        window = r.window.label(1440 if r.mode == 'activity' else None).replace('整季', '整期')
+        label = '　'.join(filter(None, (
+            '' if r.mode == 'rest' and window == '整期' else window,
+            f'最近 {r.recent} 次' if r.recent else '',
+            f'PT 持平超过 {r.rest_minutes} 分钟' if r.mode == 'rest' else '')))
     return replace(answer, sections=(replace(row, measurement=data, records=records),),
-                   title='PT ' + answer.heading, filter_label=r.filters.label)
+                   title='PT ' + answer.heading, filter_label=label)
 
 
 def point_action(arguments, repository, default):

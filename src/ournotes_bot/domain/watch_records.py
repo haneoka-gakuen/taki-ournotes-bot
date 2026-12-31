@@ -283,7 +283,7 @@ def with_arena_days(row, frames, period, region, archive, *, stale_page=None):
         if item and d > today - 7:
             at, rank, ap = item
             lines.append((clock(at, region), rank_text(rank), number(ap), signed(delta)))
-    title = f'每日末次观测 · {clock(start, region, "%m/%d")} 起累计净增 {signed(total)} AP'
+    title = f'每日末次观测　{clock(start, region, "%m/%d")} 起累计净增 {signed(total)} AP'
     block = Block(title, ('观测时间', '名次', 'AP', '当日净增'), tuple(reversed(lines)))
     data = row.measurement
     if not any(confirmed_pairs(samples(frames, row.profile, period))) and all(
@@ -418,7 +418,7 @@ def summarize(board: Board, frames: tuple[Frame, ...], profile: str | None, peri
     if arena and mode in ('main', 'activity', 'rest'):
         observations = samples(frames, profile, period, allow_zero=event_points)
         if mode == 'main':
-            measurement = rates(observations, last.stamp)
+            measurement = rates(observations, last.stamp, period_label='本期' if event_points else '本季')
             joined = set()
             recent = deque(maxlen=RECENT_LIMIT)
             for left, right, delta in confirmed_pairs(observations):

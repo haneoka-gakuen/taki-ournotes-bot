@@ -432,7 +432,7 @@ def render_info(answer: InfoAnswer, *, load=None, try_full_activity=False, load_
             view = answer.views[0]
             if view.arena.standings is None:
                 from .profile_html import build_stage
-                sheet = build_stage(view.arena)
+                sheet = build_stage(view.arena, art or load)
             else:
                 from .arena_rank_html import build_arena_rank
                 sheet = build_arena_rank(view, art, load_profile)

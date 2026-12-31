@@ -16,6 +16,7 @@ class StageRound:
     end: int
     attribute: int
     missions: tuple[int, ...]
+    attribute_url: str = ""
 
 
 @dataclass(frozen=True)

@@ -7,6 +7,7 @@ import time
 
 from ..domain.arena_history import ArenaRow, ArenaSlot, Trend
 from ..domain.point_lines import PointLine, active_points, summarize
+from ..domain.point_forecasting import DAY, HOUR
 from ..domain.public_queries import PublicQueryError
 from ..domain.regions import REGIONS
 from .arena_history import _fixed, _page
@@ -159,6 +160,39 @@ def _recover_chart(client, event, pages, timelines, history, *, borrow_cache):
                 history[p].setdefault(at, value)
 
 
+def _local_covers(samples, start, through, current=None):
+    """Whether the local stream can supply the currently possible rate windows.
+
+    Before the live page arrives, require a recent local endpoint. Afterward,
+    evaluate the actual endpoint and value. Missing values, decreases and long
+    gaps terminate a continuous run, just as for the rate calculations.
+    """
+    pairs = sorted((t, v) for t, v in samples.items() if start <= t <= through)
+    if current is not None:
+        if pairs and pairs[-1][0] == through:
+            if pairs[-1][1] != current:
+                return False
+        else:
+            pairs.append((through, current))
+    if len(pairs) < 2 or pairs[-1][1] is None:
+        return False
+    end, score = pairs[-1]
+    if through - end > 600_000:  # Same freshness bound as the public PT window.
+        return False
+    elapsed = end - start
+    # Before a full day/hour exists, requiring that entire window is impossible.
+    # For the first hour, accept a local start within one normal five-minute poll.
+    required = end - DAY if elapsed >= DAY else end - HOUR if elapsed >= HOUR else start + 300_000
+    later, upper = end, score
+    for at, value in reversed(pairs[:-1]):
+        if value is None or value > upper or later - at > HOUR:
+            break
+        if at <= required:
+            return True
+        later, upper = at, value
+    return False
+
+
 def read_points(event, request, client, deadline, *, experiment=None, chart=False, source=None):
     positions = request.ranks or PT_POSITIONS
     view = {"near": "near", "range": "board", "discrete": "lines", "trend": "overview"}[request.mode]
@@ -171,8 +205,13 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
     if line_view and live and experiment is not None:
         now = min(int(client.clock() * 1000), event.end_ms)
         observations = experiment.history(event, dict.fromkeys(positions, now))
-        local = {p: record for p, record in observations.items() if any(v is not None for v in record[0].values())}
-    targets = tuple(p for p in positions if p not in local) if line_view else ()
+        local = observations
+    # A short local stream cannot stand in for the public timeline simply
+    # because it contains several samples.
+    through = min(int(client.clock() * 1000), event.end_ms)
+    sufficient = {p for p, record in local.items()
+                  if _local_covers(record.samples, event.start_ms, through)}
+    targets = tuple(p for p in positions if p not in sufficient) if line_view else ()
     players = {}
     pages, timelines = _windows(client, event, positions, deadline, targets)
     for page in pages.values():
@@ -195,18 +234,36 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
             if entry.profile:
                 players[p] = entry
     recorded = {}
+    conflicts = {p: set() for p in positions}
     supplemental = {}
     if line_view:
         current = {p: slot.row.observed_ms for p, slot in slots.items() if slot.score is not None}
         missing = [p for p in positions if p not in current]
-        for p, (samples, decisions) in local.items():
+        for p, record in local.items():
+            samples = record.samples
             if p in current:
                 samples = {t: v for t, v in samples.items() if t <= current[p]}
             history[p] = samples
-            if sum(v is not None for v in samples.values()) >= (1 if p in current else 2):
-                recorded[p] = decisions
-        targets = [p for p in (*current, *missing) if p not in recorded]
-        _read_history(client, event, targets, deadline, history, errors, timelines)
+            conflicts[p].update(t for t in record.conflicts if p not in current or t <= current[p])
+            if any(v is not None for v in samples.values()):
+                recorded[p] = record.decisions
+        targets = [p for p in (*current, *missing)
+                   if not _local_covers(history[p], event.start_ms, current.get(p, through),
+                                        slots[p].score if p in current else None)]
+        # Keep the ledger of issued forecasts separate from supplementary
+        # measurements; disagreement at a shared instant is not a score.
+        public = {p: {} for p in positions}
+        _read_history(client, event, targets, deadline, public, errors, timelines)
+        for p, samples in public.items():
+            for t, value in samples.items():
+                if p in current and t > current[p]:
+                    continue
+                old = history[p].get(t)
+                if t in conflicts[p] or old is not None and value is not None and old != value:
+                    conflicts[p].add(t)
+                    history[p][t] = None
+                elif old is None:
+                    history[p][t] = value
         if missing and event.point_ranking_status == 'collecting':
             _recover_chart(client, event, pages, timelines, {p: history[p] for p in missing},
                            borrow_cache=chart and not current)
@@ -217,7 +274,8 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
     for p, slot in slots.items():
         if slot.row.state == "value":
             at = slot.row.observed_ms
-            if history[p].get(at, slot.score) != slot.score:
+            previous = history[p].get(at)
+            if at in conflicts[p] or previous is not None and previous != slot.score:
                 history[p][at] = None
                 players.pop(p, None)
                 slots[p] = ArenaSlot(ArenaRow(p, observed_ms=at, state='conflict'), None)

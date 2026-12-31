@@ -345,7 +345,7 @@ class Event10BonusTests(unittest.TestCase):
         groups = full_bonus_targets(changed, range(1, 6), 10)
         self.assertNotEqual(groups[2, 'band'], groups[3, 'band'])
 
-    def test_renderer_shows_each_band_and_attribute_once(self):
+    def test_renderer_shows_each_band_and_verified_all_attribute_once(self):
         canvas = Mock(y=0)
         canvas.data.event = {'id': '10', 'effects': effect_set()}
         canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
@@ -356,9 +356,52 @@ class Event10BonusTests(unittest.TestCase):
             _bonus_rows(canvas)
         self.assertFalse(any(str(call.args[3]).endswith('ALL') for call in fit.call_args_list))
         self.assertEqual(canvas.art.call_count, 5)
-        self.assertEqual(canvas.data.attribute.call_count, 5)
+        canvas.data.attribute.assert_not_called()
+        self.assertEqual([call.args[0] for call in canvas.attribute_mark.call_args_list], [99])
         attr.assert_not_called()
         band.assert_not_called()
+
+    def test_renderer_retains_partial_attribute_groups(self):
+        canvas = Mock(y=0)
+        effects = [row for row in effect_set()
+                   if row['raw']['_cardType'] != 5]
+        canvas.data.event = {'id': '10', 'effects': effects}
+        canvas.data.master = {'bands': {str(i): {} for i in range(1, 6)}}
+        with patch('ournotes_bot.rendering.activity_infographic.wash'), \
+             patch('ournotes_bot.rendering.activity_infographic.fit'), \
+             patch('ournotes_bot.rendering.activity_infographic.attribute') as attr:
+            _bonus_rows(canvas)
+        self.assertEqual([call.args[1] for call in attr.call_args_list], [1, 2, 3, 4])
+        canvas.attribute_mark.assert_not_called()
+
+    def test_all_attribute_uses_pinned_live_mark_and_packaged_fallback(self):
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
+        from ournotes_bot.sources.haneoka.catalog_assets import attribute_url, live_attribute_url
+        from ournotes_bot.rendering.guide_canvas import InfographicCanvas
+        from ournotes_bot.domain.regions import REGIONS
+        release = 'r-'+'1'*20
+        path = ('runtime/unity/Assets/AddressableResources/UI/Atlas/FixUiSpriteAtlas.spriteatlasv2/'
+                'sp_icon_live_music_type_99--Sprite--7014312281891175280.png')
+        identity = {'server': 'jp', 'releaseId': release}
+        marks = {'sp_icon_live_music_type_99.png': path}
+        data = InfographicData({}, None, (), None, identity, marks)
+        url = data.attribute(99)
+        self.assertEqual(url, f'https://haneoka.org/runtime/jp/{path.removeprefix("runtime/")}?release={release}')
+        self.assertEqual(attribute_url(marks, 99, release), '')
+        self.assertEqual(live_attribute_url({'sp_icon_live_music_type_99.png': path.replace('_99--', '_1--')},
+                                            99, release), '')
+        self.assertEqual(live_attribute_url(marks, True, release), '')
+        # Unavailable dynamic artwork reuses the same statically reviewed mark.
+        load = Mock(return_value=None)
+        canvas = InfographicCanvas(data, load, REGIONS['jp'])
+        try:
+            with patch('ournotes_bot.rendering.guide_canvas.attribute') as fallback:
+                canvas.attribute_mark(99, 10, 50, 68)
+                canvas.paint_artwork()
+                load.assert_called_once_with(url, (68, 68))
+                fallback.assert_called_once_with(canvas, 99, 10, 50, 68)
+        finally:
+            canvas.image.close()
 
     def test_home_spot_asset_is_release_pinned_and_narrow(self):
         from ournotes_bot.sources.haneoka.catalog_assets import asset_url
@@ -580,6 +623,84 @@ class Event10BonusTests(unittest.TestCase):
             files.clear()
             self.assertFalse(heap.low_sheet_headroom())
 
+    def test_score_retry_stores_only_complete_validated_proofs(self):
+        from ournotes_bot.sources.haneoka import activity_infographic as scoring
+
+        identity = {'server': 'jp'}
+        cards = {str(i): {'id': i, 'catalogMetadata': {'releasedAt': [1000]}} for i in range(1, 6)}
+        master = dict(identity=identity, members=cards, snapshots=cards,
+                      masterCharacterRoster=dict(identity=identity, rows=[
+                          dict(id=i, isNonPlayable=False) for i in range(1, 26)]),
+                      progression={'characterRanks': [{'rank': 1}]},
+                      runtimeRules={'tables': {'vipRankBonuses': {'rows': [{'vipBonusType': 7, 'vipRank': 1}]}}},
+                      bandItems={'1': {'bandItemId': 1, 'levels': [{'level': 1}]}})
+        cache = {}
+        source = scoring.InfographicSource('.', judged_times=Mock(), score_cache=cache)
+        source._chart = source._resource = Mock(return_value={})
+        team = ['m'+key for key in cards]
+        rows = [dict(songId=i, members=team, snaps=['s'+key for key in cards],
+                     order=team, proven=i == 1, score=100) for i in (1, 2)]
+        args = (SimpleNamespace(event_id='10', start=1000), {}, None, identity, ('1', '2'), master)
+        with patch.object(scoring, '_engine_result', return_value=(rows, 'candidate')):
+            source._score(*args)
+            self.assertEqual(cache, {})
+            rows[1].update(proven=True, score=0)
+            with self.assertRaises(scoring.ChartDataError):
+                source._score(*args)
+            self.assertEqual(cache, {})
+            rows[1].update(score=100)
+            source._score(*args)
+            self.assertEqual(cache, {'jp': 'candidate'})
+
+    def test_preview_rechecks_pixels_and_saved_bytes_and_promotes_fresh_data(self):
+        from ournotes_bot.application import activity_infographic as app
+
+        live = Mock(foreground_active=False)
+        live.event.return_value = SimpleNamespace(server='tw', event_id='10', title='fixture',
+            start_ms=1000, end_ms=99_000_000, metadata_version='v1', songs=())
+        source = Mock()
+        data = source.capture.return_value
+        data.event = {'eventType': 1}
+        data.extras.pending = True
+        clock = Mock(return_value=100)
+        pixels = b'first'
+        encoded = []
+
+        def render(period, data, *, load, reuse):
+            previous = reuse(pixels)
+            if previous:
+                return previous
+            encoded.append(pixels)
+            return b'\xff\xd8' + pixels + b'\xff\xd9'
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(app, 'event_opening_unconfirmed', return_value=False), \
+             patch.object(app, 'event_display_period', side_effect=lambda raw, *_: raw), \
+             patch.object(app, 'low_sheet_headroom', return_value=False), \
+             patch.object(app, 'render_infographic', render):
+            worker = app.ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                                             source=source, render=render, clock=clock)
+            store = worker.stores['tw']
+            def refresh(**kwargs):
+                clock.return_value += 901
+                return worker.refresh(server='tw', **kwargs)['code']
+
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(encoded, [b'first'])
+            pixels = b'new'
+            self.assertEqual(refresh(), 'preview')
+            store.publish(store.period(), b'\xff\xd8modified\xff\xd9', preview=True)
+            self.assertEqual(refresh(), 'preview')
+            self.assertEqual(store.image(store.period()), b'\xff\xd8new\xff\xd9')
+            self.assertEqual(refresh(rebuild=True), 'preview')
+            data.extras.pending = False
+            data.identity = {'server': 'intl', 'releaseId': 'v1', 'sourceId': 'm1'}
+            self.assertEqual(refresh(), 'ready')
+            self.assertTrue(store.ready(store.period()))
+            self.assertEqual(source.capture.call_count, 6)
+            self.assertEqual(encoded, [b'first', b'new', b'new', b'new'])
+
     def test_ready_image_revision_rebuild_and_curated_png(self):
         import json
         from ournotes_bot.application.activity_infographic import ActivityInfographic
@@ -605,13 +726,15 @@ class Event10BonusTests(unittest.TestCase):
             worker = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
                 source=source, render=render, clock=clock)
             store = worker.stores['tw']
-            # Old generated JPEG and v2 marker migrate once; curated PNGs stay authoritative.
+            # A previous generated layout migrates once; curated PNGs stay authoritative.
             store.observe(period)
-            store.publish(period, old)
+            store.publish(period, old, revision=['tracker-old', source_module.scoring_pin_revision(),
+                          'challenge-rewards-3'], capture_identity=data.identity)
             self.assertEqual(worker.refresh(server='tw')['code'], 'ready')
             record = json.loads(store.generated_revision.read_text())
             self.assertEqual(record['capture'], data.identity)
             self.assertEqual(record['revision'][0], 'tracker-old')
+            self.assertEqual(record['revision'][2], 'challenge-rewards-4')
             self.assertEqual(worker.refresh(server='tw')['code'], 'cached')
             self.assertEqual(source.capture.call_count, 1)
             # Tracker and captured releases can differ. This must not itself trigger a retry.

@@ -387,8 +387,13 @@ def encoded_visual_asset(url: str, *, fetch=None) -> bytes | None:
     return _asset(url, (0, 0), encoded=True, fetch=fetch) if url else None
 
 
+def cached_visual_asset(url, size, *, encoded=False):
+    """Read prepared or cached artwork without starting or recording a download."""
+    return _asset(url, size, contain=True, encoded=encoded, cache_only=True)
+
+
 def _asset(url: str, size: tuple[int, int], *, contain: bool = False, native: bool = False,
-           encoded: bool = False, fetch=None) -> Image.Image | bytes | None:
+           encoded: bool = False, fetch=None, cache_only=False) -> Image.Image | bytes | None:
     from .sources.haneoka.catalog_assets import is_catalog_asset, download_asset, publish
     catalog_asset = is_catalog_asset(url)
     icons = {f"{BASE}/images/CardType{i}.webp" for i in range(1, 6)}
@@ -431,7 +436,8 @@ def _asset(url: str, size: tuple[int, int], *, contain: bool = False, native: bo
             if prepared is not None:
                 return decode(prepared)
         cache = runtime_data_dir() / ("haneoka-asset-cache" if catalog_asset else "asset-cache")
-        cache.mkdir(parents=True, exist_ok=True)
+        if not cache_only:
+            cache.mkdir(parents=True, exist_ok=True)
         path = cache / (hashlib.sha256(url.encode()).hexdigest() + ".png")
         if path.exists():
             try:
@@ -439,6 +445,8 @@ def _asset(url: str, size: tuple[int, int], *, contain: bool = False, native: bo
                     return decode(path.read_bytes())
             except Exception:
                 pass  # Old bad cache is retried once through the existing fetch path.
+        if cache_only:
+            return None
         try:
             if url in icons or url in MISSION_ICON_URLS.values():
                 raw = _fixed_icon_bytes(url, "https://haneoka.org/" if url in MISSION_ICON_URLS.values() else BASE + "/")

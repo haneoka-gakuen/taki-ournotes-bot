@@ -275,7 +275,11 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
 
     personal = answer.arena and answer.mode in ('main', 'rest')
     resting = answer.mode == 'rest'
-    filters, _, threshold = answer.filter_label.rpartition('　') if resting else (answer.filter_label, '', '')
+    filters, threshold = answer.filter_label, ''
+    if resting:
+        prefix, _, tail = filters.rpartition('　')
+        if tail.startswith(('AP 持平超过 ', 'PT 持平超过 ')) and tail.endswith(' 分钟'):
+            filters, threshold = prefix, tail
 
     def clock(stamp, fmt='%m/%d %H:%M'):
         return datetime.fromtimestamp(stamp / 1000, region.tz).strftime(fmt)
@@ -296,12 +300,13 @@ def build_watch(answer, *, catalogs, assets, load, thumbnails, page=1, pages=1):
         recent = None
         measured = _measurements(row.measurement, region, answer.mode == 'speed', 'PT' if answer.points else 'AP')
         measured.update(artwork(row.measurement.blocks, files, prepare=prepare, media=media,
-                                region=answer.region, unit='PT' if answer.points else 'AP' if answer.arena else '分'))
+                                region=answer.region, unit='PT' if answer.points else 'AP' if answer.arena else '分',
+                                observed=row.observed))
         gains = () if resting else row.gains
         if personal and row.entry:
             if resting:
-                (_, count), *totals = measured['metrics']
-                measured['metrics'] = [(threshold, count if count == '暂无' else count + ' 段'), *totals]
+                (label, count), *totals = measured['metrics']
+                measured['metrics'] = [(threshold or label, count if count == '暂无' else count + ' 段'), *totals]
             else:
                 recent = len(row.records)
                 if recent > 5 and all(abs(r.delta) < 1_000_000 for r in row.records):

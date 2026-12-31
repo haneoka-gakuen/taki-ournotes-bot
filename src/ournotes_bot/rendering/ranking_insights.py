@@ -17,6 +17,10 @@ WIDTH = 1680
 _BODY = WIDTH - 80
 _SIZE = 42
 _STEP = 62
+_PLAYER_LEFT = 248
+_SCORE_RIGHT = 1624
+_METRIC_WIDTH = _SCORE_RIGHT - _PLAYER_LEFT
+_GROUP_HEAD = 72
 
 
 def _columns(block):
@@ -50,16 +54,27 @@ def _inline(block):
     return bool(block.players) and (block.columns[0] == '档位' or block.columns[:2] == ('位置', '昵称'))
 
 
-def _metrics(columns, cells):
-    result, line, width = [], [], 0
-    for label, value in zip(columns, cells):
-        size = measure(label, 42) + measure(value, 45, True) + 86
-        if width+size > _BODY and line:
-            result.append(line)
+def _grouped(block):
+    # The five-league pace matrix remains a compact, comparable table. Known
+    # identities follow it by league instead of breaking every numeric row.
+    return bool(block.players) and block.columns[0] == '乐队'
+
+
+def _metric_rails(block, offset):
+    """Use the same label/number rails for every player in the block."""
+    labels = block.columns[offset+1:]
+    groups, line, width = [], [], 0
+    for k, label in enumerate(labels, offset+1):
+        need = ceil(measure(label, 42) + max(measure(row[k], 45, True) for row in block.rows)) + 76
+        if line and width + need > _METRIC_WIDTH:
+            groups.append(line)
             line, width = [], 0
-        line.append((label, value))
-        width += size
-    return [*result, line]
+        line.append((label, k, need))
+        width += need
+    if line:
+        groups.append(line)
+    return tuple(tuple((label, k, need+max(0, _METRIC_WIDTH-sum(w for _, _, w in group))/len(group))
+                       for label, k, need in group) for group in groups)
 
 
 def _profile_rows(block, index, prepare=None):
@@ -71,7 +86,7 @@ def _profile_rows(block, index, prepare=None):
             name=entry.name, profileId=person.profile, playerLevel=9999 if detail.get('rankExp') is not None else None,
             totalPower=detail.get('totalPower'), thumbnail=bool(detail.get('profileCard')),
             favorite={'art': detail.get('favoriteMemberCardId')})
-        box = identity_layout(row, 910, size=52)
+        box = identity_layout(row, 910, size=52, separate_uid=_inline(block))
         wide = not _inline(block) and measure(f'{entry.score:,} AP', 55, True) > 450
         yield person, row, box, box[0]+28+(78 if wide else 0)
 
@@ -82,19 +97,23 @@ def _table(block, prepare=None):
     if _inline(block):
         offset = 2 if block.columns[1] == '昵称' else 1
         rows.append(((), 84))
+        rails = _metric_rails(block, offset)
         for i, row in enumerate(block.rows, 1):
             info = next(_profile_rows(block, i, prepare), None)
             label = row[1] if offset == 2 and row[1] != '—' else ''
             fallback = wrap(label, 910, 52, True)
             height = info[-1] if info else max(96, len(fallback)*64+24)
-            metrics = _metrics(block.columns[offset+1:], row[offset+1:])
+            metrics = tuple(tuple((label, row[k], width) for label, k, width in line) for line in rails)
             score = row[offset]
             extra = 78 if measure(score, 55, True) > 450 else 0
             rows.append(((row[0], fallback, info, score, metrics, extra), height+len(metrics)*68+extra+10))
         return (offset,), rows
     for row in (block.columns, *block.rows):
         cells = [wrap(v, w-28, _SIZE, True) or ('',) for w, v in zip(widths, row)]
-        extra = sum(h for *_, h in _profile_rows(block, len(rows), prepare))
+        people = list(_profile_rows(block, len(rows), prepare))
+        extra = sum(h for *_, h in people)
+        if people and rows and _grouped(block):
+            extra += _GROUP_HEAD
         rows.append((cells, _STEP*max(map(len, cells))+20+extra))
     return widths, rows
 
@@ -146,11 +165,11 @@ def _chart(c, block, y):
         c.draw.ellipse(c.xy(x-13, at-13, x+13, at+13), PALETTE[0 if gap > 0 else 1], BASE, 3)
 
 
-def _draw_positions(c, block, offset, rows, y, art, region):
+def _draw_positions(c, block, offset, rows, y, art, region, observed):
     c.rect(0, y, WIDTH, y+84, RAIL)
     c.text(54, y+42, block.columns[0], 43, MUTED)
-    c.text(248, y+42, '末次玩家' if offset == 1 else '玩家', 43, MUTED)
-    c.text(1624, y+42, block.columns[offset], 43, MUTED, align='right')
+    c.text(_PLAYER_LEFT, y+42, '末次玩家' if offset == 1 else '玩家', 43, MUTED)
+    c.text(_SCORE_RIGHT, y+42, block.columns[offset], 43, MUTED, align='right')
     y += 84
     for i, ((position, fallback, info, score, metrics, extra), height) in enumerate(rows[1:]):
         if i % 2:
@@ -158,36 +177,40 @@ def _draw_positions(c, block, offset, rows, y, art, region):
         body = height - len(metrics)*68 - 10 - extra
         cy = y+body/2
         if info:
-            _draw_people(c, [info], art, y, region, score=score, extra=extra)
+            _draw_people(c, [info], art, y, region, observed=observed, score=score, extra=extra)
         else:
             c.text(54, cy, position, 46, CYAN, True)
-            c.paragraph(248, cy, fallback, 52, 64, INK, True)
-            c.text(1624, y+body+34 if extra else cy, score, 55, INK, True, 'right')
+            c.paragraph(_PLAYER_LEFT, cy, fallback, 52, 64, INK, True)
+            c.text(_SCORE_RIGHT, y+body+34 if extra else cy, score, 55, INK, True, 'right')
         y += body+extra
         for fields in metrics:
-            x = 54
-            for label, value in fields:
+            x = _PLAYER_LEFT
+            for label, value, width in fields:
                 c.text(x, y+30, label, 42, MUTED)
-                x += measure(label, 42)+22
-                color = UP if value.startswith('+') else DOWN if value.startswith('-') else INK
-                c.text(x, y+30, value, 45, color, True)
-                x += measure(value, 45, True)+64
+                color = UP if value.startswith('+') else DOWN if value.startswith('-') else MUTED if value == '—' else INK
+                c.text(x+width-44, y+30, value, 45, color, True, align='right')
+                x += width
             y += 68
         y += 10
 
 
-def _draw_table(c, block, widths, rows, y, prepare, art, region, unit):
+def _draw_table(c, block, widths, rows, y, prepare, art, region, unit, observed, band_stamps):
     if _inline(block):
-        return _draw_positions(c, block, widths[0], rows, y, art, region)
+        return _draw_positions(c, block, widths[0], rows, y, art, region, observed)
+    grouped = _grouped(block)
+    details = []
     for i, (cells, height) in enumerate(rows):
-        if not i or i % 2 == 0:
-            c.rect(0, y, WIDTH, y+height, RAIL if not i else ROW)
         people = list(_profile_rows(block, i, prepare))
-        cell_height = height - sum(h for *_, h in people)
+        extra = sum(h for *_, h in people)
+        if people and i and grouped:
+            extra += _GROUP_HEAD
+        cell_height = height - extra
+        if not i or i % 2 == 0:
+            c.rect(0, y, WIDTH, y+(cell_height if grouped else height), RAIL if not i else ROW)
         if not i and people:
-            c.rect(0, y, WIDTH, y+height-cell_height, BASE)
-            _draw_people(c, people, art, y, region, unit=unit)
-            y += height - cell_height
+            c.rect(0, y, WIDTH, y+extra, BASE)
+            _draw_people(c, people, art, y, region, unit=unit, observed=observed)
+            y += extra
         x = 40
         for k, (cell, w) in enumerate(zip(cells, widths)):
             value = cell[0]
@@ -200,28 +223,51 @@ def _draw_table(c, block, widths, rows, y, prepare, art, region, unit):
             x += w
         y += cell_height
         if i and people:
-            _draw_people(c, people, art, y, region, unit=unit)
-            y += height - cell_height
+            if grouped:
+                details.append((block.rows[i-1][0], people, extra))
+            else:
+                _draw_people(c, people, art, y, region, unit=unit, observed=observed)
+                y += extra
+    for title, people, extra in details:
+        c.line(40, y+2, WIDTH-40, LINE, 2)
+        c.text(54, y+_GROUP_HEAD/2, title, 43, CYAN, True)
+        y += _GROUP_HEAD
+        # The companion table already provides each league's observation.
+        # A rank with a different endpoint keeps its own timestamp.
+        band_stamp = band_stamps.get(title)
+        matching = next((p.stamp for p, *_ in people
+                         if clock(p.stamp, region, '%m/%d %H:%M:%S') == band_stamp), observed)
+        _draw_people(c, people, art, y, region, unit=unit, observed=matching, striped=True)
+        y += extra - _GROUP_HEAD
 
 
-def _draw_people(c, group, art, y, region, *, score=None, extra=0, unit=''):
-    for person, row, box, height in group:
+def _draw_people(c, group, art, y, region, *, score=None, extra=0, unit='', observed=None, striped=False):
+    for i, (person, row, box, height) in enumerate(group):
+        if striped and i % 2:
+            c.rect(0, y, WIDTH, y+height, ROW)
         entry = person.entry
         value = score if score is not None else f'{entry.score:,} {unit}'.strip()
         below = score is None and measure(f'{entry.score:,} AP', 55, True) > 450
         cy = y + (height - (78 if below else 0))/2
-        p = entry.position
-        if p <= 100 and entry.rank == p:
-            c.place(129, cy, p, entry.rank, CYAN, width=158, size=45)
+        p, rank = entry.position, entry.rank
+        if p == rank or rank in (1, 2, 3):
+            c.place(129, cy, p, rank, INK, width=158, size=45)
         else:
-            tied = entry.rank and entry.rank != p
-            c.text(38, cy-23 if tied else cy, f'T{p}', 43, CYAN, True)
+            # Unlike the song board's rank column, this rail describes the
+            # requested position; a shared non-podium badge would hide T5
+            # when, for example, its displayed rank is 4.
+            tied = rank is not None and rank != p
+            c.text(129, cy-23 if tied else cy, f'T{p}', 43, INK, True, 'center')
             if tied:
-                c.text(38, cy+30, f'并列 {entry.rank}', 37, MUTED)
-        draw_identity(c, art, row, box, 248, 1158, cy)
-        score_y = y+height-44 if below else y+height+34 if extra else cy-26
-        c.text(1624, score_y, value, 55, INK, True, 'right')
-        c.text(1624, cy if extra or below else cy+35, clock(person.stamp, region, '%m/%d %H:%M'), 42, MUTED, align='right')
+                c.text(129, cy+30, f'并列 {rank}', 37, MUTED, align='center')
+        draw_identity(c, art, row, box, _PLAYER_LEFT, 1158, cy)
+        # The section heading already gives the observation. Only a different
+        # endpoint needs a timestamp on the player's row.
+        different_stamp = observed != person.stamp
+        score_y = y+height-44 if below else y+height+34 if extra else cy-26 if different_stamp else cy
+        c.text(_SCORE_RIGHT, score_y, value, 55, INK, True, 'right')
+        if different_stamp:
+            c.text(_SCORE_RIGHT, cy if extra or below else cy+35, clock(person.stamp, region, '%m/%d %H:%M'), 42, MUTED, align='right')
         y += height
 
 
@@ -236,26 +282,28 @@ def layout(blocks, prepare=None):
     return sections
 
 
-def draw(c, sections, top, prepare=None, art=None, region=None, unit=''):
+def draw(c, sections, top, prepare=None, art=None, region=None, unit='', observed=None):
+    band_stamps = {band: stamp for b, *_ in sections if b.columns == ('乐队', '末次观测')
+                   for band, stamp in b.rows}
     for block, widths, rows, height in sections:
         c.rect(0, top, WIDTH, top+height, BASE)
         c.line(40, top+1, WIDTH-40, LINE, 3)
         c.text(52, top+55, block.title, 46, CYAN, True)
         if rows:
-            _draw_table(c, block, widths, rows, top+106, prepare, art, region, unit)
+            _draw_table(c, block, widths, rows, top+106, prepare, art, region, unit, observed, band_stamps)
         else:
             _chart(c, block, top+106)
         top += height
 
 
-def artwork(blocks, files, *, prepare=None, region=None, media=None, unit=''):
+def artwork(blocks, files, *, prepare=None, region=None, media=None, unit='', observed=None):
     sections = layout(blocks, prepare)
     height = sum(s[-1] for s in sections)
     if not height:
         return {}
     canvas = Sheet(height, width=WIDTH)
     try:
-        draw(canvas, sections, 0, prepare, _Artwork(media or {}, {}), region, unit)
+        draw(canvas, sections, 0, prepare, _Artwork(media or {}, {}), region, unit, observed)
         return dict(insights=attach(files, canvas.image), insightHeight=height)
     finally:
         canvas.image.close()

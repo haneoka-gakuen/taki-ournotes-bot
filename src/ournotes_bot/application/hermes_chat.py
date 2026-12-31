@@ -21,7 +21,7 @@ from ..domain.knowledge import KnowledgeError
 from ..domain.model_calls import ModelError
 from ..domain.story import StoryError
 from .backend_protocol import ProtocolError, require
-from .hermes_standby import StandbyLane
+from .hermes_standby import StandbyLane, drain_standby
 
 
 logger = logging.getLogger(__name__)
@@ -117,15 +117,18 @@ class StepWorker:
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         with (self.directory / 'worker.log').open('wb') as log:
-            spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                str(self.python), '-B', '-I', str(WORKER), cwd=self.directory,
-                stdin=asyncio.subprocess.PIPE, stdout=log, stderr=log, env=worker_environment(self.directory)))
+            spawn = asyncio.create_task(self.spawn(log))
             try:
                 self.process = await asyncio.shield(spawn)
             except asyncio.CancelledError:
                 self.process = await spawn
                 raise
         await self.write(dict(boot, port=self.runner.addresses[0][1], key=self.key))
+
+    async def spawn(self, log):
+        return await asyncio.create_subprocess_exec(
+            str(self.python), '-B', '-I', str(WORKER), cwd=self.directory,
+            stdin=asyncio.subprocess.PIPE, stdout=log, stderr=log, env=worker_environment(self.directory))
 
     async def write(self, data):
         self.process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b'\n')
@@ -164,6 +167,12 @@ class StandbyWorker(StepWorker):
         super().__init__(owner.python, owner.directory(uuid4().hex), uuid4().hex)
         self.owner = owner
 
+    async def spawn(self, log):
+        # The pilot may have stopped while the local relay was opening.
+        if not (self.owner.dialogue.enabled or self.owner.proactive.enabled):
+            raise OSError('Hermes pilot stopped')
+        return await super().spawn(log)
+
     def record_stages(self, work):
         for name in ('assigned', 'agent_ready'):
             with suppress(OSError, ValueError):
@@ -183,8 +192,8 @@ class HermesChat:
     def __init__(self, python, scratch, pilot_group='', *, compact=False):
         self.python, self.scratch = python, scratch
         self.pilot_group = pilot_group
-        self.dialogue = StandbyLane(self.prewarm, 2, compact=compact)
-        self.proactive = StandbyLane(self.prewarm, 1, compact=compact)
+        self.dialogue = StandbyLane(self.prewarm, 2, compact=compact, close_worker=self._close_worker)
+        self.proactive = StandbyLane(self.prewarm, 1, compact=compact, close_worker=self._close_worker)
         self.active = {}
         self.owner = None
         self.cleanup_failed = False
@@ -224,8 +233,17 @@ class HermesChat:
             self.dialogue.start()
             self.proactive.start()
 
+    def freeze_pilot(self):
+        # Loop-thread only. Close admission before cancellation releases a slot.
+        self.dialogue.enabled = self.proactive.enabled = False
+
     async def stop_pilot(self):
-        await asyncio.gather(self.dialogue.stop(), self.proactive.stop())
+        self.freeze_pilot()
+        try:
+            await drain_standby(self.dialogue.stop(), self.proactive.stop())
+        except Exception:
+            self.cleanup_failed = True
+            raise
 
     def directory(self, key):
         return Path(mkdtemp(dir=self.scratch, prefix=f'run-{key}-'))
@@ -235,7 +253,21 @@ class HermesChat:
             rmtree(directory)
         except OSError:
             self.cleanup_failed = True
+            self.freeze_pilot()
             logger.error('Hermes scratch cleanup failed')
+
+    async def _close_worker(self, worker):
+        # Freeze before release() can refill and before request() signals
+        # cleanup. Preserve the dispatched provider's settlement path.
+        try:
+            await worker.close()
+        except Exception as exc:
+            self.cleanup_failed = True
+            self.freeze_pilot()
+            logger.error('Hermes worker cleanup failed')
+            if isinstance(exc, OSError):
+                raise
+            raise OSError('Hermes worker cleanup failed') from exc
 
     async def prewarm(self):
         worker = StandbyWorker(self)
@@ -243,6 +275,10 @@ class HermesChat:
             await worker.start({'standby': True})
             deadline = monotonic()+30
             while not (worker.directory / 'ready').is_file():
+                if not (self.dialogue.enabled or self.proactive.enabled):
+                    # The lane owns this initializer through close. Never
+                    # cancel spawn or publish a stopped worker as ready.
+                    return worker
                 if not worker.alive:
                     raise OSError('Hermes standby exited')
                 if monotonic()>=deadline:
@@ -250,7 +286,11 @@ class HermesChat:
                 await asyncio.sleep(.025)
             return worker
         except BaseException:
-            await worker.close()
+            try:
+                await self._close_worker(worker)
+            except OSError as exc:
+                # StandbyLane may tolerate startup failure, never failed cleanup.
+                raise ProtocolError('chat_hermes_cleanup_failed', 503) from exc
             raise
 
     async def await_cleanup(self, *, scope=None):
@@ -300,6 +340,7 @@ class HermesChat:
             validate()
             if run.error:
                 raise run.error
+            require(not self.cleanup_failed, 'chat_hermes_cleanup_failed', 503)
             raise failure or ProtocolError('chat_hermes_unavailable', 503)
         result = await asyncio.shield(run.provider)
         text = result.text if result.status == 'ok' and not result.tool_calls else None
@@ -355,4 +396,4 @@ class HermesChat:
             await worker.start(dict(text_context(body), model=profile.model))
             return await worker.wait(run, deadline)
         finally:
-            await worker.close()
+            await self._close_worker(worker)

@@ -27,7 +27,7 @@ from .model_config import ModelConfiguration
 from .model_admin import ModelAdmin
 from .usage_ledger import UsageLedger, day
 from .conversation_state import ReadOnlyContext
-from .runtime_tasks import finish_thread
+from .runtime_tasks import drain_task, finish_thread
 from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
 from .backend_protocol import ProtocolError
 from . import replies
@@ -200,6 +200,7 @@ class ModelRuntime:
                                getattr(backend.settings,'hermes_pilot_group',''),
                                compact=getattr(backend.settings,'hermes_compact_standby',False))
         self.hermes_switch=asyncio.Lock()
+        self.stopping=False
         self.task=None
         self.config=ModelConfiguration(getattr(backend.settings,'ai_profile_file',None),getattr(backend.settings,'query_ai_api_key',''),
                                        backend.instance_id,backend.app_id)
@@ -372,14 +373,28 @@ class ModelRuntime:
         if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
             self.hermes.start_pilot()
 
+    async def _stop_hermes_pilot(self):
+        # The caller holds hermes_switch. A cancelled caller must not expose
+        # an empty ready list while a worker still owns its directory.
+        try:
+            await drain_task(asyncio.create_task(self.hermes.stop_pilot()))
+        except Exception as exc:
+            raise ProtocolError('chat_hermes_cleanup_failed', 503) from exc
+
     async def refresh_hermes_pilot(self):
         async with self.hermes_switch:
-            if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
+            if (not self.stopping and self.agent and self.hermes.pilot_group
+                    and self.admin.hermes_route(self.hermes.pilot_group)):
                 self.hermes.start_pilot()
             else:
-                await self.hermes.stop_pilot()
+                await self._stop_hermes_pilot()
+                # Closing an idle worker can fail after the active runs were checked.
+                if self.hermes.cleanup_failed:
+                    raise ProtocolError('chat_hermes_cleanup_failed', 503)
 
     def request_stop(self):
+        self.stopping=True
+        self.hermes.freeze_pilot()
         if self.task: self.task.cancel()
         self.admin.request_stop()
 
@@ -388,13 +403,16 @@ class ModelRuntime:
         if self.task:
             await asyncio.gather(self.task,return_exceptions=True)
         await self.admin.quiesce()
+        # Recovery can leave the receipt tail open long after business stops.
+        async with self.hermes_switch:
+            await self._stop_hermes_pilot()
 
     async def close(self):
         await self.quiesce()
         await self.admin.close()
         if self.agent: self.agent.close()
-        await self.hermes.stop_pilot()
-        self.hermes.close()
+        async with self.hermes_switch:
+            self.hermes.close()
         self.usage.close()
 
     def check(self,work,deadline,leases=()):

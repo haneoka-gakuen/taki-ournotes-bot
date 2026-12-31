@@ -529,16 +529,14 @@ class ModelRuntime:
             if expires_at is not None:
                 require(time.monotonic() < expires_at, 'candidate_expired')
             require(seconds>0,'execution_timeout')
-            schedule = {}
-            if work.hermes_pilot:
-                schedule = {'deadline':work.hermes_send_deadline,
-                            'wait':work.proactive is None or work.continuation}
-            return await self.backend.models.run(user,operation,execution_seconds=seconds,expires_at=expires_at,**schedule)
+            wait = not work.chat_pilot or work.proactive is None or work.continuation
+            return await self.backend.models.run(user,operation,execution_seconds=seconds,expires_at=expires_at,
+                                                 deadline=work.send_deadline,wait=wait)
         except (ModelError,ProtocolError,KnowledgeError,asyncio.TimeoutError) as exc:
             code=('execution_timeout' if isinstance(exc,asyncio.TimeoutError) else
                   exc.code if isinstance(exc,ProtocolError) else str(exc))
-            if (work.hermes_pilot and work.proactive is not None and not work.continuation
-                    and code in ('model_queue_busy','chat_hermes_busy','chat_hermes_refilling')
+            if (work.chat_pilot and work.proactive is not None and not work.continuation
+                    and (code=='model_queue_busy' or work.hermes_pilot and code in ('chat_hermes_busy','chat_hermes_refilling'))
                     and self.agent.proactive.valid(work)):
                 reason = code
                 if code == 'chat_hermes_refilling' and not work.hermes_provider_started and not work.proactive.evidence_route:
@@ -547,13 +545,16 @@ class ModelRuntime:
                         self.agent.proactive.trace(work,'control',status='hermes_refill_deferred')
                         self.agent.proactive.decision(work,'{"participation":"defer","delay_seconds":5}')
                         return replies.PreparedReply('',business_status='proactive_defer')
-                status = 'hermes_refill_still_busy' if work.proactive.refill_recheck else 'hermes_proactive_busy'
+                status = 'proactive_busy'
+                if work.hermes_pilot:
+                    status = 'hermes_refill_still_busy' if work.proactive.refill_recheck else 'hermes_proactive_busy'
                 self.agent.proactive.trace(work,'control',status=status,reason=reason,
                     source='scheduler' if code=='model_queue_busy' else 'worker')
                 self.agent.proactive.decision(work,'{"participation":"skip"}')
                 return replies.PreparedReply('',business_status='proactive_skip')
-            if code=='execution_timeout' and work.hermes_send_deadline is not None:
-                self.agent.proactive.trace(work,'control',status='hermes_continuation_expired',stage=work.model_stage)
+            if code=='execution_timeout' and work.send_deadline is not None:
+                self.agent.proactive.trace(work,'control',stage=work.model_stage,
+                    status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired')
             self.agent.proactive.trace(work,'error',status=code,model_attempts=work.model_attempts,stage=work.model_stage)
             if work.proactive is not None and code == 'candidate_expired':
                 self.backend.finish(work, 'expired', reason=code)
@@ -880,7 +881,7 @@ class ModelRuntime:
                 self.usage.settle(attempt,Usage(),code,actions=(ProviderAction('web_search',None),) if web is not None else ())
             raise
         finally:
-            if work.proactive is not None or (work.hermes_pilot and service_policy is None):
+            if work.proactive is not None or (work.chat_pilot and service_policy is None):
                 marks.update(claim_start=work.hermes_claim_started, claim_done=work.hermes_claim_finished,
                              attempt_done=time.monotonic())
                 offsets = {key+'_ms': min(3600000, max(0, round((stamp-began)*1000)))

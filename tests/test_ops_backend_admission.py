@@ -184,8 +184,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         headers = {"Authorization": "Bearer "+"x"*32, "X-Taki-Instance": "instance",
                    "X-Taki-Epoch": "epoch", "Content-Type":"application/json"}
         owner = Mock()
-        owner.hermes_route.return_value = False
-        owner.save_chat_settings.return_value = {"settings":{"hermes_enabled":False}}
+        owner.save_chat_settings.return_value = {"settings":{"followup_enabled":True}}
         owner.save_budget.return_value = {"saved":True}
         with patch.object(self.backend, "model_runtime", SimpleNamespace(admin=owner)):
             chat = "/v1/admin/chat/groups/group1/settings"

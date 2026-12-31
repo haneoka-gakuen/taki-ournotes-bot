@@ -21,9 +21,6 @@ from ..sources.json_validation import decode_json
 from .usage_ledger import encode
 
 
-_CHAT_ROUTE_PENDING = encode({'code': 'saved', 'cleanup_pending': True})
-
-
 class ModelAdmin:
     def __init__(self, runtime, path):
         self.runtime=runtime;self.backend=runtime.backend;self.config=runtime.config;self.task=None;self.db=None;self.error=None
@@ -123,16 +120,12 @@ class ModelAdmin:
             raise
         return self.settings()
 
-    def hermes_route(self, group_id):
-        return self.db.execute('SELECT 1 FROM chat_hermes_routes WHERE group_id=?',(group_id,)).fetchone() is not None
-
     def chat_settings(self, group_id):
         require(not self.error,'model_admin_unavailable')
         require(isinstance(group_id,str) and re.fullmatch('[A-Za-z0-9_-]{1,128}',group_id),'admin_group')
         row=self.db.execute('SELECT value,revision FROM chat_settings WHERE group_id=?',(group_id,)).fetchone()
         settings=json.loads(row['value']) if row else dict(followup_enabled=True,followup_window_seconds=180,
             coalesce_seconds=1.5,excluded_users=[])
-        settings['hermes_enabled']=self.hermes_route(group_id)
         agent=self.runtime.agent
         scope=dict(instance_id=self.backend.instance_id,app_id=self.backend.app_id,platform='qq',kind='group',conversation_id=group_id)
         people={}
@@ -144,23 +137,20 @@ class ModelAdmin:
             for item in rows:people[item['user_id']]=item
         tasks=agent.tasks.status(scope) if agent else dict(active_tasks=0,waiting_tasks=0,partial_tasks=0,completed_tasks=0,window_seconds=900)
         return dict(group_id=group_id,guard=dict(backend_epoch=self.backend.runtime,revision=row['revision'] if row else 'initial'),
-                    settings=settings,hermes_available=bool(agent and self.runtime.hermes.available),
-                    hermes_standby=(dict(dialogue=len(self.runtime.hermes.dialogue.ready),
-                                          proactive=len(self.runtime.hermes.proactive.ready))
-                                if settings['hermes_enabled'] and group_id==self.runtime.hermes.pilot_group else None),
-                    recent_users=list(people.values())[-120:],tasks=tasks,
+                    settings=settings,recent_users=list(people.values())[-120:],tasks=tasks,
                     recent_events=self.backend.diagnostics.group_events(group_id))
 
-    def save_chat_settings(self,group_id,value,*,route_changed=None):
+    def save_chat_settings(self,group_id,value):
         require(isinstance(value,dict) and set(value)=={'operation_id','guard','settings'},'model_admin_shape')
         current=self.chat_settings(group_id)
         settings=value['settings']
         fields={'followup_enabled','followup_window_seconds','coalesce_seconds','excluded_users'}
-        require(isinstance(settings,dict) and set(settings) in (fields,fields|{'hermes_enabled'}),'chat_settings_invalid')
-        settings={**settings}
-        previous_route=current['settings']['hermes_enabled']
-        route=settings.pop('hermes_enabled',previous_route)
-        require(type(route) is bool,'chat_settings_invalid')
+        require(isinstance(settings,dict),'chat_settings_invalid')
+        # Cached consoles still submit the disabled toggle. Keep the original request for replay.
+        settings=settings.copy()
+        enabled=settings.pop('hermes_enabled',False)
+        require(set(settings)==fields and type(enabled) is bool,'chat_settings_invalid')
+        require(not enabled,'chat_hermes_unavailable')
         require(type(settings['followup_enabled']) is bool and type(settings['followup_window_seconds']) is int
                 and 60<=settings['followup_window_seconds']<=600,'chat_settings_invalid')
         require(type(settings['coalesce_seconds']) in (int,float) and 1<=settings['coalesce_seconds']<=2,'chat_settings_invalid')
@@ -173,26 +163,10 @@ class ModelAdmin:
         if not self.begin({**value,'group_id':group_id},'chat_settings',group_id):return self.chat_settings(group_id)
         try:
             require(value['guard']==current['guard'],'model_config_conflict')
-            require(not route or previous_route or current['hermes_available'],'chat_hermes_unavailable')
             with self.db:
                 self.db.execute('INSERT OR REPLACE INTO chat_settings VALUES(?,?,?)',(group_id,encode(settings),value['operation_id']))
-                if route and not previous_route:
-                    self.db.execute('INSERT INTO chat_hermes_routes VALUES(?)',(group_id,))
-                elif previous_route and not route:
-                    self.db.execute('DELETE FROM chat_hermes_routes WHERE group_id=?',(group_id,))
-                # A committed switch must still look unconfirmed after a restart.
-                state, result = (('unknown', _CHAT_ROUTE_PENDING) if route != previous_route
-                                 else ('succeeded', encode({'code':'saved'})))
-                self.db.execute("UPDATE actions SET state=?,result=? WHERE id=?",(state,result,value['operation_id']))
-            if route!=previous_route:
-                if route_changed is not None:
-                    route_changed()
-                if not route and group_id==self.runtime.hermes.pilot_group:
-                    self.runtime.hermes.freeze_pilot()
-                for work in tuple(self.backend.works.values()):
-                    if (work.chat and work.request.platform=='qq' and work.request.kind=='group'
-                            and work.request.conversation_id==group_id):
-                        self.backend.finish(work,'aborted',reason='chat_route_changed')
+                self.db.execute('DELETE FROM chat_hermes_routes WHERE group_id=?',(group_id,))
+                self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
             if self.runtime.agent:self.runtime.agent.proactive.settings_changed(group_id,current['settings'],settings)
             self.backend.diagnostics.conversation_event(value['operation_id'],group_id,'control',self.backend.clock(),
                 status='settings_saved',window_seconds=settings['followup_window_seconds'],continuation=settings['followup_enabled'])
@@ -200,15 +174,6 @@ class ModelAdmin:
             self.finish(value['operation_id'],'failed' if isinstance(exc,ModelError) else 'unknown',{'code':str(exc) if isinstance(exc,ModelError) else 'model_save_unconfirmed'})
             raise
         return self.chat_settings(group_id)
-
-    def confirm_chat_route(self, operation):
-        require(self.db is not None, 'model_admin_unavailable')
-        with self.db:
-            updated = self.db.execute(
-                "UPDATE actions SET state='succeeded',result=? WHERE id=? AND action='chat_settings' "
-                "AND state='unknown' AND result=?",
-                (encode({'code':'saved'}), operation, _CHAT_ROUTE_PENDING))
-            require(updated.rowcount == 1, 'model_admin_unavailable')
 
     def guard(self, fingerprint):
         return {'backend_epoch':self.backend.runtime,'fingerprint':fingerprint}
@@ -450,8 +415,6 @@ class ModelAdmin:
             require(row['digest']==digest and row['action']==action,'model_operation_conflict')
             if action not in ('probe','probe_proactive'):
                 result = json.loads(row['result'] or '{}')
-                if action == 'chat_settings':
-                    require(not result.get('cleanup_pending'), 'chat_hermes_cleanup_failed')
                 require(row['state']=='succeeded',result.get('code','model_save_unconfirmed'))
             return False
         require(self.db.execute("SELECT count(*) FROM actions WHERE state='intent'").fetchone()[0]<1,'model_admin_busy')

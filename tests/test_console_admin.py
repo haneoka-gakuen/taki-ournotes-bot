@@ -605,7 +605,6 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_memory_route_checks_identity_epoch_and_readiness_before_deleting(self):
         from aiohttp.test_utils import TestClient, TestServer
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, Mock
 
         path = "/v1/admin/chat/groups/g/memory"
         headers = {"Authorization": "Bearer " + "x" * 32, "X-Taki-Instance": "fixture"}
@@ -615,7 +614,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         store = Mock()
         store.status.return_value = {"revision": 4, "messages": 2}
         agent = SimpleNamespace(store=store, forget=Mock(return_value={"deleted": 2}))
-        runtime = SimpleNamespace(agent=agent, hermes=SimpleNamespace(await_cleanup=AsyncMock()))
+        runtime = SimpleNamespace(agent=agent)
         with patch.object(self.backend, "model_runtime", runtime):
             self.assertEqual((await client.get(path)).status, 401)
             self.assertEqual((await client.get(path, headers={**headers, "X-Taki-Instance": "other"})).status, 403)
@@ -634,7 +633,6 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
             scope = store.status.call_args.args[0]
             self.assertEqual(scope["conversation_id"], "g")
             agent.forget.assert_called_once_with(scope, ["m"])
-            runtime.hermes.await_cleanup.assert_awaited_once_with(scope=scope)
 
     async def test_model_admin_http_requires_epoch_and_keeps_secret_out_of_reads(self):
         from dataclasses import replace

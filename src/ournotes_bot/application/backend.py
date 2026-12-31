@@ -12,13 +12,12 @@ import sqlite3
 import time
 import uuid
 import hashlib
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import nullcontext
 from copy import copy
 from functools import partial
 from concurrent.futures import TimeoutError as FutureTimeout, CancelledError as FutureCancelled
 from pathlib import Path
 from dataclasses import dataclass, field, replace, fields, is_dataclass
-from weakref import WeakValueDictionary
 
 from aiohttp import web
 from .heap_maintenance import maintain_heap
@@ -48,7 +47,7 @@ from .model_execution import ModelScheduler, ModelPermissions
 from .conversation_state import Conversations, ReadOnlyContext
 
 logger = logging.getLogger('ournotes_bot.backend')
-HERMES_PILOT_CONTINUATION_SECONDS = 28
+PILOT_CONTINUATION_SECONDS = 28
 
 
 @dataclass
@@ -95,14 +94,7 @@ class Work:
     terminal_retry_at: float | None = None
     chat: bool = False
     chat_pilot: bool = False
-    hermes_chat: bool = False
-    hermes_pilot: bool = False
-    hermes_native_fallback: bool = False
-    hermes_provider_started: bool = False
     named_tls_retried: bool = False
-    hermes_marks: dict = field(default_factory=dict)
-    hermes_claim_started: float | None = None
-    hermes_claim_finished: float | None = None
     send_deadline: float | None = None
     story_versions: tuple = ()
     persona_version: str = 'taki-v0/legacy-derived'
@@ -160,15 +152,6 @@ class Work:
     chat_expired: bool = False
 
     @property
-    def hermes_send_deadline(self):
-        """Legacy name for the continuation cutoff, independent of the executor."""
-        return self.send_deadline
-
-    @hermes_send_deadline.setter
-    def hermes_send_deadline(self, value):
-        self.send_deadline = value
-
-    @property
     def quote_turn_only(self):
         return bool(self.quote_preview_reference or self.detached_quote_image_count
                     or self.chat_inline_quote_preview or self.chat_display_only)
@@ -215,8 +198,6 @@ class Backend:
         self.ready = False
         self.closing = False
         self.admission = asyncio.Lock()
-        self.chat_switches = {}
-        self.admission_order = WeakValueDictionary()
         self.runtime_tasks = None
         self.knowledge = None
         self.model_runtime = None
@@ -340,8 +321,7 @@ class Backend:
         expired = work.terminal_reason == 'chat_content_expired'
         try:
             self.ledger.finish(work.delivery, work.terminal_status,
-                               allow_late_context=(work.proactive is None and not expired
-                                                   and work.terminal_reason != 'chat_route_changed'))
+                               allow_late_context=work.proactive is None and not expired)
         except sqlite3.Error as exc:
             if work.terminal_since is None:
                 work.terminal_since = self.clock()
@@ -437,76 +417,6 @@ class Backend:
                 self.finish(work, 'aborted', reason='policy_changed')
         self.conversations.revoke_catalog(scope)
 
-    def chat_request(self, request, proactive):
-        if getattr(self.settings, 'chat_engine', 'legacy') != 'agent' or not self.model_runtime:
-            return False
-        if proactive:
-            return True
-        body = replies.command_text(request.body) if self.query_runtime is None else request.body
-        return bool((self.model_runtime.is_chat(request.body) or not request.body.strip() and request.attachments)
-                    and parse_operation(body) is None)
-
-    @asynccontextmanager
-    async def request_admission(self, request, proactive):
-        async with self.admission:
-            switching = request.conversation_id in self.chat_switches
-            if (request.platform != 'qq' or request.kind != 'group'
-                    or not (switching or self.admission_order)):
-                yield
-                return
-            key = request.gateway_epoch, request.context_id
-            if (key not in self.admission_order and not switching
-                    or self.ledger.request(request.request_id) is not None):
-                yield
-                return
-            # FIFO only for this ledger high-water key. A later direct query
-            # must not overtake a chat awaiting cleanup. Owners and waiters
-            # keep the lock alive, including across cancellation of the head.
-            order = self.admission_order.setdefault(key, asyncio.Lock())
-        async with order:
-            while True:
-                async with self.admission:
-                    pending = self.chat_switches.get(request.conversation_id)
-                    if (pending is None or self.ledger.request(request.request_id) is not None
-                            or not self.chat_request(request, proactive)):
-                        yield
-                        return
-                await pending.wait()
-
-    async def change_chat_settings(self, group_id, value, epoch):
-        while pending := self.chat_switches.get(group_id):
-            await pending.wait()
-        require(self.ready and not self.closing, 'backend_not_ready', 503)
-        require(self.ledger.active(epoch), 'ops_gateway_epoch', 409)
-        runtime = self.model_runtime
-        # Older settings forms omit the route and cannot initiate a switch.
-        settings = value.get('settings') if isinstance(value, dict) else None
-        if not isinstance(settings, dict) or 'hermes_enabled' not in settings:
-            return runtime.admin.save_chat_settings(group_id, value)
-        changed = asyncio.Event()
-        try:
-            return runtime.admin.save_chat_settings(group_id, value, route_changed=changed.set)
-        finally:
-            # A committed change may be followed by a failed settings readback.
-            # Cancellation of the HTTP caller cannot abandon cleanup.
-            if changed.is_set():
-                self.chat_switches[group_id] = asyncio.Event()
-                scope = dict(instance_id=self.instance_id, app_id=self.app_id, platform='qq',
-                             kind='group', conversation_id=group_id)
-
-                async def finish_change():
-                    try:
-                        await runtime.hermes.await_cleanup(scope=scope)
-                    finally:
-                        if group_id == runtime.hermes.pilot_group:
-                            await runtime.refresh_hermes_pilot()
-                    runtime.admin.confirm_chat_route(value['operation_id'])
-
-                try:
-                    await drain_task(asyncio.create_task(finish_change()))
-                finally:
-                    self.chat_switches.pop(group_id).set()
-
     async def submit(self, payload, *, proactive=None, select_candidate=None):
         require(not self.recovery_revoked, 'recovery_session_revoked', 503)
         started = time.perf_counter()
@@ -514,7 +424,7 @@ class Backend:
         require(request.trigger!='observation','request_trigger')
         is_proactive = proactive is not None or select_candidate is not None
         require((request.trigger=='proactive')==is_proactive,'proactive_admission')
-        async with self.request_admission(request, is_proactive):
+        async with self.admission:
             require(not self.recovery_revoked, 'recovery_session_revoked', 503)
             self.expire()
             existing = self.ledger.request(request.request_id)
@@ -535,13 +445,16 @@ class Backend:
             command_body = replies.command_text(request.body) if personal else request.body
             commands = split_commands(command_body)
             if select_candidate is not None:
-                # Selection consumes a ticket. Wait for the current route, then
-                # select once, after replay and freshness checks, without yielding.
+                # Consume the ticket once, after replay and freshness checks, without yielding.
                 require(self.ledger.active(request.gateway_epoch), 'proactive_admission', 409)
                 proactive = select_candidate(request)
                 if proactive is None:
                     return None
-            chat = self.chat_request(request, is_proactive)
+            chat = False
+            if getattr(self.settings, 'chat_engine', 'legacy') == 'agent' and self.model_runtime:
+                chat = is_proactive or bool(
+                    (self.model_runtime.is_chat(request.body) or not request.body.strip() and request.attachments)
+                    and parse_operation(command_body) is None)
             lines=request.body.strip().splitlines()
             explicit_lines=[replies.explicit_chat(line,allow_leading_mentions=personal) for line in lines]
             mixed_modes=any(explicit_lines) and any(not explicit and
@@ -600,13 +513,12 @@ class Backend:
             try:
                 self.observe_catalog_policy(request, catalog_query=catalog_query)
                 if chat and request.platform=='qq' and request.kind=='group':
-                    work.hermes_chat=self.model_runtime.admin.hermes_route(request.conversation_id)
-                    work.hermes_pilot=work.hermes_chat and request.conversation_id==self.model_runtime.hermes.pilot_group
-                    work.chat_pilot = work.hermes_pilot or (
-                        not work.hermes_chat and self.model_runtime.agent is not None
-                        and request.conversation_id in self.model_runtime.agent.proactive.native_pilot_groups)
+                    work.chat_pilot = (
+                        self.model_runtime.agent is not None
+                        and request.conversation_id in self.model_runtime.agent.proactive.native_pilot_groups
+                    )
                     if work.chat_pilot and work.continuation:
-                        work.send_deadline=time.monotonic()+HERMES_PILOT_CONTINUATION_SECONDS
+                        work.send_deadline = time.monotonic() + PILOT_CONTINUATION_SECONDS
                 if self.model_runtime and self.model_runtime.agent:
                     self.model_runtime.agent.proactive.start_addressed(work)
                     if proactive is not None and not work.continuation:self.model_runtime.agent.store.service_run(delivery,request.scope,work.service_request_id)
@@ -620,8 +532,7 @@ class Backend:
                                           billing_id=work.service_request_id)
                 if work.chat_pilot:
                     lane = 'continuation' if work.continuation else 'named' if proactive is None else 'proactive'
-                    status = 'hermes_pilot' if work.hermes_pilot else 'native_chat_pilot'
-                    self.diagnostics.chat_event(request.request_id,'control',self.clock(),status=status,stage=lane)
+                    self.diagnostics.chat_event(request.request_id,'control',self.clock(),status='native_chat_pilot',stage=lane)
                 self.diagnostics.span(uuid.uuid4().hex,request.request_id,'admission',admission_ms,self.clock(),outcome='ok')
                 work.operation = parse_operation(commands[0]) if len(commands) == 1 else None
                 work.anchor = self.conversations.resolve(request,query_only=not chat) if work.operation or request.reference or (not chat and
@@ -952,7 +863,7 @@ class Backend:
                         # Keep an already-granted delivery alive for its ACK.
                         if not self.ledger.has_unknown(work.delivery):
                             self.diagnostics.chat_event(work.request.request_id,'control',self.clock(),
-                                status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired',stage='intent')
+                                status='continuation_expired',stage='intent')
                             raise
                     else:
                         return
@@ -961,7 +872,7 @@ class Backend:
             # The lock can be granted just as the continuation window closes.
             if work.send_deadline is not None and not work.prepared and work.model_started_at is None:
                 self.diagnostics.chat_event(work.request.request_id,'control',self.clock(),
-                    status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired',stage='group_lock')
+                    status='continuation_expired',stage='group_lock')
             self.finish(work, 'expired', reason='delivery_timeout' if work.prepared else 'preparation_timeout')
         except asyncio.CancelledError:
             self.finish(work, 'aborted',reason='preparation_cancelled')
@@ -1540,10 +1451,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
         action=request.match_info['action'];value=await read_json(request)
         require(action in ('preview','compare','publish','withdraw'),'library_action')
         try:
-            result=await finish_thread(lambda:getattr(library,action)(value))
-            if action=='withdraw' and backend.model_runtime:
-                await backend.model_runtime.hermes.await_cleanup()
-            return json(result)
+            return json(await finish_thread(lambda:getattr(library,action)(value)))
         except (KnowledgeError,StoryError) as exc:raise ProtocolError(str(exc),409) from None
         except (OSError,sqlite3.Error,ValueError,TypeError):raise ProtocolError('library_operation_unconfirmed',503) from None
     async def chat_status(request):
@@ -1558,12 +1466,12 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
         try:
             owner=backend.model_runtime.admin;gid=request.match_info['gid']
             if request.method=='GET':return json(owner.chat_settings(gid))
+            value=await read_json(request.clone(client_max_size=131072))
             require(backend.ready and not backend.closing,'backend_not_ready',503)
             require(backend.ledger.active(request.headers.get('X-Taki-Epoch')),'ops_gateway_epoch',409)
-            value=await read_json(request.clone(client_max_size=131072))
-            return json(await backend.change_chat_settings(gid, value, request.headers.get('X-Taki-Epoch')))
+            return json(owner.save_chat_settings(gid, value))
         except ModelError as exc:
-            status = 503 if str(exc) in ('chat_hermes_cleanup_failed', 'model_admin_unavailable') else 409
+            status = 503 if str(exc) == 'model_admin_unavailable' else 409
             raise ProtocolError(str(exc), status) from None
         except (OSError,sqlite3.Error):raise ProtocolError('model_admin_unavailable',503) from None
     async def chat_memory(request):
@@ -1589,9 +1497,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
             if value['action']=='delete':
                 require(isinstance(ids,list) and ids,'chat_memory_limit')
                 require(all(identity(mid) for mid in ids),'chat_memory_message_id')
-            result=agent.forget(scope,ids)
-            await backend.model_runtime.hermes.await_cleanup(scope=scope)
-            return json(result)
+            return json(agent.forget(scope,ids))
         except ValueError as exc:raise ProtocolError(str(exc)) from None
         except (OSError,sqlite3.Error):raise ProtocolError('chat_memory_unavailable',503) from None
     async def ops_jobs(request): return json(backend.operations.listing())

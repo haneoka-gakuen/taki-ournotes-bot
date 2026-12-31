@@ -74,7 +74,7 @@ class ArchitectureTests(unittest.TestCase):
         for source, target in (("application.chat_tasks", "application.backend"),
                                ("application.chat_agent", "application.delivery_ledger"),
                                ("application.proactive_chat", "application.usage_ledger"),
-                               ("application.hermes_chat", "application.personal_runtime"),
+                               ("application.chat_proactive_runtime", "application.personal_runtime"),
                                ("agent.decisions", "application.model_runtime"),
                                ("agent.tools", "sources.model_provider")):
             with self.subTest(source=source, target=target):

@@ -27,7 +27,7 @@ from .model_config import ModelConfiguration
 from .model_admin import ModelAdmin
 from .usage_ledger import UsageLedger, day
 from .conversation_state import ReadOnlyContext
-from .runtime_tasks import drain_task, finish_thread
+from .runtime_tasks import finish_thread
 from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
 from .backend_protocol import ProtocolError
 from . import replies
@@ -194,12 +194,6 @@ class ModelRuntime:
     def __init__(self,backend,path,*,client=None):
         self.backend=backend
         self.client=client or NativeClient(openai_proxy=getattr(backend.settings,'ai_openai_proxy',None))
-        from .hermes_chat import HermesChat
-        self.hermes=HermesChat(getattr(backend.settings,'hermes_python',None),
-                               getattr(backend.settings,'hermes_runtime_dir',None),
-                               getattr(backend.settings,'hermes_pilot_group',''),
-                               compact=getattr(backend.settings,'hermes_compact_standby',False))
-        self.hermes_switch=asyncio.Lock()
         self.stopping=False
         self.task=None
         self.config=ModelConfiguration(getattr(backend.settings,'ai_profile_file',None),getattr(backend.settings,'query_ai_api_key',''),
@@ -370,31 +364,9 @@ class ModelRuntime:
                 if self.dedicated_proactive():await self.proactive_config.refresh_price(self.client)
                 await asyncio.sleep(3600)
         self.task=asyncio.create_task(prices())
-        if self.agent and self.hermes.pilot_group and self.admin.hermes_route(self.hermes.pilot_group):
-            self.hermes.start_pilot()
-
-    async def _stop_hermes_pilot(self):
-        # The caller holds hermes_switch. A cancelled caller must not expose
-        # an empty ready list while a worker still owns its directory.
-        try:
-            await drain_task(asyncio.create_task(self.hermes.stop_pilot()))
-        except Exception as exc:
-            raise ProtocolError('chat_hermes_cleanup_failed', 503) from exc
-
-    async def refresh_hermes_pilot(self):
-        async with self.hermes_switch:
-            if (not self.stopping and self.agent and self.hermes.pilot_group
-                    and self.admin.hermes_route(self.hermes.pilot_group)):
-                self.hermes.start_pilot()
-            else:
-                await self._stop_hermes_pilot()
-                # Closing an idle worker can fail after the active runs were checked.
-                if self.hermes.cleanup_failed:
-                    raise ProtocolError('chat_hermes_cleanup_failed', 503)
 
     def request_stop(self):
         self.stopping=True
-        self.hermes.freeze_pilot()
         if self.task: self.task.cancel()
         self.admin.request_stop()
 
@@ -403,16 +375,11 @@ class ModelRuntime:
         if self.task:
             await asyncio.gather(self.task,return_exceptions=True)
         await self.admin.quiesce()
-        # Recovery can leave the receipt tail open long after business stops.
-        async with self.hermes_switch:
-            await self._stop_hermes_pilot()
 
     async def close(self):
         await self.quiesce()
         await self.admin.close()
         if self.agent: self.agent.close()
-        async with self.hermes_switch:
-            self.hermes.close()
         self.usage.close()
 
     def check(self,work,deadline,leases=()):
@@ -516,14 +483,8 @@ class ModelRuntime:
                     return await self.agent.run(work, question, user, group, deadline,
                                                 local_activity=local_activity, local_ranking=local_ranking)
                 return await self.routed(work,lambda end:self.agent.run(work,question,user,group,end),deadline)
-            if (work.hermes_pilot and work.proactive is not None and not work.continuation
-                    and work.proactive.refill_recheck):
-                await self.hermes.proactive.wait_for_refill(work.ended, work.content_deadline)
-                require(work.active and not work.ended.is_set() and self.agent.proactive.valid(work),
-                        'proactive_stale')
             execution_seconds, _ = self.agent.turn_timing(work)
-            # Only a cited, no-tools closing step may spend the worker setup allowance.
-            seconds=min(execution_seconds + self.agent.web_setup_allowance(work),work.content_deadline-time.monotonic(),
+            seconds=min(execution_seconds,work.content_deadline-time.monotonic(),
                         work.request.timestamp_ms/1000+298-self.backend.clock()-5)
             expires_at = work.content_deadline if work.proactive is not None else None
             if expires_at is not None:
@@ -536,25 +497,12 @@ class ModelRuntime:
             code=('execution_timeout' if isinstance(exc,asyncio.TimeoutError) else
                   exc.code if isinstance(exc,ProtocolError) else str(exc))
             if (work.chat_pilot and work.proactive is not None and not work.continuation
-                    and (code=='model_queue_busy' or work.hermes_pilot and code in ('chat_hermes_busy','chat_hermes_refilling'))
-                    and self.agent.proactive.valid(work)):
-                reason = code
-                if code == 'chat_hermes_refilling' and not work.hermes_provider_started and not work.proactive.evidence_route:
-                    reason = self.agent.proactive.controller.reserve_refill_recheck(work.proactive)
-                    if reason is None:
-                        self.agent.proactive.trace(work,'control',status='hermes_refill_deferred')
-                        self.agent.proactive.decision(work,'{"participation":"defer","delay_seconds":5}')
-                        return replies.PreparedReply('',business_status='proactive_defer')
-                status = 'proactive_busy'
-                if work.hermes_pilot:
-                    status = 'hermes_refill_still_busy' if work.proactive.refill_recheck else 'hermes_proactive_busy'
-                self.agent.proactive.trace(work,'control',status=status,reason=reason,
-                    source='scheduler' if code=='model_queue_busy' else 'worker')
+                    and code=='model_queue_busy' and self.agent.proactive.valid(work)):
+                self.agent.proactive.trace(work,'control',status='proactive_busy',reason=code,source='scheduler')
                 self.agent.proactive.decision(work,'{"participation":"skip"}')
                 return replies.PreparedReply('',business_status='proactive_skip')
             if code=='execution_timeout' and work.send_deadline is not None:
-                self.agent.proactive.trace(work,'control',stage=work.model_stage,
-                    status='hermes_continuation_expired' if work.hermes_pilot else 'continuation_expired')
+                self.agent.proactive.trace(work,'control',stage=work.model_stage,status='continuation_expired')
             self.agent.proactive.trace(work,'error',status=code,model_attempts=work.model_attempts,stage=work.model_stage)
             if work.proactive is not None and code == 'candidate_expired':
                 self.backend.finish(work, 'expired', reason=code)
@@ -671,7 +619,7 @@ class ModelRuntime:
                 stage = 'tools_available' if body.get('tools') else 'generation'
         self.backend.diagnostics.chat_event(work.request.request_id, 'provider_chat', self.backend.clock(),
             attempt_id=attempt, trigger=work.request.trigger, entry=entry, stage=stage,
-            transport='hermes' if work.hermes_chat and not work.hermes_native_fallback else 'native',
+            transport='native',
             persona_reason=work.persona_reason if web is None else 'not_used',
             persona_version=(None if web is not None else work.persona_version.rsplit('/', 1)[-1]
                              if work.persona_reason == 'approved' else work.persona_version),
@@ -766,8 +714,6 @@ class ModelRuntime:
         work.model_stage=('generation' if getattr(work,'proactive_generation',False)
                           else 'decision' if work.proactive is not None else 'model')
         marks = {}
-        work.hermes_claim_started = work.hermes_claim_finished = None
-        work.hermes_marks = marks
         def validate_dispatch():
             self.check(work,deadline,leases)
             output_key = ('max_output_tokens' if profile.wire_profile == 'openai-responses-v1'
@@ -794,10 +740,6 @@ class ModelRuntime:
             except ServiceError as exc:
                 self.proactive_charge_denied(work,exc)
             started=True
-            refill_dispatch = (getattr(work,'hermes_chat',False) and work.proactive is not None
-                               and work.proactive.refill_recheck and not work.hermes_provider_started)
-            if getattr(work,'hermes_chat',False):
-                work.hermes_provider_started=True
             # No await/queue/tool work between the consumed permit and this HTTP.
             async def send():
                 remaining=max(.001, deadline-time.monotonic())
@@ -806,8 +748,6 @@ class ModelRuntime:
                     return await asyncio.wait_for(self.client.request(profile,body,timeout=remaining,transport=transport),remaining)
                 finally:
                     marks['http_done'] = time.monotonic()
-                    if refill_dispatch:
-                        self.agent.proactive.trace(work,'control',status='hermes_refill_dispatched')
             result=await send()
             if (getattr(work,'chat',False) and work.proactive is None and work.request.kind=='group'
                     and result.error_code=='provider_unavailable' and transport.get('tls_failed_before_send')
@@ -835,19 +775,7 @@ class ModelRuntime:
                     if transport:transport['first_tls_failure_ms']=first_failure
             return result
         try:
-            if getattr(work,'hermes_chat',False) and not getattr(work,'hermes_native_fallback',False):
-                try:
-                    result=await self.hermes.request(work,profile,body,deadline,validate_dispatch,dispatch)
-                except ProtocolError as exc:
-                    if (exc.code!='chat_hermes_busy' or not work.hermes_pilot or work.proactive is not None
-                            or work.hermes_provider_started):
-                        raise
-                    work.hermes_native_fallback=True
-                    self.agent.proactive.trace(work,'control',status='hermes_native_fallback',
-                        elapsed_ms=min(3600000,int((time.monotonic()-began)*1000)))
-                    result=await dispatch()
-            else:
-                result=await dispatch()
+            result=await dispatch()
             if result.transport_error and work.proactive is not None:
                 self.agent.proactive.trace(work,'error',status='provider_unavailable',name=result.transport_error)
             actions=result.provider_actions or ((ProviderAction('web_search',None),) if web is not None else ())
@@ -882,10 +810,9 @@ class ModelRuntime:
             raise
         finally:
             if work.proactive is not None or (work.chat_pilot and service_policy is None):
-                marks.update(claim_start=work.hermes_claim_started, claim_done=work.hermes_claim_finished,
-                             attempt_done=time.monotonic())
+                marks['attempt_done'] = time.monotonic()
                 offsets = {key+'_ms': min(3600000, max(0, round((stamp-began)*1000)))
-                           for key, stamp in marks.items() if stamp is not None}
+                           for key, stamp in marks.items()}
                 lane = ('named' if work.proactive is None else 'continuation' if work.continuation
                         else 'evidence' if getattr(work.proactive,'evidence_route','') else 'ordinary')
                 self.backend.diagnostics.chat_event(work.request.request_id, 'attempt_timing', self.backend.clock(),

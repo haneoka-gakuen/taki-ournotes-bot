@@ -6,7 +6,7 @@
 
 [主服解析](ournotes_bot/domain/regions.py) 用于个人设置、资料直查、榜线和激奏舞台。网关可给群命令及首行是问句的多行群消息附加 `policy.group_region`。后端逐行解析临时选择和主服，按本次权限捕获目录后再选服，续查保留原服。缺少该服资料就返回缺失状态。单发、有效的主服查看、设置或重置在 `/v1/classify` 返回 `region_preference: true`，网关无需未公开资料授权即可发送回执。后端在受理时以消息的实例、应用、平台、会话类型、会话 ID 和发送者 ID 摘要为键，在投递账本的 `personal_regions` 表中读写个人主服。变更和首次受理同事务，重试不重复写。榜线和舞台续查按发起人隔离，翻页沿用确认过的快照。
 
-QQ 群聊在接纳时固定执行路径和试点策略。开启 Hermes 路由时仅原 Hermes 试点群适用。关闭后，原生试点默认沿用指定试点群。显式设置 `OURNOTES_PROACTIVE_ONE_PASS_GROUPS` 时，原生试点只取它与 `OURNOTES_PROACTIVE_LIGHTWEIGHT_GROUPS` 的交集，设为空即退出。轻量文字仍受原模型、预算和名单限制。
+QQ 群聊统一由原生路径执行，在接纳时确定试点策略。`OURNOTES_CHAT_PILOT_GROUP` 优先于旧试点配置。显式设置 `OURNOTES_PROACTIVE_ONE_PASS_GROUPS` 时，原生试点只取它与 `OURNOTES_PROACTIVE_LIGHTWEIGHT_GROUPS` 的交集，设为空即退出。轻量文字仍受原模型、预算和名单限制。
 
 原生试点沿用主动额度和逐次许可。普通图片分享可单轮回应，需另查事实时跳过。普通主动消息遇忙不排队。续聊须在接纳后 28 秒内申请发送，已获许可的迟到回执仍可记录。点名查网页超时时，只保留本轮仍有效且放得下的引用，不追加请求或延长原生时限。
 

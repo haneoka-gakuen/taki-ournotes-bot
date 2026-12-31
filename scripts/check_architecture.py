@@ -72,7 +72,7 @@ def chat_core(name: str) -> bool:
     """Decision/execution code. Admin routes and service policy are host interfaces."""
     module = app_module(name)
     return (under(name, PACKAGE + ".agent")
-            or module.startswith(("chat_", "hermes_")) and module not in {"chat_admin", "chat_jobs"}
+            or module.startswith("chat_") and module not in {"chat_admin", "chat_jobs"}
             or module in {"proactive_chat", "persona", "song_scope", "site_guide", "site_lookup"})
 
 

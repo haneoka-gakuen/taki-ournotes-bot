@@ -854,6 +854,8 @@ class ModelAdminTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_settings_preserve_groups_and_reject_stale_writes(self):
         from ournotes_bot.domain.model_calls import ModelError
         current=self.admin.chat_settings('g')
+        self.assertEqual(set(current['settings']), {
+            'followup_enabled', 'followup_window_seconds', 'coalesce_seconds', 'excluded_users'})
         self.assertEqual(current['settings']['followup_window_seconds'],180)
         body=dict(operation_id='c'*32,guard=current['guard'],settings={**current['settings'],
             'excluded_users':[dict(user_id='member_openid',label='同名用户')],'followup_enabled':False})
@@ -15130,9 +15132,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             return self.result(json.dumps(dict(participation='reply',text='副歌终于接上了！',delay_seconds=None,
                 target_message_id='observed2',anchor_message_ids=['observed1'],reply_kind='react')))
         self.client.request.side_effect=respond
-        with patch.object(self.backend.model_runtime.hermes,'request') as worker:
-            plan,attempts,candidate=await self.candidate(value)
-        worker.assert_not_called()
+        plan,attempts,candidate=await self.candidate(value)
         self.client.request.assert_awaited_once()
         self.assertEqual(len(attempts),1)
         self.assertEqual(candidate[0].reserved_cost_micro,maximum_cost_micro(self.snapshot.profile)*self.agent.budget.model_calls)
@@ -15189,17 +15189,17 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             released.set()
             await holder
 
-    async def test_hermes_visual_reply_needs_only_one_provider_permit(self):
-        await self.check_hermes_visual_budget('reply')
+    async def test_visual_reply_needs_only_one_provider_permit(self):
+        await self.check_visual_budget('reply')
 
-    async def test_hermes_visual_skip_uses_the_same_image_budget(self):
-        await self.check_hermes_visual_budget('skip')
+    async def test_visual_skip_uses_the_same_image_budget(self):
+        await self.check_visual_budget('skip')
 
-    async def check_hermes_visual_budget(self, decision):
+    async def check_visual_budget(self, decision):
         from ournotes_bot.application.chat_capabilities import VisionCapability
 
         runtime = self.backend.model_runtime
-        runtime.hermes.pilot_group = 'g1'
+        enable_native_chat_pilot(self.agent)
         attachments = self.proactive_picture()
         runtime.capabilities.vision.return_value = VisionCapability(4096, 'low', 'fixture-vision')
         self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768,
@@ -15217,8 +15217,8 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             answer.update(text='又多了一枚徽章！', target_message_id='observed2',
                           anchor_message_ids=['observed1'], reply_kind='react')
         self.tick += 1.6
-        async def dispatch_worker(work, profile, body, deadline, validate, dispatch):
-            validate()
+        wire = []
+        async def respond(profile, body, **_):
             self.assertEqual(body['text']['format']['name'], 'proactive_one_pass')
             fields=list(body['text']['format']['schema']['properties'])
             self.assertLess(fields.index('text'),fields.index('reply_kind'))
@@ -15229,16 +15229,10 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                        for item in row['content'] if item.get('type') == 'input_image']
             self.assertEqual(visual['detail'], 'low')
             self.assertTrue(visual['image_url'].startswith('data:image/png;base64,'))
-            return await dispatch()
-
-        wire = []
-        async def respond(profile, body, **_):
             wire.append((profile, json.loads(json.dumps(body))))
             return self.result(json.dumps(answer, ensure_ascii=False))
         self.client.request.side_effect = respond
-        with patch.object(runtime.admin, 'hermes_route', return_value=True), patch.object(
-                runtime.hermes, 'request', side_effect=dispatch_worker):
-            plan, attempts, _ = await self.candidate(value)
+        plan, attempts, _ = await self.candidate(value)
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         errors = [e['data'] for e in events if e['kind'] == 'error']
         self.assertEqual(errors, [])
@@ -15247,7 +15241,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         [provider] = [e['data'] for e in events if e['kind'] == 'provider_chat']
         [(actual_profile, actual_body)] = wire
         self.assertEqual((provider['entry'],provider['stage'],provider['transport']),
-                         ('proactive_image','decision_and_generation','hermes'))
+                         ('proactive_image','decision_and_generation','native'))
         self.assertEqual(next(e['data']['image_detail'] for e in events if e['kind'] == 'context'), 'low')
         self.assertEqual((provider['persona_reason'],provider['persona_version']), ('approved','a'*64))
         self.assertEqual((provider['model'],provider['profile_version'],provider['output_limit']),
@@ -15894,7 +15888,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source_counts['history'] + source_counts['observed'], 1)
         self.assertEqual(result['parts'],[])
 
-    async def test_busy_named_turn_preserves_previous_exchange_for_same_user_followup(self):
+    async def test_provider_unavailable_preserves_previous_exchange_for_same_user_followup(self):
         from ournotes_bot.application.backend_protocol import ProtocolError
 
         self.client.request.return_value=self.result('竞技场兑换的拨片能不能继承，我还不知道。')
@@ -15902,9 +15896,9 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(initial,'intent');self.event(initial,'ack')
         self.current_user='u2'
         self.now+=1
-        with patch.object(self.backend.model_runtime,'attempt',side_effect=ProtocolError('chat_hermes_busy',503)):
+        with patch.object(self.backend.model_runtime,'attempt',side_effect=ProtocolError('provider_unavailable',503)):
             failed,_=await self.prepare_native('/聊 查查拨片会不会过期',seq=2)
-        self.assertEqual(failed['parts'][0]['business_status'],'chat_hermes_busy')
+        self.assertEqual(failed['parts'][0]['business_status'],'provider_unavailable')
         self.event(failed,'intent');self.event(failed,'ack')
 
         self.now+=1
@@ -18970,10 +18964,12 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     def test_compact_one_pass_default_requires_lightweight_membership_and_allows_opt_out(self):
         from ournotes_bot.application.chat_proactive_runtime import ProactiveChat
-        self.backend.settings=replace(self.backend.settings,hermes_compact_standby=True,hermes_pilot_group='g1')
+        self.backend.settings=replace(self.backend.settings,chat_pilot_group='g1',chat_one_pass_default_group='g1')
         with patch.dict(os.environ,{'OURNOTES_PROACTIVE_LIGHTWEIGHT_GROUPS':'g1,g2'}):
             os.environ.pop('OURNOTES_PROACTIVE_ONE_PASS_GROUPS',None)
-            self.assertEqual(ProactiveChat(self.agent).one_pass_groups,{'g1'})
+            selected=ProactiveChat(self.agent)
+            self.assertEqual(selected.one_pass_groups,{'g1'})
+            self.assertEqual(selected.native_pilot_groups,{'g1'})
             os.environ['OURNOTES_PROACTIVE_ONE_PASS_GROUPS']=''
             selected=ProactiveChat(self.agent)
             self.assertFalse(selected.one_pass_groups)
@@ -18983,7 +18979,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(selected.one_pass_groups,{'g2'})
             self.assertEqual(selected.native_pilot_groups,{'g2'})
             os.environ.pop('OURNOTES_PROACTIVE_ONE_PASS_GROUPS')
-            self.backend.settings=replace(self.backend.settings,hermes_compact_standby=False,hermes_pilot_group='g3')
+            self.backend.settings=replace(self.backend.settings,chat_pilot_group='g3',chat_one_pass_default_group='')
             selected=ProactiveChat(self.agent)
             self.assertFalse(selected.one_pass_groups)
             self.assertEqual(selected.native_pilot_groups,{'g3'})
@@ -20475,20 +20471,17 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.chat_capabilities import VisionCapability
         profile, _ = self.astra_staged_fixture(used_weighted=0, daily_limit=10**8)
         runtime = self.backend.model_runtime
-        runtime.hermes.pilot_group = 'g1'
+        enable_native_chat_pilot(self.agent)
         attachments = self.proactive_picture()
         value = self.observation('这张图怎么看', seq=1, attachments=attachments); self.tick += 1.6
         answer = dict(participation='reply', text='挺清楚的', delay_seconds=None,
                       target_message_id='observed1', anchor_message_ids=[], reply_kind='react')
         wire = []
-        async def dispatch_worker(work, prof, body, deadline, validate, dispatch):
-            validate()
+        async def respond(prof, body, **kwargs):
             wire.append(json.loads(json.dumps(body)))
-            return await dispatch()
-        self.client.request.return_value = self.result(json.dumps(answer, ensure_ascii=False))
-        with patch.object(runtime.capabilities, 'vision', return_value=VisionCapability(4096, 'low', 'fixture-vision')), \
-                patch.object(runtime.admin, 'hermes_route', return_value=True), \
-                patch.object(runtime.hermes, 'request', side_effect=dispatch_worker):
+            return self.result(json.dumps(answer, ensure_ascii=False))
+        self.client.request.side_effect = respond
+        with patch.object(runtime.capabilities, 'vision', return_value=VisionCapability(4096, 'low', 'fixture-vision')):
             plan, attempts, _ = await self.candidate(value, 1)
         self.assertEqual(len(attempts), 1)
         self.assertTrue(plan['send_allowed'])
@@ -22419,7 +22412,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.model_runtime.usage.get(attempts[1])['charged'], '10014')
 
     async def prepare_addressed_web_timing(self, question, seq, completions, *, old_timing=False,
-                                           worker_delays=(), revoke_on_timeout=False):
+                                           query='BanG Dream 官方乐队', revoke_on_timeout=False):
         import time
         from contextlib import ExitStack
         from types import SimpleNamespace
@@ -22430,7 +22423,6 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         runtime = self.backend.model_runtime
         runtime.capabilities.web = Mock(return_value=WebCapability(2, 10000, 'fixture-public-probe'))
         native = self.web_result()
-        query = '轻音少女 升学' if worker_delays else 'BanG Dream 官方乐队'
         results = (
             self.result(calls=(ToolCall('search', 'web_search', json.dumps({'query':query})),)),
             native,
@@ -22440,14 +22432,6 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         elapsed = 0.0
         requests = []
         virtual_time = SimpleNamespace(**{**vars(time), 'monotonic': lambda: started + elapsed})
-
-        async def worker(work, profile, body, deadline, validate, dispatch):
-            nonlocal elapsed
-            work.hermes_claim_started = virtual_time.monotonic()
-            elapsed += worker_delays[len(requests)]
-            work.hermes_claim_finished = virtual_time.monotonic()
-            validate()
-            return await dispatch()
 
         async def provider(profile, body, *, timeout, transport):
             nonlocal elapsed
@@ -22470,10 +22454,6 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch.object(self.backend.permissions, 'clock', virtual_time.monotonic))
             if old_timing:
                 stack.enter_context(patch.object(runtime.agent, 'named_group_turn', return_value=False))
-            if worker_delays:
-                stack.enter_context(patch.object(runtime.admin, 'hermes_route', return_value=True))
-                stack.enter_context(patch.object(runtime.hermes, 'pilot_group', 'g1'))
-                stack.enter_context(patch.object(runtime.hermes, 'request', side_effect=worker))
             plan, attempts = await self.prepare_native(question, seq=seq)
         self.assertEqual(len(attempts), len(requests))
         return plan, attempts, requests
@@ -22485,18 +22465,17 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         return plan['parts'][0]['business_status'], requests
 
     async def pilot_web_turn(self, finished_at, *, revoke=False):
-        # Reproduce the observed routing, web and pre-dispatch delays. The
-        # final provider completion is synthetic: the original never arrived.
+        enable_native_chat_pilot(self.backend.model_runtime.agent)
         plan, attempts, requests = await self.prepare_addressed_web_timing(
             '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, finished_at),
-            worker_delays=(6.2, 13.35, 13.3), revoke_on_timeout=revoke)
+            query='轻音少女 升学', revoke_on_timeout=revoke)
         self.assertEqual([tools for _, tools in requests], [True, True, False])
-        self.assertEqual([round(end, 2) for end, _ in requests], [75, 75, 124])
+        self.assertEqual([round(end, 2) for end, _ in requests], [75, 75, 99])
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         timings = [e['data'] for e in events if e['kind']=='attempt_timing']
         self.assertEqual([t['attempt_id'] for t in timings], attempts)
         self.assertEqual(timings[-1]['lane'], 'named')
-        self.assertEqual(timings[-1]['http_start_ms'], 13300)
+        self.assertEqual(timings[-1]['http_start_ms'], 0)
         return plan, self.backend.model_runtime.usage.get(attempts[-1])
 
     async def test_native_pilot_web_timeout_closes_once_without_worker_time(self):
@@ -22520,10 +22499,8 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def check_native_web_timeout(self, search_end, expected_last_request):
         runtime=self.backend.model_runtime
         enable_native_chat_pilot(runtime.agent)
-        with patch.object(runtime.hermes,'request') as worker:
-            plan,attempts,requests=await self.prepare_addressed_web_timing(
-                '/聊 帮我查一下合成乐团的公开演出时间',1,(10,search_end,130,130))
-        worker.assert_not_called()
+        plan,attempts,requests=await self.prepare_addressed_web_timing(
+            '/聊 帮我查一下合成乐团的公开演出时间',1,(10,search_end,130,130))
         self.assertEqual(len(requests),3)
         events=self.backend.diagnostics.read(plan['request_id'])['chat_events']
         timings=[e['data'] for e in events if e['kind']=='attempt_timing']
@@ -22538,8 +22515,9 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'ack')
 
     async def test_named_pilot_fast_search_keeps_the_option_to_check_more_sources(self):
+        enable_native_chat_pilot(self.backend.model_runtime.agent)
         plan, _, requests = await self.prepare_addressed_web_timing(
-            '<@!123> 讲讲kon里面是怎么面对升学的', 1, (6, 25, 34), worker_delays=(1, 1, 1))
+            '<@!123> 讲讲kon里面是怎么面对升学的', 1, (6, 25, 34), query='轻音少女 升学')
         self.assertEqual([(round(end, 2), tools) for end, tools in requests], [(75, True)] * 3)
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
         self.event(plan, 'intent')
@@ -22547,7 +22525,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
 
     async def test_named_pilot_cited_search_keeps_time_for_one_final_reply(self):
         # A long result can require dropping the tool definitions even before
-        # the time cutoff. The reserved final answer still gets its setup time.
+        # the time cutoff. The final answer stays within the original turn.
         cited = replace(self.web_result(), text='公开资料。'*560)
         with patch.object(self, 'web_result', return_value=cited):
             plan, charge = await self.pilot_web_turn(85)
@@ -22578,18 +22556,6 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('text', plan['parts'][0])
         with self.assertRaises(ProtocolError):
             self.event(plan, 'intent')
-
-    async def test_named_pilot_uncited_search_gets_no_extra_time_or_links(self):
-        uncited = replace(self.web_result(), citations=())
-        with patch.object(self, 'web_result', return_value=uncited):
-            plan, _, requests = await self.prepare_addressed_web_timing(
-                '<@!123> 讲讲kon里面是怎么面对升学的', 1, (13.48, 52.91, 81, 105),
-                worker_delays=(6.2, 13.35, 13.3, 1))
-        self.assertAlmostEqual(requests[-1][0], 100, places=3)
-        self.assertEqual(plan['parts'][0]['business_status'], 'execution_timeout')
-        self.assertNotIn('https://', plan['parts'][0]['text'])
-        self.event(plan, 'intent')
-        self.event(plan, 'ack')
 
     def test_web_timeout_does_not_split_long_links_or_repeat_titles(self):
         from ournotes_bot.application.chat_agent import web_timeout_text

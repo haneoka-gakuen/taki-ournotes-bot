@@ -141,10 +141,8 @@ class Settings:
     ai_openai_proxy: str | None = None
     chat_engine: str = 'legacy'
     story_dir: Path | None = None
-    hermes_python: Path | None = None
-    hermes_runtime_dir: Path | None = None
-    hermes_pilot_group: str = ''
-    hermes_compact_standby: bool = False
+    chat_pilot_group: str = ''
+    chat_one_pass_default_group: str = ''
     haneoka_token_file: Path | None = None
     arena_history_enabled: bool = False
     arena_sampling_enabled: bool = False
@@ -156,8 +154,10 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv()
-        standard_pilot = os.getenv("OURNOTES_HERMES_PILOT_GROUP", "").strip()
-        compact_pilot = os.getenv("OURNOTES_HERMES_COMPACT_PILOT_GROUP", "").strip()
+        pilot = (os.getenv("OURNOTES_CHAT_PILOT_GROUP", "").strip()
+                 or os.getenv("OURNOTES_HERMES_PILOT_GROUP", "").strip())
+        # Only the legacy compact pilot opted into one-pass text by default.
+        one_pass_default = "" if pilot else os.getenv("OURNOTES_HERMES_COMPACT_PILOT_GROUP", "").strip()
         configured_cache = os.getenv("OURNOTES_CACHE_FILE", "").strip()
         raw_cache = Path(configured_cache) if configured_cache else runtime_data_dir() / "ournotes-cache.json"
         if configured_cache and not raw_cache.is_absolute():
@@ -202,8 +202,6 @@ class Settings:
         proactive_profile = os.getenv('OURNOTES_AI_PROACTIVE_PROFILE_FILE','').strip()
         chat_engine = os.getenv('OURNOTES_CHAT_ENGINE', 'legacy').strip()
         story_dir = os.getenv('OURNOTES_STORY_DIR','').strip()
-        hermes_python = os.getenv('OURNOTES_HERMES_PYTHON','').strip()
-        hermes_runtime = os.getenv('OURNOTES_HERMES_RUNTIME_DIR','').strip()
         if chat_engine not in ('legacy', 'agent'):
             raise ValueError('OURNOTES_CHAT_ENGINE must be legacy or agent')
         return cls(
@@ -221,10 +219,8 @@ class Settings:
             ai_proactive_profile_file=(CONFIG_ROOT / proactive_profile).resolve() if proactive_profile else None,
             proactive_ai_api_key=os.getenv('OURNOTES_PROACTIVE_AI_API_KEY','').strip(),
             chat_engine=chat_engine,
-            hermes_python=Path(hermes_python) if hermes_python else None,
-            hermes_runtime_dir=Path(hermes_runtime) if hermes_runtime else None,
-            hermes_compact_standby=bool(compact_pilot and not standard_pilot),
-            hermes_pilot_group=standard_pilot or compact_pilot,
+            chat_pilot_group=pilot or one_pass_default,
+            chat_one_pass_default_group=one_pass_default,
             story_dir=(CONFIG_ROOT/story_dir).resolve() if story_dir else None,
             query_ai_api_key=os.getenv('OURNOTES_QUERY_AI_API_KEY','').strip(),
             app_secret=os.getenv("QQ_APP_SECRET", "").strip(),

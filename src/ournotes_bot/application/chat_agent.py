@@ -1224,12 +1224,6 @@ class ChatAgent:
         budget=self.budget_for(work)
         return budget.execution_seconds, budget.final_seconds
 
-    def web_setup_allowance(self, work):
-        # A pilot step needs a fresh worker before it can start its HTTP request.
-        if self.named_group_turn(work) and work.hermes_pilot and not work.hermes_native_fallback:
-            return self.budget_for(work).final_seconds
-        return 0
-
     async def maybe_summary(self,work,deadline,*,after_ms=None):
         runtime=self.runtime
         # Low priority: ordinary replies have finished first, and this task may
@@ -2333,12 +2327,7 @@ class ChatAgent:
         require(self.recovery.recover(scope=work.request.scope),'chat_retention_unavailable')
         deadline = min(deadline, work.content_deadline)
         budget=self.budget_for(work)
-        execution_seconds, final_seconds = self.turn_timing(work)
-        # The scheduler bounds the entire operation. Hold the extra window back
-        # from tools, ordinary replies, summaries and length correction.
-        web_deadline = deadline
-        if self.web_setup_allowance(work):
-            deadline = min(deadline, work.model_started_at + execution_seconds)
+        final_seconds = budget.final_seconds
         tool_deadline = deadline - final_seconds
         work.model_attempt_limit=budget.model_calls
         request=work.request
@@ -3334,12 +3323,11 @@ class ChatAgent:
                                  business_status='success' if answered or has_local_answer else 'source_unavailable',
                                  evidence=leases, evidence_deadline=work.content_deadline if leases else None)
 
-        pilot_web = work.chat_pilot and self.named_group_turn(work)
-        native_web = pilot_web and not work.hermes_chat
+        native_web = work.chat_pilot and self.named_group_turn(work)
         previous_web = None
 
-        def web_timeout_reply(reply_deadline):
-            runtime.check(work, reply_deadline, leases)
+        def web_timeout_reply():
+            runtime.check(work, deadline, leases)
             text = web_timeout_text(reply_prefix, web_citations.values(), work.text_limit)
             if not text:
                 if web_only:
@@ -3710,7 +3698,7 @@ class ChatAgent:
                             final=True
                         else:
                             raise
-                cited_web = pilot_web and bool(web_citations)
+                cited_web = native_web and bool(web_citations)
                 late_web = cited_web and time.monotonic() + final_seconds >= tool_deadline
                 if late_web:
                     final = True
@@ -3766,10 +3754,9 @@ class ChatAgent:
                 wire_tools = [] if final else [tool.wire() for tool in active_registry.values()]
                 # Tool-enabled attempts can spend only the time before closing.
                 attempt_deadline = tool_deadline if wire_tools and (self.named_group_turn(work) or work.proactive is not None) else deadline
-                reply_deadline = web_deadline if late_web and self.web_setup_allowance(work) else deadline
                 if final and cited_web:
                     # Revalidate the current turn's sources inside the executor's own time limit.
-                    attempt_deadline = reply_deadline - 1
+                    attempt_deadline = deadline - 1
                 attempts_before = work.model_attempts
                 try:
                     work.proactive_generation=bool(proactive_evidence and (final or not required))
@@ -3780,10 +3767,10 @@ class ChatAgent:
                 except (ModelError, ProtocolError, asyncio.TimeoutError) as exc:
                     code = exc.code if isinstance(exc, ProtocolError) else str(exc)
                     timed_out = isinstance(exc, asyncio.TimeoutError) or code=='execution_timeout'
-                    if timed_out and (cited_web or native_web and work.web_rounds_used):
-                        return web_timeout_reply(reply_deadline)
-                    if timed_out and attempt_deadline < reply_deadline and time.monotonic() >= attempt_deadline:
-                        runtime.check(work, reply_deadline, leases)
+                    if timed_out and native_web and (web_citations or work.web_rounds_used):
+                        return web_timeout_reply()
+                    if timed_out and attempt_deadline < deadline and time.monotonic() >= attempt_deadline:
+                        runtime.check(work, deadline, leases)
                         force_final = True
                         continue
                     if not isinstance(exc, ModelError):
@@ -4023,7 +4010,7 @@ class ChatAgent:
                         text = append_web_sources(reply_prefix + draft + attribution, sources)
                         if len(chat_text(text)) > work.text_limit:
                             unused_final = final_attempt if final_attempt != reservation else None
-                            text = None if late_web and time.monotonic() >= deadline else await self.compact_answer(
+                            text = await self.compact_answer(
                                 work, user_question, draft, reply_prefix, attribution, sources, user, group,
                                 deadline, leases, unused_final)
                     if text is None or len(chat_text(text)) > work.text_limit:
@@ -4041,7 +4028,7 @@ class ChatAgent:
                                                                  check_recent=check_recent)
                     if reply and not _valid_reply_diagnostics(task, reply):
                         reply = {}
-                    runtime.check(work,reply_deadline,leases)
+                    runtime.check(work,deadline,leases)
                     if work.proactive is not None:
                         self.proactive.commit_decision(work, decision)
                         if decision.text is None:
@@ -4053,7 +4040,7 @@ class ChatAgent:
                             work.web_urls=delivered_web_urls(text,sources)
                         self.audit(self.store.generated,work.delivery,text)
                         await self.maybe_summary(work,deadline,after_ms=summary_cutoff)
-                    runtime.check(work,reply_deadline,leases)
+                    runtime.check(work,deadline,leases)
                     if work.chat_task.goal:
                         self.task_event(work,'result',**reply)
                     return PreparedReply(text,parse_origin='model',processing_route='model',business_status=status,
@@ -4456,7 +4443,7 @@ class ChatAgent:
                         self.runtime.backend.diagnostics.chat_event(work.request.request_id,'research',self.runtime.backend.clock(),**data)
                     self.proactive.trace(work,'tool',name=trace.name,status=output['status'])
                     if native_web and call.name=='web_search' and output['status']=='tool_timeout':
-                        return web_timeout_reply(deadline)
+                        return web_timeout_reply()
                     messages.append(tool_message)
                     if chapter_lookup and call.name=='story_search' and output['status']=='ok':
                         pending_chapter_handles.update((row['handle'],row['source_kind']) for row in output['items'])
@@ -5320,7 +5307,7 @@ class ChatAgent:
             timed_out = (isinstance(exc, asyncio.TimeoutError)
                          or isinstance(exc, ProtocolError) and exc.code=='execution_timeout')
             if timed_out and self.named_group_turn(work) and (
-                    time.monotonic() >= deadline or tool.kind=='web' and work.chat_pilot and not work.hermes_chat):
+                    time.monotonic() >= deadline or tool.kind=='web' and work.chat_pilot):
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
             if isinstance(exc, ProtocolError):

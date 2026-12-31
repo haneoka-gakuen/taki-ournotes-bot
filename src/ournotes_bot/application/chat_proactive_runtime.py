@@ -245,10 +245,9 @@ class ProactiveChat:
             if group_id.strip()
         )
         settings = agent.runtime.backend.settings
-        pilot_group = getattr(settings, 'hermes_pilot_group', '')
-        compact_group = pilot_group if getattr(settings, 'hermes_compact_standby', False) else ''
+        pilot_group = getattr(settings, 'chat_pilot_group', '')
         one_pass = os.getenv('OURNOTES_PROACTIVE_ONE_PASS_GROUPS')
-        selected = compact_group if one_pass is None else one_pass
+        selected = getattr(settings, 'chat_one_pass_default_group', '') if one_pass is None else one_pass
         self.one_pass_groups = self.lightweight_groups.intersection(group_id.strip() for group_id in selected.split(','))
         # An explicit list (including empty) replaces the inherited native pilot.
         self.native_pilot_groups = self.one_pass_groups
@@ -501,7 +500,7 @@ class ProactiveChat:
             backend = self.agent.runtime.backend
             for work in tuple(backend.works.values()):
                 if (work.active and work.proactive is not None and not work.continuation
-                        and (work.model_started_at is None or work.hermes_chat and not work.hermes_provider_started)
+                        and work.model_started_at is None
                         and work.request.scope == request.scope
                         and work.request.gateway_epoch == request.gateway_epoch
                         and work.request.ingress_seq < request.ingress_seq
@@ -836,8 +835,8 @@ class ProactiveChat:
             self.followups.delivered(self.scope(work.request),generation,
                 work.request.user_id,work.request.message_id,original['text'],original['reply_to'],original['display_name'],original['timestamp_ms'],work.request.ingress_seq,work.request.gateway_epoch,message_id,text,
                 int(self.agent.runtime.backend.clock()*1000),window=settings['followup_window_seconds'],request_id=work.request.request_id,
-                prior_exchange_ids=work.prior_exchange_ids if work.proactive is None and business_status in
-                ('chat_hermes_busy','provider_unavailable') else ())
+                prior_exchange_ids=(work.prior_exchange_ids
+                                    if work.proactive is None and business_status == 'provider_unavailable' else ()))
             group=self.controller.groups.get(self.scope(work.request))
             if group and group.opportunity is not None and work.proactive is None:
                 group.opportunity.knowledge_leases.clear();group.opportunity=None

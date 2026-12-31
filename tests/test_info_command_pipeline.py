@@ -258,6 +258,18 @@ class InfographicPipelineTests(unittest.TestCase):
                 self.assertEqual(infographic.run_engine({'eventId': 6}, directory, fetch), [6])
                 with self.assertRaisesRegex(ChartDataError, 'activity scoring failed'):
                     infographic.run_engine({'fail': True}, directory, fetch)
+                payload = {'eventId': 6, 'charts': [{'title': '雪'}]}
+                rows, entry = infographic._engine_result(payload, directory, fetch, None)
+                rows.clear()
+                with patch.object(infographic.subprocess, 'Popen', side_effect=AssertionError('unexpected solver')):
+                    reused, _ = infographic._engine_result(payload, directory, fetch, entry)
+                    self.assertEqual(reused, [6])
+                payload['charts'][0]['title'] = '雨'
+                _, changed = infographic._engine_result(payload, directory, fetch, entry)
+                self.assertNotEqual(changed[0], entry[0])
+                runner.write_text("import json, sys\njson.load(sys.stdin)\nprint('[7]')\n", encoding='utf-8')
+                rows, _ = infographic._engine_result(payload, directory, fetch, changed)
+                self.assertEqual(rows, [7])
             self.assertEqual(list(directory.iterdir()), [directory / (checksum + '.wasm')])
             fetch.assert_called_once()
 

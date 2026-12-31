@@ -1,6 +1,7 @@
 # L3: Background lifecycle for regional activity infographics. Reply readers only access the store.
 from dataclasses import replace
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 import logging
 import time
@@ -37,8 +38,10 @@ class ActivityInfographic:
         self.store = self.stores['jp']
         self.retry_after = {}
         self.openings = {}
+        self.score_cache = {}
+        self.preview_digests = {}
         self.source = source or InfographicSource(
-            self.store.directory, judged_times=judged_times,
+            self.store.directory, judged_times=judged_times, score_cache=self.score_cache,
         )
         self.clock, self.render = clock, render
 
@@ -127,12 +130,16 @@ class ActivityInfographic:
         if changed and not needs_confirmation and not wait_for_notice:
             store.observe(period)
         song_ids = tuple(dict.fromkeys(song.music_id for song in event.songs if song.enabled))
+        if rebuild:
+            self.preview_digests.pop(server, None)
         with public_http_scope(), game_assets(partial(asset_bytes, cache_dir=self.data_root / 'game-assets')):
             # Only share a capture within this pass when all live inputs agree.
             key = region.catalog, period.event_id, period.start, period.end, song_ids, event.metadata_version
             if captures is not None and key in captures:
                 data, preview = captures[key]
             else:
+                if rebuild:
+                    self.score_cache.pop(region.catalog, None)
                 try:
                     data, preview = self.source.capture(period, song_ids), False
                 except ScoreUnavailable as exc:
@@ -171,7 +178,23 @@ class ActivityInfographic:
                     missing_art = True
                 return art
 
-            image = self.render(replace(period, start=display.start_ms, end=display.end_ms), data, load=load)
+            # Always refresh the data, resolve missing artwork and draw again.
+            # Skip only the final crop and JPEG encoder for identical pixels.
+            pixels = None
+
+            def reuse(digest):
+                nonlocal pixels
+                pixels = digest
+                previous = self.preview_digests.get(server)
+                if previous and previous[:2] == (retry_key, digest):
+                    saved = store.image(period)
+                    if saved and sha256(saved).digest() == previous[2]:
+                        return saved
+                return None
+
+            options = {'reuse': reuse} if self.render is render_infographic else {}
+            image = self.render(replace(period, start=display.start_ms, end=display.end_ms),
+                                data, load=load, **options)
             preview = preview or missing_art
         check_cancelled()
         if len(image) > MAX_IMAGE_BYTES:
@@ -182,9 +205,12 @@ class ActivityInfographic:
                                        and last.start == period.start and store.ready(last)):
                 return {'code': 'incomplete', 'event_id': period.event_id}
             store.publish(period, image, preview=True)
+            if pixels is not None:
+                self.preview_digests[server] = (retry_key, pixels, sha256(image).digest())
             self.retry_after[server] = (retry_key, self.clock() + 900)
         else:
             store.publish(period, image, revision=revision, capture_identity=getattr(data, 'identity', None))
+            self.preview_digests.pop(server, None)
             if revision[0]:
                 self.retry_after.pop(server, None)
             else:

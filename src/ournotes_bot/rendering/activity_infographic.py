@@ -1,5 +1,6 @@
 # L3: Regional, single-image activity guide, including verified scoreless previews.
 import logging
+from hashlib import sha256
 
 from ..domain.activity_guide import (
     MEMBER, SUPPORT, bonus_levels, formations, full_bonus_targets, guide_tracks,
@@ -11,7 +12,7 @@ from ..domain.trial_route import trial_steps
 from .guide_canvas import GOLD, InfographicCanvas, LEFT, MINT, PANEL, RIGHT, STRIPE, WIDTH
 from .guide_rewards import missions, rewards, shop, special_rewards, stickers
 from .haneoka_theme import font, lines
-from .image_output import encode_image, reclaim_after_render
+from .image_output import encode_image, reclaim_after_render, reclaim_canvas
 from .song_art import LINE, NIGHT, SOFT, TEXT, attribute, band_mark, fit, mark, wash
 
 logger = logging.getLogger(__name__)
@@ -373,8 +374,17 @@ def _pools(c):
             c.y += 24
 
 
+def _sheet_digest(image, height):
+    """Fingerprint the finished RGB rows without copying the entire canvas."""
+    digest = sha256(f'{image.mode}:{image.width}:{height}:'.encode())
+    for top in range(0, height, 128):
+        with image.crop((0, top, image.width, min(top + 128, height))) as strip:
+            digest.update(strip.tobytes())
+    return digest.digest()
+
+
 @reclaim_after_render
-def render_infographic(period, data, *, load):
+def render_infographic(period, data, *, load, reuse=None):
     canvas = InfographicCanvas(data, load, REGIONS[period.server])
     try:
         canvas.overview(period)
@@ -391,7 +401,13 @@ def render_infographic(period, data, *, load):
         _pools(canvas)
         canvas.reserve(38)
         canvas.paint_artwork()
-        sheet = canvas.image.crop((0, 0, 1080, canvas.y+38))
+        height = canvas.y + 38
+        if reuse is not None:
+            reclaim_canvas(canvas.image.width * canvas.image.height)
+            previous = reuse(_sheet_digest(canvas.image, height))
+            if previous is not None:
+                return previous
+        sheet = canvas.image.crop((0, 0, 1080, height))
     finally:
         canvas.image.close()
     # ImageDraw also owns the full backing store. Drop it before the JPEG

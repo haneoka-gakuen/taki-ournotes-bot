@@ -484,6 +484,9 @@ def source_guidance(text):
     return hint
 
 
+_JUST_TOPICS = ('just_window', 'just_score', 'just_card', 'just_minimum')
+
+
 @dataclass(frozen=True)
 class Topic:
     text: str
@@ -492,7 +495,7 @@ class Topic:
 
     @property
     def needs_tools(self):
-        return not (self.route or self.directions)
+        return self.route in _JUST_TOPICS or not (self.route or self.directions)
 
 
 def independent_topics(question):
@@ -523,9 +526,9 @@ def independent_topics(question):
         return topics if len({t.directions for t in topics}) > 1 else ()
     # Calendar-only follow-ups can contain an unrecognized second time field.
     # The calendar resolver has its own region and countdown continuation.
-    if not any(t.route in ('just_score', 'just_window', 'story_fact') or t.directions for t in topics):
+    if not any(t.route in (*_JUST_TOPICS, 'story_fact') or t.directions for t in topics):
         return ()
-    if any(t.route not in ('', 'story_fact', 'just_score', 'just_window', 'activity_time') for t in topics):
+    if any(t.route not in ('', 'story_fact', 'activity_time', *_JUST_TOPICS) for t in topics):
         return ()
     if not any(t.route or requires_public_source(t.text) for t in topics):
         return ()

@@ -3743,13 +3743,65 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         row=self.backend.model_runtime.usage.get(attempts[0])
         self.assertEqual(row['state'],'settled');self.assertFalse(row['billing_incomplete'])
 
+    def tool_step(self, name, **args):
+        from ournotes_bot.domain.model_calls import ToolCall
+        return self.result(calls=(ToolCall(name, name, json.dumps(args, ensure_ascii=False)),))
+
+    def rule_search(self, server='jp', *, date=None, version=None, **args):
+        return self.tool_step('knowledge_search', server=server, date=date, version=version, **args)
+
+    async def test_explicit_draw_experience_or_comfort_is_still_casual(self):
+        for seq, (ask, reply) in enumerate((
+                ('我今天抽卡歪了，能安慰我吗？', '歪了确实难受，先歇一会吧'),
+                ('我这次抽卡又歪了', '攒了这么久，一次都没出，确实会郁闷'),
+                ('这次保底也歪了怎么办', '你先缓缓吧')), 1):
+            with self.subTest(ask=ask):
+                self.client.request.return_value = self.result(reply)
+                plan, attempts = await self.prepare_native('/聊 ' + ask, seq=seq)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(plan['parts'][0]['text'], reply)
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
     async def test_explicit_on_mechanic_does_not_publish_unverified_numbers(self):
-        self.client.request.return_value=self.result('日服抽卡保底是 777 抽。')
-        plan,attempts=await self.prepare_native('/聊 Our Notes 日服抽卡保底多少抽？')
-        self.assertEqual(len(attempts),2)
-        self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
-        self.assertNotIn('777',plan['parts'][0]['text'])
-        self.assertIn('日服抽卡保底',plan['parts'][0]['text'])
+        for seq, (ask, draft) in enumerate((
+                ('日服抽卡保底多少抽？', '日服抽卡保底是 777 抽。'),
+                ('国际服现在的卡池是不是 100 抽必出成员卡？', '对，100 抽必出。'),
+                ('国际服 100 抽必出成员卡吗？', '对。'),
+                ('国际服掉率多少？', '掉率是 77%。'),
+                ('出货率呢？', '出货率为 77%。'),
+                ('抽卡怎么抽？', '每次必出 SSR。'),
+                ('激奏计分公式是什么？', '乘以 777。'),
+                ('判定规则是什么？', '点早 77 毫秒也算。'),
+                ('计分规则是什么？', '每个音符 777 分。'),
+                ('抽卡规则是什么？', '第 777 抽必出。'),
+                ('激奏 LUCK 的保底技能抽中 RUSH 的概率是多少？', '77%。')), 1):
+            with self.subTest(ask=ask):
+                self.client.request.return_value = self.result(draft)
+                plan, attempts = await self.prepare_native('/聊 Our Notes ' + ask, seq=seq)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
+    async def test_mechanic_miss_wrong_server_or_directory_alone_cannot_verify_a_rule(self):
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('pity-jp', '日服抽卡保底', '日服的合成保底为 777 抽。', ('jp',))])
+        bodies = self.capture_native_bodies()
+        for seq, (step, status) in enumerate((
+                (self.rule_search('intl'), 'missing'),
+                (self.rule_search('jp'), 'query_server_mismatch'),
+                (self.tool_step('guide_search', query='招募概率'), 'ok'),
+                (self.tool_step('guide_read', article_id='made-up'), 'guide_not_found')), 1):
+            with self.subTest(status=status):
+                self.client.request.side_effect = [step, self.result('国际服保底是 777 抽。')]
+                plan, attempts = await self.prepare_native('/聊 Our Notes 国际服抽卡保底多少抽？', seq=seq)
+                self.assertEqual(len(attempts), 2)
+                output, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                self.assertEqual(output['status'], status)
+                if status == 'missing':
+                    for name in ('guide_search','guide_read','site_search','site_read'):
+                        self.assertIn(name, output['next_step'])
+                self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
+                self.event(plan, 'intent'); self.event(plan, 'ack')
 
     def approved_mechanic(self):
         from types import SimpleNamespace
@@ -3767,13 +3819,49 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         args=json.dumps(dict(server='intl',date=None,version=None))
         return knowledge, self.result(calls=(ToolCall('approved','knowledge_search',args),))
 
-    async def test_on_mechanic_uses_a_matching_approved_passage(self):
-        knowledge, self.client.request.return_value = self.approved_mechanic()
-        plan,attempts=await self.prepare_native('/聊 Our Notes 国际服抽卡保底多少抽？')
-        self.assertEqual(len(attempts),1)
-        self.assertEqual(knowledge.retrieve.call_args.args[1].server,'intl')
-        self.assertIn('200 抽',plan['parts'][0]['text'])
-        self.assertNotIn('777',plan['parts'][0]['text'])
+    async def test_mechanic_guide_then_approved_cross_check_keeps_explanation_and_attribution(self):
+        question = 'Our Notes 国际服抽卡保底多少抽？'
+        passage = '国际服抽卡保底：本期每抽获得一点，200 点可兑换指定成员卡。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('pool-exchange', '抽卡保底与兑换', passage, ('intl',))])
+        bodies = self.capture_native_bodies()
+        draft = '国际服本期抽满 200 抽可以用点数换指定成员卡，不保证第 200 抽直接出。'
+        self.client.request.side_effect = [
+            self.tool_step('guide_search', query='招募概率'),
+            self.tool_step('guide_read', article_id='gacha-rates'),
+            self.rule_search('intl'), self.result(draft)]
+        response = self.mechanic_guide('gacha-rates', '招募点交换与抽取保证分开计算。', 'intl')
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=response):
+            plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 4, plan['parts'])
+        names = {t['function']['name'] for t in bodies[0]['tools']}
+        self.assertTrue({'guide_search','guide_read','site_search','site_read','knowledge_search','knowledge_read'} <= names)
+        search, guide, knowledge = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertIn('gacha-rates', {row['article_id'] for row in search['candidates']})
+        self.assertIn('交换与抽取保证', guide['content'])
+        self.assertIn(passage, knowledge['data'])
+        text = plan['parts'][0]['text']
+        self.assertEqual(text.splitlines()[0], draft)
+        self.assertIn(guide['canonical_url'], text)
+        self.assertNotIn('已审核资料摘录', text)
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
+    async def test_mechanic_explicit_guide_exclusion_allows_approved_search_only_for_this_read(self):
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('pity-intl', '国际服抽卡保底', '本期抽卡保底是 200 抽。', ('intl',))])
+        bodies = self.capture_native_bodies()
+        answer = '国际服本期的审核资料写的是 200 抽。'
+        self.client.request.side_effect = [
+            self.tool_step('guide_read', article_id='gacha-rates'), self.rule_search('intl'), self.result(answer)]
+        with patch('ournotes_bot.application.guide_reader.public_response') as get:
+            plan, _ = await self.prepare_native('/聊 不用 Haneoka 攻略，Our Notes 国际服抽卡保底多少抽？')
+        get.assert_not_called()
+        for body in bodies:
+            self.assertNotIn('guide_read', {t['function']['name'] for t in body.get('tools', [])})
+        rejected, approved = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual((rejected['status'], approved['status']), ('tool_unregistered', 'ok'))
+        self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
 
     def test_evidence_route_distinguishes_opinions_game_and_fact_questions(self):
         from ournotes_bot.application.persona import activity_time_intent, explicit_evidence_route
@@ -4197,6 +4285,12 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                '$$\n100 * 1.2 = 120\n$$\n\n## 高加成队与高分队的取舍\n\n'
                '### 条件\n\n基础分相同才直接比较 $加成$。\n\n' + chr(96)*3 + '\n示例\n' + chr(96)*3)
         return 200, raw.encode(), {'content-type': 'text/markdown; charset=utf-8'}
+
+    @staticmethod
+    def mechanic_guide(article, content, server='jp'):
+        status, raw, headers = ChatAgentTests.guide_response(article)
+        header = raw.decode().split('资料截至', 1)[0].replace('server: "jp"', f'server: "{server}"')
+        return status, (header + content).encode(), headers
 
     @staticmethod
     def guide_index_response():
@@ -4766,16 +4860,17 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_agent_mixed_missing_mechanic_retains_site_steps_in_either_order(self):
         first, second = '激奏JUST区间怎么计分？', 'Haneoka配队工具怎么选曲？'
+        self.client.request.return_value = self.result('每个音符 777 分。')
         for seq, text in enumerate((first+second, second+first, '海希什么关系？'+second), 1):
             plan, attempts = await self.prepare_native('/聊 '+text, seq=seq)
             part = plan['parts'][0]
-            self.assertEqual(attempts, [])
-            self.assertIn('还没核到', part['text'])
+            self.assertEqual(len(attempts), 1 if first in text else 0)
+            self.assertIn('没查到能确认的资料' if first in text else '还没核到', part['text'])
+            self.assertNotIn('777', part['text'])
             self.assertIn('选择乐曲', part['text'])
             self.assertIn('https://haneoka.org/zh-CN/team-builder/', part['text'])
             self.assertEqual(part['business_status'], 'success')
             self.event(plan, 'intent'); self.event(plan, 'ack')
-        self.client.request.assert_not_awaited()
 
     async def test_agent_mixed_independent_site_pages_and_unknown_region(self):
         for seq, (question, expected) in enumerate((
@@ -4791,30 +4886,19 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_not_awaited()
 
     async def test_agent_mixed_approved_mechanic_reads_only_its_server_and_keeps_receipt(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability, EvidenceChunkV1, EvidenceLease, KnowledgeScope
-        scope = KnowledgeScope(server='intl')
-        chunk = EvidenceChunkV1('on-09-score','0'*64,1,'score#1','1'*64,
-            '区间JUST数量、区间得分、PERFECT数量',(),
-            Applicability('current',None,None,None,'夹具'),'reviewed_analysis',(),('intl',))
-        lease = EvidenceLease('fixture',scope,(chunk,))
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',lease=lease)
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':chunk.text}]}
-        knowledge.validate_current.return_value = True
+        score = '激奏区间先比较 JUST 数，相同时比较区间得分。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('new-score', '激奏JUST区间计分', score, ('intl',))])
         bodies = self.capture_native_bodies()
-        self.client.request.return_value = self.result('区间得分公式还没核到。')
+        self.client.request.side_effect = [self.rule_search('intl'), self.result('区间得分公式还没核到。')]
         plan, attempts = await self.prepare_native('/聊 日服 Haneoka配队工具怎么选曲？国际服激奏JUST区间怎么计分？')
-        self.assertEqual(len(attempts), 1, plan['parts'])
-        self.assertEqual(knowledge.retrieve.call_args.args[1], scope)
-        self.assertEqual(knowledge.retrieve.call_args.kwargs['document_ids'], ('on-09-score', 'game-gekiso-just-judgment'))
-        self.assertFalse(bodies[0].get('tools'))
-        pending = json.loads(bodies[0]['messages'][-2]['content'])['pending_questions']
+        self.assertEqual(len(attempts), 2, plan['parts'])
+        pending = json.loads(bodies[0]['messages'][-1]['content'])['pending_questions']
         self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]['just_evidence']['data']['passages'][0]['text'], chunk.text)
-        self.assertEqual(json.dumps(bodies[0]['messages'], ensure_ascii=False).count('实际机制未核实'), 1)
         self.assertNotIn('日服', pending[0]['question'])
+        output, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertIn(score, output['data'])
+        self.assertEqual(json.dumps(bodies[-1]['messages'], ensure_ascii=False).count('实际机制未核实'), 1)
         self.assertIn('选择乐曲', plan['parts'][0]['text'])
         self.assertIn('公式还没核到', plan['parts'][0]['text'])
         work = self.backend.works[plan['delivery_id']]
@@ -4822,6 +4906,131 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.event(plan, 'intent'); self.event(plan, 'ack')
         self.assertNotIn((self.backend.model_runtime.agent.context.scope(work.request),'u1'),
                          self.backend.model_runtime.agent.knowledge_scopes)
+
+    async def test_mechanic_guide_input_budget_preserves_only_visible_reads(self):
+        from ournotes_bot.application import chat_agent, guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        runtime = self.backend.model_runtime
+        original = runtime.input_bound
+        bodies = self.capture_native_bodies()
+        cases = (
+            ('/聊 清火时怎么最大化活动效率', ('skip-live', 'live-boost'), '清火前先打出高评级，再跳过演出。'),
+            ('/聊 普通单点的 JUST 判定窗有多宽？', ('just-window',), '普通单点前后各 12 毫秒。'),
+        )
+        for seq, (question, keys, answer) in enumerate(cases, 1):
+            def bound(work, messages, tools, **kwargs):
+                if messages and messages[-1].get('tool_call_id') == keys[-1]:
+                    result = json.loads(messages[-1]['content'])
+                    if result['status'] == 'ok':
+                        return work.model_snapshot.profile.max_input_tokens
+                return original(work, messages, tools, **kwargs)
+
+            lookup = guide_reader.GuideLookup()
+            calls = tuple(ToolCall(k, 'guide_read', json.dumps(dict(article_id=k))) for k in keys)
+            self.client.request.side_effect = [self.result(calls=calls), self.result(answer)]
+            with (self.subTest(question=question), patch.object(runtime, 'input_bound', side_effect=bound),
+                  patch.object(chat_agent, 'GuideLookup', return_value=lookup),
+                  patch.object(guide_reader, 'public_response', side_effect=[self.mechanic_guide(k, answer) for k in keys])):
+                plan, _ = await self.prepare_native(question, seq=seq)
+                reads = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+                self.assertEqual([r['status'] for r in reads], ['ok'] * (len(keys) - 1) + ['budget_exhausted'])
+                self.assertEqual(reads[-1]['reason'], 'tool_result_input_budget')
+                self.assertTrue(self.backend.works[plan['delivery_id']].chat_task.input_limited)
+                text = plan['parts'][0]['text']
+                if len(keys) == 2:
+                    self.assertEqual(reads[0]['article_id'], 'skip-live')
+                    self.assertEqual(text.splitlines()[0], answer)
+                    self.assertIn('/guides/skip-live/', text)
+                    self.assertNotIn('live-boost', text)
+                    self.assertNotIn('没查到能确认的资料', text)
+                else:
+                    self.assertFalse(lookup.has_reads)
+                    self.assertEqual(text, '没查到能确认的资料')
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
+    async def test_mixed_just_and_gacha_reach_the_agent_in_either_order(self):
+        first = 'JUST 扩窗怎么叠？'
+        second = 'Our Notes 国际服抽卡保底多少抽？'
+        answer = '扩窗按基础窗分别计算。国际服本池满 200 抽能换卡。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('exchange', '国际服抽卡保底', '本池 200 抽可换卡。', ('intl',))])
+        bodies = self.capture_native_bodies()
+        guide = self.mechanic_guide('just-window', '扩窗按基础窗分别计算。')
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=guide):
+            for seq, parts in enumerate(((first, second), (second, first)), 1):
+                with self.subTest(parts=parts):
+                    self.client.request.side_effect = [
+                        self.tool_step('guide_search', query='JUST 判定范围'),
+                        self.tool_step('guide_read', article_id='just-window'),
+                        self.rule_search('intl', query=second), self.result(answer)]
+                    plan, attempts = await self.prepare_native('/聊 ' + ''.join(parts), seq=seq)
+                    self.assertEqual(len(attempts), 4, plan['parts'])
+                    pending = json.loads(bodies[-4]['messages'][-1]['content'])['pending_questions']
+                    self.assertEqual([row['question'].rstrip('?？') for row in pending], [p[:-1] for p in parts])
+                    _, read, approved = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                    self.assertIn('基础窗', read['content'])
+                    self.assertIn('200 抽可换卡', approved['data'])
+                    text = plan['parts'][0]['text']
+                    self.assertEqual(text.splitlines()[0], answer)
+                    self.assertIn('/guides/just-window/', text)
+                    self.event(plan, 'intent'); self.event(plan, 'ack')
+
+    async def test_mixed_rule_search_and_read_validate_each_original_question_scope(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        window, pool = 'JUST 扩窗怎么叠？', 'Our Notes 国际服抽卡保底多少抽？'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('jp-window', 'JUST 扩窗', 'JUST 扩窗按基础窗分别计算。', ('jp',)),
+            ('exchange', '国际服抽卡保底', '本池 200 抽可换卡。', ('intl',))])
+        bodies = self.capture_native_bodies()
+        answer = '扩窗按基础窗分别计算。国际服本池满 200 抽能换卡。'
+        for seq, (first, second, wrong) in enumerate((
+                (window, pool, False), (pool, window, False), (window, pool, True)), 1):
+            with self.subTest(first=first, wrong=wrong):
+                servers = ('intl', 'jp') if wrong else ('jp', 'intl')
+                searches = tuple(ToolCall(server, 'knowledge_search', json.dumps(
+                    dict(query=query, server=server, version=None, date=None)))
+                    for query, server in zip((window, pool), servers))
+                steps = [self.result(calls=searches)]
+                if not wrong:
+                    steps.append(self.tool_step('knowledge_read', document_id='jp-window', server='jp'))
+                self.client.request.side_effect = [*steps, self.result(answer)]
+                plan, _ = await self.prepare_native('/聊 ' + first + second, seq=seq)
+                results = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                if wrong:
+                    self.assertEqual([r['status'] for r in results], ['query_server_mismatch'] * 2)
+                    self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
+                else:
+                    self.assertEqual([r['status'] for r in results], ['ok'] * 3)
+                    self.assertIn('基础窗', results[0]['data'])
+                    self.assertIn('200 抽', results[1]['data'])
+                    self.assertIn('基础窗', results[2]['data'])
+                    self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
+    async def test_mixed_story_and_site_directions_keep_chapter_lookup_and_read_handles(self):
+        story, _ = ChatSourceIntegrationTests.chapter_scope_fixture(self)
+        bodies = self.capture_native_bodies()
+        question = '立希和爱音在雾岛白夜参与的第1章和第2章是什么关系？'
+        handle = next(row['handle'] for row in story.search('立希 爱音', {'chapter':'第2章'}, facts_only=True)['items']
+                      if row['source_id'] == 'test-story')
+        self.client.request.side_effect = [
+            self.tool_step('story_search', query='第2章'),
+            self.tool_step('story_read', handle=handle),
+            self.result('第一章提到她们同班，第二章没有补充关系。')]
+        plan, attempts = await self.prepare_native('/聊 '+question+'Haneoka 配队工具怎么选曲？')
+        self.assertEqual(len(attempts), 3, plan['parts'])
+        pending, = json.loads(bodies[0]['messages'][-1]['content'])['pending_questions']
+        evidence = pending['story_evidence']
+        self.assertIn('unread_candidates', evidence)
+        self.assertIn('context_handles', evidence)
+        self.assertNotIn('_chapter_lookup', evidence)
+        search, read = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual([row['source_id'] for row in search['items']], ['test-story'])
+        self.assertEqual(read['scenes'][0]['chapter'], '第2章')
+        self.assertIn('选择乐曲', plan['parts'][0]['text'])
+        self.assertIn('第一章提到她们同班', plan['parts'][0]['text'])
 
     async def test_agent_site_followup_only_uses_same_speaker_delivered_question(self):
         bodies = self.capture_native_bodies()
@@ -4898,31 +5107,21 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.event(plan, 'ack')
 
     async def test_just_count_uses_scoped_approved_expansion_passage_without_guessing(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
-
         question = '我觉得JUST吃卡，但实际要几张满破判定卡？'
-        passage = '工程夹具：扩窗按各实例独立计算。'
-        scope = KnowledgeScope(server='jp')
-        chunk = EvidenceChunkV1('jp110-just-window-structure','0'*64,1,'mechanic#1','1'*64,passage,(),
-            Applicability('current',None,None,None,'工程范围'), 'reviewed_analysis',(),('jp',))
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',lease=EvidenceLease('fixture',scope,(chunk,)))
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':passage}]}
-        knowledge.validate_current.return_value = True
-        plan, attempts = await self.prepare_native('/聊 '+question)
-        self.assertEqual(attempts,[])
-        self.client.request.assert_not_awaited()
-        self.assertEqual(knowledge.retrieve.call_args.args[:2],(question,scope))
-        self.assertEqual(knowledge.retrieve.call_args.kwargs['focus_query'],'两个JUST扩窗怎么叠加')
-        self.assertTrue(plan['parts'][0]['text'].startswith('还定不了要几张满破判定卡'))
-        self.assertNotIn(passage,plan['parts'][0]['text'])
+        passage = '扩窗按各实例独立计算，所需的判定卡张数取决于目标窗口。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('window-target', '满破判定卡与扩窗', passage, ('jp',))])
+        answer = '每张卡的扩窗独立计算。你想把判定窗扩到多宽？'
+        self.client.request.side_effect = [self.rule_search(), self.result(answer)]
+        with patch.object(self.backend.knowledge, 'retrieve', wraps=self.backend.knowledge.retrieve) as retrieve:
+            plan, attempts = await self.prepare_native('/聊 '+question)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(retrieve.call_args.args[0].startswith(question))
+        self.assertEqual(retrieve.call_args.args[1].server, 'jp')
+        self.assertEqual(plan['parts'][0]['text'], answer)
 
     async def test_just_ambiguity_is_clarified_and_the_selected_mode_reaches_its_source(self):
-        from types import SimpleNamespace
         from ournotes_bot.application.chat_agent import ChatAgent
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
 
         first,attempts = await self.prepare_native('/聊 JUST 怎么算')
         self.assertEqual(attempts,[])
@@ -4935,25 +5134,18 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         runtime.agent.close()
         runtime.agent = ChatAgent(runtime,path)
 
-        scope = KnowledgeScope(server='jp')
-        chunk = EvidenceChunkV1('on-09-score','0'*64,1,'score#1','1'*64,
-            '|JUST|区间JUST数量|区间得分，再比较PERFECT数量|',(),
-            Applicability('current',None,None,None,'工程范围'),'reviewed_analysis',(),('jp',))
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',lease=EvidenceLease('fixture',scope,(chunk,)))
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':chunk.text}]}
-        knowledge.validate_current.return_value = True
-        self.client.request.return_value = self.result('区间先比 JUST 数，再比区间得分和 PERFECT 数。')
-        plan,attempts = await self.prepare_native('/聊 区间计分',seq=2)
-        self.assertEqual(len(attempts),1)
-        self.assertEqual(plan['parts'][0]['business_status'],'success')
-        self.assertIn('激奏区间怎样比较',knowledge.retrieve.call_args.kwargs['focus_query'])
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('arena-tie', '激奏 JUST 区间计分', '先比区间 JUST 数，再比区间得分和 PERFECT 数。', ('jp',))])
+        answer = '区间先比 JUST 数，再比区间得分和 PERFECT 数。'
+        self.client.request.side_effect = [self.rule_search(), self.result(answer)]
+        with patch.object(self.backend.knowledge, 'retrieve', wraps=self.backend.knowledge.retrieve) as retrieve:
+            plan, attempts = await self.prepare_native('/聊 区间计分', seq=2)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
+        self.assertIn('JUST 怎么算', retrieve.call_args.args[0])
+        self.assertIn('区间计分', retrieve.call_args.args[0])
 
-    async def test_just_card_comparison_waits_for_identity_and_levels_and_filters_other_cards(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
-
+    async def test_just_card_comparison_keeps_confirmed_identity_and_levels(self):
         first,attempts = await self.prepare_native('/聊 判卡满破了是变宽还是变久？')
         self.assertEqual(attempts,[])
         self.assertIn('卡名或 ID',first['parts'][0]['text'])
@@ -4966,27 +5158,18 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn('技能从几级到几级',second['parts'][0]['text'])
         self.event(second,'intent');self.event(second,'ack')
 
-        scope = KnowledgeScope(server='jp')
-        applicable = Applicability('current',None,None,None,'工程范围')
-        wrong = EvidenceChunkV1('jp110-just-support-levels','0'*64,1,'skill#1','1'*64,
-            '留影54的固定持续配置，合成数据。',(),applicable,'reviewed_analysis',(),('jp',))
-        correct = replace(wrong,chunk_id='skill#2',text='留影31的固定持续配置，合成数据。')
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',lease=EvidenceLease('fixture',scope,(wrong,correct)))
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':correct.text}]}
-        knowledge.validate_current.return_value = True
-        self.client.request.return_value = self.result('这张留影只查到持续配置，范围还缺资料。')
-        plan,attempts = await self.prepare_native('/聊 技能Lv4到Lv5',seq=3)
-        self.assertEqual(len(attempts),1)
-        self.assertEqual(plan['parts'][0]['business_status'],'success')
-        self.assertIn('留影31',knowledge.retrieve.call_args.kwargs['focus_query'])
-        self.assertEqual(knowledge.prepare_evidence.call_args.args[0].chunks,(correct,))
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('support-info', '判卡留影31', '留影31 技能Lv4到Lv5仅收录持续配置。', ('jp',))])
+        answer = '这张留影只查到持续配置，范围还缺资料。'
+        self.client.request.side_effect = [self.rule_search(), self.result(answer)]
+        with patch.object(self.backend.knowledge, 'retrieve', wraps=self.backend.knowledge.retrieve) as retrieve:
+            plan, attempts = await self.prepare_native('/聊 技能Lv4到Lv5', seq=3)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
+        self.assertIn('留影31', retrieve.call_args.args[0])
+        self.assertIn('技能Lv4到Lv5', retrieve.call_args.args[0])
 
     async def test_quoted_just_clarification_resolves_the_selected_reply_after_another_turn(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
-
         first,attempts = await self.prepare_native('/聊 国际服 JUST 怎么算')
         self.assertEqual(attempts,[])
         self.event(first,'intent');self.event(first,'ack')
@@ -4995,74 +5178,55 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts,[])
         self.event(other,'intent');self.event(other,'ack')
 
-        scope = KnowledgeScope(server='intl')
-        chunk = EvidenceChunkV1('on-09-score','0'*64,1,'score#1','1'*64,
-            '合成规则：先比区间JUST数量，再看区间得分和PERFECT数量。',(),
-            Applicability('current',None,None,None,'工程范围'),'reviewed_analysis',(),('intl',))
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',lease=EvidenceLease('fixture',scope,(chunk,)))
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':chunk.text}]}
-        knowledge.validate_current.return_value = True
-        self.client.request.return_value = self.result('先比区间 JUST 数。')
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('intl-arena', '国际服激奏 JUST 区间计分', '合成规则：先比区间 JUST 数。', ('intl',))])
+        self.client.request.side_effect = [self.rule_search('intl'), self.result('先比区间 JUST 数。')]
 
         self.current_user = 'u1'
         raw = self.request('native3',3)
         raw.update(trigger='quoted_reply',reference={
             'message_id':'accepted-'+first['request_id'][:8],'adapter_profile_version':'fixture'})
-        with patch.object(self,'request',return_value=raw):
-            plan,attempts = await self.prepare_native('/聊 区间计分',seq=3)
-        self.assertEqual(len(attempts),1)
-        self.assertEqual(plan['parts'][0]['business_status'],'success')
-        knowledge.retrieve.assert_called_once()
-        self.assertEqual(knowledge.retrieve.call_args.args[1],scope)
-        self.assertIn('激奏区间怎样比较',knowledge.retrieve.call_args.kwargs['focus_query'])
+        with (patch.object(self,'request',return_value=raw),
+              patch.object(self.backend.knowledge,'retrieve',wraps=self.backend.knowledge.retrieve) as retrieve):
+            plan, attempts = await self.prepare_native('/聊 区间计分', seq=3)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['text'], '先比区间 JUST 数')
+        self.assertEqual(retrieve.call_args.args[1].server, 'intl')
+        self.assertIn('国际服 JUST 怎么算', retrieve.call_args.args[0])
+        self.assertNotIn('日服', retrieve.call_args.args[0])
         self.event(plan,'intent');self.event(plan,'ack')
 
-    async def test_just_comparison_paraphrases_read_the_same_approved_documents(self):
-        from ournotes_bot.application.knowledge_service import atomic_text
-        from test_platform_boundary import KnowledgeAuthorityTests
-
-        fixture = KnowledgeAuthorityTests()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
-        score = '合成区间规则。先比区间JUST数量，再看区间得分，最后比PERFECT数量。'
-        window = '合成扩窗规则。同一类扩窗相加，可同时生效。'
-        fixture_docs = (
-            ('on-09-score', score),
-            ('jp110-just-window-structure', window),
-            ('unrelated-mechanic', '合成无关规则。'),
-        )
-        approved = []
-        for doc_id, text in fixture_docs:
-            _, approvals = fixture.write_fixture(doc_id=doc_id,text=text)
-            approved.extend(approvals['approved'])
-        atomic_text(fixture.service.root/'approvals.json',json.dumps({**approvals,'approved':approved}))
-        fixture.service.refresh()
-        self.backend.knowledge = fixture.service
+    async def test_just_questions_reach_unrestricted_approved_search_in_the_players_words(self):
+        timing = '普通单点的 JUST 判定窗为前后 12 毫秒。'
+        score = '激奏的三种区间分别计算，排名先比较区间 JUST 数。'
+        window = 'JUST 扩窗按基础窗取整后叠加。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('basic-timing', '普通单点 JUST 判定窗', timing, ('jp',)),
+            ('arena-sections', '激奏区间计算和排名', score, ('jp',)),
+            ('window-rounding', 'JUST 扩窗叠加', window, ('jp',))])
         bodies = self.capture_native_bodies()
         cases = (
-            ('激奏 JUST 区间怎么计分', 'on-09-score', score),
-            ('激奏区间里 JUST 一样多了看什么？', 'on-09-score', score),
-            ('激奏时 JUST 多一个就一定赢吗？', 'on-09-score', score),
-            ('JUST 扩窗怎么叠', 'jp110-just-window-structure', window),
-            ('JUST 两层扩窗是相加还是相乘？', 'jp110-just-window-structure', window),
-            ('两个 JUST 扩窗能一起生效吗？', 'jp110-just-window-structure', window),
+            ('普通单点的 JUST 判定窗有多宽？', timing, '普通单点前后各 12 毫秒。'),
+            ('激奏的三种区间分别怎么计算和排名？', score, '三种区间分开算，排名先看各区间 JUST 数。'),
+            ('激奏区间里 JUST 一样多了看什么？', score, '只查到先看 JUST 数，同数时的规则还缺资料。'),
+            ('JUST 扩窗怎么叠？', window, '各自按基础窗取整，然后相加。'),
+            ('JUST 两层扩窗是相加还是相乘？', window, '两层分别取整，再相加。'),
         )
-        for seq,(question,doc_id,passage) in enumerate(cases,1):
-            with self.subTest(question=question):
-                self.client.request.return_value = self.result('已回答本题。')
-                plan, attempts = await self.prepare_native('/聊 '+question,seq=seq)
-                self.assertEqual(len(attempts),1)
-                self.assertEqual(plan['parts'][0]['business_status'],'success')
-                self.event(plan,'intent');self.event(plan,'ack')
-                self.assertFalse(bodies[-1].get('tools'))
-                evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
-                self.assertEqual(json.dumps(bodies[-1]['messages'], ensure_ascii=False).count('实际机制未核实'), 1)
-                self.assertEqual(evidence['status'],'ok')
-                data = json.loads(evidence['data'])
-                self.assertEqual([doc['doc_id'] for doc in data['documents']],[doc_id])
-                self.assertEqual([chunk['text'].rstrip() for chunk in data['passages']],[passage])
+        for seq, (question, passage, answer) in enumerate(cases, 1):
+            with self.subTest(question=question), patch.object(
+                    self.backend.knowledge, 'retrieve', wraps=self.backend.knowledge.retrieve) as retrieve:
+                self.client.request.side_effect = [self.rule_search(), self.result(answer)]
+                plan, attempts = await self.prepare_native('/聊 '+question, seq=seq)
+                self.assertEqual(len(attempts), 2)
+                self.assertIn(question, str(bodies[-2]['messages']))
+                self.assertEqual(retrieve.call_args.args[0], question)
+                self.assertNotIn('document_ids', retrieve.call_args.kwargs)
+                self.assertNotIn('focus_query', retrieve.call_args.kwargs)
+                evidence, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                self.assertEqual(evidence['status'], 'ok')
+                self.assertIn(passage, evidence['data'])
+                self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
+                self.event(plan, 'intent'); self.event(plan, 'ack')
 
     async def test_just_window_reads_the_approved_shared_rule_in_the_requested_version(self):
         from test_platform_boundary import KnowledgeAuthorityTests
@@ -5076,10 +5240,12 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         fixture.service.refresh()
         self.backend.knowledge = fixture.service
         bodies = self.capture_native_bodies()
-        self.client.request.return_value = self.result('已回答本题。')
+        self.client.request.side_effect = [self.rule_search('intl', version='1.3.1'),
+                                           self.result('按基础窗分别取整后叠加。')]
         plan, attempts = await self.prepare_native('/聊 国际服 1.3.1 JUST 扩窗怎么叠？')
-        self.assertEqual(len(attempts), 1)
-        evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['text'], '按基础窗分别取整后叠加')
+        evidence, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
         self.assertEqual(evidence['status'], 'ok')
         data = json.loads(evidence['data'])
         self.assertEqual([p['text'].rstrip() for p in data['passages']], [passage])
@@ -5096,27 +5262,32 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                               valid_to='2026-12-31',text='合成扩窗规则。同一类扩窗相加。')
         fixture.service.refresh()
         self.backend.knowledge = fixture.service
-        self.client.request.return_value = self.result('各实例的扩窗相加。')
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [self.rule_search(date='2026-11-09', version='1.1.0'),
+                                           self.result('各实例的扩窗相加。')]
         with patch.object(fixture.service,'retrieve',wraps=fixture.service.retrieve) as retrieve:
             known,attempts = await self.prepare_native('/聊 日服 2026年11月9日 1.1.0 版本 JUST 扩窗怎么叠？')
-            self.assertEqual(len(attempts),1)
+            self.assertEqual(len(attempts),2)
             self.assertEqual(retrieve.call_args.args[1],
                              KnowledgeScope(server='jp',version='1.1.0',date='2026-11-09'))
-            self.assertEqual(known['parts'][0]['business_status'],'success')
+            self.assertEqual(known['parts'][0]['text'], '各实例的扩窗相加')
             self.event(known,'intent');self.event(known,'ack')
-            for seq,question in enumerate((
-                '国际服 2026年11月9日 1.1.0 版本 JUST 扩窗怎么叠？',
-                '日服 1.1.1 版本 JUST 扩窗怎么叠？',
-                '日服 1.1.0 或 1.1.1 的 JUST 扩窗怎么叠？',
-                '日服 2026年2月31日 JUST 扩窗怎么叠？',
+            for seq, (question, step, status) in enumerate((
+                ('国际服 2026年11月9日 1.1.0 版本 JUST 扩窗怎么叠？',
+                 self.rule_search('intl', date='2026-11-09', version='1.1.0'), 'missing'),
+                ('日服 1.1.1 版本 JUST 扩窗怎么叠？', self.rule_search(version='1.1.1'), 'missing'),
+                ('日服 1.1.0 或 1.1.1 的 JUST 扩窗怎么叠？', self.rule_search(version='1.1.0'), 'query_version_mismatch'),
+                ('日服 2026年2月31日 JUST 扩窗怎么叠？', self.rule_search(), 'query_date_mismatch'),
             ),2):
                 with self.subTest(question=question):
-                    missing,attempts = await self.prepare_native('/聊 '+question,seq=seq)
-                    self.assertEqual(attempts,[])
-                    self.assertEqual(missing['parts'][0]['text'],'我不知道')
+                    self.client.request.side_effect = [step, self.result('各实例的扩窗相加。')]
+                    missing, attempts = await self.prepare_native('/聊 '+question, seq=seq)
+                    self.assertEqual(len(attempts), 2)
+                    output, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                    self.assertEqual(output['status'], status)
+                    self.assertEqual(missing['parts'][0]['text'], '没查到能确认的资料')
                     self.event(missing,'intent');self.event(missing,'ack')
             self.assertEqual(retrieve.call_count,3)
-        self.client.request.assert_awaited_once()
 
     async def test_just_clarification_requires_a_successful_receipt_and_the_same_actor(self):
         from ournotes_bot.application.backend_protocol import PROTOCOL
@@ -5158,6 +5329,14 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plan['parts'][0]['text'],'普通续话')
                 self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_contextless_rule_questions_ask_for_clarification(self):
+        for seq, (question, detail) in enumerate((('扩窗怎么算', '扩窗'), ('保底多少', '卡池')), 1):
+            plan, attempts = await self.prepare_native('/聊 ' + question, seq=seq)
+            self.assertEqual(attempts, [])
+            self.assertIn(detail, plan['parts'][0]['text'])
+            self.event(plan, 'intent'); self.event(plan, 'ack')
+            self.current_user = 'u2'
+
     async def test_unverified_just_and_story_answers_are_not_published(self):
         self.client.request.return_value=self.result('未经核对的工程答案。')
         from test_platform_boundary import StoryPublicationTests
@@ -5167,73 +5346,80 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         for seq,question in enumerate(('JUST 扩窗怎么叠','海希什么关系'),1):
             with self.subTest(question=question):
                 plan,attempts=await self.prepare_native('/聊 '+question,seq=seq)
-                self.assertEqual(attempts,[])
-                self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
-                self.assertEqual(plan['parts'][0]['text'],'我不知道')
-                self.event(plan,'intent');self.event(plan,'ack')
-        self.client.request.assert_not_awaited()
-
-    async def test_on_mechanic_definition_accepts_an_approved_numeric_pity_rule(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
-        from ournotes_bot.domain.model_calls import ToolCall
-
-        passage = '## 国际服抽卡保底\n200 抽必出 SSR。'
-        chunk = EvidenceChunkV1('mechanic','0'*64,1,'mechanic#1','1'*64,passage,(),
-            Applicability('current',None,None,None,''),'official',(),('intl',))
-        knowledge = Mock()
-        self.backend.knowledge = knowledge
-        knowledge.retrieve.return_value = SimpleNamespace(code='ok',
-            lease=EvidenceLease('fixture',KnowledgeScope(server='intl'),(chunk,)))
-        knowledge.prepare_evidence.return_value = {'passages':[{'text':passage}]}
-        knowledge.validate_current.return_value = True
-        args = json.dumps(dict(server='intl',date=None,version=None))
-        ungrounded = self.result('保底是 777 抽。')
-        self.client.request.side_effect = [
-            self.result(calls=(ToolCall('approved','knowledge_search',args),)),ungrounded,ungrounded,
-        ]
-        plan, attempts = await self.prepare_native('/聊 Our Notes 国际服抽卡保底是什么？')
-        self.assertEqual(plan['parts'][0]['business_status'],'success')
-        self.assertEqual(len(attempts),1)
-        self.assertIn('200 抽必出 SSR',plan['parts'][0]['text'])
-
-    async def test_explicit_draw_guarantee_requires_a_rule_for_the_requested_reward(self):
-        from types import SimpleNamespace
-        from ournotes_bot.domain.knowledge import Applicability,EvidenceChunkV1,EvidenceLease,KnowledgeScope
-
-        scope = KnowledgeScope(server='intl')
-        knowledge = Mock()
-        knowledge.validate_current.return_value = True
-        self.backend.knowledge = knowledge
-        question = '/聊 Our Notes 国际服现在的卡池是不是 100 抽必出留影？'
-        for seq,(line,valid) in enumerate((
-                ('100 抽获得的招募点可兑换留影。',False),
-                ('100 抽必出留影？当前规则只提供兑换。',False),
-                ('200 抽必出 SSR，招募点可兑换留影。',False),
-                ('本期卡池 100 抽必出一张指定留影。',True)),1):
-            with self.subTest(line=line):
-                passage = '## 国际服抽卡保底\n'+line
-                chunk = EvidenceChunkV1('mechanic','0'*64,1,'mechanic#1','1'*64,passage,(),
-                    Applicability('current',None,None,None,''),'official',(),('intl',))
-                knowledge.retrieve.return_value = SimpleNamespace(
-                    code='ok',lease=EvidenceLease('fixture',scope,(chunk,)))
-                knowledge.prepare_evidence.return_value = {'passages':[{'text':passage}]}
-                plan,attempts = await self.prepare_native(question,seq=seq)
-                self.assertEqual(attempts,[])
-                self.assertEqual(knowledge.retrieve.call_args.args[1],scope)
-                part = plan['parts'][0]
-                if valid:
-                    self.assertIn(line.removesuffix('。'),part['text'])
+                if seq == 1:
+                    self.assertEqual(len(attempts), 1)
+                    self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
                 else:
-                    self.assertEqual(part['business_status'],'source_unavailable')
-                    self.assertEqual(part['text'],'国际服抽卡保底我不知道')
+                    self.assertEqual(attempts, [])
+                    self.assertEqual(plan['parts'][0]['business_status'], 'source_unavailable')
+                    self.assertEqual(plan['parts'][0]['text'], '我不知道')
                 self.event(plan,'intent');self.event(plan,'ack')
-        self.client.request.assert_not_awaited()
+        self.client.request.assert_awaited_once()
 
-    async def test_on_mechanic_keeps_adjacent_number_and_condition_in_source_order(self):
+    async def test_draw_guarantee_preserves_reward_and_exchange_distinctions(self):
+        bodies = self.capture_native_bodies()
+        snapshot = '本期卡池 100 抽必出一张指定留影。'
+        for seq, (reward, line, answer) in enumerate((
+                ('成员卡', snapshot, '100 抽保证的是指定留影，成员卡没有这项依据。'),
+                ('留影', snapshot, '对，本期第 100 抽保证一张指定留影。'),
+                ('留影', '100 抽获得的招募点可兑换留影。', '100 抽攒的点数能换留影，没说必出。'),
+                ('留影', '100 抽必出留影？当前规则只提供兑换。', '公告只确认能兑换。'),
+                ('留影', '200 抽必出 SSR，招募点可兑换留影。', '200 抽的保证是 SSR，留影要用点数换。')), 1):
+            with self.subTest(reward=reward, line=line):
+                self.backend.knowledge, _ = self._autonomy_knowledge([
+                    ('pity', '国际服抽卡保底', '## 国际服抽卡保底\n'+line, ('intl',))])
+                question = f'Our Notes 国际服现在的卡池是不是 100 抽必出{reward}？'
+                self.client.request.side_effect = [self.rule_search('intl'), self.result(answer)]
+                plan, attempts = await self.prepare_native('/聊 '+question, seq=seq)
+                self.assertEqual(len(attempts), 2)
+                self.assertIn(question, str(bodies[-2]['messages']))
+                result, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+                self.assertIn(line, result['data'])
+                self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
+    async def test_mechanic_can_read_the_matching_server_notice_after_a_knowledge_miss(self):
+        from datetime import datetime, timezone
+
+        stamp = datetime.fromtimestamp(self.now - 60, timezone.utc).isoformat()
+        row = dict(id=71, title='合成招募', startAt=100, endAt=200, updatedAt=0,
+                   html='<p>本期满 200 点可兑换指定成员卡。</p>')
+        feed = dict(server='intl', available=True, actualSourceLocale='en', fetchedAt=stamp, announcements=[row], **row)
+        bodies = self.capture_native_bodies()
+        answer = '公告写的是攒满 200 点能换指定成员卡，没说 100 抽必出。'
+        self.client.request.side_effect = [
+            self.rule_search('intl'),
+            self.tool_step('site_search', resource='notices', server='intl', query='合成招募', notice_view='index'),
+            self.tool_step('site_read', handle='item1'), self.result(answer)]
+        with patch('ournotes_bot.sources.haneoka.notices.get',
+                   return_value=(feed, {'x-haneoka-announcement-fetched-at': stamp})):
+            plan, _ = await self.prepare_native('/聊 Our Notes 国际服合成招募是不是 100 抽必出成员卡？')
+        miss, search, detail = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual(miss['status'], 'not_available')
+        self.assertIn('guide_read', miss['next_step'])
+        self.assertIn('site_read', miss['next_step'])
+        self.assertEqual(search['status'], 'ok')
+        self.assertEqual(detail['data']['server'], 'intl')
+        self.assertIn('200 点可兑换', str(detail['data']))
+        self.assertEqual(plan['parts'][0]['text'].splitlines()[0], answer)
+        self.assertIn('/announcements/71/', plan['parts'][0]['text'])
+
+    async def test_luck_mechanic_can_use_guide_body_without_an_approved_hit(self):
+        question = 'Our Notes 激奏 LUCK 的保底技能抽中 RUSH 的概率是多少？'
+        guide = self.mechanic_guide('luck-rush', '合成规则：保底时 RUSH 概率为 38%。')
+        self.client.request.side_effect = [
+            self.tool_step('guide_search', query='LUCK 激奏的抽选概率与 RUSH 机制'),
+            self.tool_step('guide_read', article_id='luck-rush'),
+            self.result('在日服，触发保底后抽中 RUSH 的概率是 38%。')]
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=guide):
+            plan, attempts = await self.prepare_native('/聊 '+question)
+        self.assertEqual(len(attempts), 3)
+        self.assertIn('触发保底后抽中 RUSH 的概率是 38%', plan['parts'][0]['text'])
+        self.assertIn('/guides/luck-rush/', plan['parts'][0]['text'])
+
+    async def test_on_mechanic_leaves_adjacent_numbers_and_conditions_visible_for_synthesis(self):
         from types import SimpleNamespace
         from ournotes_bot.domain.knowledge import Applicability,EvidenceLease,KnowledgeScope
-        from ournotes_bot.domain.model_calls import ToolCall
         from ournotes_bot.query.knowledge_retrieval import CHUNK_CHARS,split_document
 
         heading = '## 国际服抽卡保底'
@@ -5255,24 +5441,23 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.backend.knowledge = knowledge
         knowledge.retrieve.return_value = SimpleNamespace(code='ok',
             lease=EvidenceLease('fixture',KnowledgeScope(server='intl'),(background,other,condition,number)))
-        knowledge.prepare_evidence.return_value = {'passages':[]}
+        knowledge.prepare_evidence.return_value = json.dumps({'passages':[
+            dict(chunk_id=c.chunk_id, chunk_sha256=c.chunk_sha256, text=c.text)
+            for c in (background, other, condition, number)]}, ensure_ascii=False)
         knowledge.validate_current.return_value = True
-        args = json.dumps(dict(server='intl',date=None,version=None))
-        self.client.request.return_value = self.result(calls=(ToolCall('approved','knowledge_search',args),))
+        bodies = self.capture_native_bodies()
+        answer = '本期累计 200 抽可以兑换。点数不跨期。'
+        self.client.request.side_effect = [self.rule_search('intl'), self.result(answer)]
         plan, attempts = await self.prepare_native('/聊 Our Notes 国际服抽卡保底多少抽？有什么限制？')
-        text = plan['parts'][0]['text']
-        self.assertEqual(len(attempts),1)
-        self.assertEqual(plan['parts'][0]['business_status'],'success')
-        self.assertIn('200 抽',text)
-        self.assertIn('仅限当期卡池，点数不跨期',text)
-        self.assertLess(text.index('200 抽'),text.index('仅限当期卡池'))
-        self.assertEqual(text.count(heading),1)
-        self.assertNotIn('其他卡池',text)
+        self.assertEqual(len(attempts), 2)
+        result, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertIn('200 抽', result['data'])
+        self.assertIn('仅限当期卡池，点数不跨期', result['data'])
+        self.assertEqual(plan['parts'][0]['text'], answer.rstrip('。'))
 
-    async def test_on_mechanic_does_not_fill_a_missing_condition_from_another_section(self):
+    async def test_mechanic_lease_without_visible_passages_does_not_verify_a_claim(self):
         from types import SimpleNamespace
         from ournotes_bot.domain.knowledge import Applicability,EvidenceLease,KnowledgeScope
-        from ournotes_bot.domain.model_calls import ToolCall
         from ournotes_bot.query.knowledge_retrieval import split_document
 
         body = ('## 国际服抽卡保底\n累计达到 200 抽可兑换。\n'
@@ -5285,18 +5470,13 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.backend.knowledge = knowledge
         knowledge.retrieve.return_value = SimpleNamespace(code='ok',
             lease=EvidenceLease('fixture',KnowledgeScope(server='intl'),chunks))
-        knowledge.prepare_evidence.return_value = {'passages':[]}
+        knowledge.prepare_evidence.return_value = json.dumps({'passages':[]})
         knowledge.validate_current.return_value = True
-        args = json.dumps(dict(server='intl',date=None,version=None))
-        guessed = self.result('保底是 777 抽，所有卡池都可以。')
         self.client.request.side_effect = [
-            self.result(calls=(ToolCall('approved','knowledge_search',args),)),guessed,guessed,
-        ]
+            self.rule_search('intl'), self.result('保底是 777 抽，所有卡池都可以。')]
         plan, attempts = await self.prepare_native('/聊 Our Notes 国际服抽卡保底多少抽？有什么限制？')
-        self.assertEqual(len(attempts),3)
-        self.assertEqual(plan['parts'][0]['business_status'],'source_unavailable')
-        self.assertNotIn('777',plan['parts'][0]['text'])
-        self.assertNotIn('另一类卡池',plan['parts'][0]['text'])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
 
     async def test_invalid_transport_metadata_does_not_override_known_billing_or_answer(self):
         answer=self.client.request.return_value
@@ -9814,33 +9994,39 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         plan, _ = await self.prepare_native('/聊 取消任务，再查红券的领取条件')
         self.assertEqual(plan['parts'][0]['text'].rstrip('。'), '已取消原任务。红券的领取条件为完成登记')
 
-    async def test_prefetched_just_duration_is_visible_without_a_model_tool_call(self):
+    async def test_just_card_duration_uses_model_selected_knowledge_read(self):
         passage = '留影31的固定持续时间，技能Lv4为4秒，Lv5为5秒。'
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
-            ('jp110-just-support-levels', '判卡留影31', passage, ('jp',))])
+            ('duration-table', '判卡留影31', passage, ('jp',))])
         bodies = self.capture_native_bodies()
-        self.client.request.return_value = self.result('从4秒延长到5秒，多了1秒。')
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_read', document_id='duration-table', server='jp'),)),
+            self.result('从4秒延长到5秒，多了1秒。')]
         plan, attempts = await self.prepare_native('/聊 判卡留影31的技能Lv4到Lv5持续时间有什么变化？')
-        self.assertEqual(len(attempts), 1)
-        evidence = json.loads(bodies[-1]['messages'][-2]['content'])['just_evidence']
+        self.assertEqual(len(attempts), 2)
+        evidence, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
         self.assertEqual(evidence['status'], 'ok')
         self.assertIn(passage, evidence['data'])
         self.assertEqual(plan['parts'][0]['text'], '从4秒延长到5秒，多了1秒')
 
-    async def test_prefetched_just_in_pending_questions_keeps_the_answer_and_gap(self):
+    async def test_just_and_following_question_keep_the_answer_and_gap(self):
         score = '先比区间JUST数量，再看区间得分，最后比PERFECT数量。'
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('on-09-score', '激奏区间得分', score, ('jp',))])
         bodies = self.capture_native_bodies()
         draft = '区间先比JUST数量，得分加成没查到。'
-        self.client.request.return_value = self.result(draft)
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_search', server='jp', date=None, version=None),)),
+            self.result(draft)]
         plan, _ = await self.prepare_native('/聊 激奏JUST区间怎么计分？得分加成是多少？')
         pending, = [json.loads(m['content'])['pending_questions'] for m in bodies[-1]['messages']
                     if m['role'] == 'user' and 'pending_questions' in m['content']]
-        self.assertIn(score, pending[0]['just_evidence']['data'])
+        self.assertEqual([p['question'].rstrip('?？') for p in pending], ['激奏JUST区间怎么计分', '得分加成是多少'])
+        evidence, = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertIn(score, evidence['data'])
         self.assertEqual(plan['parts'][0]['text'], draft.rstrip('。'))
 
-    async def test_prefetched_just_answer_does_not_inherit_a_previous_knowledge_goal(self):
+    async def test_just_question_does_not_inherit_a_previous_knowledge_goal(self):
         score = '合成区间规则。先比区间JUST数量，再看区间得分，最后比PERFECT数量。'
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('alpha-doc', '第一本', '青券的领取条件为持有凭证。', ('jp',)),
@@ -9858,12 +10044,14 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.event(prior, 'ack')['recorded'])
 
         async def respond(profile, body, **kwargs):
+            if not any(m['role']=='tool' for m in body['messages']):
+                return self.result(calls=(self.call('knowledge_search', server='jp', date=None, version=None),))
             self.assertIn(score, str(body['messages']))
             return self.result('先比区间JUST数量，再看区间得分，最后比PERFECT数量。')
 
         self.client.request.side_effect = respond
         plan, attempts = await self.prepare_native('/聊 激奏 JUST 区间怎么计分', seq=2)
-        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(attempts), 2)
         self.assertFalse(self.backend.works[plan['delivery_id']].chat_task.goal)
         self.assertIn('先比区间JUST数量', plan['parts'][0]['text'])
 
@@ -12495,14 +12683,18 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {'status':'story_scope_mismatch', 'items':[]})
         self.assertEqual(trace.event(result, result)['execution_status'], 'skipped')
 
-    async def test_rejected_host_lookup_does_not_count_as_a_retrieval(self):
+    async def test_rejected_just_lookup_does_not_count_as_a_retrieval(self):
         from unittest.mock import patch
         from ournotes_bot.domain.model_calls import ModelError
 
         self.backend.knowledge = Mock()
+        self.client.request.side_effect = [
+            self.result(calls=(self.call('knowledge_search', server='jp', version='1.1.0', date=None),)),
+            self.result('扩窗固定增加 777 毫秒。')]
         with patch('ournotes_bot.application.chat_agent.scope_for', side_effect=ModelError('query_date_mismatch')):
             plan, _ = await self.prepare_native('/聊 日服 1.1.0 版本 JUST 扩窗怎么叠？')
         self.backend.knowledge.retrieve.assert_not_called()
+        self.assertEqual(plan['parts'][0]['text'], '没查到能确认的资料')
         events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
         checks = [e['data'] for e in events if e['kind'] == 'research']
         self.assertEqual([(e['status'], e.get('execution_status')) for e in checks],
@@ -21251,6 +21443,9 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(knowledge.retrieve.call_args.args[1].version, '1.2')
         self.assertEqual([t['name'] for t in bodies[1]['tools']], ['web_search'])
         self.assertEqual(bodies[1]['tool_choice'], 'required')
+        miss, = [json.loads(m['output']) for m in bodies[1]['input'] if m.get('type')=='function_call_output']
+        for name in ('guide_search', 'guide_read', 'site_search', 'site_read'):
+            self.assertIn(name, miss['next_step'])
         self.assertIn('https://example.org/news', plan['parts'][0]['text'])
         self.event(plan, 'intent'); self.event(plan, 'ack')
         for seq, limit in enumerate(('仅用本地资料。', '不要联网。'), 2):
@@ -21258,6 +21453,8 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             plan, attempts = await self.prepare_native(question+limit, seq=seq)
             self.assertEqual(len(attempts), 2, plan['parts'])
             self.assertNotIn('web_search', [t['name'] for t in bodies[-1].get('tools', [])])
+            miss, = [json.loads(m['output']) for m in bodies[-1]['input'] if m.get('type')=='function_call_output']
+            self.assertNotIn('guide_read', miss['next_step'])
             self.event(plan, 'intent'); self.event(plan, 'ack')
 
     async def test_agent_requires_isolated_public_search_for_event_and_missing_cast(self):
@@ -21563,7 +21760,7 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('没核到',last['parts'][0]['text'])
         self.event(last,'intent'); self.event(last,'ack')
 
-    async def test_agent_meme_origin_search_and_two_local_items_share_one_turn(self):
+    async def test_agent_meme_origin_search_guide_and_site_directions_share_one_turn(self):
         from ournotes_bot.application.chat_capabilities import WebCapability
         from ournotes_bot.application.persona import explicit_evidence_route, public_story_subject
         from ournotes_bot.domain.model_calls import ToolCall
@@ -21580,12 +21777,17 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2,10000,'fixture-public-probe'))
         self.client.request.side_effect = [
             self.result(calls=(ToolCall('check','web_search','{"query":"春日影 MyGO 公式"}'),)),
-            native, self.result('这句在玩动画里的梗。')]
-        plan, attempts = await self.prepare_native('/聊 激奏JUST区间怎么计分？Haneoka配队工具怎么选曲？为什么要演奏春日影是什么梗？')
-        self.assertEqual(len(attempts),3,plan['parts'])
+            native, self.result(calls=(ToolCall('read','guide_read','{"article_id":"gekiso-ranking"}'),)),
+            self.result('区间排名先比 JUST 数，具体计分我还没核到。这句在玩动画里的梗。[W1]')]
+        response = ChatAgentTests.mechanic_guide('gekiso-ranking', '区间排名先比 JUST 数。')
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=response):
+            plan, attempts = await self.prepare_native('/聊 激奏JUST区间怎么计分？Haneoka配队工具怎么选曲？为什么要演奏春日影是什么梗？')
+        self.assertEqual(len(attempts),4,plan['parts'])
         self.assertEqual([t['name'] for t in bodies[0]['tools']], ['web_search'])
         self.assertEqual(bodies[1]['input'][-1]['content'], '春日影 MyGO 公式')
-        for phrase in ('计分我还没核到','选择乐曲','动画里的梗','https://example.org/news'):
+        self.assertIn('激奏JUST区间怎么计分', str(bodies[-1]['input']))
+        self.assertIn('guide_read', {t['name'] for t in bodies[-1]['tools']})
+        for phrase in ('计分我还没核到','选择乐曲','动画里的梗','https://example.org/news','/guides/gekiso-ranking/'):
             self.assertIn(phrase,plan['parts'][0]['text'])
         self.event(plan,'intent'); self.event(plan,'ack')
 

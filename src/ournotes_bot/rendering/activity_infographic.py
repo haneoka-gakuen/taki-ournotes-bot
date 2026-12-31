@@ -391,6 +391,10 @@ def render_infographic(period, data, *, load):
         _pools(canvas)
         canvas.reserve(38)
         canvas.paint_artwork()
-        return encode_image(canvas.image.crop((0, 0, 1080, canvas.y+38)), close_input=True, strategy='sheet-private')
+        sheet = canvas.image.crop((0, 0, 1080, canvas.y+38))
     finally:
         canvas.image.close()
+    # ImageDraw also owns the full backing store. Drop it before the JPEG
+    # encoder allocates its coefficient buffer for the cropped sheet.
+    del canvas
+    return encode_image(sheet, close_input=True, strategy='sheet-private')

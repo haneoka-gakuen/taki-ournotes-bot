@@ -22,6 +22,7 @@ from ..sources.haneoka.transport import public_http_scope
 from ..sources.errors import ChartDataError
 from ..sources.moenotes_events import SourceError
 from .replies import visual_asset
+from .heap_maintenance import low_sheet_headroom
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,9 @@ class ActivityInfographic:
         for code in REGIONS:
             check_cancelled()
             try:
-                results[code] = self.refresh(server=code, rebuild=rebuild, captures=captures)
+                # JP has no other consumer. Release its master before capturing intl.
+                shared = captures if REGIONS[code].catalog == 'intl' else None
+                results[code] = self.refresh(server=code, rebuild=rebuild, captures=shared)
             except (ChartDataError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
                 check_cancelled()
                 logger.error('Activity image failed region=%s type=%s', code, type(exc).__name__)
@@ -111,13 +114,14 @@ class ActivityInfographic:
         if last and last.image_name == period.image_name and store.ready(last) and not rebuild:
             if store.current_layout(last, revision=revision):
                 return {'code': 'cached', 'event_id': period.event_id}
-            if throttled:
+            if throttled or (previous_retry == retry_key and low_sheet_headroom()):
                 return {'code': 'incomplete', 'event_id': period.event_id}
             # Refresh a previous layout once, keeping its complete JPEG if the
             # new capture fails. Avoid retrying the solver at every worker tick.
             self.retry_after[server] = (retry_key, self.clock() + 900)
         elif (not rebuild and last and last.image_name == period.image_name
-                and throttled and store.ready(period, preview=True)):
+                and previous_retry == retry_key and store.ready(period, preview=True)
+                and (throttled or low_sheet_headroom())):
             return {'code': 'preview', 'event_id': period.event_id}
         changed = last is None or (last.event_id, last.start) != (period.event_id, period.start)
         if changed and not needs_confirmation and not wait_for_notice:

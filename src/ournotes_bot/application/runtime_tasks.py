@@ -190,6 +190,8 @@ class RuntimeTasks:
         self.point_sampler = configure_point_sampler(repository, settings)
         self.knowledge = knowledge
         self.infographic = infographic
+        self._infographic_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix='taki-infographic')
+                                  if infographic is not None else None)
         self.refresh_catalog_on_start = refresh_catalog_on_start
         # Large Haneoka rebuilds must reuse the same worker's allocator arenas.
         self._catalog_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix='taki-catalog')
@@ -274,6 +276,9 @@ class RuntimeTasks:
                         await finish_thread(self.execute, refresh, name, executor=self._catalog_pool)
                     elif function == self.refresh_practice:
                         await finish_thread(self.execute, function, executor=self._practice_pool)
+                    elif function == self.refresh_activity_infographic:
+                        # Reuse one allocator arena for the large background canvases.
+                        await finish_thread(self.execute, function, executor=self._infographic_pool)
                     else:
                         await finish_thread(lambda:self.execute(function))
                 except Exception as exc:
@@ -412,3 +417,5 @@ class RuntimeTasks:
                 self._catalog_pool.shutdown(wait=False)
             if self._practice_pool is not None:
                 self._practice_pool.shutdown(wait=False)
+            if self._infographic_pool is not None:
+                self._infographic_pool.shutdown(wait=False)

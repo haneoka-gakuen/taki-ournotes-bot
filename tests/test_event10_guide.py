@@ -518,6 +518,68 @@ class Event10BonusTests(unittest.TestCase):
         self.assertEqual(result, {'tw':'ready', 'en':'preview', 'kr':'ready'})
         source.capture.assert_called_once()
 
+    def test_only_repeat_background_preview_waits_for_memory(self):
+        from ournotes_bot.application.activity_infographic import ActivityInfographic
+        from ournotes_bot.sources.haneoka.activity_infographic import InfographicData
+        start = 1_798_000_000_000
+        event = SimpleNamespace(event_id='10', title='title', server='en', start_ms=start,
+                                end_ms=start+10000000, songs=(), metadata_version='v1')
+        live = Mock(foreground_active=False)
+        live.event.return_value = event
+        source = Mock()
+        raw = regional_reward_event()
+        del raw['rewards'][0]['regionalEventPoints']['en']
+        source.capture.return_value = InfographicData(raw, None, (), None, {'releaseId':'v1'}, {})
+        clock = Mock(return_value=start/1000+90)
+        render = Mock(return_value=b'\xff\xd8preview\xff\xd9')
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('ournotes_bot.application.activity_infographic.event_opening_unconfirmed', return_value=False), \
+             patch('ournotes_bot.application.activity_infographic.event_display_period', side_effect=lambda raw, *_: raw), \
+             patch('ournotes_bot.application.activity_infographic.low_sheet_headroom', return_value=True) as low:
+            worker = ActivityInfographic(SimpleNamespace(event_cutoffs=live), directory=directory,
+                                         source=source, render=render, clock=clock)
+            self.assertEqual(worker.refresh(server='en')['code'], 'preview')
+            clock.return_value += 901
+            self.assertEqual(worker.refresh(server='en')['code'], 'preview')
+            self.assertEqual(source.capture.call_count, 1)
+            self.assertEqual(render.call_count, 1)
+            low.return_value = False
+            worker.refresh(server='en')
+            self.assertEqual(render.call_count, 2)
+            low.return_value = True
+            worker.refresh(server='en', rebuild=True)
+            event.metadata_version = 'v2'
+            worker.refresh(server='en')
+            self.assertEqual(render.call_count, 4)
+            store = worker.stores['en']
+            (store.directory / store.period().filename(preview=True)).unlink()
+            worker.refresh(server='en')
+            self.assertEqual(render.call_count, 5)
+
+    def test_cgroup_sheet_budget(self):
+        from ournotes_bot.application import heap_maintenance as heap
+        mib = 1024 * 1024
+        files = {'cgroup': '0::/system.slice/test.service', 'memory.high': str(1600*mib),
+                 'memory.max': 'max', 'memory.stat': f'anon {1216*mib}\nfile {512*mib}\nshmem 0\nkernel 0'}
+        def read_file(p):
+            if p.name not in files:
+                raise FileNotFoundError(p.name)
+            return files[p.name]
+        with patch.object(heap.sys, 'platform', 'linux'), \
+             patch.object(heap.Path, 'read_text', read_file):
+            files['memory.swap.current'] = '0'
+            self.assertFalse(heap.low_sheet_headroom())
+            files['memory.swap.current'] = str(128*mib)
+            self.assertTrue(heap.low_sheet_headroom())
+            del files['memory.swap.current']
+            self.assertFalse(heap.low_sheet_headroom())
+            files['memory.stat'] += '\nkernel 4096'
+            self.assertTrue(heap.low_sheet_headroom())
+            files['memory.high'] = 'max'
+            self.assertFalse(heap.low_sheet_headroom())
+            files.clear()
+            self.assertFalse(heap.low_sheet_headroom())
+
     def test_ready_image_revision_rebuild_and_curated_png(self):
         import json
         from ournotes_bot.application.activity_infographic import ActivityInfographic

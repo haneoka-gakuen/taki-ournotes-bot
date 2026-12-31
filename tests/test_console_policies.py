@@ -14750,6 +14750,15 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(direct,'intent');self.event(direct,'ack')
 
 
+def enable_native_chat_pilot(agent):
+    from ournotes_bot.application.chat_proactive_runtime import ProactiveChat
+    with patch.dict(os.environ, {'OURNOTES_PROACTIVE_LIGHTWEIGHT_GROUPS':'g1,g2',
+                                 'OURNOTES_PROACTIVE_ONE_PASS_GROUPS':'g1'}):
+        selected = ProactiveChat(agent)
+    selected.controller.clock = agent.proactive.controller.clock
+    agent.proactive = selected
+
+
 class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
     Helpers=ChatAgentTests.Helpers
     request=ChatAgentTests.request
@@ -15082,6 +15091,103 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'intent');self.event(plan,'ack')
         persisted=' '.join(row[0] for row in self.agent.store.db.execute('SELECT context FROM runs'))
         self.assertNotIn('PRIVATE_PICTURE',persisted);self.assertNotIn('base64,',persisted)
+
+    def observe_quoted_picture(self, caption, body):
+        self.current_user='u2'
+        self.observation(caption,attachments=self.proactive_picture())
+        self.now+=.01
+        self.current_user='u1'
+        value=dict(self.request('observed2',2),body=body,trigger='observation',
+                   reference=dict(message_id='observed1',adapter_profile_version='fixture'),quote_hint='image')
+        request=Request.parse(value,'fixture','app',self.now,reference_profiles=self.backend.reference_profiles)
+        self.assertTrue(self.agent.proactive.observe(request))
+        self.tick+=1.6
+        return value
+
+    def assert_native_pilot_skip(self, plan, attempts, status):
+        self.assertEqual((plan['status'],plan['parts'],attempts),('finished',[],[]))
+        self.assertFalse(plan['send_allowed'])
+        self.client.request.assert_not_called()
+        detail=self.backend.diagnostics.read(plan['request_id'])
+        self.assertEqual(detail['commands'][0]['outcome'],'proactive_skip')
+        controls=[e['data'].get('status') for e in detail['chat_events'] if e['kind']=='control']
+        self.assertIn('native_chat_pilot',controls)
+        self.assertIn(status,controls)
+
+    async def test_native_pilot_quoted_picture_keeps_author_and_opportunity_budget(self):
+        from ournotes_bot.application.chat_jobs import maximum_cost_micro
+        enable_native_chat_pilot(self.agent)
+        self.policy=replace(self.policy,proactive=replace(self.policy.proactive,max_calls_per_hour=1))
+        self.agent.services.policy.return_value=self.policy
+        value=self.observe_quoted_picture('刚截的图','终于打出 FULL COMBO 了！')
+        async def respond(profile,body,**kwargs):
+            self.assertEqual(body['text']['format']['name'],'proactive_one_pass')
+            self.assertFalse(body.get('tools'))
+            [visual]=[m for m in body['input'] if isinstance(m['content'],list)]
+            row=json.loads(visual['content'][0]['text'])
+            self.assertEqual((row['speaker_id'],row['message_id']),('u2','observed1'))
+            self.assertEqual(visual['content'][-1]['type'],'input_image')
+            return self.result(json.dumps(dict(participation='reply',text='副歌终于接上了！',delay_seconds=None,
+                target_message_id='observed2',anchor_message_ids=['observed1'],reply_kind='react')))
+        self.client.request.side_effect=respond
+        with patch.object(self.backend.model_runtime.hermes,'request') as worker:
+            plan,attempts,candidate=await self.candidate(value)
+        worker.assert_not_called()
+        self.client.request.assert_awaited_once()
+        self.assertEqual(len(attempts),1)
+        self.assertEqual(candidate[0].reserved_cost_micro,maximum_cost_micro(self.snapshot.profile)*self.agent.budget.model_calls)
+        self.assertTrue(plan['send_allowed'])
+        work=self.backend.works[plan['delivery_id']]
+        key=(self.agent.image_scope(work.request),'observed1')
+        ref=self.agent.images.get(*key)
+        self.assertEqual(work.image_sources[key],('u2',ref.timestamp_ms))
+        for changed in (replace(ref,speaker_id='u1'),replace(ref,timestamp_ms=ref.timestamp_ms+1)):
+            with patch.object(self.agent.images,'get',return_value=changed):
+                self.assertFalse(self.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+        self.backend.model_runtime.capabilities.vision.return_value=None
+        with self.assertRaises(ProtocolError):self.event(plan,'intent')
+
+    async def test_native_pilot_unavailable_quoted_picture_skips_before_permit(self):
+        from ournotes_bot.domain.chat_images import ImageError
+        enable_native_chat_pilot(self.agent)
+        value=self.observe_quoted_picture('刚截的图','终于打出 FULL COMBO 了！')
+        self.agent.image_loader.load_many.side_effect=ImageError('image_not_available')
+        plan,attempts,_=await self.candidate(value)
+        self.agent.image_loader.load_many.assert_awaited_once()
+        self.assert_native_pilot_skip(plan,attempts,'image_not_available')
+
+    async def test_native_pilot_cannot_guess_rules_from_a_picture(self):
+        enable_native_chat_pilot(self.agent)
+        value=self.observation('这张卡的判定规则是什么？',attachments=self.proactive_picture())
+        self.tick+=1.6
+        plan,attempts,_=await self.candidate(value)
+        self.assert_native_pilot_skip(plan,attempts,'unsupported_lookup')
+
+    async def test_native_pilot_peer_quote_does_not_verify_another_region(self):
+        enable_native_chat_pilot(self.agent)
+        value=self.observe_quoted_picture('日服激奏 JUST 区间','那国际服也是吗？')
+        plan,attempts,_=await self.candidate(value)
+        self.assert_native_pilot_skip(plan,attempts,'unsupported_lookup')
+
+    async def test_native_pilot_skips_busy_slot_without_a_permit(self):
+        enable_native_chat_pilot(self.agent)
+        value=self.observation('副歌的换手终于练好了！')
+        self.tick+=1.6
+        scheduler=self.backend.models
+        scheduler.limit=1
+        released,entered=asyncio.Event(),asyncio.Event()
+        async def occupied(deadline):
+            entered.set()
+            await released.wait()
+        holder=asyncio.create_task(scheduler.run('occupied',occupied))
+        try:
+            await asyncio.wait_for(entered.wait(),1)
+            plan,attempts,_=await asyncio.wait_for(self.candidate(value),2)
+            self.assertFalse(scheduler.queue)
+            self.assert_native_pilot_skip(plan,attempts,'proactive_busy')
+        finally:
+            released.set()
+            await holder
 
     async def test_hermes_visual_reply_needs_only_one_provider_permit(self):
         await self.check_hermes_visual_budget('reply')
@@ -17866,6 +17972,31 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ProtocolError,'inactive_delivery'):
             self.event(plan,'intent')
 
+    async def test_native_pilot_deadline_blocks_new_intents_and_keeps_late_ack(self):
+        import time
+        from types import SimpleNamespace
+        from ournotes_bot.application import backend
+        enable_native_chat_pilot(self.agent)
+        value=await self.continuation_fixture()
+        self.client.request.return_value=self.result('{"participation":"reply","text":"那就先看第一部分。"}')
+        now=time.monotonic()
+        clock=SimpleNamespace(**{**vars(time),'monotonic':lambda:now})
+        with patch.object(backend,'time',clock):
+            plan,attempts,_=await self.candidate(value)
+            self.assertEqual(len(attempts),1)
+            cutoff=now+28
+            now=cutoff-.001
+            self.assertTrue(self.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+            self.event(plan,'intent')
+            for now in (cutoff,cutoff+.001):
+                self.assertFalse(self.backend.lookup(plan['request_id'],'e1')['send_allowed'])
+                with self.assertRaises(ProtocolError) as denied:self.event(plan,'intent')
+                self.assertEqual(denied.exception.code,'inactive_delivery')
+            receipt=self.event(plan,'ack')
+            self.assertEqual((receipt['recorded'],receipt['status']),(True,'finished'))
+        rows=self.agent.store.read(Request_scope(),['accepted-'+plan['request_id'][:8]])['messages']
+        self.assertEqual(rows[0]['text'],plan['parts'][0]['text'])
+
     async def test_late_ack_keeps_actual_continuation_delivery(self):
         value=await self.continuation_fixture()
         self.client.request.return_value=self.result('{"participation":"reply","text":"实际已经送达"}')
@@ -18844,9 +18975,18 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             os.environ.pop('OURNOTES_PROACTIVE_ONE_PASS_GROUPS',None)
             self.assertEqual(ProactiveChat(self.agent).one_pass_groups,{'g1'})
             os.environ['OURNOTES_PROACTIVE_ONE_PASS_GROUPS']=''
-            self.assertFalse(ProactiveChat(self.agent).one_pass_groups)
+            selected=ProactiveChat(self.agent)
+            self.assertFalse(selected.one_pass_groups)
+            self.assertFalse(selected.native_pilot_groups)
             os.environ['OURNOTES_PROACTIVE_ONE_PASS_GROUPS']='g2,g3'
-            self.assertEqual(ProactiveChat(self.agent).one_pass_groups,{'g2'})
+            selected=ProactiveChat(self.agent)
+            self.assertEqual(selected.one_pass_groups,{'g2'})
+            self.assertEqual(selected.native_pilot_groups,{'g2'})
+            os.environ.pop('OURNOTES_PROACTIVE_ONE_PASS_GROUPS')
+            self.backend.settings=replace(self.backend.settings,hermes_compact_standby=False,hermes_pilot_group='g3')
+            selected=ProactiveChat(self.agent)
+            self.assertFalse(selected.one_pass_groups)
+            self.assertEqual(selected.native_pilot_groups,{'g3'})
 
     def install_team_builder_help_fixture(self, *, approved):
         from ournotes_bot.sources.knowledge_files import parse_document
@@ -22358,6 +22498,44 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timings[-1]['lane'], 'named')
         self.assertEqual(timings[-1]['http_start_ms'], 13300)
         return plan, self.backend.model_runtime.usage.get(attempts[-1])
+
+    async def test_native_pilot_web_timeout_closes_once_without_worker_time(self):
+        await self.check_native_web_timeout(53,(99,False))
+
+    async def test_native_pilot_fast_citation_survives_tool_round_timeout(self):
+        await self.check_native_web_timeout(25,(75,True))
+
+    async def test_native_pilot_uncited_timeout_does_not_retry_or_repeat_a_link(self):
+        enable_native_chat_pilot(self.backend.model_runtime.agent)
+        with patch.object(self,'web_result',return_value=replace(self.web_result(),citations=())):
+            plan,attempts,requests=await self.prepare_addressed_web_timing(
+                '/聊 讲讲合成乐团里的大家是怎么面对毕业的',1,(10,53,130,130))
+        self.assertEqual(len(requests),3)
+        self.assertEqual(plan['parts'][0]['business_status'],'execution_timeout')
+        self.assertNotIn('https://',plan['parts'][0]['text'])
+        self.assertEqual(sum(self.backend.model_runtime.usage.get(k)['billing_incomplete'] for k in attempts),1)
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
+    async def check_native_web_timeout(self, search_end, expected_last_request):
+        runtime=self.backend.model_runtime
+        enable_native_chat_pilot(runtime.agent)
+        with patch.object(runtime.hermes,'request') as worker:
+            plan,attempts,requests=await self.prepare_addressed_web_timing(
+                '/聊 帮我查一下合成乐团的公开演出时间',1,(10,search_end,130,130))
+        worker.assert_not_called()
+        self.assertEqual(len(requests),3)
+        events=self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        timings=[e['data'] for e in events if e['kind']=='attempt_timing']
+        self.assertEqual([(t['attempt_id'],t['lane']) for t in timings],[(a,'named') for a in attempts])
+        # Compare the entire schedule in clock ticks, without subtracting binary floats in the assertion.
+        expected=[(75,True),(75,True),expected_last_request]
+        self.assertEqual([(round(end*1_000_000_000),tools) for end,tools in requests],
+                         [(end*1_000_000_000,tools) for end,tools in expected])
+        self.assertEqual(runtime.usage.get(attempts[-1])['billing_incomplete'],1)
+        self.assertEqual(plan['parts'][0]['text'],'查到了相关资料，但没来得及整理出结论。\n[来源1](https://example.org/news)')
+        self.event(plan,'intent')
+        self.event(plan,'ack')
 
     async def test_named_pilot_fast_search_keeps_the_option_to_check_more_sources(self):
         plan, _, requests = await self.prepare_addressed_web_timing(

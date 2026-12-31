@@ -2,13 +2,22 @@
 # Input: Captured current and upcoming Arena rounds in local game time.
 # Output: Single full-resolution team overview or individual stage card.
 # Pos: Rendering / Arena stage.
-# Effects: Packaged same-region artwork and Pillow only.
+# Effects: Packaged or already captured same-region artwork and Pillow only.
 from ..domain.regions import REGIONS
-from .night_board import CYAN, DIM, INK, MUTED, Sheet, stamp
+from .haneoka_theme import prepared_render_assets
+from .night_board import CYAN, DIM, INK, MUTED, Sheet, measure, stamp
 
 _TASKS = ('原曲任务', 'COMBO', 'LUCK', 'JUST')
 _COLORS = (INK, '#ffa4c9', '#ffcf85', '#89e3f3')
 _ATTRIBUTES = {0:'原曲属性', 1:'红色', 2:'蓝色', 3:'绿色', 4:'黄色', 5:'紫色', 99:'全属性'}
+_ATTRIBUTE_SIZE = (120, 120)
+
+
+def attribute_requests(view):
+    """Reuse one captured icon per URL across the rows in both renderers."""
+    return {rule.attribute_url: _ATTRIBUTE_SIZE for band in view.bands
+            for rule in (band.current, *band.upcoming)
+            if rule and rule.attribute in (1, 2, 3, 4, 5, 99) and rule.attribute_url}
 
 
 def _media(region, key):
@@ -21,11 +30,20 @@ def logo(c, region, band, cx, cy, w, h, name):
         c.text(cx, cy, name, 40, MUTED, True, 'center', w)
 
 
-def _attribute(c, region, rule, cx, cy, size=48):
+def _attribute(c, region, rule, cx, cy, artwork, size=48):
     attr = rule.attribute
-    has_icon = attr in (2, 3) and c.mark(_media(region, f'type-{attr}'), cx-35, cy, size, size)
-    c.text(cx+(size*.6 if has_icon else 0), cy, _ATTRIBUTES.get(attr, '未确认'),
-           34, MUTED, False, 'center', 136)
+    label = _ATTRIBUTES.get(attr, '未确认')
+    icon_x = cx - (measure(label, 34) + 12) / 2
+    image = artwork.get((rule.attribute_url, _ATTRIBUTE_SIZE)) if attr in (1, 2, 3, 4, 5, 99) else None
+    if image is not None:
+        c.paste(image, icon_x-size/2, cy-size/2, size, size)
+    has_icon = image is not None
+    if not has_icon and attr in (1, 2, 3, 4, 5):
+        has_icon = c.mark(_media(region, f'type-{attr}'), icon_x, cy, size, size)
+    if not has_icon and attr in (1, 2, 3, 4, 5, 99):
+        # The already-reviewed song sheet uses the same game's music attribute mark.
+        has_icon = c.mark(f'song/assets/attr{attr}.png', icon_x, cy, size, size)
+    c.text(cx+((size+12)/2 if has_icon else 0), cy, label, 34, MUTED, False, 'center')
 
 
 def _period(c, region, rule, cx, cy):
@@ -66,7 +84,7 @@ def _header(c, view):
     c.text(426, 156, '至', 33, DIM, align='center')
 
 
-def _solo(view):
+def _solo(view, artwork):
     band, region = view.bands[0], view.region
     current, later = band.current, band.upcoming
     preview = not current and view.status == '尚未开始'
@@ -82,7 +100,7 @@ def _solo(view):
         logo(c, region, band.band, 202, 351, 270, 160, band.name)
         cap = '首轮' if preview else '本轮' if later else '最后一轮'
         c.text(456, 285, cap, 41, '#caeef4', True, 'center')
-        _attribute(c, region, current, 589 if later else 632, 285, 52)
+        _attribute(c, region, current, 589 if later else 632, 285, artwork, 52)
         _period(c, region, current, 540, 379)
         _condition(c, region, current, 868, 341, solo=True, size=94, pitch=96)
     else:
@@ -93,29 +111,37 @@ def _solo(view):
             top = height + 96 + 158*i
             c.line(36, top, 1044)
             _period(c, region, rule, 213, top+79)
-            _attribute(c, region, rule, 525, top+79, 60)
+            _attribute(c, region, rule, 525, top+79, artwork, 60)
             _condition(c, region, rule, 868, top+79, solo=True, size=80, pitch=90)
         c.line(36, height+96+158*len(later), 1044)
     return c.encode()
 
 
-def stage(view):
+def stage(view, load=None):
+    requests = attribute_requests(view) if load else {}
+    if not requests:
+        return _stage(view, {})
+    with prepared_render_assets(requests.items(), load) as artwork:
+        return _stage(view, artwork)
+
+
+def _stage(view, artwork):
     if view.solo:
-        return _solo(view)
+        return _solo(view, artwork)
     bands, region = view.bands, view.region
     columns = []
     for future in (False, True):
         slots = [b.upcoming[0] if b.upcoming else None for b in bands] if future else [b.current for b in bands]
         if any(slots):
             shared = all(slots) and len({(r.start, r.end) for r in slots}) == 1
-            same = shared and len({r.attribute for r in slots}) == 1
-            columns.append((future, slots, shared, same))
+            columns.append((future, slots, shared))
     one = len(columns) == 1
     rail = 342 if one else 312
     cw = (1044 - rail) // len(columns)
     head = 184 if one else 202
-    step = max(150 if one else 148, *(280 if not shared else 156 if not same else 148
-                                      for _, _, shared, same in columns))
+    # Keep the original task mark size. The colour now belongs to each band's row.
+    step = max(180 if one else 170, *(280 if not shared else 170
+                                      for _, _, shared in columns))
     bottom = 220 + head + len(bands)*step
     c = Sheet(bottom + 42, width=1080, scale=2)
     _header(c, view)
@@ -125,7 +151,7 @@ def stage(view):
     c.line(36, 220, 1044)
     for i, b in enumerate(bands):
         logo(c, region, b.band, tx, 220+head+(i+.5)*step, rail-66, 120, b.name)
-    for col, (future, slots, shared, same) in enumerate(columns):
+    for col, (future, slots, shared) in enumerate(columns):
         x = rail + col*cw
         cx = x+cw/2
         if not future:
@@ -133,15 +159,11 @@ def stage(view):
             c.line(x, 220, x+cw, '#85d7df', 3)
         label = ('首轮' if view.status == '尚未开始' else '下一轮') if future else ('最后一轮' if one else '本轮')
         if one and shared:
-            c.text(cx-150, ty-(28 if same else 0), label, 42, INK if future else '#c4eef4', True, 'center')
-            if same:
-                _attribute(c, region, slots[0], cx-150, ty+36)
+            c.text(cx-150, ty, label, 42, INK if future else '#c4eef4', True, 'center')
             _period(c, region, slots[0], cx+145, ty)
         else:
-            c.text(cx-(74 if same else 0), ty-(54 if shared else 0), label, 42,
+            c.text(cx, ty-(54 if shared else 0), label, 42,
                    INK if future else '#c4eef4', True, 'center')
-            if same:
-                _attribute(c, region, slots[0], cx+53, ty-54)
             if shared:
                 _period(c, region, slots[0], cx, ty+38)
         for i, rule in enumerate(slots):
@@ -151,11 +173,10 @@ def stage(view):
                 c.text(cx, cy, blank, 32, DIM, align='center')
                 continue
             if not shared:
-                _period(c, region, rule, cx, cy-76)
-            if not same:
-                _attribute(c, region, rule, cx, cy+(8 if not shared else -38))
-            _condition(c, region, rule, cx, cy+(0 if same else 83 if not shared else 34),
-                       size=94 if same else 75, pitch=136 if one else 92)
+                _period(c, region, rule, cx, cy-84)
+            _attribute(c, region, rule, cx, cy+(5 if not shared else -40), artwork)
+            _condition(c, region, rule, cx, cy+(83 if not shared else 38),
+                       size=94, pitch=136 if one else 92)
     for i in range(len(bands)+1):
         c.line(36, 220+head+i*step, 1044, '#42546b' if i == 0 else '#333952')
     return c.encode()

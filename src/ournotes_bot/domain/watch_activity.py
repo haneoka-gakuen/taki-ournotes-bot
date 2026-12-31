@@ -92,7 +92,7 @@ def samples(frames, profile, period, *, allow_zero=False):
     return points
 
 
-def rates(points, observed):
+def rates(points, observed, *, period_label='本季'):
     """Window starts must precede the target by at most one five-minute poll."""
     def rate(index):
         stamp, score, _ = points[index]
@@ -121,10 +121,25 @@ def rates(points, observed):
             if index >= first and target - points[index][0] <= 5 * MINUTE:
                 value = rate(index)
         cells.append((f'近 {hours} 小时', value))
+    # These are observed changes, not completed plays. Count only confirmed
+    # pairs that lie entirely inside each window; a gap breaks the interval
+    # clock but does not erase the confirmed changes on either side.
+    rows = []
+    for hours in WINDOWS:
+        rows.append((f'近 {hours} 小时', *_change_summary(points, observed - hours * HOUR)))
+    rows.append((period_label, *_change_summary(points)))
+    info = Block('观测变化', ('时段', '涨分次数', '掉分次数', '平均间隔', '平均变化 AP'), tuple(rows))
+    return Measurement(tuple(cells), blocks=(info,))
+
+
+def _change_summary(points, start=None):
     changes, intervals = [], []
     last = None
     seen = False
     for left, right in pairwise(points):
+        if start is not None and left[0] < start:
+            last = None
+            continue
         value = _delta(left, right, CONFIRM_GAP)
         if value is None:
             last = None
@@ -135,12 +150,10 @@ def rates(points, observed):
                 intervals.append(right[0] - last)
             last = right[0]
             changes.append(value)
-    info = Block('本季观测变化', ('涨分次数', '掉分次数', '平均间隔', '平均变化 AP'), ((
-        str(sum(v > 0 for v in changes)) if seen else '—',
-        str(sum(v < 0 for v in changes)) if seen else '—',
-        elapsed_time(sum(intervals)//len(intervals)) if intervals else '—',
-        _average(sum(changes), len(changes)) if changes else '—'),))
-    return Measurement(tuple(cells), blocks=(info,))
+    return (str(sum(v > 0 for v in changes)) if seen else '—',
+            str(sum(v < 0 for v in changes)) if seen else '—',
+            elapsed_time(sum(intervals)//len(intervals)) if intervals else '—',
+            _average(sum(changes), len(changes)) if changes else '—')
 
 
 def _delta(left, right, limit=MAX_PAIR):
@@ -252,7 +265,7 @@ def activity(points, hours, region):
     timings = Block('稼动时长', ('累计时长', '完整日数', '完整日均', '最大掉分 AP'), ((
         elapsed_time(duration) if pairs else '—', str(days), elapsed_time(covered//days) if days else '—',
         signed(values[0] if values and values[0] < 0 else None)),))
-    distribution = Block('涨跌分布 · 次', ('变化 AP', '1–9', '10–29', '30–49', '≥50', '合计'), tuple(
+    distribution = Block('涨跌分布　次', ('变化 AP', '1–9', '10–29', '30–49', '≥50', '合计'), tuple(
         (label, *(str(sum(lo <= v*sign < hi for v in values)) if pairs else '—'
                   for lo, hi in ((1, 10), (10, 30), (30, 50), (50, float('inf')), (1, float('inf')))))
         for label, sign in (('涨分', 1), ('掉分', -1))))
@@ -296,7 +309,7 @@ def _speed_summary(frames, selected, region):
         score = b.comparison_score() if b else None
         diff = score-initial if initial and score and first.stamp < last.stamp else None
         summary.append((f'T{pos}', b.name if b and b.name else '—', number(score), signed(diff)))
-    blocks = [Block('末次前十 · ' + _interval(first.stamp, last.stamp, region, date=True),
+    blocks = [Block('末次前十　' + _interval(first.stamp, last.stamp, region, date=True),
                     ('位置', '昵称', '当前 AP', '净增 AP'), tuple(summary))]
     transitions = []
     for a, b in pairwise(frames):
@@ -361,7 +374,7 @@ def duel(frames, players, minutes, region, *, allow_zero=False):
                     ('选手', '昵称', '当前 AP', '净增 AP', '时速 AP/h'), tuple(summary)),
               Block('双人 AP 走势', tuple(names), curves=tuple(map(tuple, curves[:2])), ticks=ticks,
                     bounds=(start, end)),
-              Block(f'分差 A − B · 末次 {signed(curves[2][-1][1])} AP · 反超 {len(changes)} 次',
+              Block(f'分差 A − B　末次 {signed(curves[2][-1][1])} AP　反超 {len(changes)} 次',
                     (), curves=(tuple(curves[2]),), ticks=ticks, bounds=(start, end), markers=tuple(changes), include_zero=True)]
     if changes:
         result.append(Block('反超记录', ('观测时间', '领先选手', '领先 AP'), tuple(

@@ -153,5 +153,5 @@ def compare_periods(periods, *, arena, plot=False):
     if rows:
         blocks.append(Block('开场后每日净增', ('进度', *names), tuple(rows)))
         if len(names) > 1:
-            blocks.append(Block(f'同期差 · 对比{names[0]}', ('进度', *names), tuple(diffs)))
+            blocks.append(Block(f'同期差　对比{names[0]}', ('进度', *names), tuple(diffs)))
     return tuple(blocks)

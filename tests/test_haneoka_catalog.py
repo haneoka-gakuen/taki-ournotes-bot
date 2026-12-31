@@ -1670,15 +1670,23 @@ class CatalogTests(unittest.TestCase):
                 extract_dates(text, today)
 
     def test_calendar_direct_commands_preserve_art_id_scope_and_local_days(self):
+        from datetime import datetime, timezone
         from ournotes_bot.commands import resolve_command
         from ournotes_bot.rendering.card_rows import rows
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                fixed = cls(2026, 12, 31, 12, tzinfo=timezone.utc)
+                return cls.fromtimestamp(fixed.timestamp(), tz)
 
         bot = self.main_repo()
         self.repo.saved = copy.deepcopy(self.saved)
         bot.load()
 
         def query(text):
-            return resolve_command("/" + text, bot)
+            with patch("ournotes_bot.query.release_query.datetime", FixedDatetime):
+                return resolve_command("/" + text, bot)
 
         self.assertEqual(query("查曲 13月").status, "invalid_arguments")
         self.assertNotEqual(query('查曲 "13月"').status, "invalid_arguments")
@@ -1723,9 +1731,11 @@ class CatalogTests(unittest.TestCase):
         for term in ('9/24', '日期=9.24', '日期= 9.24', '日期 = 9.24', '时间 =9.24', '時間： 9.24'):
             with self.subTest(date=term):
                 self.assertEqual(query('查曲 ' + term).date_label, query('查曲 9月24日').date_label)
+        expected_chart = query('查谱面 EX 6.5 9月24日')
+        self.assertEqual(expected_chart.status, 'success')
         for term in ('日期= 9.24', '日期 = 9.24', '时间： 9.24'):
             with self.subTest(chart_date=term):
-                self.assertEqual(query('查谱面 EX 6.5 ' + term), query('查谱面 EX 6.5 9月24日'))
+                self.assertEqual(query('查谱面 EX 6.5 ' + term), expected_chart)
         for head in ('查曲', '查谱面', '查卡', '查留影卡'):
             with self.subTest(head=head):
                 self.assertEqual(query(head + ' 日期 = 20260924'), query(head + ' 20260924'))

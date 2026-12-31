@@ -7,11 +7,11 @@ import time
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_console_policies as fixtures
 import test_continuation as memory
-from ournotes_bot.application.backend_protocol import PROTOCOL, ProtocolError, Request
+from ournotes_bot.application.backend_protocol import PROTOCOL, ProtocolError, Request, digest
 from ournotes_bot.domain.model_calls import AttemptResult, ModelError, ToolCall, Usage
 
 
@@ -775,6 +775,286 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         runtime.usage.primary_daily_micro=total-1
         with self.assertRaisesRegex(ModelError,'primary_budget_exceeded'):
             runtime.usage.check_primary(named['day'],case.snapshot.profile,0)
+
+
+class ChatRouteSwitchTests(fixtures.Fixture, unittest.IsolatedAsyncioTestCase):
+    Helpers = fixtures.ChatServiceIntegrationTests.Helpers
+    request = fixtures.ChatServiceIntegrationTests.request
+    observation = fixtures.ChatServiceIntegrationTests.observation
+
+    async def asyncSetUp(self):
+        from pathlib import Path
+        import sys
+        from ournotes_bot.application.hermes_chat import HermesChat
+
+        await fixtures.ChatServiceIntegrationTests.asyncSetUp(self)
+        self.runtime = self.backend.model_runtime
+        self.admin = self.runtime.admin
+        self.runtime.hermes.close()
+        self.pilot = self.runtime.hermes = HermesChat(
+            Path(sys.executable), self.repo.cache_file.with_name('hermes'), 'g1', compact=True)
+        for lane in (self.pilot.dialogue, self.pilot.proactive):
+            lane.prepare = AsyncMock(return_value=SimpleNamespace(alive=True, write=AsyncMock(), close=AsyncMock()))
+
+    def change(self, enabled):
+        current = self.admin.chat_settings('g1')
+        return dict(operation_id=os.urandom(16).hex(), guard=current['guard'],
+                    settings={**current['settings'], 'hermes_enabled': enabled})
+
+    async def enable_pilot(self):
+        await self.backend.change_chat_settings('g1', self.change(True), 'e1')
+        await asyncio.gather(*self.pilot.dialogue.initializing, *self.pilot.proactive.initializing)
+        return self.change(False)
+
+    def action(self, change):
+        return next(row for row in self.admin.audit() if row['operation_id'] == change['operation_id'])
+
+    async def test_cancelled_switch_confirms_only_after_active_release_without_refill(self):
+        change = await self.enable_pilot()
+        lane = self.pilot.dialogue
+        worker, = lane.ready
+        idle, = self.pilot.proactive.ready
+        assigned, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def wait(run, deadline):
+            assigned.set()
+            await run.work.ended.wait()
+
+        async def close():
+            closing.set()
+            await release.wait()
+
+        worker.wait = wait
+        worker.close.side_effect = close
+        self.addCleanup(release.set)
+        old = await self.backend.submit(dict(self.request('old', 1), body='/聊 先练哪段'))
+        work = self.backend.works[old['delivery_id']]
+        work.chat_coalesce_until = 0
+        await asyncio.wait_for(assigned.wait(), 5)
+        with patch.object(lane, 'refill', wraps=lane.refill) as refill:
+            switching = asyncio.create_task(self.backend.change_chat_settings('g1', change, 'e1'))
+            try:
+                await asyncio.wait_for(closing.wait(), 3)
+                switching.cancel()
+                self.assertFalse(lane.enabled or self.pilot.proactive.enabled)
+                self.assertEqual(work.terminal_reason, 'chat_route_changed')
+                self.assertFalse(self.admin.hermes_route('g1'))
+                self.assertEqual(self.action(change)['state'], 'unknown')
+                self.assertTrue(self.action(change)['result']['cleanup_pending'])
+                raw = dict(self.request('new', 2), body='/聊 继续')
+                admission = asyncio.create_task(self.backend.submit(raw))
+                await asyncio.sleep(0)
+                self.assertFalse(admission.done())
+                self.assertIsNone(self.backend.ledger.request(raw['request_id']))
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await switching
+            refill.assert_not_called()
+        plan = await asyncio.wait_for(admission, 3)
+        self.assertFalse(self.backend.works[plan['delivery_id']].hermes_chat)
+        self.assertEqual(self.action(change)['state'], 'succeeded')
+        self.assertEqual(self.action(change)['result'], {'code': 'saved'})
+        replay = await self.backend.change_chat_settings('g1', change, 'e1')
+        self.assertEqual(replay['guard']['revision'], change['operation_id'])
+        lane.prepare.assert_awaited_once()
+        idle.close.assert_awaited_once()
+
+    async def test_failed_idle_cleanup_and_replay_return_503_after_both_lanes_drain(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from ournotes_bot.application.backend import create_app
+
+        change = await self.enable_pilot()
+        failed, release = asyncio.Event(), asyncio.Event()
+        closed = []
+
+        async def fail():
+            failed.set()
+            raise RuntimeError('synthetic relay failure')
+
+        async def delayed(label):
+            await release.wait()
+            closed.append(label)
+
+        self.pilot.dialogue.ready[0].close.side_effect = fail
+        self.pilot.dialogue.ready.append(SimpleNamespace(close=lambda: delayed('dialogue')))
+        self.pilot.proactive.ready[0].close = lambda: delayed('proactive')
+        client = TestClient(TestServer(create_app(self.backend, 'x'*32)), headers={
+            'Authorization': 'Bearer '+'x'*32, 'X-Taki-Instance': 'fixture', 'X-Taki-Epoch': 'e1'})
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        url = '/v1/admin/chat/groups/g1/settings'
+        first = asyncio.create_task(client.post(url, json=change))
+        try:
+            await asyncio.wait_for(failed.wait(), 3)
+            done, _ = await asyncio.wait({first}, timeout=.05)
+            self.assertFalse(done)
+            self.assertIn('g1', self.backend.chat_switches)
+        finally:
+            release.set()
+        response = await asyncio.wait_for(first, 3)
+        self.assertCountEqual(closed, ['dialogue', 'proactive'])
+        for result in (response, await client.post(url, json=change)):
+            self.assertEqual((result.status, (await result.json())['error']), (503, 'chat_hermes_cleanup_failed'))
+        self.assertTrue(self.pilot.cleanup_failed)
+        self.assertFalse(self.backend.chat_switches)
+        self.assertFalse(self.admin.hermes_route('g1'))
+        self.assertEqual(self.admin.chat_settings('g1')['guard']['revision'], change['operation_id'])
+        self.assertEqual(self.action(change)['state'], 'unknown')
+        self.assertEqual(self.action(change)['result'], {'code': 'saved', 'cleanup_pending': True})
+
+    async def test_committed_switch_drains_despite_failed_readback_and_retains_scratch_failure(self):
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+        from ournotes_bot.application.model_admin import ModelAdmin
+
+        change = await self.enable_pilot()
+        self.pilot.proactive.ready.append(StandbyWorker(self.pilot))
+        current = self.admin.chat_settings('g1')
+        with patch.object(self.admin, 'chat_settings', side_effect=[current, sqlite3.OperationalError('readback')]), \
+             patch('ournotes_bot.application.hermes_chat.rmtree', side_effect=OSError('scratch')) as remove:
+            with self.assertRaisesRegex(ProtocolError, 'chat_hermes_cleanup_failed') as error:
+                await self.backend.change_chat_settings('g1', change, 'e1')
+        self.assertEqual(error.exception.status, 503)
+        remove.assert_called_once()
+        self.assertFalse(self.pilot.dialogue.ready or self.pilot.proactive.ready)
+        self.assertFalse(self.backend.chat_switches)
+        reopened = ModelAdmin(self.runtime, self.admin.db.execute('PRAGMA database_list').fetchone()[2])
+        self.addAsyncCleanup(reopened.close)
+        with self.assertRaisesRegex(ModelError, 'chat_hermes_cleanup_failed'):
+            reopened.save_chat_settings('g1', change)
+        self.assertEqual(self.action(change)['state'], 'unknown')
+
+    async def test_drain_retains_failed_cleanup_from_interrupted_standby_start(self):
+        from ournotes_bot.application.hermes_chat import StandbyWorker
+
+        async def interrupted(worker, boot):
+            self.pilot.freeze_pilot()
+            await worker.spawn(None)
+
+        lane = self.pilot.dialogue
+        lane.prepare = self.pilot.prewarm
+        close = AsyncMock(side_effect=RuntimeError('synthetic close failure'))
+        with patch.object(StandbyWorker, 'start', interrupted), patch.object(StandbyWorker, 'close', close):
+            lane.start()
+            task, = lane.initializing
+            await asyncio.wait({task})
+            self.assertIn(task, lane.initializing)
+            with self.assertRaisesRegex(ProtocolError, 'chat_hermes_cleanup_failed') as error:
+                await self.pilot.stop_pilot()
+        self.assertEqual(error.exception.status, 503)
+        self.assertIsInstance(error.exception.__cause__.__cause__, RuntimeError)
+        self.assertTrue(self.pilot.cleanup_failed)
+        close.assert_awaited_once()
+        self.assertFalse(lane.initializing)
+
+    async def hold_switch(self):
+        change = await self.enable_pilot()
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def close():
+            closing.set()
+            await release.wait()
+
+        self.pilot.proactive.ready[0].close.side_effect = close
+        self.addCleanup(release.set)
+        switching = asyncio.create_task(self.backend.change_chat_settings('g1', change, 'e1'))
+        await asyncio.wait_for(closing.wait(), 3)
+        return release, switching
+
+    async def test_switch_orders_same_context_without_blocking_replay_other_users_or_groups(self):
+        backend = self.backend
+        prior = self.request('prior', 1)
+        original = await backend.submit(prior)
+        release, switching = await self.hold_switch()
+        chat = dict(self.request('chat', 10), body='/聊 继续')
+        query = dict(self.request('query', 11), body='/帮助')
+        first = asyncio.create_task(backend.submit(chat))
+        second = asyncio.create_task(backend.submit(query))
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(first.done() or second.done())
+            self.assertIsNone(backend.ledger.request(chat['request_id']))
+            self.assertIsNone(backend.ledger.request(query['request_id']))
+            replay = await asyncio.wait_for(backend.submit(prior), 2)
+            self.assertEqual(replay['delivery_id'], original['delivery_id'])
+            self.current_user = 'u2'
+            await asyncio.wait_for(backend.submit(self.request('other', 11)), 2)
+            self.current_user = 'u1'
+            other = dict(chat, conversation_id='g2',
+                         request_id=digest(['fixture', 'app', 'qq', 'group', 'g2', 'u1', 'chat']))
+            await asyncio.wait_for(backend.submit(other), 2)
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(switching, first, second), 3)
+        self.assertTrue(backend.works[first.result()['delivery_id']].chat)
+        self.assertFalse(backend.works[second.result()['delivery_id']].chat)
+        with self.assertRaisesRegex(ProtocolError, 'stale_admission'):
+            await backend.submit(self.request('late', 9))
+
+    async def test_cancelled_head_releases_query_and_wait_does_not_extend_message_lifetime(self):
+        release, switching = await self.hold_switch()
+        chat = dict(self.request('chat', 1), body='/聊 你好')
+        first = asyncio.create_task(self.backend.submit(chat))
+        direct = asyncio.create_task(self.backend.submit(self.request('direct', 2)))
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(direct.done())
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(direct, 2)
+            self.assertIsNone(self.backend.ledger.request(chat['request_id']))
+            aged = dict(self.request('aged', 3), body='/聊 继续')
+            waiting = asyncio.create_task(self.backend.submit(aged))
+            await asyncio.sleep(0)
+            self.now += 300
+        finally:
+            release.set()
+            await asyncio.wait_for(switching, 3)
+        with self.assertRaisesRegex(ProtocolError, 'message_expired'):
+            await waiting
+        self.assertIsNone(self.backend.ledger.request(aged['request_id']))
+
+    async def test_new_epoch_bypasses_old_queue_and_invalidates_waiting_chat_and_settings(self):
+        release, switching = await self.hold_switch()
+        chat = dict(self.request('chat', 1), body='/聊 继续')
+        old = asyncio.create_task(self.backend.submit(chat))
+        edit = asyncio.create_task(self.backend.change_chat_settings('g1', self.change(False), 'e1'))
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(old.done() or edit.done())
+            await asyncio.wait_for(self.backend.register('e2'), 2)
+            direct = dict(self.request('direct', 1), gateway_epoch='e2')
+            await asyncio.wait_for(self.backend.submit(direct), 2)
+        finally:
+            release.set()
+            await asyncio.wait_for(switching, 3)
+        with self.assertRaisesRegex(ProtocolError, 'inactive_epoch'):
+            await old
+        with self.assertRaisesRegex(ProtocolError, 'ops_gateway_epoch'):
+            await edit
+        self.assertIsNone(self.backend.ledger.request(chat['request_id']))
+
+    async def test_candidate_replay_selects_once_after_switch(self):
+        release, switching = await self.hold_switch()
+        raw = dict(self.observation('排练时先练哪一段？'), trigger='proactive', proactive_id='a'*32)
+        raw['request_id'] = digest(['fixture', 'app', 'qq', 'group', 'g1', 'u1',
+                                    raw['message_id'], raw['proactive_id']])
+        self.tick += 1.6
+        proactive = self.agent.proactive
+        with patch.object(proactive, 'candidate', wraps=proactive.candidate) as choose, \
+             patch.object(self.agent.store, 'service_run', wraps=self.agent.store.service_run) as record:
+            posts = [asyncio.create_task(self.backend.submit(raw, select_candidate=choose)) for _ in range(2)]
+            try:
+                await asyncio.sleep(0)
+                choose.assert_not_called()
+                record.assert_not_called()
+            finally:
+                release.set()
+                _, first, replay = await asyncio.wait_for(asyncio.gather(switching, *posts), 3)
+            choose.assert_called_once()
+            record.assert_called_once()
+            self.assertEqual(first['delivery_id'], replay['delivery_id'])
 
 
 class ChatBillingCompatibilityTests(unittest.TestCase):

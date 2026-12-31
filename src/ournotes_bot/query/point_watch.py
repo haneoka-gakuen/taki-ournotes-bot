@@ -199,6 +199,14 @@ def _history(reader, answer, profile):
     raise PublicQueryError('no_history', '暂无符合条件的活动 PT 榜记录。')
 
 
+def _disagrees(previous, current):
+    if previous is None:
+        return False
+    return (previous.score != current.score or previous.rank != current.rank
+            or previous.position is not None and current.position is not None
+            and previous.position != current.position)
+
+
 def _frames(reader, event, targets, start, end):
     last = targets[0].observed_ms
     rows = {e.profile: _entry(e) for e in targets}
@@ -233,7 +241,7 @@ def _frames(reader, event, targets, start, end):
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
         unreliable = prior.unreliable or any(
-            k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
+            _disagrees(prior.rows.get(k), v)
             for k, v in rows.items())
         if unreliable:
             frames = []

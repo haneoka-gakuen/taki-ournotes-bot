@@ -1,7 +1,9 @@
 """The actual stage command retains each league's captured music attribute."""
+import hashlib
 import io
 import json
-from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -66,6 +68,46 @@ class ArenaStageAttributeTests(unittest.TestCase):
         server = REGIONS[region].catalog
         self.assertTrue(any(f'/runtime/{server}/' in url and f'music_type_{code}--Sprite' in url for url, _ in calls))
         self.assertIn(r['attributeImage'], model.assets)
+
+    def test_stage_reply_uses_cached_marks_without_fetching_missing_or_bad_icons(self):
+        from ournotes_bot.application import replies
+        from ournotes_bot.commands import CommandResult
+
+        repo = repository([99, 2, 3, 4, 5], next_attrs=[1, 99, 99, 99, 99])
+        answer = execute_arena('', repo, now=_NOW, command='查激奏舞台')
+        result = CommandResult(('arena', '', None), info=answer)
+        bands = answer.views[0].arena.bands
+        with TemporaryDirectory() as root:
+            cache = Path(root) / 'haneoka-asset-cache'
+            cache.mkdir()
+
+            def path(rule):
+                return cache / (hashlib.sha256(rule.attribute_url.encode()).hexdigest() + '.png')
+
+            with Image.new('RGBA', (40, 40), '#123456') as mark:
+                mark.save(path(bands[0].current))
+            path(bands[1].current).write_bytes(b'bad')
+            for html in (False, True):
+                with (
+                    self.subTest(html=html),
+                    patch('ournotes_bot.visuals.runtime_data_dir', return_value=Path(root)),
+                    patch('ournotes_bot.rendering.night_assets.runtime_data_dir', return_value=Path(root)),
+                    patch('ournotes_bot.sources.haneoka.catalog_assets.download_asset',
+                          side_effect=AssertionError('unexpected download')) as download,
+                    patch.object(replies.html_sheet, 'enabled', return_value=html),
+                    patch.object(replies, '_capture', return_value=b'fixture') as capture,
+                    patch.object(Sheet, 'paste', autospec=True, side_effect=Sheet.paste) as paste,
+                ):
+                    reply = replies.render_prepared_inner(answer.text, result, repo, 'zh')
+                    self.assertTrue(reply.image)
+                    download.assert_not_called()
+                    if html:
+                        sheet = capture.call_args.args[0]
+                        row = sheet.model['bands'][0]['current']
+                        self.assertEqual(sheet.assets[row['attributeImage']], path(bands[0].current).read_bytes())
+                        self.assertIsNone(sheet.model['bands'][1]['current']['attributeImage'])
+                    else:
+                        self.assertEqual(paste.call_count, 5)  # Current ALL and four upcoming ALL marks.
 
     def test_bare_all_attribute_keeps_every_current_and_next_rule(self):
         repo = repository([99]*5, next_attrs=[99]*5)

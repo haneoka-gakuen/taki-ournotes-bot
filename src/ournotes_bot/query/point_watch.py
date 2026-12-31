@@ -234,9 +234,8 @@ def _frames(reader, event, targets, start, end):
             raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
         return _continuous_points(frames)
     store = getattr(reader.repository, 'point_experiment', None)
-    options = {'top_endpoint': True} if past_race else {}
     frames = store.frames(event, rows, min(end, last), start=start,
-                          include_all=include_all, **options) if store else []
+                          include_all=include_all, top_endpoint=past_race, current_at=last) if store else []
     unreliable = False
     if frames and frames[-1].stamp == last:
         prior = frames.pop()

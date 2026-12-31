@@ -19,6 +19,7 @@ from ...domain.player_watch import player_detail
 from .transport import TemporaryFetchError, public_response, response_failure
 from .arena_profiles import ranking_profile_pages, with_ranking_profiles
 from .identity import matches_game_region
+from .event_points import exact_point_value
 from ..json_validation import decode_json as strict_json
 from ..moenotes_events import (
     ACTIVITY_STALE_NOTE, BoardSnapshot, EventCutoffRepository, EventSnapshot, EventSong, SERVERS,
@@ -190,12 +191,23 @@ def decode_point_board(data, event):
         rank = row.get('rank')
         if type(rank) is not int or not max(1, previous) <= rank <= position:
             raise SourceError('invalid_rank')
+        if 'position' in row and (type(row['position']) is not int or row['position'] != position):
+            raise SourceError('invalid_rank')
         previous = rank
-        value = row.get('point')
-        valid = type(value) is int and 0 <= value <= MAX_SCORE
+        field = 'pointExact' if 'pointExact' in row else 'point'
+        raw = row.get(field)
+        if field == 'pointExact':
+            try:
+                value = exact_point_value(raw)
+            except ValueError:
+                value = None
+            valid = value is not None
+        else:
+            value = raw
+            valid = type(value) is int and 0 <= value <= MAX_SCORE
         scores.append(value if valid else None)
         ranks.append(rank)
-        states.append('value' if valid else 'missing' if 'point' not in row else 'null' if value is None else 'invalid')
+        states.append('value' if valid else 'missing' if field not in row else 'null' if raw is None else 'invalid')
         public_id = row.get('profileId')
         ids.append(_player_id(public_id) if valid and isinstance(public_id, str) else None)
         names.append(_player_name(row.get('name')) if valid else None)

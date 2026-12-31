@@ -54,6 +54,24 @@ def _number(value):
     return value
 
 
+def exact_point_value(value):
+    """Decode the additive exact field, never falling back when it is null."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", value):
+        raise ValueError("invalid exact PT")
+    return int(value)
+
+
+def _row_value(row):
+    if "pointExact" in row:
+        try:
+            return exact_point_value(row["pointExact"])
+        except ValueError:
+            _require(False)
+    return _number(row.get("point"))
+
+
 class _CachedWindowExpired(PublicQueryError):
     pass
 
@@ -93,13 +111,14 @@ def _window(event, first, clock, started, snapshot, data):
     result, previous = [], 0
     for position, row in enumerate(rows, first):
         _require(isinstance(row, dict))
+        _require("position" not in row or type(row["position"]) is int and row["position"] == position)
         rank = row.get("rank")
         if rank is not None:
             _require(type(rank) is int and max(1, previous) <= rank <= position)
             previous = rank
         profile, name = player_identity(row.get("profileId"), row.get("name"))
         _require(rank is not None)
-        value = _number(row.get("point"))
+        value = _row_value(row)
         result.append(PointEntry(position, rank, value, name, profile, at, observation.server_ms, maximum,
                                  _detail(event.server, row) if profile and not historical else None))
     if historical:
@@ -148,7 +167,7 @@ def player(client, event, profile, deadline):
             _require(now < event.end_ms and now-stamp <= 600000)
         pid, name = player_identity(profile, row.get('name'))
         _require(pid == profile)
-        return PointEntry(None, row['rank'], _number(row.get('point')), name, pid, stamp, now, detail=_detail(event.server, row))
+        return PointEntry(None, row['rank'], _row_value(row), name, pid, stamp, now, detail=_detail(event.server, row))
 
     return client.read(path, project=project, deadline=deadline)
 

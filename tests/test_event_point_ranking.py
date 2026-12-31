@@ -76,6 +76,25 @@ class EventPointRankingTests(unittest.TestCase):
                 payload=frame(region); payload['rows'][0]['point']=bad
                 self.assertIsNone(decode_point_board(payload,e).score(1))
 
+    def test_additive_exact_pt_standalone_and_position_compatibility(self):
+        event = decode_event(event_row(), 'jp')
+        data = frame('jp')
+        data['rows'] = [
+            dict(rank=1, position=1, point=0, pointExact=None),
+            dict(rank=1, position=2, point=0, pointExact='0'),
+            dict(rank=3, position=3, point=0, pointExact='9007199254740993'),
+            dict(rank=4, point=8),
+        ]
+        board = decode_point_board(data, event)
+        self.assertEqual(board.scores, (None, 0, 9007199254740993, 8))
+        self.assertEqual(board.display_ranks, (1, 1, 3, 4))
+        self.assertEqual(board.value_states, ('null', 'value', 'value', 'value'))
+        data['rows'][0]['pointExact'] = 'invalid'
+        self.assertEqual(decode_point_board(data, event).value_states[0], 'invalid')
+        data['rows'][1]['position'] = 1
+        with self.assertRaises(SourceError):
+            decode_point_board(data, event)
+
     def test_command_and_source_actual_route_all_four_regions(self):
         with tempfile.TemporaryDirectory() as cache:
             urls=[]
@@ -243,6 +262,44 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertTrue(uri.path.endswith('/points/timeline'))
             page = dict(samples=[], nextBefore=None)
         return 200, json.dumps(page).encode(), {}
+
+    def test_additive_exact_pt_live_adapter_and_command(self):
+        client = self.repo.public_queries
+        serve = client.fetch
+        def new_dto(url, limit, timeout):
+            status, body, headers = serve(url, limit, timeout)
+            data = json.loads(body)
+            if '/points/ranking?' in url:
+                data['rows'][0].update(position=1, point=0, pointExact=None)
+                data['rows'][1].update(position=2, rank=1, point=0, pointExact='0')
+                data['rows'][2].update(position=3, point=0, pointExact='9007199254740993')
+            if '/points/search?' in url:
+                data['row'].update(position=2, rank=1, point=0, pointExact='0')
+            return status, json.dumps(data).encode(), headers
+        client.fetch = new_dto
+        rows = client.event_point_page(self.current, 1, self.source.deadline())
+        self.assertEqual([(r.position,r.rank,r.value) for r in rows[:3]],
+                         [(1,1,None),(2,1,0),(3,3,9007199254740993)])
+        player = client.event_point_player(self.current, '8000000001', self.source.deadline())
+        self.assertIsNone(player.position)
+        self.assertEqual((player.rank,player.value),(1,0))
+        result = resolve_command('/查榜线 PT 多档 T1 T2 T3', self.repo).cutoff
+        self.assertEqual([line.score for line in result.point_board.lines], [None,0,9007199254740993])
+
+    def test_additive_exact_pt_bad_position_fails_closed(self):
+        from ournotes_bot.domain.public_queries import PublicQueryError
+        client = self.repo.public_queries
+        serve = client.fetch
+        for change in ({'position':2},{'position':True},{'pointExact':False},{'pointExact':'invalid'}):
+            def malformed(url, limit, timeout):
+                status, body, headers = serve(url, limit, timeout)
+                data = json.loads(body)
+                data['rows'][0].update(change)
+                return status,json.dumps(data).encode(),headers
+            client.cache.clear()
+            client.fetch = malformed
+            with self.subTest(change=change), self.assertRaises(PublicQueryError):
+                client.event_point_page(self.current, 1, self.source.deadline())
 
     def test_refresh_expired_pt_page_even_within_local_cache_lifetime(self):
         client = self.repo.public_queries

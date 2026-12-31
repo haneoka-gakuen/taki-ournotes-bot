@@ -59,6 +59,25 @@ META_SCHEMA=obj({
 })
 
 
+def _wire_schema(node):
+    """Leave validation limits in the host schema used by validate_call."""
+    if isinstance(node, list):
+        return [_wire_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    wire = {}
+    for key, value in node.items():
+        if key in ('additionalProperties', 'maxLength', 'maxItems', 'minItems', 'minimum', 'maximum'):
+            continue
+        if key == 'required' and value == []:
+            continue
+        if key == 'properties':
+            wire[key] = {name: _wire_schema(prop) for name, prop in value.items()}
+        else:
+            wire[key] = _wire_schema(value)
+    return wire
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -68,7 +87,8 @@ class Tool:
     servers: tuple = ('jp',)
 
     def wire(self):
-        return {'type':'function','function':{'name':self.name,'description':self.description,'parameters':self.schema}}
+        return {'type':'function','function':{'name':self.name,'description':self.description,
+                                             'parameters':_wire_schema(self.schema)}}
 
 
 TOOLS={}

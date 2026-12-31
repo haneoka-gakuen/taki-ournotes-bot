@@ -802,7 +802,32 @@ class InformationQueryTests(unittest.TestCase):
         self.assertNotIn('/查卡 角色=高松灯', result.text)
         self.assertIn('/查留影卡 角色=高松灯', captured_commands(result))
         self.assertNotIn('/查留影卡 角色=高松灯', result.text)
+        self.assertNotIn('成员卡', result.text.splitlines())
+        self.assertNotIn('留影卡', result.text.splitlines())
         self.assert_same_text(result)
+
+    def test_character_fallback_omits_empty_link_titles(self):
+        from unittest.mock import patch
+        from ournotes_bot.application.replies import fallback_cursor, prepare_reply
+        from ournotes_bot.query.contracts.info import InfoRow, row_text
+
+        repo = Repository(catalog(characters=(person(1, '高松灯'),)))
+        with patch('ournotes_bot.application.replies.visual_asset', return_value=None):
+            reply = prepare_reply('/查角色 高松灯', repo, None)
+        self.assertTrue(reply.image)
+        fallback = '\n'.join(part.text for part in fallback_cursor(reply).remaining)
+        with patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('fixture')):
+            failed = prepare_reply('/查角色 高松灯', repo, None)
+        self.assertIsNone(failed.image)
+        for text in (fallback, failed.text):
+            self.assertIn('角色 ID 1', text)
+            self.assertNotIn('成员卡', text.splitlines())
+            self.assertNotIn('留影卡', text.splitlines())
+        self.assertEqual(row_text(InfoRow('成员卡', ('3 张',), command='/查卡 高松灯', kind='links')),
+                         '成员卡\n3 张')
+        self.assertEqual(row_text(InfoRow('可抽 每张 1%', kind='links')), '可抽 每张 1%')
+        self.assertEqual(row_text(InfoRow('候选', command='/查角色 1', kind='links', selection=True)),
+                         '候选\n/查角色 1')
 
     def test_character_incomplete_links_do_not_claim_exact_count(self):
         repo = Repository(catalog(characters=(person(1, '高松灯'),), cards=(card(1, people=(), complete=False),)))

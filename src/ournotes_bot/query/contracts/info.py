@@ -189,6 +189,10 @@ class InfoAnswer:
 
 
 def row_text(row: InfoRow) -> str:
+    # A link title alone has no meaning once its optional command is omitted.
+    if (row.kind == "links" and row.command and not row.selection
+            and not (row.group or row.label or row.body or row.children)):
+        return ""
     return "\n".join(value for value in (row.group, row.title, row.label, *row.body, row.command if row.selection else "",
                                          *(row_text(child) for child in row.children)) if value)
 

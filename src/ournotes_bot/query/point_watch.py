@@ -200,6 +200,24 @@ def _frames(reader, event, targets, start, end):
     rows = {e.profile: _entry(e) for e in targets}
     if len(rows) != len(targets) or any(e.observed_ms != last for e in targets):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
+    remote = getattr(reader.repository, 'pt_history', None)
+    remote_start, remote_end = max(start, event.start_ms), min(end, last)
+    # Head-only history is an optional source for short, live advanced queries.
+    # Choose the legacy source before any read for unsupported scope. In particular,
+    # basic 查岗 and deep/archived commands must not lose their previous behavior.
+    if (remote is not None and event.server in remote.regions
+            and reader.request.mode in ('race', 'duel', 'rest', 'activity')
+            and event.point_ranking_status == 'collecting'
+            and event.start_ms <= reader.repository.public_queries.clock()*1000 < event.end_ms
+            and 0 <= remote_end-remote_start <= 72*3_600_000
+            and all(type(e.position) is int and 1 <= e.position <= 100 for e in targets)):
+        # Stored identity frames form a single evidence stream; never splice in
+        # current public windows or the local experiment after a remote read.
+        frames = remote.frames(event, targets, remote_start, remote_end, reader.deadline)
+        if reader.request.mode == 'race' and (not frames or
+                {e.position for e in frames[-1].rows.values() if e.position and e.position <= 10} != set(range(1, 11))):
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
+        return _continuous_points(frames)
     store = getattr(reader.repository, 'point_experiment', None)
     past_race = reader.request.mode == 'race' and end < last
     options = {'top_endpoint': True} if past_race else {}
@@ -216,6 +234,10 @@ def _frames(reader, event, targets, start, end):
     # Corrections after a dated window must not invalidate observations inside it.
     if start <= last <= end:
         frames.append(Frame(last, rows, False, unreliable=unreliable))
+    return _continuous_points(frames)
+
+
+def _continuous_points(frames):
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}
     for i in range(len(frames)-1, -1, -1):

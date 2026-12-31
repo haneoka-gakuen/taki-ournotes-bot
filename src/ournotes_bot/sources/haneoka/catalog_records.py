@@ -311,6 +311,10 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
     except (KeyError, ValueError, TypeError):
         pass
     cards, supports = [], []
+    # Shared only inside this conversion. Build on first use so unreferenced
+    # rows and unreleased cards still go through the same visibility checks.
+    player_levels = None
+    level_curves = {}
     for support, resource, id_field in ((False, "cards", "cardId"), (True, "support-cards", "supportCardId")):
         for key, row in document[resource].items():
             card_id = integer(int(key), 1)
@@ -503,13 +507,22 @@ def convert(documents, source_identity, fetched_at, *, stale=False, activities=(
             catalog['skill_icons'] = skill_icons
             catalog['tile_readings'] = tile_readings
             group = row.get('supportCardLevelGroup' if support else 'memberCardLevelGroup')
-            catalog['level_curve'] = [dict(level=e['level'], exp=e['exp'])
-                                      for e in document['progression'].get('supportCardLevels' if support else 'memberCardLevels', [])
-                                      if e.get('group') == group]
+            curve_key = (support, group)
+            cacheable = isinstance(group, (int, str))
+            curve = level_curves.get(curve_key) if cacheable else None
+            if curve is None:
+                curve = [dict(level=e['level'], exp=e['exp'])
+                         for e in document['progression'].get('supportCardLevels' if support else 'memberCardLevels', [])
+                         if e.get('group') == group]
+                if cacheable:
+                    level_curves[curve_key] = curve
+            catalog['level_curve'] = curve
             catalog['level_limits'] = [e.get('raw',e) for e in document['progression'].get('supportCardRanks' if support else 'memberCardLevelLimits', [])
                                         if (e.get('raw',e).get('_group') == row.get('supportCardRankGroup') if support else
                                             e.get('raw',e).get('_rarity') == row['rarity'])]
-            catalog['player_levels'] = [dict(rank=e['rank'],exp=e['exp']) for e in document['progression'].get('playerRanks',[])]
+            if player_levels is None:
+                player_levels = [dict(rank=e['rank'],exp=e['exp']) for e in document['progression'].get('playerRanks',[])]
+            catalog['player_levels'] = player_levels
             relations=[]
             for relation_resource,label in (('events','相关活动'),('gacha','相关卡池')):
                 for rid,entry in document.get(relation_resource,{}).items():

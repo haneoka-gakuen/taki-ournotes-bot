@@ -283,7 +283,17 @@ class CatalogRecords(tuple):
         result = super().__new__(cls, records)
         digest = hashlib.sha256()
         for collection in records:
-            digest.update(repr(collection).encode("utf-8"))
+            # Preserve the existing fingerprint without expanding every card's
+            # shared level tables into one large Unicode string and UTF-8 copy.
+            if type(collection) not in (list, tuple) or len(collection) < 2:
+                digest.update(repr(collection).encode("utf-8"))
+                continue
+            digest.update(b"[" if type(collection) is list else b"(")
+            for i, record in enumerate(collection):
+                if i:
+                    digest.update(b", ")
+                digest.update(repr(record).encode("utf-8"))
+            digest.update(b"]" if type(collection) is list else b")")
         result.fingerprint = digest.hexdigest()
         result.song_name_index = SongNameIndex(result[0])
         return result

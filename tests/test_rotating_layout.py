@@ -81,7 +81,7 @@ class RotatingLayoutTests(unittest.TestCase):
         self.assertEqual([r for r,x,y in anchors],[4,3,2,4,3,2])
         self.assertEqual(len({y for r,x,y in anchors}),2)
         for row in rows:
-            self.assertEqual(pages[0].text.splitlines().count(row.command),1)
+            self.assertEqual(pages[0].text.splitlines().count(row.command),0)
             self.assertIn(row.label,pages[0].text)
 
     def test_portrait_card_frame_has_no_square_gradient_letterbox(self):
@@ -184,7 +184,7 @@ class RotatingLayoutTests(unittest.TestCase):
                     self.assertIn(command, drawn)
                 else:
                     self.assertNotIn(command, drawn)
-                self.assertEqual(combined.splitlines().count(command),1)
+                self.assertEqual(combined.splitlines().count(command),0)
 
     def test_vertical_entries_keep_banner_and_cards_together_and_text_once(self):
         rows=tuple(InfoRow(f'活动{i}',command=f'/查活动 {i}',kind='banner',
@@ -197,10 +197,12 @@ class RotatingLayoutTests(unittest.TestCase):
 
         combined='\n'.join(p.text for p in pages)
         for row in rows:
-            owners=[p for p in pages if row.command in p.text.splitlines()]
+            owners=[p for p in pages if row.title in p.text.splitlines()]
             self.assertEqual(len(owners),1)
-            self.assertIn(row.children[0].command,owners[0].text)
-            self.assertEqual(combined.splitlines().count(row.children[0].command),1)
+            self.assertIn(row.children[0].title,owners[0].text)
+            self.assertNotIn(row.children[0].command,owners[0].text)
+            self.assertNotIn(row.command,owners[0].text)
+            self.assertEqual(combined.splitlines().count(row.children[0].command),0)
 
     def test_history_grid_paginates_complete_entries_without_clipping_commands(self):
         rows=tuple(InfoRow(f'很长的历史卡池名称 {i}',command=f'/查卡池 {i}',kind='banner',
@@ -213,7 +215,7 @@ class RotatingLayoutTests(unittest.TestCase):
             pages=self.render(InfoView('历史卡池',rows=rows,presentation='gacha'))
         self.assertGreater(len(pages),1)
         combined='\n'.join(p.text for p in pages)
-        for row in rows:self.assertEqual(combined.splitlines().count(row.command),1)
+        for row in rows:self.assertEqual(combined.splitlines().count(row.command),0)
         for page in pages:
             with Image.open(io.BytesIO(page.image)) as image:self.assertEqual(image.width,1080)
 

@@ -1054,8 +1054,6 @@ def complete_list_reply(result,repository,locale,candidate):
             from ..query.card_catalog import catalog_notice
             text += catalog_notice(records)
         if notice:text+='\n'+notice
-        if songs and not cards:
-            text += "\n" + tr(locale, "song_list_actions")
         indices = tuple(range(start+1,stop+1))
         candidate_list = result.catalog is not None and result.catalog.is_candidate_list
         pages.append(PreparedReply(text,part.image,context=ctx,visible_indices=indices,
@@ -1316,14 +1314,6 @@ def render_prepared_inner(reply, result, repository, locale, candidate=None):
             answer = result.info if result.info is not None else result.activity
             if answer.catalog_only:
                 return PreparedReply(answer.public_text, complete_text=True)
-            is_activity = result.activity is not None
-            prefixes = (('/查活动 ', '/查榜线 ', '/查卡池 ') if is_activity else
-                        ('/查卡池 ', '/查活动 ', '/查卡 ', '/查留影卡 ') if result.parsed[0] == 'gacha' else ())
-            related_commands = {row.command for view in answer.views for row in view.rows
-                                if row.command.startswith(prefixes)}
-            if is_activity:
-                related_commands.update(row.command for view in answer.views for row in view.rows
-                                        if row.kind == 'links' and row.command.startswith('/查曲 '))
             pages = []
             options = {}
             arena = answer.views[0].arena if answer.views else None
@@ -1335,22 +1325,15 @@ def render_prepared_inner(reply, result, repository, locale, candidate=None):
                 options.update(capture=capture, art=_art_bytes, locale=locale)
             rendered = render_info(answer, load=visual_asset, **options)
             for page in rendered:
-                if result.parsed[0] == 'character':
-                    commands = page.commands
-                else:
-                    commands = tuple(dict.fromkeys(line for line in page.text.splitlines()
-                                                   if line in related_commands))
                 page_reply = PreparedReply(page.text, page.image, complete_text=True, keep_text_lines=True)
-                caption = '\n'.join(commands)
-                # Leave room for the platform mention, material URL and continuation count.
-                if len(caption) <= 1000:
-                    pages.append(replace(page_reply, image_commands=commands))
-                elif any(v.activity_sheet or v.gacha_sheet for v in answer.views):
-                    # Every ID is on this single sheet. Keep the full command list
-                    # in text fallback without introducing a second reply page.
+                commands = page.choice_commands
+                if not commands:
                     pages.append(page_reply)
+                elif len('\n'.join(commands)) <= 1000:
+                    pages.append(replace(page_reply, image_commands=commands))
                 else:
-                    pages.extend((page_reply, PreparedReply(caption, keep_text_lines=True)))
+                    # Only a real selection can need a separate copyable command page.
+                    pages.extend((page_reply, PreparedReply('\n'.join(commands), keep_text_lines=True)))
             if pages:
                 return pages[0] if len(pages) == 1 else PreparedReply(reply, pages=tuple(pages), complete_text=True)
             return PreparedReply(answer.text, complete_text=True, keep_text_lines=True)
@@ -1480,7 +1463,4 @@ def complete_fallback(reply, result, locale, candidate, repository):
         text += '\n' + notice
     if choices:
         text += '\n' + choices
-    kind = result.spec.intent if isinstance(result, QueryResult) else result.parsed[0]
-    if songs and not cards and kind in {'song', 'songs'}:
-        text += '\n' + tr(locale, 'song_list_actions')
     return text, candidate

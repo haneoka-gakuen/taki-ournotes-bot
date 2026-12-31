@@ -147,7 +147,7 @@ class SongAnswer:
                          f"{localized_text(song, 'band', locale)}  {levels}\n{describe(song)}")
         if self.direct:
             return "\n".join(filter(None, (*lines, self.warning)))
-        return "\n".join(lines) + "\n" + self.footer + "\n" + tr(locale, "song_list_actions")
+        return "\n".join(lines) + "\n" + self.footer
 
 
 def execute(request, repository, page=1, *, direct_song_keywords=False, release=None):

@@ -29,7 +29,7 @@ class FullActivityTests(unittest.TestCase):
         self.assertEqual(old_blocks,new_blocks)
         for row in answer.views[0].rows:
             self.assertEqual(new[0].text.splitlines().count(row.title),1)
-            self.assertEqual(new[0].text.splitlines().count(row.command),1)
+            self.assertEqual(new[0].text.splitlines().count(row.command),0)
 
     def test_original_single_page_and_other_templates_do_not_change(self):
         for count,presentation in ((1,'activity'),(32,'gacha'),(32,'character')):

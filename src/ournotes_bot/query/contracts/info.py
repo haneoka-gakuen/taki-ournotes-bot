@@ -99,6 +99,7 @@ class InfoRow:
     prize_rate: float | None = None
     plot: RankingPlot | None = None
     highlight: bool = False
+    selection: bool = False  # A choice the user must resolve, not a related-query suggestion.
 
 
 @dataclass(frozen=True)
@@ -188,7 +189,7 @@ class InfoAnswer:
 
 
 def row_text(row: InfoRow) -> str:
-    return "\n".join(value for value in (row.group, row.title, row.label, *row.body, row.command,
+    return "\n".join(value for value in (row.group, row.title, row.label, *row.body, row.command if row.selection else "",
                                          *(row_text(child) for child in row.children)) if value)
 
 

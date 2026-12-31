@@ -45,6 +45,17 @@ class QueryTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_successful_song_list_does_not_add_generic_action_commands(self):
+        from ournotes_bot.i18n import tr
+        for command, locale in (('/查曲 MyGO', 'zh'), ('/song MyGO', 'en'), ('/曲 MyGO', 'ja')):
+            with self.subTest(command=command):
+                result = resolve_command(command, self.repo)
+                self.assertEqual(result.status, 'success')
+                text = handle_command(command, self.repo, resolved=result)
+                self.assertIn('100001', text)
+                self.assertNotIn(tr(locale, 'song_list_actions'), text)
+        self.assertIn('/查曲', handle_command('/帮助 查曲', self.repo))
+
     def test_song_chart_card_queries(self):
         self.assertIn("迷星叫", handle_command("/查曲 100001", self.repo))
         self.assertIn("迷星叫", handle_command("/查曲 迷星叫", self.repo))

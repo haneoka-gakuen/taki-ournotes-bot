@@ -68,7 +68,8 @@ class GachaNewResourcesTests(TestCase):
             self.assertNotIn('/查卡池 802', execute_gacha('801', repo, now=NOW-6).text)
             result = execute_gacha('801', repo, now=NOW+6)
             self.assertIn('本池 3 点换卡池 #802 的 2 点', result.text)
-            self.assertIn('/查卡池 802', result.text)
+            self.assertIn('/查卡池 802', [row.command for row in result.views[0].rows])
+            self.assertNotIn('/查卡池 802', result.text)
             self.assertNotIn('·', result.text)
             item, = html_pool(result.views[0], lambda _: '', 'zh', 9)['shops'][0]['goods']
             self.assertEqual((item['kind'], item['id'], item['cost'], item['count']),

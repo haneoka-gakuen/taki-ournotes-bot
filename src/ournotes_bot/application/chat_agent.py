@@ -3895,7 +3895,8 @@ class ChatAgent:
                                                  or visible_knowledge or had_marker))
                     # Host calendar and directions answer their own subquestions. The remaining
                     # rule in a mixed request still needs a source of its own.
-                    has_verified_evidence = not task.input_limited and bool(
+                    # Each signal already excludes over-budget results, so a later overflow preserves earlier evidence.
+                    has_verified_evidence = bool(
                         visible_knowledge or host_prefetched_knowledge or site_rule_read or guide_read
                         or cited_web_answer(text, web_citations.values(), require_citation=True)[1]
                         or activity_result in ('ok', 'partial') and activity.standalone
@@ -4229,7 +4230,8 @@ class ChatAgent:
                     projected=[*messages,tool_message,*([image_input] if image_input else [])]
                     if runtime.input_bound(work,projected,[])>work.model_snapshot.profile.max_input_tokens-1024:
                         if call.name == 'guide_read' and output['status'] == 'ok' and not any(
-                                key[0] == 'guide_read' and prior.get('article_id') == output['article_id']
+                                key[0] == 'guide_read' and prior.get('status') == 'ok'
+                                and prior.get('article_id') == output['article_id']
                                 for key, prior in seen.values()):
                             guide_lookup.read_links.pop(output['article_id'], None)
                         output={'status':'budget_exhausted','reason':'tool_result_input_budget','retryable':False}

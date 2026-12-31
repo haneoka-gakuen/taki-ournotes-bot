@@ -4907,6 +4907,48 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((self.backend.model_runtime.agent.context.scope(work.request),'u1'),
                          self.backend.model_runtime.agent.knowledge_scopes)
 
+    async def test_mechanic_guide_input_budget_preserves_only_visible_reads(self):
+        from ournotes_bot.application import chat_agent, guide_reader
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        runtime = self.backend.model_runtime
+        original = runtime.input_bound
+        bodies = self.capture_native_bodies()
+        cases = (
+            ('/聊 清火时怎么最大化活动效率', ('skip-live', 'live-boost'), '清火前先打出高评级，再跳过演出。'),
+            ('/聊 普通单点的 JUST 判定窗有多宽？', ('just-window',), '普通单点前后各 12 毫秒。'),
+        )
+        for seq, (question, keys, answer) in enumerate(cases, 1):
+            def bound(work, messages, tools, **kwargs):
+                if messages and messages[-1].get('tool_call_id') == keys[-1]:
+                    result = json.loads(messages[-1]['content'])
+                    if result['status'] == 'ok':
+                        return work.model_snapshot.profile.max_input_tokens
+                return original(work, messages, tools, **kwargs)
+
+            lookup = guide_reader.GuideLookup()
+            calls = tuple(ToolCall(k, 'guide_read', json.dumps(dict(article_id=k))) for k in keys)
+            self.client.request.side_effect = [self.result(calls=calls), self.result(answer)]
+            with (self.subTest(question=question), patch.object(runtime, 'input_bound', side_effect=bound),
+                  patch.object(chat_agent, 'GuideLookup', return_value=lookup),
+                  patch.object(guide_reader, 'public_response', side_effect=[self.mechanic_guide(k, answer) for k in keys])):
+                plan, _ = await self.prepare_native(question, seq=seq)
+                reads = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+                self.assertEqual([r['status'] for r in reads], ['ok'] * (len(keys) - 1) + ['budget_exhausted'])
+                self.assertEqual(reads[-1]['reason'], 'tool_result_input_budget')
+                self.assertTrue(self.backend.works[plan['delivery_id']].chat_task.input_limited)
+                text = plan['parts'][0]['text']
+                if len(keys) == 2:
+                    self.assertEqual(reads[0]['article_id'], 'skip-live')
+                    self.assertEqual(text.splitlines()[0], answer)
+                    self.assertIn('/guides/skip-live/', text)
+                    self.assertNotIn('live-boost', text)
+                    self.assertNotIn('没查到能确认的资料', text)
+                else:
+                    self.assertFalse(lookup.has_reads)
+                    self.assertEqual(text, '没查到能确认的资料')
+                self.event(plan, 'intent'); self.event(plan, 'ack')
+
     async def test_mixed_just_and_gacha_reach_the_agent_in_either_order(self):
         first = 'JUST 扩窗怎么叠？'
         second = 'Our Notes 国际服抽卡保底多少抽？'

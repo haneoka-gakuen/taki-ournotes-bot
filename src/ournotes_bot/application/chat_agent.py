@@ -162,7 +162,7 @@ SITUATIONAL_REPLY_STYLE = (
 SOURCE_SEMANTICS = '''
 图鉴共用，收录不证明实装。机制默认日服，游玩服仅作背景，明确问服按所问核对。
 闲聊不用工具。先查再答，可并行，追问沿用限制。玩法、机制、配队原理优先 guide_search/guide_read 查 Haneoka 公开攻略（非审核库，虚构篇名不代换，明示排除不读），按区服版本用 knowledge_search/knowledge_read 查审核库补充核对。
-实时榜线、活动、卡池、卡牌和曲目数值查 Haneoka 结构化工具 site_search/site_read、read_entity_fields 等，不用旧攻略。剧情查审核资料 story_search/story_read，现实消息用 web_search 查原文。
+实时榜线、活动、卡池、卡牌和曲目数值查 Haneoka 结构化工具 site_search/site_read 等，不用旧攻略。剧情查审核资料 story_search/story_read，现实消息用 web_search 查原文。
 快照即留影卡（support_cards/support_card），复用字段，按需补 skill_mechanics。复杂计算、概率、期望、分位和规划对比用 calculate，先查参数，缺项标明假设。区分达成率、封顶花费和达成成本，P95=null 不填封顶次数，排序限本次。注明来源、日期、服与缺项。
 '''
 

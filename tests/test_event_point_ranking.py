@@ -1161,6 +1161,17 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertEqual(answer.status, 'success', answer.text)
             self.assertEqual(answer.sections[0].measurement.dots, ((NOW, 999),))
 
+    def test_pt_old_page_rotation_after_promotion_does_not_break_activity(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = self._store_pt_pages(root, [(-5, 1, 19000, False), (-10/3, 101, None, False)])
+            old_page = [SimpleNamespace(profile=str(8000000001 if p == 101 else 8000000000+p),
+                                        position=p, rank=p, value=10000-p, observed_ms=NOW-1400000)
+                        for p in range(101, 201)]
+            store.record(self.current, {}, [(101, old_page)])
+            answer = resolve_command('/查榜线 PT 稼动 T1 1小时', self.repo).watch
+            self.assertEqual(answer.status, 'success', answer.text)
+            self.assertIn((NOW, 999), answer.sections[0].measurement.dots)
+
     def test_pt_conflicting_current_sample_does_not_resurrect_archived_score(self):
         with tempfile.TemporaryDirectory() as root:
             self._store_pt_pages(root, [(-5, 1, 19000, False), (0, 1, 19999, False),

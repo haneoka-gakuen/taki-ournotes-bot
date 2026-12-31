@@ -2014,7 +2014,7 @@ class ChatAgent:
             finally:
                 work.proactive_generation = False
             require(not result.tool_calls, 'model_protocol_error')
-            body = (result.text or '').strip()
+            body = strip_evidence_marker(result.text or '')
             if not body or len(body) > 600 or '<TAKI_SKIP>' in body or re.search(r'https?://', body, re.I):
                 return None
             if refs:
@@ -3022,7 +3022,9 @@ class ChatAgent:
                 task.refresh_knowledge(applicable, server=answer_server)
 
         def evidence_reply(text,status='success'):
-            decision = dict(participation='reply',text=text) if len(chat_text(text)) <= work.text_limit else dict(participation='skip')
+            text = strip_evidence_marker(text)
+            decision = (dict(participation='reply',text=text) if text and len(chat_text(text)) <= work.text_limit
+                        else dict(participation='skip'))
             text=self.proactive.decision(work,json.dumps(decision,ensure_ascii=False))
             return PreparedReply(text or '',business_status=status if text else 'proactive_'+work.participation)
 
@@ -3815,7 +3817,9 @@ class ChatAgent:
                                 else dict(participation='reply',text=generated.text),ensure_ascii=False))
                     decision_text=result.text
                     if proactive_evidence:
-                        decision_text=json.dumps(dict(participation='reply',text=result.text),ensure_ascii=False)
+                        decision_text=json.dumps(
+                            dict(participation='skip') if '<TAKI_SKIP>' in result.text
+                            else dict(participation='reply',text=result.text),ensure_ascii=False)
                     if work.proactive is not None:
                         check_recent = ordinary_text and not (route or mechanic or operations or work.chat_task.goal)
                         decision = self.proactive.parse_decision(work, decision_text, check_recent=check_recent)

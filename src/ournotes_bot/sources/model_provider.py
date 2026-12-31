@@ -56,13 +56,16 @@ def responses_payload(payload):
             calls.append({'type':'function','id':item.get('call_id'),
                           'function':{'name':item.get('name'),'arguments':item.get('arguments')}})
         elif item.get('type')=='message':
+            phase=item.get('phase')
+            if phase not in (None,'commentary','final_answer'): return normalized
             if item.get('role')!='assistant' or item.get('status')!='completed': return normalized
             content=item.get('content')
             if not isinstance(content,list): return normalized
             for part in content:
                 if not isinstance(part,dict): return normalized
                 if part.get('type')=='refusal': refusal=True
-                elif part.get('type')=='output_text' and isinstance(part.get('text'),str):texts.append(part['text'])
+                elif part.get('type')=='output_text' and isinstance(part.get('text'),str):
+                    if phase!='commentary':texts.append(part['text'])
                 else:return normalized
         else:return normalized
     normalized['choices']=[{'finish_reason':'tool_calls' if calls else 'stop',
@@ -203,7 +206,7 @@ def response_citations(items):
     seen=set()
     for item in items:
         if not isinstance(item,dict):raise ValueError('response_item')
-        if item.get('type')!='message':continue
+        if item.get('type')!='message' or item.get('phase')=='commentary':continue
         for part in item.get('content',[]):
             if not isinstance(part,dict):raise ValueError('response_part')
             for annotation in part.get('annotations',[]):

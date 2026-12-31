@@ -16076,6 +16076,18 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['parts'][0]['text'],'行，副歌今天算你赢')
         self.event(plan,'intent');self.event(plan,'ack')
 
+    async def test_single_stage_proactive_reply_containing_skip_marker_is_skipped(self):
+        self.client.request.return_value = self.result('{"participation":"reply","text":"先等等 <TAKI_SKIP>"}')
+        value = self.observation('这段鼓终于练顺了')
+        self.tick += 1.6
+        plan, attempts, _ = await self.candidate(value)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(plan['send_allowed'])
+        self.assertEqual(plan['parts'], [])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertTrue(any(e['kind']=='decision' and e['data'].get('reason')=='skip_marker'
+                            and e['data']['decision']=='skip' for e in events))
+
     async def test_single_stage_proactive_echo_with_different_punctuation_is_skipped(self):
         self.client.request.return_value=self.result('{"participation":"reply","text":"练三天终于 FC 了！"}')
         value=self.observation('练三天终于 ＦＣ 了。');self.tick+=1.6
@@ -18644,6 +18656,87 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bodies[1]['input'][1]['content'], 'MyGO 公演')
         self.assertIn('[出处](https://example.org/live)', plan['parts'][0]['text'])
 
+    async def test_explicit_chat_sends_only_responses_final_answer_without_commentary(self):
+        from ournotes_bot.sources.model_provider import decode_attempt
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, provider='openai',
+                                                               wire_profile='openai-responses-v1'))
+        output = [dict(type='message', role='assistant', status='completed', phase=phase,
+                       content=[dict(type='output_text', text=text)])
+                  for phase, text in [('commentary', '我想想怎么回答'), ('final_answer', '今天练鼓挺顺利')]]
+        payload = dict(status='completed', output=output, usage=dict(input_tokens=10, output_tokens=2,
+                       total_tokens=12, input_tokens_details={'cached_tokens': 0}))
+        self.client.request.return_value = decode_attempt(json.dumps(payload), self.snapshot.profile)
+        plan, attempts = await self.prepare_native('/聊 今天过得怎么样？')
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(plan['send_allowed'], plan)
+        self.assertEqual([part['text'] for part in plan['parts']], ['今天练鼓挺顺利'])
+
+    async def test_proactive_evidence_generation_can_skip_after_lookup(self):
+        self.enable_lightweight_fact_fixture()
+        knowledge, _ = self.install_lightweight_score_evidence()
+        self.client.request.side_effect = [self.result('{"participation":"reply","text":"","delay_seconds":null}'),
+                                           self.result('<TAKI_SKIP>')]
+        value = self.observation('激奏 JUST 区间怎么计分')
+        self.tick += 1.6
+        plan, attempts, candidate = await self.candidate(value)
+        self.assertEqual(candidate[0].evidence_route, 'just_score')
+        self.assertEqual(len(attempts), 2)
+        knowledge.retrieve.assert_called_once()
+        self.assertFalse(plan['send_allowed'])
+        self.assertEqual(plan['parts'], [])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertTrue(any(e['kind']=='decision' and e['data']['decision']=='skip' for e in events))
+
+    async def public_lookup_marker_plan(self, *, clarification='', answer='', web=False):
+        from ournotes_bot.application.chat_capabilities import WebCapability
+        self.enable_lightweight_fact_fixture()
+        self.agent.proactive.one_pass_groups = frozenset({'g1'})
+        decision = dict(participation='reply', text='', delay_seconds=None,
+                        public_query='' if clarification else '技能倍率', clarification=clarification)
+        responses = [self.result(json.dumps(decision))]
+        if web:
+            self.backend.knowledge = None
+            self.agent.proactive.owners()[1].web = Mock(return_value=WebCapability(2, 10000, 'fixture'))
+            responses.append(ChatWebTests.web_result(self, url='https://example.org/skill'))
+        else:
+            self.install_lightweight_score_evidence()
+        if answer:
+            responses.append(self.result(answer))
+        self.client.request.side_effect = responses
+        value = self.observation('这张卡的技能怎么触发？' if clarification else '这个游戏的技能倍率怎么算？')
+        self.tick += 1.6
+        plan, attempts, candidate = await self.candidate(value)
+        self.assertEqual(candidate[0].evidence_route, 'public_lookup')
+        self.assertEqual(len(attempts), len(responses))
+        return plan
+
+    async def test_public_lookup_clarification_honors_skip_marker(self):
+        plan = await self.public_lookup_marker_plan(clarification='<TAKI_SKIP>')
+        self.assertFalse(plan['send_allowed'])
+        self.assertEqual(plan['parts'], [])
+
+    async def test_public_lookup_clarification_strips_evidence_marker(self):
+        plan = await self.public_lookup_marker_plan(clarification='你说的是哪张卡？[TAKI_EVIDENCE:123456789abc]')
+        self.assertEqual([part['text'] for part in plan['parts']], ['你说的是哪张卡？'])
+
+    async def test_public_lookup_marker_only_clarification_skips(self):
+        plan = await self.public_lookup_marker_plan(clarification='[TAKI_EVIDENCE:123456789abc]')
+        self.assertFalse(plan['send_allowed'])
+        self.assertEqual(plan['parts'], [])
+
+    async def test_public_lookup_local_answer_strips_evidence_marker(self):
+        plan = await self.public_lookup_marker_plan(answer='先看技能等级[TAKI_EVIDENCE:123456789abc]')
+        self.assertEqual([part['text'] for part in plan['parts']], ['先看技能等级'])
+
+    async def test_public_lookup_marker_only_answer_skips(self):
+        plan = await self.public_lookup_marker_plan(answer='[TAKI_EVIDENCE:123456789abc]')
+        self.assertFalse(plan['send_allowed'])
+        self.assertEqual(plan['parts'], [])
+
+    async def test_public_lookup_web_answer_keeps_citation_without_evidence_marker(self):
+        plan = await self.public_lookup_marker_plan(web=True, answer='按技能等级取值[1][TAKI_EVIDENCE:123456789abc]')
+        self.assertEqual([part['text'] for part in plan['parts']], ['按技能等级取值[出处](https://example.org/skill)'])
+
     async def test_public_game_lookup_prefers_reviewed_local_answer(self):
         self.enable_lightweight_fact_fixture()
         self.agent.proactive.one_pass_groups=frozenset({'g1'})
@@ -20945,6 +21038,58 @@ class ChatWebTests(Fixture,unittest.IsolatedAsyncioTestCase):
             refs[1] = dict(refs[1],title='展'*665,end_index=5,url='https://example.org/venue')
             refs[1].update(change)
             self.assertEqual(decode_attempt(json.dumps(payload),self.snapshot.profile).error_code,'model_protocol_error')
+
+    def test_decode_attempt_only_visible_responses_messages_supply_text_and_citations(self):
+        from ournotes_bot.sources.model_provider import decode_attempt
+        profile = replace(self.snapshot.profile, provider='openai', wire_profile='openai-responses-v1')
+
+        def message(text, path, **fields):
+            link = dict(type='url_citation', url='https://example.org/'+path, title=text, start_index=0, end_index=2)
+            return dict(type='message', role='assistant', status='completed', **fields,
+                        content=[dict(type='output_text', text=text, annotations=[link])])
+
+        progress = message('先看看', 'draft', phase='commentary')
+        for fields in (dict(phase='final_answer'), {}, dict(phase=None)):
+            with self.subTest(fields=fields):
+                output = [progress, message('查到了', 'answer', **fields)]
+                result = decode_attempt(json.dumps(dict(status='completed', output=output)), profile)
+                self.assertEqual(result.status, 'ok')
+                self.assertEqual(result.text, '查到了')
+                self.assertEqual([ref['url'] for ref in result.citations], ['https://example.org/answer'])
+
+    def test_decode_attempt_validates_commentary_and_rejects_unknown_phases(self):
+        from ournotes_bot.sources.model_provider import decode_attempt
+        profile = replace(self.snapshot.profile, provider='openai', wire_profile='openai-responses-v1')
+        progress = dict(type='message', role='assistant', status='completed', phase='commentary',
+                        content=[dict(type='output_text', text='正在查')])
+        final = dict(progress, phase='final_answer', content=[dict(type='output_text', text='查到了')])
+        for output in ([progress], [dict(progress, phase='other'), final],
+                       [dict(progress, role='user'), final], [dict(progress, status='in_progress'), final],
+                       [dict(progress, content={}), final], [dict(progress, content=[None]), final],
+                       [dict(progress, content=[dict(type='output_text', text=42)]), final]):
+            with self.subTest(output=output):
+                result = decode_attempt(json.dumps(dict(status='completed', output=output)), profile)
+                self.assertEqual((result.status, result.error_code), ('error', 'model_protocol_error'))
+        refusal = dict(progress, content=[dict(type='refusal', refusal='无法回答')])
+        result = decode_attempt(json.dumps(dict(status='completed', output=[refusal, final])), profile)
+        self.assertEqual((result.status, result.error_code), ('error', 'model_refused'))
+
+    def test_decode_attempt_replays_commentary_with_function_call_without_visible_text(self):
+        from ournotes_bot.sources.model_provider import decode_attempt, request_body
+        profile = replace(self.snapshot.profile, provider='openai', wire_profile='openai-responses-v1')
+        output = [dict(type='message', id='msg_1', role='assistant', status='completed', phase='commentary',
+                       content=[dict(type='output_text', text='我先看一下')]),
+                  dict(type='function_call', id='fc_1', status='completed', call_id='call_1',
+                       name='catalog_info', arguments='{}')]
+        result = decode_attempt(json.dumps(dict(status='completed', output=output)), profile)
+        self.assertEqual(result.status, 'ok')
+        self.assertIsNone(result.text)
+        self.assertEqual([(call.id, call.name, call.arguments) for call in result.tool_calls],
+                         [('call_1', 'catalog_info', '{}')])
+        self.assertEqual(result.output_items, tuple(output))
+        body = request_body(profile, [dict(role='assistant', response_items=result.output_items),
+                                      dict(role='tool', tool_call_id='call_1', content='{}')], [])
+        self.assertEqual(body['input'], [*output, dict(type='function_call_output', call_id='call_1', output='{}')])
 
     def test_ignored_search_after_requested_limit_preserves_completed_answer(self):
         from ournotes_bot.sources.model_provider import decode_attempt

@@ -10,7 +10,7 @@ from unittest.mock import Mock, AsyncMock, patch
 
 from ournotes_bot.commands import CommandResult, HELP_TEXT
 from ournotes_bot.data import SongRepository, SupportCard
-from ournotes_bot.natural_query.local_query import parse_local_query
+from ournotes_bot.query.field_query import parse_field_question
 from ournotes_bot.platforms.qq.qq import PreparedReply, _deliver_reply, _render_prepared
 from ournotes_bot.query.card_catalog import CardAnswer, CardRequest, detail_text
 from ournotes_bot.query.continuation import parse_operation
@@ -94,9 +94,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('上次有效缓存', fallback.text)
         self.assertIn('资料未获取', fallback.text)
 
-    def test_memory_name_covers_lists_filters_counts_and_skills(self):
-        for question in ('留影卡有哪些', '留影卡 EX有哪些', '留影卡有多少张', '留影卡 51技能', '51留影卡技能'):
-            spec = parse_local_query(question, self.repo)
+    def test_memory_name_covers_counts_and_skills(self):
+        for question in ('留影卡有多少张', '留影卡 51技能', '51留影卡技能'):
+            spec = parse_field_question(question, self.repo)
             self.assertEqual(spec.intent, 'support_card', question)
 
     def test_removed_commands_are_not_continuations_or_help_entries(self):

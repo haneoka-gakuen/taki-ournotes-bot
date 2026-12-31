@@ -1,6 +1,5 @@
 """Short band names and standalone Han character selectors."""
 import unittest
-from unittest.mock import patch
 from dataclasses import replace
 import test_alias_evidence as fixture
 from ournotes_bot.commands import resolve_command
@@ -15,15 +14,11 @@ class ShortNameTests(unittest.TestCase):
     def test_user_band_aliases_complete_song_sets(self):
         expected = {'梦':'夢限大みゅーたいぷ', '孟宪达':'夢限大みゅーたいぷ', '狗':'MyGO!!!!!',
                     '鸡':'Ave Mujica', '茉':'millsage', '茉团':'millsage', 'm':'millsage', 'm团':'millsage', '家':'一家Dumb Rock!', '家石笨':'一家Dumb Rock!'}
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            for term, band in expected.items():
-                with self.subTest(term=term):
-                    ids = {s.id for s in self.repo.songs if s.band == band}
-                    self.assertTrue(ids)
-                    self.assertEqual({s.id for s in resolve_command('/查曲 '+term,self.repo).songs},ids)
-                    result = self.parser.answer_with_outcome('/问 '+term+'的歌曲有哪些',self.repo)
-                    self.assertEqual(result.code.value,'success',result.text)
-                    self.assertEqual({s.id for s in result.result.songs},ids)
+        for term, band in expected.items():
+            with self.subTest(term=term):
+                ids = {s.id for s in self.repo.songs if s.band == band}
+                self.assertTrue(ids)
+                self.assertEqual({s.id for s in resolve_command('/查曲 '+term,self.repo).songs},ids)
 
     def test_band_and_character_do_not_shadow_each_other(self):
         ids = {c.id for c in self.repo.cards if c.band == 'millsage'}
@@ -34,22 +29,17 @@ class ShortNameTests(unittest.TestCase):
         self.assertFalse(find_anchor('card', '茉幌的卡', self.repo).ambiguous)
 
     def test_character_fragment_unique_and_ambiguous_no_model(self):
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            for term, target in [('枣','伊沢なつめ'),('凪','琴平凪'),('萤','汐見蛍'),('铃','ティモリス/八幡海鈴'),('贺','須賀蕾叶'),('麦','アモーリス/祐天寺にゃむ')]:
-                with self.subTest(term=term):
-                    ids = {c.id for c in self.repo.cards if c.character == target}
-                    self.assertTrue(ids)
-                    direct = resolve_command('/查卡 '+term,self.repo)
-                    self.assertEqual({c.id for c in direct.cards},ids,direct.catalog.error)
-                    result = self.parser.answer_with_outcome('/问 '+term+'的成员卡有哪些',self.repo)
-                    self.assertEqual(result.code.value,'success',result.text)
-                    self.assertEqual({c.id for c in result.result.cards},ids)
-            for command in ('/查卡 千','/问 千的成员卡有哪些','/问 千的SSR成员卡有哪些'):
-                direct = resolve_command(command,self.repo) if command.startswith('/查') else None
-                result = self.parser.answer_with_outcome(command,self.repo) if direct is None else None
-                text = direct.catalog.error if direct else result.text
-                self.assertEqual(direct.status if direct else result.code.value,'ambiguous')
-                self.assertIn('千早',text);self.assertIn('千石',text)
+        for term, target in [('枣','伊沢なつめ'),('凪','琴平凪'),('萤','汐見蛍'),('铃','ティモリス/八幡海鈴'),('贺','須賀蕾叶'),('麦','アモーリス/祐天寺にゃむ')]:
+            with self.subTest(term=term):
+                ids = {c.id for c in self.repo.cards if c.character == target}
+                self.assertTrue(ids)
+                direct = resolve_command('/查卡 '+term,self.repo)
+                self.assertEqual({c.id for c in direct.cards},ids,direct.catalog.error)
+        for command in ('/查卡 千', '/查卡 千 SSR'):
+            direct = resolve_command(command, self.repo)
+            self.assertEqual(direct.status, 'ambiguous')
+            self.assertIn('千早', direct.catalog.error)
+            self.assertIn('千石', direct.catalog.error)
 
     def test_short_names_do_not_match_inside_other_names(self):
         for name in ('COMBO','MyGO!!!!!','Tomori','Nyamu'):
@@ -84,10 +74,6 @@ class ShortNameTests(unittest.TestCase):
         template=validate(saved,1100)[0][2][0]
         self.repo.support_cards=[replace(template,id=700,character='伊泽枣',characters=('伊泽枣',),localized={})]
         self.assertEqual({c.id for c in resolve_command('/查留影卡 枣',self.repo).support_cards},{700})
-        with patch.object(self.parser,'_request',side_effect=AssertionError('model called')), patch.object(self.parser._quota,'reserve',side_effect=AssertionError('quota used')):
-            result=self.parser.answer_with_outcome('/问 枣的留影卡有哪些',self.repo)
-            self.assertEqual(result.code.value,'success',result.text)
-            self.assertEqual({c.id for c in result.result.support_cards},{700})
 
     def test_all_25_chinese_names_offer_result_or_candidates(self):
         import json

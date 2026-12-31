@@ -443,7 +443,6 @@ class InformationQueryTests(unittest.TestCase):
 
     def test_activity_keeps_disabled_song_without_link_and_stale_time_without_reminder(self):
         from dataclasses import replace
-        from ournotes_bot.application.replies import activity_time_reply
         from ournotes_bot.sources.moenotes_events import ACTIVITY_STALE_NOTE
 
         repo, source = self._current_repository(activity(1, '活动'))
@@ -453,7 +452,7 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('歌曲 ID 101', result.text)
         self.assertIn('单曲榜未开放或尚未采集', result.text)
         self.assertFalse(any(cmd.startswith('/查榜线 jp') for cmd in captured_commands(result)))
-        self.assertNotIn('清 CP', activity_time_reply(result, 'end'))
+        self.assertNotIn('清 CP', execute_activity('日程', repo, now=NOW).text)
 
     def test_activity_image_caption_omits_related_commands_and_keeps_continuation_progress(self):
         from dataclasses import replace
@@ -478,14 +477,12 @@ class InformationQueryTests(unittest.TestCase):
         self.assertEqual(len(batch[-1].context.remaining), 2)
 
     def test_trial_aliases_and_cp_reminders_follow_type_not_ranking(self):
-        from ournotes_bot.application.replies import activity_time_reply
 
         for kind in (1, 2, 99, None):
             record = activity(1, '活动', event_type_id=kind)
             repo, source = self._current_repository(record)
             with self.subTest(kind=kind):
                 self.assertEqual('清 CP' in execute_activity('日程', repo, now=NOW).text, kind == 1)
-                self.assertEqual('清 CP' in activity_time_reply(execute_activity('当前', repo), 'end'), kind == 1)
                 if kind == 2:
                     for term in ('试炼演出', '演出试炼', '演出試煉', '类型 试炼演出', '类型2'):
                         reply = execute_activity(term, repo, now=NOW)
@@ -813,11 +810,11 @@ class InformationQueryTests(unittest.TestCase):
 
         repo = Repository(catalog(characters=(person(1, '高松灯'),)))
         with patch('ournotes_bot.application.replies.visual_asset', return_value=None):
-            reply = prepare_reply('/查角色 高松灯', repo, None)
+            reply = prepare_reply('/查角色 高松灯', repo)
         self.assertTrue(reply.image)
         fallback = '\n'.join(part.text for part in fallback_cursor(reply).remaining)
         with patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('fixture')):
-            failed = prepare_reply('/查角色 高松灯', repo, None)
+            failed = prepare_reply('/查角色 高松灯', repo)
         self.assertIsNone(failed.image)
         for text in (fallback, failed.text):
             self.assertIn('角色 ID 1', text)
@@ -2801,18 +2798,12 @@ class PublicQueryContractTests(unittest.TestCase):
         arena_document(document)
         self.assertIn('原曲任务/JUST/原曲任务', rule_text(rule))
 
-    def test_local_grammar_requires_whole_question(self):
-        from ournotes_bot.natural_query.on_query import public_information_command
-        self.assertEqual(public_information_command('MyGO竞技场人数'), '/查竞技场 MyGO 人数')
-        self.assertEqual(public_information_command('MyGO激奏榜线 T100多少'), '/查激奏榜线 MyGO T100')
-        self.assertEqual(public_information_command('MyGO激奏榜线多少分'), '/查激奏榜线 MyGO')
-        self.assertEqual(public_information_command('韩服 MyGO 的激奏榜线人数明细'), '/查激奏榜线 韩服 MyGO 人数明细')
-        self.assertEqual(public_information_command('MyGO激奏榜线 T100再猜一下'), '/查激奏榜线 用法')
-        self.assertEqual(public_information_command('本期活动奖励'), '/查活动 当前')
-        self.assertEqual(public_information_command('港服MyGO激奏榜线 T100多少'), '/查激奏榜线 港服 MyGO T100')
-        self.assertEqual(public_information_command('港澳臺服MyGO竞技场人数'), '/查竞技场 港澳臺服 MyGO 人数')
-        self.assertEqual(public_information_command('港澳台服这期活动奖励'), '/查活动 港澳台服 当前')
-        self.assertIsNone(public_information_command('玩家 99 jp 顺便猜一下密码'))
+    def test_calendar_tool_requires_whole_activity_question(self):
+        from ournotes_bot.application.chat_catalog_evidence import calendar_command
+        repo = catalog()
+        self.assertEqual(calendar_command('本期活动奖励', repo), '/查活动 当前')
+        self.assertEqual(calendar_command('港澳台服这期活动奖励', repo), '/查活动 港澳台服 当前')
+        self.assertIsNone(calendar_command('本期活动奖励和去年的区别', repo))
 
     def test_activity_sections_keep_conditions_unknown_and_explicit_links(self):
         from ournotes_bot.sources.haneoka.activity_details import project_details

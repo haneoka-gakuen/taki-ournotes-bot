@@ -12,7 +12,6 @@ import logging
 import sys
 
 from .commands import handle_command
-from .ai_query import AIQueryParser, is_ai_request
 from .config import Settings
 from .data import DataError, SongRepository
 from .query.entity_lexicon import alias_scope
@@ -62,10 +61,7 @@ def run_local(args, settings):
                                 data_source=settings.data_source, haneoka_token_file=settings.haneoka_token_file)
     from .sources.cutoff_history import configure_sources
     configure_sources(repository, settings)
-    ai_parser = AIQueryParser(settings)
     def answer(message: str) -> str | None:
-        if is_ai_request(message):
-            return ai_parser.answer(message, repository)
         with alias_scope(enabled=repository.data_source == 'haneoka'):
             return handle_command(message, repository.capture_query_view())
     try:

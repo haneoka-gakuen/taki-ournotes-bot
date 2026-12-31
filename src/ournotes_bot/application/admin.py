@@ -11,7 +11,6 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
 
 from .backend_protocol import require, identity, PROTOCOL
 
@@ -119,7 +118,7 @@ class Admin:
             data = {'request': self.detail(request_id)}
         else:
             data = {'overview': self.overview(), 'sources': self.sources(),
-                    'attention': self.listing({'attention': 'true', 'limit': '25'}),'metrics':self.metrics(),'notices':self.notices()}
+                    'attention': self.listing({'attention': 'true', 'limit': '25'}),'notices':self.notices()}
             notice=data['notices']['sections']['notices']
             if isinstance(notice.get('data'),dict):
                 notice['data']={k:v for k,v in notice['data'].items() if k in ('items','targets','deployment_revision','report_status','candidate_count','time_semantics')}
@@ -207,7 +206,6 @@ class Admin:
         counts = Counter(v['delivery_state'] for v in views)
         return self.envelope(
             service=section({'ready': self.backend.ready, 'closing': self.backend.closing,
-                'natural_query': self.backend.parser.policy_capabilities() if hasattr(self.backend.parser,'policy_capabilities') else None,
                 'native_model': self.backend.model_runtime.config.status() if self.backend.model_runtime else None,
                 'model_scheduler':self.backend.models.status(),
                 'model_permissions':self.backend.permissions.status(),
@@ -403,20 +401,6 @@ class Admin:
         return self.envelope(notices=section({'items':items,'groups':groups,'next_cursor':token,**projection,
             'order':'record_insertion_desc','time_window':None},availability='partial',
             reason='notice_timestamps_not_collected',now=self.backend.clock()))
-
-    def metrics(self):
-        snapshot = self.backend.parser.metrics_snapshot()
-        if not snapshot['available']:
-            return self.envelope(metrics=section(snapshot, availability='unavailable', reason=snapshot['reason_code']))
-        today = datetime.fromtimestamp(self.backend.clock(), timezone(timedelta(hours=8))).date()
-        days = {str(today-timedelta(days=i)): snapshot['days'].get(str(today-timedelta(days=i))) for i in range(7)}
-        observed = [bucket for bucket in days.values() if bucket is not None]
-        totals = dict(sum((Counter(bucket) for bucket in observed), Counter()))
-        return self.envelope(metrics=section({'today': days[str(today)], 'last_seven_days': totals,
-            'observed_days': len(observed), 'missing_days': 7-len(observed), 'timezone': snapshot['timezone'],
-            'write_available': snapshot['write_available'],
-            'denominator': 'ask_total; route counts overlap work counters; no delivery or cost inference'},
-            availability='available' if len(observed) == 7 else 'partial', now=self.backend.clock()))
 
     def telemetry(self, value, epoch):
         require(isinstance(value, dict) and set(value) == {'backend_epoch', 'events'}, 'telemetry_shape')

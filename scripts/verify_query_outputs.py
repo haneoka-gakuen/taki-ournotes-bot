@@ -61,7 +61,7 @@ def main():
         for index, command in enumerate(commands, 1):
             for run in ('first', 'warm'):
                 start = time.perf_counter()
-                reply = qq._prepare_reply(command, repository, None)
+                reply = qq._prepare_reply(command, repository)
                 elapsed = time.perf_counter() - start
                 if reply is None:
                     raise ValueError('unrecognized verification command: ' + command)

@@ -282,8 +282,6 @@ def gallery_html(rows, version):
 
 def export_cases(g):
     from ournotes_bot.commands import CommandResult, handle_command, resolve_command
-    from ournotes_bot.config import Settings
-    from ournotes_bot.ai_query import AIQueryParser
     from ournotes_bot.data import SongRepository, Skill
     from ournotes_bot.sources.haneoka.catalog import validate
     from ournotes_bot.sources.chart_data import ChartData, ChartDataError
@@ -291,7 +289,6 @@ def export_cases(g):
     from ournotes_bot.query.song_query import SongAnswer, SongFilter
     from ournotes_bot.query.continuation import capture_context, Operation
     from ournotes_bot.structured_query import QuerySpec, QueryResult
-    from ournotes_bot.sources.yatta import BASE
 
     fixture = g.read(ROOT / "tests/fixtures/haneoka_catalog.json")
     records, metadata = validate(fixture["snapshot"], FIXED_TIME)
@@ -300,10 +297,9 @@ def export_cases(g):
     repo.songs, repo.cards, repo.support_cards = map(list, records)
     repo.metadata, repo.cache_state = metadata, "fresh"
     repo.last_successful_sync_at = metadata["cached_at"]
-    parser = AIQueryParser(Settings("", "", BASE, g.output / "isolated/cache.json", 6))
     song, card, support = repo.songs[0], repo.cards[-2], next(c for c in repo.support_cards if c.rarity == 10)
     q = g.qq
-    prepare = lambda command: q.prepare_reply(command, repo, parser)
+    prepare = lambda command: q.prepare_reply(command, repo)
     render = lambda result: q.render_prepared(handle_command("/查曲", repo, resolved=result), result, repo, "zh", capture_context(result, repo))
     def song_result(rows, page=1, label=""):
         return CommandResult(("songs", label, page), song_selection=SongAnswer(SongFilter(term=label), tuple(rows), page))
@@ -375,8 +371,7 @@ def export_cases(g):
         long_score = {**score, "notes": score["notes"] + [{"type":"long", "node":[{"t":19000,"pos":0,"size":6},{"t":70000,"pos":18,"size":6}]}]}
         with patch.object(q, "load_chart_data", return_value=ChartData(long_score, "haneoka")):
             g.sample("chart", "long-cross-column", f"/查谱面 {song.id}", lambda: prepare(f"/查谱面 {song.id}"), synthetic=("音符和BPM", "跨栏长键"))
-        for family, command in (("song-list", "/问 MyGO的歌有哪些"), ("member-list", "/问 SSR成员卡有哪些"), ("snap-list", "/问 EX支援卡有哪些")):
-            g.sample(family, "natural-local", command, lambda command=command: prepare(command), route="_prepare_reply → AIQueryParser本地解析 → _render_prepared")
+        g.sample("song-list", "ids", "/查曲 100014 100091", lambda: prepare("/查曲 100014 100091"), route="_prepare_reply → resolve_command → _render_prepared")
         for family, command, operation in (("member-detail", "/查卡 SSR", Operation("select",1)), ("snap-detail", "/查SNAP EX", Operation("detail")), ("chart", f"/查曲 {song.id}", Operation("difficulty","HARD"))):
             context = capture_context(resolve_command(command,repo),repo)
             g.sample(family, "followup", command + " → /"+operation.kind, lambda context=context,operation=operation: q.prepare_followup(context,operation,repo), route="_prepare_followup → execute_followup → _render_prepared", synthetic=("音符和BPM",) if family=="chart" else ())
@@ -386,7 +381,7 @@ def export_cases(g):
             g.sample("text", f"choice-total-{count}", f"续查边界：总记录{count}条", lambda result=result: q.PreparedReply(f"总数 {count}；当前分页可见 {len(capture_context(result,repo).visible)}；30上限针对可见选择，当前列表页16条。"), expected="text", synthetic=("记录数量", "ID"), route="capture_context（当前分页16条；说明文字为预览工具）")
         for name,command in (("help","/帮助"), ("about","/介绍"), ("language","/语言"), ("status","/数据状态"),
                              ("debug","/调试数据"), ("no-results","/查曲 不存在的完整歌曲名称xyz"),
-                             ("invalid-page","/查卡 SSR 页999"), ("short-count","/问 MyGO歌曲有多少首"), ("unavailable","/查卡池")):
+                             ("invalid-page","/查卡 SSR 页999"), ("unavailable","/查卡池")):
             g.sample("text", name, command, lambda command=command: prepare(command), expected="text", route="_prepare_reply → 纯文字分支")
         with patch.object(q,"song_detail_reply",side_effect=ValueError("controlled renderer failure")):
             g.sample("text","render-fallback",f"/查曲 {song.id}",lambda: prepare(f"/查曲 {song.id}"),expected="text",synthetic=("受控绘图失败",),route="_render_prepared异常 → 文字回退")
@@ -396,7 +391,7 @@ def export_cases(g):
     export_info(g, repo)
     export_cutoffs(g, repo)
     if g.cache:
-        export_cached(g, parser)
+        export_cached(g)
 
 
 def export_info(g, repo):
@@ -416,7 +411,7 @@ def export_info(g, repo):
                      synthetic=('资料内容','条目数'), ids=list(range(count)), route='捕获 InfoAnswer → 真实 QQ 绘图分发')
 
 
-def export_cached(g, parser):
+def export_cached(g):
     from ournotes_bot.data import SongRepository
     from ournotes_bot.sources.yatta import BASE
     from ournotes_bot.sources.chart_data import ChartDataError
@@ -442,7 +437,7 @@ def export_cached(g, parser):
                                 ("snap-detail","/查支援卡 51"),("snap-art","/查支援卡面 51")):
             result = g.qq.resolve_command(command, repo)
             records = result.catalog.cards if result.catalog else result.songs or result.cards or result.support_cards
-            g.sample(family,"cached-art",command,lambda command=command:g.qq.prepare_reply(command,repo,parser), ids=[r.id for r in records],
+            g.sample(family,"cached-art",command,lambda command=command:g.qq.prepare_reply(command,repo), ids=[r.id for r in records],
                      source="本地公开Project Yume旧快照/素材；当前代码绘制，不能代表当前Haneoka资料版本",route="_prepare_reply → 只读旧来源资料 → 当前绘图入口")
 
 
@@ -479,7 +474,7 @@ def export_cutoffs(g, repo):
         variants["server-"+server] = replace(base,event=replace(event,server=server),request=CutoffRequest(server=server))
     with patch.object(cv,"load_artwork",return_value={}):
         with patch.object(repo.event_cutoffs,"event",return_value=event):
-            g.sample("text","activity","/查活动 当前",lambda:g.qq.prepare_reply("/查活动 当前",repo,None),expected="image",
+            g.sample("text","activity","/查活动 当前",lambda:g.qq.prepare_reply("/查活动 当前",repo),expected="image",
                      synthetic=("活动", "歌曲", "时间"),source="合成活动，由真实活动查询生成图片",route="_prepare_reply → execute_activity → 活动图片")
         for name, answer in variants.items():
             family = "cutoff-trend" if answer.request.mode=="trend" else "cutoff-ranks"

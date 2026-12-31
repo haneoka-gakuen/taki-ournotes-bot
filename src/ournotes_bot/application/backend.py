@@ -1,4 +1,4 @@
-# L3: Authenticated loopback API + single repository/parser/context owner.
+# L3: Authenticated loopback API + single repository/context owner.
 # Effects: Bounded preparations; durable ACK facts precede volatile query cursor/anchor
 # commits. Terminal unknown revokes the whole query topic; never imports QQ or sends.
 from __future__ import annotations
@@ -15,7 +15,6 @@ import hashlib
 from contextlib import nullcontext
 from copy import copy
 from functools import partial
-from concurrent.futures import TimeoutError as FutureTimeout, CancelledError as FutureCancelled
 from pathlib import Path
 from dataclasses import dataclass, field, replace, fields, is_dataclass
 
@@ -23,7 +22,7 @@ from aiohttp import web
 from .heap_maintenance import maintain_heap
 from ..commands import split_commands, locale_for
 from ..domain.regions import (CURRENT_REGION, RANKING_HEADS, REGION_ALIASES, REGION_USAGE,
-                              Region, effective_region, natural_arguments, preference_argument)
+                              Region, effective_region, preference_argument)
 from ..config import QQ_PASSIVE_REPLY_LIMIT
 from ..sources.haneoka.authorized_assets import cached_resource
 from ..sources.arena_store import ArenaHistory, expire_arena_players
@@ -38,11 +37,8 @@ from .admin import Admin
 from .operations import Operations
 from .runtime_tasks import finish_thread, drain_task
 from .backend_sources import CODE_FILES
-from ..domain.query_policy import (CURRENT_POLICY, CURRENT_PRIVATE_RESOURCE, CURRENT_QUERY_SCOPE, CURRENT_MODEL_START,
-                                  CURRENT_EXECUTION_CHECK, CURRENT_CONTENT_DEADLINE, continuation_allowed,
+from ..domain.query_policy import (CURRENT_POLICY, CURRENT_PRIVATE_RESOURCE, CURRENT_CONTENT_DEADLINE, continuation_allowed,
                                   public_query_access)
-from ..ai_client import AIClientError
-from ..natural_query.query_agent import DeferredModel
 from .model_execution import ModelScheduler, ModelPermissions
 from .conversation_state import Conversations, ReadOnlyContext
 
@@ -61,7 +57,6 @@ class Work:
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     prepared: tuple = ()
     catalog_version: tuple | None = None
-    bind_current_catalog: bool = False
     candidate: object = None
     active: bool = True
     lock: object = None
@@ -167,12 +162,12 @@ class Work:
 
 
 class Backend:
-    def __init__(self, repository, parser, settings, *, instance_id, app_id, ledger_path,
+    def __init__(self, repository, settings, *, instance_id, app_id, ledger_path,
                  clock=time.time, code_files=CODE_FILES, plan_capacity=64, byte_capacity=128_000_000, diagnostics_enabled=True,
                  reference_profiles=(), ledger_request_capacity=4096,
                  ledger_context_capacity=4096, ledger_epoch_capacity=4096):
         require(identity(instance_id) and identity(app_id), 'configured_identity')
-        self.repository, self.parser, self.settings = repository, parser, settings
+        self.repository, self.settings = repository, settings
         self.instance_id, self.app_id, self.clock = instance_id, app_id, clock
         self.runtime = uuid.uuid4().hex
         self.code_digest = hashlib.sha256(b''.join((Path(__file__).parent/name).read_bytes()
@@ -256,8 +251,6 @@ class Backend:
         self.conversations.sweep()
         if self.model_runtime is not None and self.model_runtime.agent:
             self.model_runtime.agent.proactive.sweep_followups()
-        sweep = getattr(self.parser, 'sweep', None)
-        if sweep is not None: sweep()
         if self.model_runtime is not None: self.model_runtime.usage.reconcile()
         for work in list(self.works.values()):
             context_deadline = self.contexts.deadline(work.key)
@@ -460,16 +453,14 @@ class Backend:
             mixed_modes=any(explicit_lines) and any(not explicit and
                 replies.recognizes_message(line,allow_leading_mentions=personal)
                 for line,explicit in zip(lines,explicit_lines))
-            if chat or mixed_modes:
+            if chat or mixed_modes or any(explicit_lines):
                 commands=[request.body or '[图片]']
-            elif re.match(r'^[/／]?查(?:\s|$)', command_body.strip()):
-                commands=[command_body]
             require(bool(commands), 'empty_commands')
             delivery = uuid.uuid4().hex
             key = ContextKey(request.platform, request.kind, request.conversation_id, request.request_id)
             admitted = request
             catalog_query = request.kind == 'group' and not chat and not mixed_modes and any(
-                replies.catalog_command(c) and (not replies.is_ai_request(c) or request.policy.natural_query != 'off')
+                replies.catalog_command(c)
                 for c in commands[:self.settings.multi_command_limit])
             if catalog_query:
                 previous = self.catalog_policies.get(self.conversations.scope(request))
@@ -492,7 +483,7 @@ class Backend:
             direct = request.trigger == 'command' and not chat and not mixed_modes
             argument = preference_argument(commands[0]) if direct and len(commands) == 1 else None
             regional = not chat and not mixed_modes and request.trigger in {'command', 'ask'} and any(
-                replies.regional_command(c) or replies.is_ai_request(c)
+                replies.regional_command(c)
                 for c in commands[:self.settings.multi_command_limit])
             change = '' if argument == '重置' else REGION_ALIASES.get(argument)
             self.ledger.admit(admitted, self.runtime, delivery, self.clock(), region_change=change)
@@ -535,9 +526,7 @@ class Backend:
                     self.diagnostics.chat_event(request.request_id,'control',self.clock(),status='native_chat_pilot',stage=lane)
                 self.diagnostics.span(uuid.uuid4().hex,request.request_id,'admission',admission_ms,self.clock(),outcome='ok')
                 work.operation = parse_operation(commands[0]) if len(commands) == 1 else None
-                work.anchor = self.conversations.resolve(request,query_only=not chat) if work.operation or request.reference or (not chat and
-                    self.model_runtime is not None and request.catalog_grant is None and len(commands)==1
-                    and replies.is_ai_request(commands[0])) else None
+                work.anchor = self.conversations.resolve(request,query_only=not chat) if work.operation or request.reference else None
                 work.missing_anchor = request.reference is not None and work.anchor is None
                 if chat and work.missing_anchor and self.ledger.sent_message(request.reference['message_id']):
                     work.request = request = replace(request, quoted_text='')
@@ -552,7 +541,7 @@ class Backend:
                     work.content_deadline = min(work.content_deadline, work.anchor.expires)
                 if not work.operation and work.anchor is None:
                     work.lease = self.contexts.begin(work.key)
-                if self.model_runtime is not None and (chat or any(replies.is_ai_request(c) for c in commands)):
+                if chat and not mixed_modes:
                     if proactive is None:self.model_runtime.capture(work)
                 work.task = asyncio.create_task(self.prepare(work, commands))
                 self.tasks.add(work.task)
@@ -582,23 +571,11 @@ class Backend:
         return version, id(catalog.source_snapshot), catalog.metadata.get('data_version'), catalog.metadata.get('text_version')
 
     async def prepare_command(self, work, content):
-        natural = replies.is_ai_request(content)
-        if work.query_region is None or not (replies.regional_command(content) or natural):
+        if work.query_region is None or not replies.regional_command(content):
             return await self._prepare_scoped_command(work, content)
         token = CURRENT_REGION.set(work.query_region)
         try:
-            if not natural:
-                return await self._prepare_scoped_command(work, content)
-            try:
-                region, _ = natural_arguments(content)
-            except ValueError as exc:
-                return replies.PreparedReply(str(exc), business_status='invalid_arguments',
-                                             parse_origin='local', processing_route='local')
-            CURRENT_REGION.set(region)
-            result = await self._prepare_scoped_command(work, content)
-            if result is not None and region != work.query_region:
-                return replies.pin_link_region(result, region.code)
-            return result
+            return await self._prepare_scoped_command(work, content)
         finally:
             CURRENT_REGION.reset(token)
 
@@ -606,98 +583,37 @@ class Backend:
         if getattr(work,'mixed_modes',False):
             return replies.PreparedReply("查询和聊天请分开发送",business_status="invalid_argument")
         if replies.explicit_chat(content,allow_leading_mentions=self.query_runtime is None) and not work.chat:
-            return replies.PreparedReply("聊天功能尚未启用，请使用 /查 查询资料。")
+            return replies.PreparedReply("聊天功能尚未启用，请使用直接查询指令。")
         if work.chat:
             content=await self.model_runtime.agent.proactive.coalesce_addressed(work,content)
-            return await self.model_runtime.prepare(work,content)
+            return await self.model_runtime.prepare_chat(work,content)
         if work.preference_reply is not None:
             return work.preference_reply
         if preference_argument(content) is not None:
             return replies.PreparedReply('请单独发送主服务器指令。', business_status='invalid_arguments',
                                          parse_origin='direct', processing_route='direct')
-        if self.query_runtime is not None and replies.is_ai_request(content) and work.request.policy.natural_query!='off':
-            return await self.query_runtime.prepare(work, content)
-        if self.model_runtime is not None and replies.is_ai_request(content) and work.request.policy.natural_query!='off':
-            return await self.model_runtime.prepare(work, content)
-        if not replies.catalog_command(content) or (replies.is_ai_request(content) and
-                (work.request.policy.natural_query == 'off' or not hasattr(self.parser, 'prepare_local'))):
+        if not replies.catalog_command(content):
             with public_query_access():
-                return await self.gate.prepare(content, self.query_repository(), self.parser)
+                return await self.gate.prepare(content, self.query_repository())
         repository = self.query_repository()
-        if not replies.is_ai_request(content):
-            request = work.request
-            if (work.query_region and content.split(None, 1)[0] in RANKING_HEADS
-                    and self.arena_history_path is not None):
-                # Some sources return the shared repository even for a direct query.
-                repository = copy(repository)
-                repository.arena_history = ArenaHistory(
-                    self.arena_history_path, enabled=True, clock=self.clock,
-                    scope=(request.instance_id, request.app_id, request.platform, request.kind, request.conversation_id),
-                    access='authorized' if request.catalog_grant is not None else 'public')
-            if (request.kind == 'group' and request.trigger == 'command'
-                    and request.catalog_grant is None and work.query_region is not None):
-                # Only the rendering opportunity is shared. The request, query
-                # snapshot, permission checks and delivery remain per message.
-                scope = (*request.scope.values(), request.gateway_epoch, request.policy,
-                         work.query_region, content)
-                with self.gate.public_render_batch(scope):
-                    return await self.gate.prepare(content, repository, self.parser)
-            return await self.gate.prepare(content, repository, self.parser)
-        if replies.needs_regional_catalog(content):
-            repository = await self.gate.run(replies.regional_view, repository, CURRENT_REGION.get())
-            if isinstance(repository, replies.PreparedReply):
-                return repository
-        before = replies.catalog_version(repository)
-        outcome = await self.gate.run(self.parser.prepare_local, content, repository)
-        if isinstance(outcome, replies.PreparedReply):
-            return outcome
-        async def render(outcome, repository, before):
-            if not work.active:
-                return None
-            return await self.gate.run(partial(replies.prepare_reply, log_content=False, outcome=outcome,
-                                               catalog_before=before), content, repository, self.parser)
-        if isinstance(outcome, DeferredModel):
-            loop = asyncio.get_running_loop()
-            async def model(deadline):
-                def start():
-                    pending = asyncio.run_coroutine_threadsafe(self.permissions.acquire(work, deadline), loop)
-                    try:
-                        allowed_until = pending.result(timeout=3.1)
-                    except (ProtocolError, FutureTimeout, FutureCancelled, asyncio.CancelledError):
-                        pending.cancel()
-                        raise AIClientError('current_permission_unavailable') from None
-                    if not work.active or time.monotonic() >= allowed_until:
-                        raise AIClientError('current_permission_expired')
-                    consumed = False
-                    def consume():
-                        nonlocal consumed
-                        if consumed or not work.active or time.monotonic() >= allowed_until:
-                            raise AIClientError('current_permission_expired')
-                        consumed = True
-                    return consume
-                token = CURRENT_MODEL_START.set(start)
-                active_token = CURRENT_EXECUTION_CHECK.set(lambda: work.active and time.monotonic() < deadline)
-                try:
-                    return await finish_thread(partial(self.parser.resume_model, outcome, repository))
-                finally:
-                    CURRENT_MODEL_START.reset(token)
-                    CURRENT_EXECUTION_CHECK.reset(active_token)
-            try:
-                # Cross-scene identity mapping is not assumed; retain trusted ingress scope.
-                user = (work.request.kind, work.request.conversation_id, work.request.user_id)
-                with public_query_access():
-                    repository = self.query_repository()
-                    if replies.needs_regional_catalog(content):
-                        repository = await self.gate.run(replies.regional_view, repository, CURRENT_REGION.get())
-                        if isinstance(repository, replies.PreparedReply):
-                            return repository
-                    before = replies.catalog_version(repository)
-                    outcome = await self.models.run(user, model)
-                    return await render(outcome, repository, before)
-            except (ProtocolError, asyncio.TimeoutError) as exc:
-                code = exc.code if isinstance(exc, ProtocolError) else 'execution_timeout'
-                return replies.PreparedReply('当前 AI 请求较多或等待超时，请稍后重试。', business_status=code)
-        return await render(outcome, repository, before)
+        request = work.request
+        if (work.query_region and content.split(None, 1)[0] in RANKING_HEADS
+                and self.arena_history_path is not None):
+            # Some sources return the shared repository even for a direct query.
+            repository = copy(repository)
+            repository.arena_history = ArenaHistory(
+                self.arena_history_path, enabled=True, clock=self.clock,
+                scope=(request.instance_id, request.app_id, request.platform, request.kind, request.conversation_id),
+                access='authorized' if request.catalog_grant is not None else 'public')
+        if (request.kind == 'group' and request.trigger == 'command'
+                and request.catalog_grant is None and work.query_region is not None):
+            # Only the rendering opportunity is shared. The request, query
+            # snapshot, permission checks and delivery remain per message.
+            scope = (*request.scope.values(), request.gateway_epoch, request.policy,
+                     work.query_region, content)
+            with self.gate.public_render_batch(scope):
+                return await self.gate.prepare(content, repository)
+        return await self.gate.prepare(content, repository)
 
     async def prepare_call(self, work, operation):
         started, outcome = time.perf_counter(), 'error'
@@ -718,7 +634,6 @@ class Backend:
             lookup = partial(cached_resource, self.repository)
         resource_token = CURRENT_PRIVATE_RESOURCE.set(lookup)
         policy_token = CURRENT_POLICY.set(work.request.policy)
-        scope_token = CURRENT_QUERY_SCOPE.set((self.instance_id, self.app_id, work.request.request_id))
         deadline_token = None
         try:
             self.expire()
@@ -751,10 +666,6 @@ class Backend:
                     return
             if work.request.catalog_grant is not None:
                 work.catalog_version = self.catalog_version()
-                # Only a fresh standalone local lookup may select a newly verified
-                # view. Mixed commands and continuations already share a snapshot.
-                work.bind_current_catalog = (work.anchor is None and work.operation is None
-                                             and len(commands) == 1 and replies.is_ai_request(commands[0]))
                 if work.anchor is not None:
                     snapshot = self.conversations.snapshots.get(work.anchor.snapshot_id)
                     if snapshot is None or snapshot.catalog_version != work.catalog_version:
@@ -787,9 +698,7 @@ class Backend:
                         and not (work.operation and work.operation.kind == 'continue')):
                     current = work.anchor.context
                 work.lease = self.contexts.begin(work.key, clear=False) if current is not None else None
-                if work.request.policy.natural_query == 'off' and replies.is_ai_request(commands[0]):
-                    result = replies.PreparedReply('本群已关闭 /查；请使用直接查询指令。')
-                elif current is not None and not continuation_allowed(getattr(current,'origin','unknown')):
+                if current is not None and not continuation_allowed(getattr(current,'origin','unknown')):
                     result = replies.PreparedReply('当前策略不允许继续此前 /查 结果，请重新发送直接查询。')
                 elif current is not None and work.operation and work.operation.kind == 'page':
                     result = self.conversations.page(work.anchor, work.operation.value)
@@ -814,7 +723,7 @@ class Backend:
                     [next(iter(statuses)) if len(statuses) == 1 else 'mixed' if statuses else 'unknown'])
             else:
                 parts, overflow = await self.prepare_call(work,replies.prepare_commands(commands, self.gate, self.query_repository(),
-                    self.parser, self.settings.multi_command_limit,
+                    self.settings.multi_command_limit,
                     observe=lambda outcomes: self.diagnostics.outcomes(work.request.request_id, outcomes),
                     prepare=lambda command: self.prepare_command(work, command),text_limit=text_limit))
                 if overflow:
@@ -884,7 +793,6 @@ class Backend:
             replies.PRIVATE_IMAGE_OUTPUT.reset(image_token)
             CURRENT_PRIVATE_RESOURCE.reset(resource_token)
             CURRENT_POLICY.reset(policy_token)
-            CURRENT_QUERY_SCOPE.reset(scope_token)
             if deadline_token is not None:
                 CURRENT_CONTENT_DEADLINE.reset(deadline_token)
             # Only release a lock this task actually acquired (see acquired flag below).
@@ -1307,7 +1215,8 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
         argument = preference_argument(commands[0]) if not chat and len(commands) == 1 else None
         preference = argument in ('', '重置') or argument in REGION_ALIASES
         return json({'direct_chat': bool(getattr(backend.settings,'chat_engine','legacy')=='agent' and
-            (replies.explicit_chat(body,allow_leading_mentions=personal) or personal and replies.named_chat(body))),
+            (replies.explicit_chat(body, allow_leading_mentions=personal, direct_only=True)
+             or personal and replies.named_chat(body))),
             'recognized': replies.recognizes_message(command_body,allow_leading_mentions=personal) or chat,
             **({'region_preference': True} if preference else {}),
             **({'chat': chat} if 'qq-msg-idx-v1' in backend.reference_profiles else {})})
@@ -1349,7 +1258,6 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
     async def admin_groups(request): return json(backend.admin.groups())
     async def admin_sources(request): return json(backend.admin.sources())
     async def admin_notices(request): return json(backend.admin.notices(dict(request.query)))
-    async def admin_metrics(request): return json(backend.admin.metrics())
     async def proactive_limits(request):
         from ..domain.model_calls import ModelError
         from .chat_jobs import ServiceError
@@ -1523,7 +1431,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                     web.get('/v1/admin/overview', admin_overview), web.get('/v1/admin/requests', admin_requests),
                     web.get('/v1/admin/requests/{rid}', admin_detail), web.get('/v1/admin/groups', admin_groups),
                     web.get('/v1/admin/sources', admin_sources), web.get('/v1/admin/notices', admin_notices),
-                    web.get('/v1/admin/query-metrics', admin_metrics), web.post('/v1/admin/telemetry', admin_telemetry),
+                    web.post('/v1/admin/telemetry', admin_telemetry),
                     web.get('/v1/admin/model', model_settings),web.post('/v1/admin/model', model_settings),
                     web.get('/v1/admin/model/fallback',model_settings),web.post('/v1/admin/model/fallback',model_settings),
                     web.get('/v1/admin/model/proactive/groups/{gid}/limits',proactive_limits),

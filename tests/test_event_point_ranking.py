@@ -362,7 +362,7 @@ class CombinedPointsTests(unittest.TestCase):
             else:
                 self.assertTrue(sheets[0].model['eventPoints'])
         with unittest.mock.patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False):
-            reply = prepare_reply('/查榜线', self.repo, None)
+            reply = prepare_reply('/查榜线', self.repo)
             self.assertEqual(len(reply.pages), 2)
             self.assertTrue(all(p.image for p in reply.pages))
         self.source.boards.reset_mock()
@@ -949,7 +949,7 @@ class CombinedPointsTests(unittest.TestCase):
                             10000: [(-960000, 0), (-1200000, 0)]})
         with patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=True), \
              patch('ournotes_bot.application.replies._capture_ranking', side_effect=ValueError):
-            reply = prepare_reply('/查榜线 PT', self.repo, None)
+            reply = prepare_reply('/查榜线 PT', self.repo)
         self.assertIsNone(reply.image)
         self.assertRegex(reply.text, 'T1　—.*历史.*14:46:40.*15,100 PT')
         self.assertRegex(reply.text, 'T10000　—.*历史.*14:45:40.*0 PT')

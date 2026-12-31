@@ -7,8 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from ournotes_bot.ai_query import AIQueryParser
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Chart, Song, SongRepository
 from ournotes_bot.platforms.qq.qq import PreparedReply, _deliver_reply, _prepare_reply, describe
 from ournotes_bot.sources.yatta import BASE
@@ -18,11 +16,12 @@ class DescribeTests(unittest.TestCase):
     def test_description_keeps_commands_but_hides_natural_language_bodies(self):
         self.assertEqual(describe("/查卡 1"), "/查卡 1")
         self.assertEqual(describe("  查谱面 100001 EXPERT  "), "查谱面 100001 EXPERT")
-        secret = "/问 我的手机号是13800000000"
-        natural = describe(secret)
-        self.assertNotIn("13800000000", natural)
-        self.assertIn("/问", natural)
-        self.assertIn(str(len(secret)), natural)
+        for prefix in ("/问", "/查", "/ask", "/聊"):
+            secret = prefix + " 我的手机号是13800000000"
+            natural = describe(secret)
+            self.assertNotIn("13800000000", natural)
+            self.assertIn("/聊", natural)
+            self.assertIn(str(len(secret)), natural)
         self.assertLessEqual(len(describe("查曲 " + "长" * 200)), 60)
         self.assertEqual(describe(""), "")
 
@@ -39,13 +38,12 @@ class PrepareLoggingTests(unittest.TestCase):
             localized={"title": {"zh": "迷星叫"}},
         )]
         self.repo.metadata = {"cached_at": "test"}
-        self.parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6))
 
     def test_handled_and_ignored_messages_leave_clear_completion_logs(self):
         with self.assertLogs("ournotes_bot.replies", level="INFO") as handled_log, \
              patch("ournotes_bot.application.replies.render_prepared",
                    side_effect=lambda text, *args: PreparedReply(text)):
-            reply = _prepare_reply("/查曲 迷星叫", self.repo, self.parser)
+            reply = _prepare_reply("/查曲 迷星叫", self.repo)
         self.assertIsNotNone(reply)
         handled = "\n".join(handled_log.output)
         self.assertIn("查询完成", handled)
@@ -53,7 +51,7 @@ class PrepareLoggingTests(unittest.TestCase):
         self.assertIn("耗时", handled)
 
         with self.assertLogs("ournotes_bot.replies", level="INFO") as ignored_log:
-            self.assertIsNone(_prepare_reply("今天天气不错", self.repo, self.parser))
+            self.assertIsNone(_prepare_reply("今天天气不错", self.repo))
         self.assertIn("不回复", "\n".join(ignored_log.output))
 
 

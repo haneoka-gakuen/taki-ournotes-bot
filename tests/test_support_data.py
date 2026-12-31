@@ -7,11 +7,10 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
-from ournotes_bot.ai_query import AIQueryParser, UNKNOWN_ENTITY
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
 from ournotes_bot.commands import handle_command, parse_query
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Card, Chart, DataError, Skill, Song, SongRepository
-from ournotes_bot.structured_query import QuerySpec, answer_for, query_page_notice
+from ournotes_bot.structured_query import QuerySpec, answer_for
 from ournotes_bot.sources.yatta import BASE, build_skills, build_support_cards
 
 
@@ -48,7 +47,8 @@ class SupportDataTests(unittest.TestCase):
         self.assertEqual(card.title, "并肩前行")
         self.assertEqual(self.repo.search_support_cards("tmr")[0].id, 7)
         self.assertEqual(parse_query("/查支援卡 tmr 页2"), ("support_cards", "tmr", 2))
-        self.assertIn("并肩前行", handle_command("/查支援卡 tmr", self.repo))
+        with patch("ournotes_bot.sources.yatta.support_card_detail", return_value={}):
+            self.assertIn("并肩前行", handle_command("/查支援卡 tmr", self.repo))
 
         self.repo._save_cache()
         loaded = SongRepository(BASE, self.repo.cache_file)
@@ -142,7 +142,7 @@ class SupportDataTests(unittest.TestCase):
         self.assertIn("LIVE支援 · 支援", support)
         self.assertIn("击奏支援 · 激奏支援", support)
 
-    def test_ask_handles_skill_filters_and_support_cards_locally(self):
+    def test_tools_handle_skill_filters_and_support_cards(self):
         score_skill = build_skills([{
             "type": "liveSkill", "name": ["スコアUP", "Score Up", "分数UP", "得分提升"],
             "description": ["得分提升", "Score rises", "得分提升", "得分提升50%"],
@@ -152,34 +152,25 @@ class SupportDataTests(unittest.TestCase):
             rarity=2, card_type=5, performance=10156, technic=7442, visual=7179, start_at="",
             skill_name="得分提升", full_url="", thumbnail_url="", localized={}, skills=score_skill,
         )]
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6))
-        with patch.object(parser, "_request", side_effect=AssertionError("model should not be called")):
-            skill_answer = parser.answer("/问 得分提升技能的成员卡有哪些", self.repo)
-            support_answer = parser.answer("/问 tmr的支援卡有哪些", self.repo)
-            all_support = parser.answer("/问 支援卡有哪些", self.repo)
+        skill = execute(TOOLS["member_card_search"], {"skill_query": "得分提升"},
+                        "得分提升技能的成员卡有哪些", self.repo)
+        skill_answer = skill.texts[0]
+        support = execute(TOOLS["support_card_search"], {"query": "tmr"}, "tmr的支援卡有哪些", self.repo)
+        support_answer = support.texts[0]
+        all_support = execute(TOOLS["support_card_search"], {}, "支援卡有哪些", self.repo).texts[0]
         self.assertIn("我们现在就在这里", skill_answer)
         self.assertIn("↳ 得分提升", skill_answer)
         self.assertIn("并肩前行", support_answer)
         self.assertIn("并肩前行", all_support)
-        self.assertEqual(parser.spec_for("/问 tmr的支援卡有哪些").intent, "support_card")
-        self.assertIn("我们现在就在这里", parser.answer("/问 Live技能的成员卡", self.repo))
-        self.assertIn("我们现在就在这里", parser.answer("/问 高松灯的得分提升技能的成员卡", self.repo))
-        page_query = "/问 高松灯的得分提升技能的成员卡 页2"
-        self.assertIn("页码超出范围", parser.answer(page_query, self.repo))
-        page_spec = parser.spec_for(page_query)
+        self.assertEqual(support.results[0].spec.intent, "support_card")
+        page = execute(TOOLS["member_card_search"], {"query": "高松灯", "skill_query": "得分提升", "page": 2},
+                       "高松灯的得分提升技能的成员卡 页2", self.repo)
+        self.assertIn("页码超出范围", page.texts[0])
+        page_spec = page.results[0].spec
         self.assertEqual((page_spec.subject.kind, page_spec.subject.value), ("character", "灯"))
         self.assertEqual((page_spec.skill_query, page_spec.page), ("得分提升", 2))
 
-    def test_ask_pagination_and_incomplete_skill_index_are_safe(self):
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6))
-        answer = parser.answer("/问 支援卡有哪些 页2", self.repo)
-        self.assertIn("页码超出范围", answer)
-        self.assertIn("/问 留影卡 页1", answer)
-        self.assertNotIn("页码超出范围", parser.answer("/问 留影卡 页1", self.repo))
-        self.assertEqual(
-            query_page_notice(QuerySpec("support_card", display_name="全部支援卡"), 17, "zh"),
-            "第 1/2 页 · 共 17张\n下一页：/问 支援卡有哪些 页2",
-        )
+    def test_incomplete_skill_index_is_safe(self):
         self.repo.cards = [Card(
             id=1, asset_id=1, title="我们现在就在这里", character="高松灯", band="MyGO!!!!!",
             rarity=2, card_type=5, performance=0, technic=0, visual=0, start_at="",
@@ -199,23 +190,14 @@ class SupportDataTests(unittest.TestCase):
             rarity=2, card_type=5, performance=10156, technic=7442, visual=7179, start_at="",
             skill_name="得分提升", full_url="", thumbnail_url="", localized={}, skills=score_skill,
         )]
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 10)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={
-            "intent": "card", "query": "", "difficulty": "", "level_operator": "", "level": None,
-            "skill_query": "得分提升", "skill_kind": "live",
-        }):
-            self.assertIn("我们现在就在这里", parser.answer("/问 哪些成员卡的技能效果包含得分提升并且是Live技能", self.repo))
-        with patch.object(parser, "_request", return_value={
-            "intent": "card", "query": "", "difficulty": "", "level_operator": "", "level": None,
-            "skill_query": "得分提升", "skill_kind": "",
-        }):
-            self.assertEqual(parser.answer("/问 哪些成员卡有加分效果", self.repo), UNKNOWN_ENTITY)
-        with patch.object(parser, "_request", return_value={
-            "intent": "support_card", "query": "高松灯", "difficulty": "",
-            "level_operator": "", "level": None, "skill_query": "", "skill_kind": "",
-        }):
-            self.assertIn("并肩前行", parser.answer("/问 帮我找高松灯相关的支援内容", self.repo))
+        output = execute(TOOLS["member_card_search"], {"skill_query": "得分提升", "skill_kind": "live"},
+                         "哪些成员卡的技能效果包含得分提升并且是Live技能", self.repo)
+        self.assertIn("我们现在就在这里", output.texts[0])
+        unsupported = execute(TOOLS["member_card_search"], {"skill_query": "得分提升"},
+                              "哪些成员卡有加分效果", self.repo)
+        self.assertIsNone(unsupported.results[0])
+        output = execute(TOOLS["support_card_search"], {"query": "高松灯"}, "帮我找高松灯相关的支援内容", self.repo)
+        self.assertIn("并肩前行", output.texts[0])
 
     def test_refresh_builds_and_persists_member_skill_index(self):
         base_card = Card(
@@ -293,41 +275,31 @@ class SupportDataTests(unittest.TestCase):
             rarity=2, card_type=5, performance=1, technic=1, visual=1,
             start_at="", skill_name="", full_url="", thumbnail_url="",
         )
-        settings = Settings("", "", BASE, self.repo.cache_file, 6,
-                            "test-key", "test-model", "https://ai.example", 50)
+        def search(question, **args):
+            return execute(TOOLS["member_card_search"], args, question, self.repo).results[0]
+
         for keyword in ("持续1秒", "提升50%", "持续1.5秒", "持续１秒"):
             with self.subTest(keyword=keyword):
                 skills = (Skill("liveSkill", "技能", keyword),)
                 self.repo.cards = [replace(card, skills=skills),
                                    replace(card, id=2, title="测试乙", skills=skills),
                                    replace(card, id=50, title="测试丙", skills=skills)]
-                parser = AIQueryParser(settings)
-                plan = {"intent": "card", "query": "", "skill_query": keyword}
-                with patch.object(parser, "_request", return_value=plan):
-                    _, result = parser.answer_with_plan(f"/问 哪些成员卡的技能效果{keyword}", self.repo)
+                result = search(f"哪些成员卡的技能效果{keyword}", skill_query=keyword)
                 self.assertIsNone(result.spec.subject)
                 self.assertEqual([row.id for row in result.cards], [1, 2, 50])
 
         for subject in ("1号卡", "卡牌 ID 1", "card 1", "１号成员卡"):
             with self.subTest(subject=subject):
-                parser = AIQueryParser(settings)
-                plan = {"intent": "card", "query": "1", "skill_query": "持续１秒"}
-                with patch.object(parser, "_request", return_value=plan):
-                    _, result = parser.answer_with_plan(f"/问 请核对{subject}的技能效果是否持续１秒", self.repo)
+                result = search(f"请核对{subject}的技能效果是否持续１秒", query="1", skill_query="持续１秒")
                 self.assertEqual(result.spec.subject.value, 1)
                 self.assertEqual([row.id for row in result.cards], [1])
 
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={
-                "intent": "card", "query": "高松灯", "skill_query": "持续１秒"}):
-            _, result = parser.answer_with_plan("/问 高松灯有哪些成员卡的技能效果持续１秒", self.repo)
+        result = search("高松灯有哪些成员卡的技能效果持续１秒", query="高松灯", skill_query="持续１秒")
         self.assertEqual(result.spec.subject.kind, "character")
         self.assertEqual(len(result.cards), 3)
 
         # A model must not invent an ID from an unmarked number in the effect.
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value=plan):
-            self.assertEqual(parser.answer("/问 哪些成员卡的技能效果持续１秒", self.repo), UNKNOWN_ENTITY)
+        self.assertIsNone(search("哪些成员卡的技能效果持续１秒", query="1", skill_query="持续１秒"))
 
 
 if __name__ == "__main__":

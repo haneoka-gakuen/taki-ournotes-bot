@@ -465,7 +465,7 @@ async function main() {
         ['＠tAkI\u00a0／\ufeff查曲 A\u200bB','／查曲 A\u200bB'],
         ['立希，\u200b'+chart+' EX 镜像 5/6.5/8/5/5',chart+' EX 镜像 5/6.5/8/5/5'],
         ['@立希：\n/查卡 86\n/查留影卡 89','/查卡 86\n/查留影卡 89'],
-        ['@Taki/问 今天有什么活动','/问 今天有什么活动','ask'],
+        ['@Taki/问 今天有什么活动','/问 今天有什么活动','command'],
         ['@Taki /聊 看看 <@peer> 和 @Taki','/聊 看看 <@peer> 和 @Taki'],
       ]
       for(const [index,[content,expected,trigger='command']] of cases.entries()){

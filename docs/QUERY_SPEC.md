@@ -1,28 +1,24 @@
 # 查询规格与入口差异
 
-原始规格基线为 `86075410adf75c65ecece7b7a946dab51571d5a1`；自然语言扩展在 `941de15` 基础上更新，详见 [ON 词法与模型字段](ON_LANGUAGE.md)，面向维护者和后续查询开发。描述代码能力，不表示生产已部署、来源此刻完整或真实模型准确率。固定样例使用合成数据或仓库夹具，不把样例 ID、等级和颜色当成游戏事实。
+本页描述确定性指令及聊天 Agent 的结构化查询。验证使用合成数据和离线模型替身。
 
 ## 入口、结果与证据
 
 各入口的查询条件和完整结果由 [QuerySpec 与 QueryResult](../src/ournotes_bot/structured_query.py) 定义。直接指令不接收页码。结构化查询的页码只改变可见记录。[查询规格回归](../tests/test_query_spec.py)
 
-直接查询和本地问句优先采用本次指定的区服，再看个人主服、群默认服，最后用日服。私聊不读取群设置。日服使用 jp 资料，港澳台、韩、英服共用 intl 资料，各自读取实时活动和榜单。日程按所选区服的时区展示。临时指定区服不改个人选择，续查沿用原结果的区服。
+直接查询优先采用本次指定的区服，再看个人主服、群默认服，最后用日服。私聊不读取群设置。日服使用 jp 资料，港澳台、韩、英服共用 intl 资料，各自读取实时活动和榜单。日程按所选区服的时区展示。临时指定区服不改个人选择，续查沿用原结果的区服。
 
-下表“本地”指有固定语法支持，不承诺任意同义句。“命令转交”指 `/问 查卡 …` 等被 `_DIRECT_COMMAND` 接受的明确命令；不等于自然语言已开放。模型列只描述 `query_capabilities.CAPABILITIES`、`query_validation` 实际暴露的参数，不能把 `card_query` / `song_query` 本地通道当成模型自由字符串入口。
+明确指令无需模型。聊天 Agent 按已有工具合同选择参数，结果由宿主执行和校验。直接指令和模型工具的参数范围可以不同。详见[消息路由与执行](CHAT_AGENT_ARCHITECTURE.md#消息路由与执行)。
 
-| 业务 | 直接入口 | 本地 `/问` | 模型辅助 `/问` | 源码 / 现有测试 |
-|---|---|---|---|---|
-| 歌曲 | `/查曲`，兼容别名见 `commands.ALIASES` | 名称/乐队、等级比较；颜色/激奏专用语法 | `song.search`：单一对象、等级等值/单边界、难度、颜色、激奏组合、页码 | `query/song_query.py`、`song_conditions.py`、`test_song_traits.py` |
-| 谱面 | `/查谱面 歌曲 [难度]` | 歌曲谱面问法及字段短答 | `chart.get`：歌曲、难度 | `structured_query.chart_for`、`test_query_correctness.py`、`test_chart_data.py` |
-| 成员卡 | `/查卡`、`/查角色卡`、`/查卡面 ID` | 角色/乐队/卡、稀有度、技能；显式颜色、分类、多选及 BD | `member_card.search`：对象、多选稀有度/颜色、LIVE/击奏分类、得意标签、技能词/类型、页码 | `query/card_catalog.py`、`test_card_catalog.py`、`test_natural_query_eval.py` |
-| SNAP | `/查留影卡`、`/查支援卡`、`/查snap`、`/查留影卡面 ID` | 角色、稀有度；显式颜色、分类、多选及 EX | `support_card.search`：对象、多选稀有度/颜色、LIVE/击奏分类、页码；不开放任意技能关键词 | 同上，另见 `test_support_data.py` |
-| 活动 | `/查活动`、`event`、`イベント` | 当前/历史/列表/详情固定口语和明确命令转交 | 未注册 | `query/activity_query.py`、`test_info_queries.py` |
-| 一图流 | `/一图流 [区服]` 读取本服当前或最近已开场活动的已发布图片 | 直接指令 | 不调用模型 | `application/activity_infographic.py`、`test_info_command_pipeline.py` |
-| 卡池 | `/查卡池` 默认主服目录，可选当前／最近／历史或按分类、ID、ID 区间、名称查询 | 当前／最近／历史／列表／详情固定口语和中文命令转交 | 原生 `catalog_info(kind=gacha)`，校验原句后转交 | `query/gacha_query.py`、`test_info_command_pipeline.py` |
-| 人物 | `/查角色` | 人物资料/生日/乐队成员固定口语和明确命令转交 | 未注册 | `query/character_query.py`、`test_info_queries.py` |
-| 歌曲榜线 | `/查榜线`、`/榜线` | `parse_natural_cutoff`，含服别/活动/榜单类型/排名 | 保持本地，不调用模型 | `query/event_cutoff_query.py`、`test_cutoff_query_v2.py`、`test_cutoff_archive.py` |
-| 短答/数量 | 相应命令显示资料；短答入口是 `/问` | `parse_field_question` | 无 `field` 模型参数 | `query/field_query.py`、`test_field_queries.py` |
-| 续查 | `/继续`、选择和详情语法 | 平台持有已发送上下文；脱离上下文时代理拒绝 | 不开放自由修改条件 | `query/continuation.py`、`test_continuation.py` |
+| 业务 | 直接入口 | 对应聊天工具 |
+|---|---|---|
+| 歌曲与谱面 | `/查曲`、`/查谱面` | `song_search`、`chart_get` |
+| 成员卡 | `/查卡`、`/查角色卡`、`/查卡面 ID` | `member_card_search` |
+| 留影卡 | `/查留影卡`、`/查支援卡`、`/查snap`、`/查留影卡面 ID` | `support_card_search` |
+| 资料目录 | `/查活动`、`/查卡池`、`/查角色` | `catalog_info` |
+| 歌曲榜线 | `/查榜线`、`/榜线` | `event_cutoff` |
+
+`/一图流 [区服]` 读取已发布的活动图。`/继续`、翻页、选择和详情使用确认送达的查询上下文。
 
 排查空结果时，请区分查询确实没有匹配、对象有歧义和资料缺失。卡牌解析错误目前统一显示为参数无效。
 
@@ -108,22 +104,17 @@
 ## 字段、数量、别名与续查
 
 - `field` 支持等级、Note、颜色、激奏、已收录难度、数量和明确卡牌 ID 的技能。谱面等级、Note 和卡牌技能注明本次使用的主目录。使用 Haneoka 目录时，歌曲颜色和激奏顺序来自本次区服的属性资料。旧主目录继续使用日服属性。歌曲短答要求唯一实体；难度未填返回相应已收录信息，不偷偷选最高难度。`None` 是未获取，零是确知的零；无该难度与歌曲不存在分开处理。
-- 数量语法如 `/问 蓝色的歌曲有多少首`、`/问 SSR成员卡有多少张`，沿用确定性筛选、按实体 ID 去重并使用完整集合。空集合返回零及 `empty`；不完整索引不能伪装为确定零。
+- 数量查询如 `/问 蓝色的歌曲有多少首`、`/问 SSR成员卡有多少张`，沿用确定性筛选、按实体 ID 去重并使用完整集合。空集合返回零及 `empty`；不完整索引不能伪装为确定零。
 - 别名来源：来源多语言名称；`data.CHARACTER_ALIASES` 内置角色简称及艺名等价；`query_aliases.json` 人工映射。`OURNOTES_ALIAS_FILE` 指定替代文件，并非自动覆盖合并。当前人工组为 song、band、character、card、support_card、outside_catalog；即便某一类没有人工昵称，来源名称仍可用于查询。
 - 歌曲、乐队、角色、成员卡和 SNAP 查询按各自的实体类别解析别名。正式名/ID 优先于人工别名。
 - 跨分类同名保留为查询时歧义。目标在当前实体资料中核实，未收录或重名目标不成为有效匹配；不因资料不完整拒绝整份词库。`/数据状态` 显示加载状态及当前资料未确认的字符串目标数量，多服 song ID 列表由服别目录另行核实。
 - 同一查询命中多个对象时需明确指定。颜色、EX 和比较词按当前字段解释。
 - 续查和指令示例见[使用手册](../README.md)。改颜色、移除等级等任意条件修改尚未实现。
-- `/帮助 [主题]`、`/数据状态`、语言设置及调试/额度入口属于发现和诊断；兼容英文/日文命令见 `commands`，不要把 `UNAVAILABLE_COMMANDS`（预测、英文 gacha 等）列成业务已支持功能。多命令按换行拆分；平台权限、排队和发送结果属于交付层。
+- `/帮助 [主题]`、`/数据状态`、语言设置及调试入口属于发现和诊断；兼容英文/日文命令见 `commands`，不要把 `UNAVAILABLE_COMMANDS`（预测、英文 gacha 等）列成业务已支持功能。多命令按换行拆分；平台权限、排队和发送结果属于交付层。
 
-## 固定样例、缺口和后续顺序
+## 固定样例
 
-可执行样例使用合成快照，逐项比较查询条件、完整结果、缺失字段与模型调用次数。[查询规格测试](../tests/test_query_spec.py) · [口语条件测试](../tests/test_on_language.py)
-
-1. 本地统计、缓存重执行状态和后台刷新日志已在独立 PR 修正；旧 `local_success` 不能直接评价解析准确率。
-2. 完整目标反查别名仍未实现。
-3. 本轮已扩展有界口语和模型类型字段，见 [ON 词法](ON_LANGUAGE.md)；别名补充独立交付，新范围/排除语义另立任务。
-4. 静态 release 判变和分段耗时另做；保持实时榜线采样、现有图像与发送契约。
+[直接指令](../tests/test_query_spec.py) · [条件解析](../tests/test_on_language.py) · [工具参数校验](../tests/test_chat_tool_validation.py)
 
 复现：按 [开发指南](DEV_GUIDE.md#开发与验证命令) 使用临时数据运行上述 unittest 文件，禁止真实模型和 QQ 连接。文档的支持结论必须有源码或固定样例依据；运行记录另绑定实际提交，不把本页当生产状态。
 

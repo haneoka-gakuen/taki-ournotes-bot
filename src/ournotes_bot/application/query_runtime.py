@@ -1,41 +1,14 @@
 # L3: Current-view query and deterministic detail orchestration; no chat runtime.
-# Input: Backend-owned work, captured context, parser and query gate.
+# Input: Backend-owned work, captured context and query gate.
 # Output: PreparedReply; preserves expiry/evidence checks before and after source IO.
 # Effects: Bounded source reads/rendering, no model client, knowledge writer or QQ.
 import time
-from functools import partial
 
 from ..data import DataError
 from ..domain.regions import CURRENT_REGION
-from ..domain.query_cancellation import music_deadline
 from ..domain.model_calls import ModelError, require
 from .backend_protocol import ProtocolError
 from . import replies
-
-
-async def run_local_parser(backend, work, content, repository):
-    token = music_deadline.set(work.content_deadline)
-    try:
-        return await backend.gate.run(backend.parser.prepare_native_local, content, repository)
-    finally:
-        music_deadline.reset(token)
-
-
-def _public_song_query(content):
-    """Recognize only complete public filters, never entity or release-date lookups."""
-    from ..query.song_selection import parse_selection
-    from ..query.song_metrics import parse_meta_question
-    from ..domain.meta_query import MetaError
-    question = replies.query_text(content)
-    selection = parse_selection(question)
-    if selection is not None:
-        return selection.goal != 'latest'
-    if '《' in question or replies.meta_question_text(question) is None:
-        return False
-    try:
-        return parse_meta_question(question, None, named_songs=False) is not None
-    except MetaError:
-        return False
 
 
 def confirmed_page(backend, work):
@@ -78,20 +51,13 @@ class QueryRuntime:
         confirmed_page(self.backend, work)
         return tuple(getattr(work.anchor.context, 'evidence', ()))
 
-    async def current_repository(self, work=None, *, content=None):
+    async def current_repository(self):
         try:
             owner = self.backend.query_repository()
-            independent = (content and getattr(owner, 'data_source', None) == 'haneoka'
-                           and _public_song_query(content))
-            view = owner if independent else await self.backend.gate.run(owner.current_query_view)
+            view = await self.backend.gate.run(owner.current_query_view)
             require(not isinstance(view, replies.PreparedReply), 'query_busy')
-            if work is not None and work.bind_current_catalog:
-                # Pin what the local parser will actually read, before parsing or
-                # rendering. A later owner change still fails Backend.live().
-                work.catalog_version = self.backend.catalog_version(view)
-                work.bind_current_catalog = False
             region = CURRENT_REGION.get()
-            if not independent and region.catalog != 'jp' and (content is None or replies.needs_regional_catalog(content)):
+            if region.catalog != 'jp':
                 view = await self.backend.gate.run(replies.regional_view, view, region)
                 require(not isinstance(view, replies.PreparedReply), 'source_unavailable')
             return view
@@ -108,18 +74,3 @@ class QueryRuntime:
             return await self.backend.gate.prepare_followup(context, operation, repository)
         except (ModelError, ProtocolError) as exc:
             return failure(exc.code if isinstance(exc, ProtocolError) else str(exc))
-
-    async def prepare(self, work, content):
-        try:
-            leases = self.evidence(work)
-            self.check(work, work.content_deadline, leases)
-            repository = await self.current_repository(work, content=content)
-            self.check(work, work.content_deadline, leases)
-            outcome = await run_local_parser(self.backend, work, content, repository)
-            if isinstance(outcome, replies.PreparedReply):
-                return outcome
-            self.check(work, work.content_deadline, leases)
-            return await self.backend.gate.run(partial(replies.prepare_reply, log_content=False, outcome=outcome),
-                                               content, repository, self.backend.parser)
-        except (ModelError, ProtocolError) as exc:
-            return query_failure(exc.code if isinstance(exc, ProtocolError) else str(exc))

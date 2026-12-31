@@ -78,7 +78,6 @@ def serve(args):
     from ournotes_bot.query import continuation
     from ournotes_bot.rendering import image_output
     from ournotes_bot.data import SongRepository
-    from ournotes_bot.ai_query import AIQueryParser
     from ournotes_bot.config import Settings
 
     def network_guard(event, values):
@@ -116,8 +115,7 @@ def serve(args):
     source.saved = snapshot
     repo = SongRepository('', state / 'legacy.json', data_source='haneoka', chart_source='moenotes')
     repo._catalog_repository = source
-    settings = Settings('', '', '', state / 'legacy.json', 6, data_source='haneoka',
-                        ai_metrics_file=state/'metrics.json', ai_quota_file=state/'quota.json')
+    settings = Settings('', '', '', state / 'legacy.json', 6, data_source='haneoka')
     chart = {'events': {'bpm': [{'t': 0, 'bpm': 160}], 'sig': [{'t': 0, 'sig': [4, 4]}]},
              'notes': [{'t': i*240, 'pos': (i % 4)*6, 'size': 6} for i in range(128)]}
     artwork = {}
@@ -151,7 +149,7 @@ def serve(args):
         stack.enter_context(patch.object(replies, 'render_prepared', measured('render_encode', replies.render_prepared)))
         stack.enter_context(patch.object(image_output, 'encode_image_result', measured('encode', image_output.encode_image_result)))
         repo.load()
-        backend = Backend(repo, AIQueryParser(settings), settings, instance_id=INSTANCE, app_id=APP,
+        backend = Backend(repo, settings, instance_id=INSTANCE, app_id=APP,
                           ledger_path=state/'delivery.sqlite3')
         acquire = backend.gate._workers.acquire
         async def acquire_worker():
@@ -265,7 +263,7 @@ if __name__ == '__main__':
     parser.add_argument('--runs', type=int, choices=range(1, 6), default=3)
     parser.add_argument('--requests', type=int, choices=range(4, 49), default=8)
     parser.add_argument('--concurrency', choices=('1', '2', '4', '1,2,4'), default='1,2,4')
-    parser.add_argument('--scenarios', default='light,hot,cold,chart,mixed,ask-mixed')
+    parser.add_argument('--scenarios', default='light,hot,cold,chart,mixed')
     parser.add_argument('--serve', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--port', type=int, default=0, help=argparse.SUPPRESS)
     options = parser.parse_args()

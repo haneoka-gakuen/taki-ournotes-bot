@@ -85,6 +85,10 @@ def parse_operation(content: str) -> Operation | None:
     if match:
         value = match[1].strip().upper()
         value = {"简单": "EASY", "普通": "NORMAL", "困难": "HARD", "专家": "EXPERT"}.get(value, value)
+        # An attached suffix is a shorthand only for a known difficulty.
+        # Otherwise a question such as “/问 难度最高的歌” belongs to chat.
+        if value not in DIFFS and re.match(r"^难度\S", text):
+            return None
         return Operation("difficulty", DIFFS.get(value, ""))
     if re.match(r"^(?:选|难度)(?:\s|$)", text):
         return Operation("invalid")

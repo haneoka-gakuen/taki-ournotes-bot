@@ -3,12 +3,11 @@ TRANSPORT_PROTOCOL = {'major': 2, 'minor': 2}
 CODE_FILES = ('backend.py', 'backend_protocol.py', 'delivery_ledger.py', 'replies.py',
               'backend_bootstrap.py', 'runtime_tasks.py', 'notice_gateway.py', 'notice_reports.py',
               'data_owner.py', 'backend_sources.py', 'admin.py', 'diagnostics.py', 'operations.py', 'operations_sources.py', 'operations_runtime.py',
-              '../ai_query.py', '../natural_query/query_metrics.py', '../natural_query/query_agent.py',
               '../domain/query_policy.py', '../query/continuation.py', 'model_execution.py', 'conversation_state.py',
               'knowledge_service.py', 'knowledge_cli.py', '../domain/knowledge.py',
               '../sources/knowledge_files.py', '../sources/knowledge_embeddings.py', '../query/knowledge_retrieval.py')
 CODE_FILES += ('model_runtime.py', 'persona.py', 'model_config.py', 'model_admin.py', 'usage_ledger.py', '../domain/model_calls.py',
-               '../sources/model_provider.py', '../natural_query/native_tools.py', 'site_lookup.py', '../sources/haneoka/notices.py')
+               '../sources/model_provider.py', 'chat_native_tools.py', 'site_lookup.py', '../sources/haneoka/notices.py')
 CODE_FILES += ('chat_agent.py','chat_context.py','chat_store.py','../domain/chat.py')
 CODE_FILES += ('chat_capabilities.py',)
 CODE_FILES += ('story_service.py','story_cli.py','../domain/story.py','../sources/story_files.py','../query/story_retrieval.py')
@@ -18,7 +17,7 @@ CODE_FILES += ('chat_jobs.py','proactive_chat.py')
 CODE_FILES += ('chat_proactive_runtime.py',)
 CODE_FILES += ('chat_followup.py',)
 CODE_FILES += ('chat_tasks.py','chat_recovery.py')
-CODE_FILES += ('../natural_query/query_validation.py',)
+CODE_FILES += ('chat_catalog_arguments.py', 'chat_tool_validation.py', 'chat_catalog_evidence.py')
 
 CODE_FILES += ('../query/entity_lexicon.py', 'chat_topics.py', 'site_guide.py')
 
@@ -28,8 +27,7 @@ QUERY_CODE_FILES = (
     'backend.py', 'backend_protocol.py', 'delivery_ledger.py', 'replies.py',
     'backend_bootstrap.py', 'runtime_tasks.py', 'data_owner.py', 'backend_sources.py',
     'admin.py', 'diagnostics.py', 'operations.py', 'operations_sources.py', 'operations_runtime.py',
-    '../natural_query/parser.py', '../natural_query/query_agent.py', '../natural_query/query_metrics.py',
-    '../natural_query/query_validation.py', '../domain/query_policy.py', '../domain/query_context.py',
+    '../domain/query_policy.py', '../domain/query_context.py',
     '../domain/knowledge.py', '../domain/model_calls.py', '../query/continuation.py',
     '../query/entity_lexicon.py', 'model_execution.py', 'conversation_state.py', 'query_runtime.py',
 )
@@ -52,7 +50,7 @@ QUERY_CODE_FILES += ('../domain/regions.py', '../commands.py')
 CODE_FILES += ('../domain/regions.py', '../commands.py')
 QUERY_CODE_FILES += HANEOKA_ACCESS_FILES
 CODE_FILES += HANEOKA_ACCESS_FILES
-CODE_FILES += ('../natural_query/parser.py', '../domain/query_context.py', 'query_runtime.py', 'personal_runtime.py')
+CODE_FILES += ('../domain/query_context.py', 'query_runtime.py', 'personal_runtime.py')
 CODE_FILES += ('recovery_entry.py',)
 CODE_FILES += ('guide_directory.py', 'guide_reader.py')
 CODE_FILES += ('activity_infographic.py', '../domain/activity_infographic.py',

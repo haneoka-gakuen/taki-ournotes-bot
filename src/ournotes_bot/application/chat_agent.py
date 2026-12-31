@@ -26,8 +26,8 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from ..natural_query.native_tools import TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
-from ..natural_query.query_validation import EntityEvidence
+from .chat_native_tools import TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import execute_activity
 from ..query.continuation import catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
@@ -42,7 +42,7 @@ from ..sources.errors import ChartDataError
 from ..data import DataError
 from .runtime_tasks import finish_thread, run_reads
 from .knowledge_service import baseline_scopes, baseline_version_context, evidence_version
-from .site_lookup import SKILL_VIEWS, SiteLookup
+from .site_lookup import SiteLookup
 from .notice_deadline import continued_notice_deadline, deadline_followup, quoted_notice_deadline, quoted_notice_end
 from .chat_context import ChatContext
 from .guide_reader import GuideLookup
@@ -1109,30 +1109,6 @@ def validate_chat_call(call,registry):
     return tool,args
 
 
-def chat_tools():
-    tools={name:tool for name,tool in TOOLS.items()
-           if tool.kind not in ('social','conversation','clarification','gap','visible')}
-    for name,desc in (
-        ('song_metrics','全库乐曲指标筛选/排序。'),
-        ('member_card_search','按条件筛选或查成员卡详情。'),
-        ('support_card_search','按条件筛选或查留影卡详情。'),
-        ('song_search','按条件筛选歌曲。'),
-    ):
-        if name in tools:
-            tools[name]=replace(tools[name],description=desc)
-    tools['site_search']=replace(tools['site_search'],description=(
-        '仅查 Haneoka 游戏目录和游戏公告（日服与国际服，支持多词、别名和关联，gachas/events 可用 query="当前"/"最近"）。公告默认正文，索引用 index。'))
-    site_read=tools['site_read']
-    tools['site_read']=replace(site_read,
-        schema=obj({**site_read.schema['properties'],'offset':{'type':'integer','minimum':0,'maximum':100000},
-                    'skill_view':{'type':'string','enum':list(SKILL_VIEWS)}},site_read.schema['required']),
-        description='读本轮 handle。卡牌 skill_view 选 text 各级说明、mechanics 触发条件、none 不读技能，默认 all。卡池含概率/点数/SP，长公告用 offset。')
-    tool=tools['knowledge_search']
-    tools[tool.name]=replace(tool,schema=obj({**tool.schema['properties'],'query':string(120)},tool.schema['required']),
-        description='查已审核 ON 规则。query 留对象与赛季；未指定服 jp，跨服对照 common；追问可用 followup=true。')
-    return tools
-
-
 def _guide_read_allowed(question):
     return not web_excluded(question) and not re.search(
         r'不用\s*(?:haneoka|羽丘|攻略|[机機]制解析|guides?)|'
@@ -1184,7 +1160,7 @@ class ChatAgent:
         self.store.recover_service_receipts(runtime.backend.ledger)
         self.context=ChatContext(store=self.store)
         self.configure_limits(getattr(runtime.admin,'turn_limits',turn_defaults()))
-        self.tools=chat_tools()
+        self.tools=dict(TOOLS)
         self.audit_failures=0
         self.knowledge_scopes={}
         self.site_topics = {}
@@ -5273,13 +5249,13 @@ class ChatAgent:
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
             if tool_trace is not None and str(exc) in (
-                    'query_server_mismatch','query_date_mismatch','query_version_mismatch',
+                    'query_server_mismatch','query_server_unsupported','query_date_mismatch','query_version_mismatch',
                     'knowledge_scope_ambiguous','query_difficulty_mismatch'):
                 tool_trace.reject(str(exc))
-            if str(exc)=='query_server_mismatch':
+            if str(exc) in ('query_server_mismatch','query_server_unsupported'):
                 # Reject the mismatched read before IO; let this chat turn ask
                 # for clarification or explain already delivered material.
-                return {'status':'query_server_mismatch','retryable':False,
+                return {'status':str(exc),'retryable':False,
                         'data':'工具参数的区服与本轮已确认范围不一致，这次读取没有执行。请依据当前对话说明或向用户澄清，不猜区服、不把它当作用户主动查询失败。'},leases
             if tool.kind=='site' and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 # A site search cannot express an explicit rules date/version.

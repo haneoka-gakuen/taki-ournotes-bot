@@ -4,7 +4,7 @@
 # Pos: Query / Deterministic 的歌曲颜色、激奏顺序与等级条件执行；见 L2-2.md。
 # Effects/Dependencies: 读取当前仓库与已关联 traits，不刷新来源；名称解析经 commands 可读本地别名 JSON，保留对根入口的函数内引用。
 
-"""Deterministic song color/mission filtering shared by commands and /问."""
+"""Deterministic song color/mission filtering shared by commands and chat tools."""
 from __future__ import annotations
 
 import re
@@ -198,35 +198,3 @@ def execute(request, repository, page=1, *, direct_song_keywords=False, release=
     return SongAnswer(request, () if suggestion_limit else tuple(matches), page, warning, unavailable=unavailable,
                       missing_count=unknown, suggestions=song_suggestions(matches, suggestion_limit),
                       suggestion_limit=suggestion_limit, direct=direct_song_keywords or bool(request.ids), date_label=date_label)
-
-
-def local_query(query, repository=None):
-    """Translate a small, bounded Chinese grammar, rejecting leftover conditions."""
-    if not MARKER.search(query) or re.search(r"卡|SNAP|推荐|攻略|排行|分数表|效率|谱面", query, re.I):
-        return None
-    text = unicodedata.normalize("NFKC", query).strip()
-    text = re.sub(r"(?:哪些歌曲?|歌曲?)是(?=纯|混合)", " ", text)
-    text = re.sub(r"(?:激奏|击奏)(?:类型|顺序)?(?:是|为|=|:)?\s*", "激奏=", text)
-    text = re.sub(r"(?:带有|包含|带)(JUST|COMBO|LUCK)(?:激奏=)?", r"激奏=\1", text, flags=re.I)
-    text = re.sub(r"(?<![=A-Za-z])(纯(?:JUST|COMBO|LUCK))", r"激奏=\1", text, flags=re.I)
-    text = re.sub(r"混合激奏=", "激奏=混合", text)
-    text = re.sub(r"(\d+(?:\.\d+)?)级(?:及)?以下", r" lv<=\1 ", text)
-    text = re.sub(r"(\d+(?:\.\d+)?)级(?:及)?以上", r" lv>=\1 ", text)
-    text = re.sub(r"(\d+(?:\.\d+)?)级", r" lv=\1 ", text)
-    text = re.sub(r"^(?:请|帮我|查一下|查询|查找|找一下|找|查|看看|看)\s*", "", text)
-    text = re.sub(r"有哪些|有哪几首|哪些|所有|全部|歌曲|歌|的|[?？。]", " ", text)
-    # Boundaries permit Chinese band/color adjacency without touching arbitrary titles.
-    text = re.sub(r"([红蓝绿黄紫黑白橙青灰]色)", r" \1 ", text)
-    text = re.sub(r"([红蓝绿黄紫黑白橙青灰]色)\s*(?:或|和)\s*([红蓝绿黄紫黑白橙青灰]色)", r"\1/\2", text)
-    from ..commands import _split_page
-    text, page = _split_page(text.strip())
-    if not 1 <= page <= 100:
-        return "页码应在 1～100 之间。"
-    try:
-        request = parse_filter(text, repository)
-        if request is None:
-            return HELP
-        from ..structured_query import QuerySpec
-        return QuerySpec("song", page=page, song_query=request.query)
-    except ValueError as exc:
-        return str(exc)

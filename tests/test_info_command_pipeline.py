@@ -11,7 +11,7 @@ from ournotes_bot.data import SongRepository
 from ournotes_bot.platforms.qq.qq import (
     DeliveryCursor, _deliver_reply, _expand_replies, _prepare_followup, _prepare_reply,
 )
-from ournotes_bot.query.contracts.info import InfoAnswer, InfoRow, InfoSchedule, InfoView, info_text
+from ournotes_bot.query.contracts.info import InfoAnswer, InfoRow, InfoView, info_text
 from ournotes_bot.query.continuation import parse_operation
 from ournotes_bot.rendering.info_layout import InfoPage
 
@@ -335,15 +335,15 @@ class InfographicPipelineTests(unittest.TestCase):
             tasks.refresh_activity_infographic.assert_called_once_with(rebuild=True)
             token = CURRENT_REGION.set(REGIONS['kr'])
             try:
-                korea = prepare_reply('/一图流', None, None)
+                korea = prepare_reply('/一图流', None)
                 self.assertIn(b'kr', korea.image)
-                self.assertIn(b'tw', prepare_reply('/一图流 港服', None, None).image)
-                english = prepare_reply('/一图流 en', None, None)
+                self.assertIn(b'tw', prepare_reply('/一图流 港服', None).image)
+                english = prepare_reply('/一图流 en', None)
                 self.assertIn(b'en', english.image)
                 self.assertIn('preview', english.infographic_name)
-                self.assertIsNone(prepare_reply('/一图流 日服', None, None).image)
-                self.assertEqual(prepare_reply('/一图流', None, None).image, korea.image)
-                self.assertEqual(prepare_reply('/一图流 hk kr', None, None).business_status, 'invalid_arguments')
+                self.assertIsNone(prepare_reply('/一图流 日服', None).image)
+                self.assertEqual(prepare_reply('/一图流', None).image, korea.image)
+                self.assertEqual(prepare_reply('/一图流 hk kr', None).business_status, 'invalid_arguments')
                 worker.store.remember_delivery('group', 'hash', english.infographic_name, english.image)
                 self.assertEqual(worker.store.delivered_image('group', 'hash'), english.image)
                 self.assertIsNone(worker.store.delivered_image('other', 'hash'))
@@ -352,9 +352,9 @@ class InfographicPipelineTests(unittest.TestCase):
                 source.capture.side_effect = None
                 source.capture.return_value = InfographicData({}, None, (), None, {'server': 'intl'}, {})
                 self.assertEqual(worker.refresh(server='en', rebuild=True)['code'], 'ready')
-                self.assertNotIn('preview', prepare_reply('/一图流 en', None, None).infographic_name)
+                self.assertNotIn('preview', prepare_reply('/一图流 en', None).infographic_name)
                 worker.stores['kr'].manifest.write_bytes(worker.stores['tw'].manifest.read_bytes())
-                self.assertIsNone(prepare_reply('/一图流', None, None).image)
+                self.assertIsNone(prepare_reply('/一图流', None).image)
             finally:
                 CURRENT_REGION.reset(token)
 
@@ -557,18 +557,18 @@ class InfographicPipelineTests(unittest.TestCase):
             self.assertTrue(recognizes_message('/一图流'))
             with self.assertRaises(ChartDataError):
                 worker.refresh()
-            pending = prepare_reply('/一图流', None, None)
+            pending = prepare_reply('/一图流', None)
             self.assertEqual(pending.business_status, 'pending')
             self.assertEqual(worker.refresh()['code'], 'ready')
             self.assertEqual(worker.refresh()['code'], 'cached')
             self.assertEqual(source.capture.call_count, 2)
-            self.assertEqual(prepare_reply('／一图流', None, None).image, jpg)
-            self.assertEqual(prepare_reply('/一图流 jp', None, None).image, jpg)
-            other = prepare_reply('/一图流 港服', None, None)
+            self.assertEqual(prepare_reply('／一图流', None).image, jpg)
+            self.assertEqual(prepare_reply('/一图流 jp', None).image, jpg)
+            other = prepare_reply('/一图流 港服', None)
             self.assertIsNone(other.image)
             self.assertEqual(other.business_status, 'pending')
             self.assertIn('港澳台服', other.text)
-            self.assertEqual(prepare_reply('/一图流 jp 1', None, None).business_status, 'invalid_arguments')
+            self.assertEqual(prepare_reply('/一图流 jp 1', None).business_status, 'invalid_arguments')
             self.assertEqual(source.capture.call_count, 2)
             self.assertEqual(worker.store.lookup(now=(now+61_000)/1000)[0], '日服 · 《测试活动》 · 已结束')
             render.assert_called_once()
@@ -578,13 +578,13 @@ class InfographicPipelineTests(unittest.TestCase):
             source.capture.side_effect = ChartDataError('rebuild failed')
             with self.assertRaises(ChartDataError):
                 restarted.refresh(rebuild=True)
-            self.assertEqual(prepare_reply('/一图流', None, None).image, jpg)
+            self.assertEqual(prepare_reply('/一图流', None).image, jpg)
 
             live.event.return_value = SimpleNamespace(**{**vars(event), 'event_id': '6', 'start_ms': now-1000})
             with self.assertRaises(ChartDataError):
                 restarted.refresh()
-            self.assertIsNone(prepare_reply('/一图流', None, None).image)
-            self.assertEqual(prepare_reply('/一图流', None, None).business_status, 'pending')
+            self.assertIsNone(prepare_reply('/一图流', None).image)
+            self.assertEqual(prepare_reply('/一图流', None).business_status, 'pending')
 
 
 class InfoCommandPipelineTests(unittest.TestCase):
@@ -592,7 +592,6 @@ class InfoCommandPipelineTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = SongRepository('', Path(self.tmp.name) / 'cache.json', data_source='haneoka')
-        self.parser = Mock()
         self.views = (InfoView('资料详情', rows=(InfoRow('同一份已捕获资料', ('正文',)),)),)
         self.answer = InfoAnswer(info_text(self.views), views=self.views)
         assets = patch('ournotes_bot.sources.haneoka.game_assets.asset_bytes', return_value=None)
@@ -601,7 +600,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
 
     def test_explicit_server_with_no_international_snapshot_never_uses_jp(self):
         with patch('ournotes_bot.query.activity_query.execute_activity') as execute:
-            reply = _prepare_reply('/查活动 hk', self.repo, self.parser)
+            reply = _prepare_reply('/查活动 hk', self.repo)
             self.assertEqual(reply.business_status, 'data_unavailable')
             self.assertIsNone(reply.image)
             self.assertIn('港澳台服', reply.text)
@@ -621,7 +620,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
                  patch(f'ournotes_bot.query.{module}.{function}', return_value=self.answer) as execute, \
                  patch('ournotes_bot.rendering.info_layout.render_info',
                        return_value=(InfoPage(self.answer.text, b'image'),)) as render:
-                reply = _prepare_reply(command, self.repo, self.parser)
+                reply = _prepare_reply(command, self.repo)
                 self.assertEqual(reply.text, self.answer.text)
                 self.assertEqual(reply.image, b'image')
                 execute.assert_called_once()
@@ -629,61 +628,13 @@ class InfoCommandPipelineTests(unittest.TestCase):
                 if command == '/查活动 hk':
                     selected.assert_called_once()
                     self.assertEqual(selected.call_args.args[0].code, 'tw')
-        self.assertFalse(self.parser.mock_calls)
-
-    def test_local_questions_reach_real_reply_pipeline_without_model(self):
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.config import Settings
-        parser = AIQueryParser(Settings('', '', '', self.repo.cache_file, 6, 'fixture-key'))
-        for question, module, function in (
-            ('/问 高松灯的生日是什么', 'character_query', 'execute_character'),
-            ('/问 当前的卡池有哪些', 'gacha_query', 'execute_gacha'),
-            ('/查 JP当前卡池有哪些', 'gacha_query', 'execute_gacha'),
-            ('/问 历史活动有哪些', 'activity_query', 'execute_activity'),
-            ('/问 本期卡池什么时候结束呢', 'gacha_query', 'execute_gacha'),
-            ('/问 这期活动详情', 'activity_query', 'execute_activity'),
-            ('/问 本期卡池啥时候结束', 'gacha_query', 'execute_gacha'),
-            ('/查 MyGO竞技场人数', 'public_queries', 'execute_arena'),
-            ('/查 MyGO 激奏舞台 排期', 'public_queries', 'execute_arena'),
-            ('/查 MyGO激奏榜线 T100多少', 'public_queries', 'execute_arena'),
-            ('/问 MyGO激奏榜线多少分', 'public_queries', 'execute_arena'),
-            ('/ask /查激奏榜线 MyGO T100', 'public_queries', 'execute_arena'),
-            ('/查 本期活动奖励', 'activity_query', 'execute_activity'),
-        ):
-            with self.subTest(question=question), \
-                 patch(f'ournotes_bot.query.{module}.{function}', return_value=self.answer) as execute, \
-                 patch('ournotes_bot.rendering.info_layout.render_info', return_value=(InfoPage(self.answer.text, b'image'),)) as render, \
-                 patch.object(parser, '_request', side_effect=AssertionError('model called')), \
-                 patch.object(parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-                reply = _prepare_reply(question, self.repo, parser)
-                self.assertEqual(reply.image, b'image')
-                self.assertEqual(reply.text, self.answer.text)
-                execute.assert_called_once()
-                self.assertIs(render.call_args.args[0], self.answer)
-
-        from ournotes_bot.domain.watch_records import WatchAnswer
-        population = WatchAnswer('kr', True, 'periods', title='参赛人数')
-        with patch('ournotes_bot.query.player_watch.execute_watch', return_value=population) as execute, \
-             patch('ournotes_bot.application.watch_reply.render_watch',
-                   return_value=((population.text, b'image'),)) as render, \
-             patch.object(parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            reply = _prepare_reply('/问 韩服MyGO激奏榜线人数', self.repo, parser)
-            self.assertEqual((reply.image, reply.text), (b'image', population.text))
-            execute.assert_called_once()
-            self.assertEqual(execute.call_args.kwargs['action'], '人数')
-            self.assertIn('韩服', execute.call_args.args[0])
-            self.assertIs(render.call_args.args[0], population)
 
     def test_local_ranking_commands_keep_region_and_joined_arguments(self):
         from contextlib import nullcontext
-        from ournotes_bot.config import Settings
         from ournotes_bot.domain.public_queries import PublicQueryError
         from ournotes_bot.domain.regions import CURRENT_REGION, REGIONS
-        from ournotes_bot.natural_query.parser import LocalQueryParser
         from ournotes_bot.query.event_cutoff_query import CutoffAnswer, SourceError, parse_cutoff
 
-        parser = LocalQueryParser(Settings('', '', '', self.repo.cache_file, 6, ''))
         self.repo.event_cutoffs = SimpleNamespace(
             foreground=nullcontext, deadline=lambda: time.monotonic() + 1,
             player_observations=SimpleNamespace(events=lambda region, deadline: ()),
@@ -692,45 +643,24 @@ class InfoCommandPipelineTests(unittest.TestCase):
             arena=Mock(side_effect=PublicQueryError('not_found', '没有赛季资料')))
         self.addCleanup(CURRENT_REGION.reset, CURRENT_REGION.set(REGIONS['kr']))
         for question, region, arena, mode in (
-                ('/问 查榜线 查岗 T10', 'kr', False, 'main'),
-                ('/问 /查榜线查岗T10 记录', 'kr', False, 'records'),
-                ('/查 榜線 查崗T10 id7 历史', 'kr', False, 'history'),
-                ('/问 查激奏榜线 查岗 MyGO T10', 'kr', True, 'main'),
-                ('/ask 查激奏榜线查岗T10 国际服', 'tw', True, 'main')):
+                ('/查榜线 查岗 T10', 'kr', False, 'main'),
+                ('/查榜线查岗T10 记录', 'kr', False, 'records'),
+                ('/榜線 查崗T10 id7 历史', 'kr', False, 'history'),
+                ('/查激奏榜线 查岗 MyGO T10', 'kr', True, 'main'),
+                ('/查激奏榜线查岗T10 国际服', 'tw', True, 'main')):
             with self.subTest(question=question):
-                result = parser.prepare_local(question, self.repo).result
+                result = resolve_command(question, self.repo)
                 self.assertEqual((result.watch.region, result.watch.arena, result.watch.mode),
                                  (region, arena, mode))
-        with patch('ournotes_bot.structured_query.execute_cutoff',
+        with patch('ournotes_bot.commands.execute_cutoff',
                    side_effect=lambda request, repo: CutoffAnswer(request, message='无观测')):
             for text in ('查榜线11月', '查榜線T10', '榜线英服T10'):
                 with self.subTest(text=text):
-                    result = parser.prepare_local('/问 ' + text, self.repo).result
+                    result = resolve_command('/' + text, self.repo)
                     self.assertEqual(result.cutoff.request, parse_cutoff(text))
-        result = parser.prepare_local('/问 查激奏榜线MyGOT10', self.repo).result
+        result = resolve_command('/查激奏榜线MyGOT10', self.repo)
         self.assertEqual(result.info.text, '没有赛季资料')
         self.repo.public_queries.arena.assert_called_with('kr')
-
-    def test_local_ranking_statuses_preserve_available_standings(self):
-        from ournotes_bot.config import Settings
-        from ournotes_bot.natural_query.parser import LocalQueryParser
-        from ournotes_bot.query.event_cutoff_query import CutoffAnswer
-
-        parser = LocalQueryParser(Settings('', '', '', self.repo.cache_file, 6, ''))
-        for status, views, expected in (('partial', self.views, 'success'),
-                                        ('no_history', self.views, 'success'),
-                                        ('no_history', (), 'empty')):
-            answer = InfoAnswer('部分档位已有数据' if views else '暂无历史', status, views)
-            with self.subTest(status=status, expected=expected), \
-                 patch('ournotes_bot.query.public_queries.execute_arena', return_value=answer):
-                outcome = parser.prepare_local('/问 查激奏榜线MyGO', self.repo)
-                self.assertEqual(outcome.code.value, expected)
-                self.assertIs(outcome.result.info, answer)
-        with patch('ournotes_bot.structured_query.execute_cutoff',
-                   side_effect=lambda request, repo: CutoffAnswer(request, message='无匹配记录', status='not_found')):
-            outcome = parser.prepare_local('/问 查榜线11月', self.repo)
-            self.assertEqual(outcome.code.value, 'unknown_entity')
-            self.assertEqual(outcome.text, '无匹配记录')
 
     def test_help_for_watch_uses_the_parent_guide(self):
         for head in ('查榜线', '查激奏榜线'):
@@ -740,53 +670,16 @@ class InfoCommandPipelineTests(unittest.TestCase):
                 self.assertEqual(handle_command('/帮助 ' + head + ' 查岗', self.repo), guide)
         self.assertEqual(handle_command('/帮助 无此指令', self.repo), handle_command('/帮助', self.repo))
 
-    def test_current_activity_time_is_one_text_reply_on_local_and_cached_paths(self):
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.config import Settings
-        parser = AIQueryParser(Settings('', '', '', self.repo.cache_file, 6, 'fixture-key'))
-        view = InfoView('夹具活动', '日服 · 当前／最近活动', rows=(InfoRow('时间', schedule=InfoSchedule(
-            '活动 ID 1', '进行中', '2026-10-21 15:00:00', '2026-10-30 14:59:59', 'UTC+09:00')),),
-            footer=('资料来源：夹具', '来源覆盖提示保留'))
-        answer = InfoAnswer('2026-10-30 14:59:59（UTC+09:00）\n记得及时清 CP\n来源覆盖提示保留', views=(view,))
-        for question in ('/问 这期活动啥时候结束啊', '/问 本期活动什么时候结束？',
-                         '/问 国际服这次活动结束时间是什么', '/问 国际服这期活动什么时候结束呀？', '/问 这期活动结束了吗',
-                         '/问 现在活动还在吗', '/问 下期活动什么时候开始', '/问 下一次活动什么时候开始'):
-            with self.subTest(question=question), \
-                 patch('ournotes_bot.query.activity_query.execute_activity', return_value=answer) as execute, \
-                 patch('ournotes_bot.application.replies.render_prepared', side_effect=AssertionError('image rendered')), \
-                 patch.object(parser, '_request', side_effect=AssertionError('model called')), \
-                 patch.object(parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-                for _ in range(2):
-                    reply = _prepare_reply(question, self.repo, parser)
-                    self.assertIsNone(reply.image)
-                    self.assertFalse(reply.pages)
-                    self.assertIn('2026-10-30 14:59:59（UTC+09:00）', reply.text)
-                    self.assertIn('记得及时清 CP', reply.text)
-                    self.assertIn('来源覆盖提示保留', reply.text)
-                self.assertEqual(execute.call_count, 2)  # Cached intent still refreshes facts.
-
-    def test_activity_short_reply_preserves_errors_missing_time_and_inactive_states(self):
-        from ournotes_bot.application.replies import activity_time_reply
-        for status, end in (('已结束', '2026-10-20 20:00:00'), ('尚未开始', '2026-10-30 20:00:00'),
-                            ('进行中', '未知')):
-            view = InfoView('夹具', rows=(InfoRow('时间', schedule=InfoSchedule('ID 1', status, '开始时间', end)),))
-            answer = InfoAnswer(info_text((view,)), views=(view,))
-            self.assertNotIn('清 CP', activity_time_reply(answer, 'end'))
-            self.assertNotIn('清 CP', activity_time_reply(answer, 'start'))
-        self.assertIn('暂未提供', activity_time_reply(answer, 'end'))
-        self.assertEqual(activity_time_reply(InfoAnswer('来源暂不可用', 'data_unavailable'), 'end'), '来源暂不可用')
-        self.assertIn('不能确定', activity_time_reply(InfoAnswer('缺少结构化时间'), 'end'))
-
     def test_calendar_deixis_does_not_discard_history_or_other_conditions(self):
-        from ournotes_bot.natural_query.on_query import information_command
+        from ournotes_bot.application.chat_catalog_evidence import calendar_command
         for question in ('上期活动什么时候结束','2020年这期活动什么时候结束',
                          '国际服本期卡池什么时候结束','日服和国际服这期活动什么时候结束',
                          '这期活动和下期活动有什么不同','这期活动什么时候结束并预测榜线',
                          '这期活动啥时候结束啊并预测榜线','2020年这期活动什么时候结束啊',
                          '日服和国际服这期活动什么时候结束呢'):
             with self.subTest(question=question):
-                self.assertIsNone(information_command(question,self.repo))
-        self.assertEqual(information_command('国际服这期活动啥时候结束',self.repo),'/查活动 国际服 日程')
+                self.assertIsNone(calendar_command(question,self.repo))
+        self.assertEqual(calendar_command('国际服这期活动啥时候结束',self.repo),'/查活动 国际服 日程')
 
     def test_announced_time_expiry_reaches_delivery_gate_without_extension(self):
         from ournotes_bot.application.replies import bind_info_expiry, PreparedReply
@@ -827,7 +720,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         answer = InfoAnswer(complete, views=self.views)
         with patch('ournotes_bot.query.character_query.execute_character', return_value=answer) as execute, \
              patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('image budget')):
-            reply = _prepare_reply('/查角色 tmr', self.repo, self.parser)
+            reply = _prepare_reply('/查角色 tmr', self.repo)
             self.assertEqual(reply.text, complete)
             self.assertIsNone(reply.image)
             first = _expand_replies([reply])
@@ -862,7 +755,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
                         render.side_effect = ValueError('image budget')
                     else:
                         render.return_value = rendered if mode == 'upload_failure' else ()
-                    reply = _prepare_reply(query, self.repo, self.parser)
+                    reply = _prepare_reply(query, self.repo)
                     if mode == 'upload_failure':
                         self.assertEqual(reply.image, b'image')
                         parts = fallback_cursor(reply, text_limit=1500).remaining
@@ -877,7 +770,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         pages = tuple(InfoPage(f'完整第{i}页', f'image{i}'.encode()) for i in range(8))
         with patch('ournotes_bot.query.gacha_query.execute_gacha', return_value=self.answer) as execute, \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=pages):
-            reply = _prepare_reply('/查卡池 历史', self.repo, self.parser)
+            reply = _prepare_reply('/查卡池 历史', self.repo)
             expanded = _expand_replies([reply])
             cursor = expanded[-1].context
             self.assertIsInstance(cursor, DeliveryCursor)
@@ -900,7 +793,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         pages = (InfoPage('卡池', b'page1'), InfoPage('UP', b'page2'))
         with patch('ournotes_bot.query.gacha_query.execute_gacha', return_value=answer), \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=pages):
-            reply = _prepare_reply('/查卡池 12', self.repo, self.parser)
+            reply = _prepare_reply('/查卡池 12', self.repo)
         first, last = _expand_replies([reply])
         self.assertEqual(first.image_commands, ())
         self.assertEqual(last.image_commands, ())
@@ -949,7 +842,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
                                    for title, cmd in zip(('成员卡', '留影卡'), commands)))
         answer = InfoAnswer(info_text((view,)), views=(view,))
         with patch('ournotes_bot.query.character_query.execute_character', return_value=answer):
-            reply = _prepare_reply('/查角色 tmr', self.repo, self.parser)
+            reply = _prepare_reply('/查角色 tmr', self.repo)
         self.assertTrue(reply.image)
         self.assertEqual(reply.image_caption, ' ')
         self.assertTrue(all(cmd not in reply.text for cmd in commands))
@@ -978,7 +871,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         rendered = tuple(InfoPage(f'正文 {i}', b'image') for i in range(7))
         with patch('ournotes_bot.query.character_query.execute_character', return_value=self.answer) as execute, \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=rendered):
-            reply = _prepare_reply('/查角色', self.repo, self.parser)
+            reply = _prepare_reply('/查角色', self.repo)
             first = _expand_replies([reply])
             self.assertEqual(len(first), 5)
             self.assertIn('/继续', first[-1].image_caption)
@@ -993,7 +886,7 @@ class InfoCommandPipelineTests(unittest.TestCase):
         page = InfoPage('\n'.join(commands), b'image', commands)
         with patch('ournotes_bot.query.character_query.execute_character', return_value=self.answer), \
              patch('ournotes_bot.rendering.info_layout.render_info', return_value=(page,)):
-            reply = _prepare_reply('/查角色', self.repo, self.parser)
+            reply = _prepare_reply('/查角色', self.repo)
         image, companion = reply.pages
         self.assertEqual(image.image, b'image')
         self.assertEqual(image.image_commands, ())

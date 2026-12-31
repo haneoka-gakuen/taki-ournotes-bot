@@ -465,7 +465,7 @@ class ChatReliabilityTests(unittest.IsolatedAsyncioTestCase):
         restored_path = case.repo.cache_file.with_name('restored-delivery.sqlite3')
         with closing(sqlite3.connect(restored_path)) as destination:
             case.backend.ledger.db.backup(destination)
-        restarted = Backend(case.repo,case.parser,case.backend.settings,instance_id='fixture',app_id='app',
+        restarted = Backend(case.repo,case.backend.settings,instance_id='fixture',app_id='app',
                             ledger_path=restored_path,clock=lambda:case.now)
         self.addAsyncCleanup(restarted.close)
         restarted.ready=True

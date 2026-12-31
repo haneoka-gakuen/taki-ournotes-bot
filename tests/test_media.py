@@ -98,7 +98,7 @@ class MediaTests(unittest.TestCase):
                 dispatch.assert_called_once()
                 event, message = dispatch.call_args.args
                 self.assertEqual(event, "group_at_message_create")
-                reply = prepare_reply(message.content, None, None)
+                reply = prepare_reply(message.content, None)
                 self.assertEqual(reply.text, "没有车")
                 self.assertTrue(reply.image.startswith(b"\x89PNG\r\n\x1a\n"))
 

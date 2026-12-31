@@ -29,7 +29,7 @@ function configuration(env) {
 function install(ctx, config, manifest, assetsDirectory = path.join(__dirname, 'node_modules/taki-console-assets')) {
   const management = new Management(config.directory, config.identity, config.scope, config.assertRecoveryCurrent)
   const readHealth = config.readHealth || require('./health.cjs').healthReader(ctx, manifest, config.identity || {})
-  const methods = ['overview', 'requests/list', 'requests/detail', 'sources', 'notices/list', 'query-metrics', 'groups/list', 'groups/update', 'groups/region', 'settings/update',
+  const methods = ['overview', 'requests/list', 'requests/detail', 'sources', 'notices/list', 'groups/list', 'groups/update', 'groups/region', 'settings/update',
     'ops/jobs/list','ops/jobs/detail','ops/jobs/start','ops/export','ops/audit','ops/host','ops/notice-target',
     'ops/controls','ops/controls/start','ops/controls/restore',
     'library/status','library/preview','library/compare','library/publish','library/withdraw','chat/status','chat/group/status','chat/group/memory','chat/memory/update','chat/group/settings','chat/group/settings/save','model/budget/save','model/proactive/limits/settings','model/proactive/limits/save','model/proactive/settings','model/proactive/save','model/proactive/probe','model/fallback/settings','model/fallback/save','model/web-search/save','model/proactive/web-search/save','model/settings','model/save','model/probe','model/group','ops/trusted','ops/trusted/prepare','ops/trusted/start']
@@ -291,8 +291,7 @@ function install(ctx, config, manifest, assetsDirectory = path.join(__dirname, '
           recovery_policy:config.recoveryPolicy||null}},host:readHostSnapshot(config.hostSnapshotPath),
         management_audit:{available:audit.available,items:audit.items.slice(0,20).map(({id,at,action,state,code})=>({id,at,action,state,code}))}}
     }, {authority:5})
-    for (const [method, resource] of [['requests/list','requests'], ['sources','sources'], ['notices/list','notices'],
-      ['query-metrics','query-metrics']]) {
+    for (const [method, resource] of [['requests/list','requests'], ['sources','sources'], ['notices/list','notices']]) {
       listen('taki/'+method, async function(params = {}) {
         if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length > 8
             || Object.values(params).some(v => typeof v !== 'string' || v.length > 2048)) throw Error('admin_parameters')

@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from ournotes_bot.ai_query import AIQueryParser
 from ournotes_bot.commands import resolve_command, handle_command
 from ournotes_bot.config import Settings
 from ournotes_bot.data import Chart, Song, SongRepository
@@ -33,7 +32,6 @@ class Fixture:
         self.repo.songs = [Song(i, f"合成曲{i}", (f"合成曲{i}",), "MyGO!!!!!", "", "", "", "", "",
                               (Chart("HARD", 20, 20, 100, ""), Chart("EXPERT", 25, 25, 200, "")),
                               traits=SongTraits(2, ("JUST", "COMBO"))) for i in range(100001, 100036)]
-        self.parser = AIQueryParser(Settings("", "", self.repo.data_base, self.repo.cache_file, 6, ""))
         self.key = ContextKey("qq", "group", "g1", "u1")
 
     def context(self, query="/查曲 MyGO"):
@@ -54,10 +52,8 @@ class ContinuationCoreTests(Fixture, unittest.TestCase):
                                  ("/问 换成困难", "difficulty", "HARD")):
             self.assertEqual(parse_operation(text), Operation(kind, value))
         self.assertIsNone(parse_operation("帮我看看第一个最适合什么队伍"))
-        with patch.object(self.parser, "_request", side_effect=AssertionError("model called")):
-            for command in ("/问 下一页", "/问 第三个", "/问 看详情", "/问 换成 EX"):
-                self.assertIn("重新发送", self.parser.answer_with_plan(command, self.repo)[0])
-        self.assertEqual(handle_command("/问 下一页", self.repo), MISSING)
+        for command in ("/问 下一页", "/问 第三个", "/问 看详情", "/问 换成 EX"):
+            self.assertEqual(handle_command(command, self.repo), MISSING)
 
     def test_visible_snapshot_page_select_detail_difficulty(self):
         first = self.context()
@@ -149,7 +145,7 @@ class ContinuationCoreTests(Fixture, unittest.TestCase):
         with patch("ournotes_bot.rendering.song_layout.render_list", return_value=rendered), \
              patch("ournotes_bot.application.replies.load_chart_score", return_value=CHART_SCORE) as load, \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as render:
-            reply = prepare_reply("/查谱面 MyGO mirror 6", self.repo, None)
+            reply = prepare_reply("/查谱面 MyGO mirror 6", self.repo)
             self.assertEqual(reply.image, b"choices")
             load.assert_not_called()
             answer = prepare_followup(reply.context, parse_operation("/2 HD 5"), self.repo)
@@ -180,7 +176,7 @@ class ContinuationCoreTests(Fixture, unittest.TestCase):
     def test_long_chart_text_only_exposes_rows_in_each_message(self):
         from ournotes_bot.application.replies import expand_replies, prepare_reply
         with patch("ournotes_bot.rendering.song_layout.render_list", side_effect=ValueError("capture failed")):
-            reply = prepare_reply("/查谱面 MyGO", self.repo, self.parser)
+            reply = prepare_reply("/查谱面 MyGO", self.repo)
         parts = expand_replies([reply], text_limit=450)
         self.assertGreater(len(parts), 1)
         for part in parts:
@@ -279,9 +275,6 @@ class ContinuationDeliveryTests(Fixture, unittest.IsolatedAsyncioTestCase):
             source=patch(target,**options)
             source.start()
             self.addCleanup(source.stop)
-        ai = patch.object(self.parser, "_request", side_effect=AssertionError("model called"))
-        ai.start()
-        self.addCleanup(ai.stop)
 
     def current_query(self):
         current = self.store.get(self.key)
@@ -296,9 +289,23 @@ class ContinuationDeliveryTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def send(self, commands, message=None, **kwargs):
         message = message or self.message()
         await reply_commands(message, "g1", True, commands, gate=kwargs.get("gate", self.gate),
-                             repository=self.repo, ai_parser=self.parser, limit=4,
+                             repository=self.repo, limit=4,
                              sequencer=self.sequencer, contexts=self.store)
         return message
+
+    async def test_sdk_without_a_chat_runtime_does_not_answer_questions_as_queries(self):
+        from ournotes_bot.commands import split_commands
+
+        for prefix in ("/查", "/问", "/ask", "/聊"):
+            with self.subTest(prefix=prefix):
+                message = await self.send(split_commands(prefix + " MyGO的歌曲有哪些"))
+                message._api.post_group_message.assert_awaited_once()
+                self.assertEqual(message._api.post_group_message.await_args.kwargs["content"],
+                                 "聊天功能尚未启用，请使用直接查询指令。")
+                message._api._http.request.assert_not_awaited()
+                self.assertIsNone(self.current_query())
+        ordinary = await self.send(split_commands("MyGO的歌曲有哪些"))
+        ordinary._api.post_group_message.assert_not_awaited()
 
     async def test_reading_help_does_not_clear_a_list_or_extend_its_lifetime(self):
         await self.send(["/查曲 MyGO"])
@@ -470,7 +477,7 @@ class BackendContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.application.backend import Backend
         self.setup_repo()
         self.now = time.time()
-        self.backend = Backend(self.repo, self.parser, Settings('', '', self.repo.data_base, self.repo.cache_file, 6),
+        self.backend = Backend(self.repo, Settings('', '', self.repo.data_base, self.repo.cache_file, 6),
                                instance_id='fixture', app_id='app',
                                ledger_path=self.repo.cache_file.with_name('delivery.sqlite3'), clock=lambda: self.now)
         self.addAsyncCleanup(self.backend.close)
@@ -932,9 +939,18 @@ class BackendContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.rendering.readable_pages import ImagePart
         songs = tuple(MetaSong(str(i), f'intl-{i}', (5,), 'fixture', '', float(i), ((),)*4) for i in range(10,20))
         snapshot = MetaSnapshot(MetaSource('intl','fixture-release','fixture-source',1),songs)
-        request = self.request('meta',1);request['body']='/问 国际服最短的前10首'
+        from ournotes_bot.application.replies import render_prepared
+        from ournotes_bot.query.song_metrics import parse_meta_question
+        from ournotes_bot.structured_query import answer_for
+
+        request = self.request('meta', 1)
+        spec = QuerySpec('song_meta', meta_request=parse_meta_question('国际服最短的前10首', self.repo))
         with patch.object(self.repo.song_metrics,'current',return_value=snapshot) as source, \
              patch('ournotes_bot.rendering.song_metrics_layout.render', return_value=(ImagePart(b'first',0,5),ImagePart(b'second',5,10))):
+            result = resolve_query(spec, self.repo)
+            text = answer_for(spec, self.repo, result=result)
+            self.backend.gate.prepare.return_value = render_prepared(
+                text, result, self.repo, 'zh', capture_context(result, self.repo))
             first = await self.prepare(request)
         source.assert_called_once_with('intl')
         first=self.assert_native_image(first)
@@ -1006,38 +1022,6 @@ class BackendContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ProtocolError,'model_attempt_limit'):
             await self.backend.permissions.acquire(work,time.monotonic()+30)
 
-    async def test_hung_model_permission_does_not_block_direct_query(self):
-        import time
-        from ournotes_bot.natural_query.query_agent import DeferredModel,AgentState,AgentOutcome,TerminalOutcome
-        from ournotes_bot.natural_query.query_validation import OutcomeCode
-        from ournotes_bot.domain.query_policy import CURRENT_MODEL_START
-        def local(content,repo):return DeferredModel(AgentState(content,time.monotonic(),time.monotonic()+30),True)
-        def resume(deferred,repo):
-            CURRENT_MODEL_START.get()()()
-            deferred.state.final_code=OutcomeCode.SUCCESS
-            return AgentOutcome('model-fixture',TerminalOutcome(OutcomeCode.SUCCESS,'model-fixture'),deferred.state)
-        self.backend.parser=SimpleNamespace(prepare_local=local,resume_model=resume)
-        request=self.request('AI',1);request.update(body='/问 fixture question',trigger='ask')
-        await self.backend.submit(request)
-        for _ in range(100):
-            pending=self.backend.lookup(request['request_id'],'e1')
-            if pending.get('pending_model_permission'):break
-            await asyncio.sleep(.005)
-        else:self.fail('model permission challenge was never published')
-        self.assertEqual(self.backend.gate._pending,0)
-        direct=await self.prepare(self.request('direct',2))
-        self.assertTrue(direct['send_allowed'])
-        self.event(direct,'intent');self.event(direct,'ack')
-        self.assertEqual(self.backend.lookup(direct['request_id'],'e1')['status'],'finished')
-        self.assertEqual(self.backend.lookup(request['request_id'],'e1')['status'],'preparing')
-        challenge=pending['pending_model_permission']
-        body={k:v for k,v in challenge.items() if k not in ('remaining_ms','admission_policy_version')}
-        body.update(decision='allow',current_policy_version=challenge['admission_policy_version'],reason='fixture',ttl_ms=1000)
-        with patch('ournotes_bot.application.replies.render_prepared',return_value=PreparedReply('model-fixture')):
-            self.backend.permissions.decide(request['request_id'],body['attempt_id'],body,'e1')
-            model=await self.prepare(request)
-        self.assertEqual(model['parts'][0]['text'],'model-fixture')
-
     async def test_permission_expiry_and_retirement_are_closed(self):
         from ournotes_bot.application.backend_protocol import ProtocolError
         now=[1.0];self.backend.permissions.clock=lambda:now[0]
@@ -1073,28 +1057,6 @@ class AbsoluteLifetimeTests(Fixture,unittest.TestCase):
         now[0]=600;store.sweep()
         self.assertEqual(store._entries,{})
         self.assertFalse(store.commit(ticket,self.context(),confirmed=True))
-
-    def test_successful_plan_and_state_expire_without_another_query(self):
-        agent=self.parser._agent;now=[0.0];agent.clock=lambda:now[0]
-        self.parser.answer_with_outcome('/问 查曲 MyGO',self.repo)
-        self.assertIsNotNone(self.parser.command_for('/问 查曲 MyGO'))
-        now[0]=599;self.assertIsNotNone(self.parser.state_for('/问 查曲 MyGO'))
-        now[0]=600;agent.sweep()
-        self.assertEqual(agent._cache,{})
-        self.assertEqual(agent._states,{})
-        self.assertIsNone(self.parser.command_for('/问 查曲 MyGO'))
-
-    def test_runtime_scopes_never_share_question_plans_or_states(self):
-        from ournotes_bot.domain.query_policy import CURRENT_QUERY_SCOPE
-        a=CURRENT_QUERY_SCOPE.set(('instance','topic-a'))
-        try:
-            self.parser.answer_with_outcome('/问 查曲 MyGO',self.repo)
-            self.assertIsNotNone(self.parser.state_for('/问 查曲 MyGO'))
-            self.assertIsNone(self.parser.command_for('/问 查曲 MyGO'))
-        finally:CURRENT_QUERY_SCOPE.reset(a)
-        b=CURRENT_QUERY_SCOPE.set(('instance','topic-b'))
-        try:self.assertIsNone(self.parser.state_for('/问 查曲 MyGO'))
-        finally:CURRENT_QUERY_SCOPE.reset(b)
 
 
 class ChatMemoryStoreTests(unittest.TestCase):

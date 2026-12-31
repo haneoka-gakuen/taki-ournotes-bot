@@ -97,13 +97,13 @@ class PrepareCommandsTests(unittest.IsolatedAsyncioTestCase):
     async def test_replies_follow_asked_order_even_when_later_commands_are_faster(self):
         delays = {"a": 0.30, "b": 0.02, "c": 0.02}
 
-        def fake_prepare(content, repository, ai_parser):
+        def fake_prepare(content, repository):
             time.sleep(delays[content])
             return PreparedReply(f"回复{content}")
 
         gate = QueryGate(2, 4)
         with patch("ournotes_bot.application.replies.prepare_reply", side_effect=fake_prepare):
-            replies, overflow = await prepare_commands(["a", "b", "c"], gate, self.repo, None, 5)
+            replies, overflow = await prepare_commands(["a", "b", "c"], gate, self.repo, 5)
         self.assertEqual(overflow, 0)
         self.assertEqual([reply.text for reply in replies], ["回复a", "回复b", "回复c"])
 
@@ -111,7 +111,7 @@ class PrepareCommandsTests(unittest.IsolatedAsyncioTestCase):
         running = {"now": 0, "peak": 0}
         lock = threading.Lock()
 
-        def fake_prepare(content, repository, ai_parser):
+        def fake_prepare(content, repository):
             with lock:
                 running["now"] += 1
                 running["peak"] = max(running["peak"], running["now"])
@@ -123,7 +123,7 @@ class PrepareCommandsTests(unittest.IsolatedAsyncioTestCase):
         gate = QueryGate(2, 4)
         with patch("ournotes_bot.application.replies.prepare_reply", side_effect=fake_prepare):
             replies, _ = await prepare_commands(
-                ["a", "b", "c", "d", "e", "f"], gate, self.repo, None, 6,
+                ["a", "b", "c", "d", "e", "f"], gate, self.repo, 6,
             )
         self.assertEqual(len(replies), 5)
         self.assertEqual(replies[-1].context.remaining[0].text, "f")
@@ -132,19 +132,19 @@ class PrepareCommandsTests(unittest.IsolatedAsyncioTestCase):
     async def test_overflow_is_reported_and_not_run(self):
         started: list[str] = []
 
-        def fake_prepare(content, repository, ai_parser):
+        def fake_prepare(content, repository):
             started.append(content)
             return PreparedReply(content)
 
         gate = QueryGate(2, 4)
         with patch("ournotes_bot.application.replies.prepare_reply", side_effect=fake_prepare):
-            replies, overflow = await prepare_commands(["a", "b", "c"], gate, self.repo, None, 2)
+            replies, overflow = await prepare_commands(["a", "b", "c"], gate, self.repo, 2)
         self.assertEqual(overflow, 1)
         self.assertEqual(started, ["a", "b"])
         self.assertEqual([reply.text for reply in replies], ["a", "b"])
 
     async def test_one_failure_does_not_drop_other_replies_or_leak_details(self):
-        def fake_prepare(content, repository, ai_parser):
+        def fake_prepare(content, repository):
             if content == "boom":
                 raise RuntimeError("Bearer secret-value")
             return PreparedReply(content)
@@ -152,14 +152,14 @@ class PrepareCommandsTests(unittest.IsolatedAsyncioTestCase):
         gate = QueryGate(2, 4)
         with patch("ournotes_bot.application.replies.prepare_reply", side_effect=fake_prepare), \
              self.assertLogs("ournotes_bot.replies", level="ERROR") as log:
-            replies, _ = await prepare_commands(["a", "boom", "c"], gate, self.repo, None, 5)
+            replies, _ = await prepare_commands(["a", "boom", "c"], gate, self.repo, 5)
         self.assertEqual([reply.text for reply in replies], ["a", "c"])
         self.assertNotIn("secret-value", " ".join(log.output))
 
     async def test_unrecognised_lines_are_skipped(self):
         gate = QueryGate(2, 4)
-        with patch("ournotes_bot.application.replies.prepare_reply", side_effect=lambda content, repo, parser: None):
-            replies, overflow = await prepare_commands(["闲聊", "聊天"], gate, self.repo, None, 5)
+        with patch("ournotes_bot.application.replies.prepare_reply", side_effect=lambda content, repo: None):
+            replies, overflow = await prepare_commands(["闲聊", "聊天"], gate, self.repo, 5)
         self.assertEqual(replies, [])
         self.assertEqual(overflow, 0)
 

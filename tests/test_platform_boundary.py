@@ -25,6 +25,7 @@ class PlatformBoundaryTests(unittest.TestCase):
                 def find_spec(self, fullname, path=None, target=None):
                     if fullname.startswith(('ournotes_bot.application.chat_', 'ournotes_bot.sources.chat_')) or fullname in {
                         'ournotes_bot.application.personal_runtime','ournotes_bot.application.model_runtime',
+                        'ournotes_bot.ai_client','ournotes_bot.sources.model_provider',
                         'ournotes_bot.application.haneoka_link','ournotes_bot.application.haneoka_group_link',
                         'ournotes_bot.application.persona','ournotes_bot.application.story_service',
                         'ournotes_bot.application.knowledge_service','ournotes_bot.sources.knowledge_embeddings'}:
@@ -39,7 +40,7 @@ class PlatformBoundaryTests(unittest.TestCase):
                 return create(backend,*args)
             read=Path.read_bytes
             def query_digest(path):
-                if path.name in {'model_runtime.py','chat_agent.py','personal_runtime.py','persona.py','haneoka_link.py',
+                if path.name.startswith('chat_') or path.name in {'model_runtime.py','personal_runtime.py','persona.py','haneoka_link.py',
                                   'haneoka_group_link.py'}:
                     raise AssertionError('personal digest read: '+path.name)
                 return read(path)
@@ -51,6 +52,7 @@ class PlatformBoundaryTests(unittest.TestCase):
                 with patch.dict(os.environ,{'OURNOTES_BACKEND_TOKEN':'x'*32,'OURNOTES_RUNTIME_DATA_DIR':str(root/'data')}), \
                      patch.object(bootstrap,'create_app',side_effect=actual_app), patch.object(Path,'read_bytes',query_digest):
                     app=bootstrap.build_query_backend(args,settings)
+                assert not hasattr(captured[0], 'parser')
                 assert captured[0].model_runtime is None and captured[0].knowledge is None
                 assert not any('/v1/chat/' in str(r.resource) for r in app.router.routes())
                 asyncio.run(captured[0].close())
@@ -87,12 +89,11 @@ class PlatformBoundaryTests(unittest.TestCase):
 
             sys.addaudithook(offline)
             from PIL import Image
-            from ournotes_bot.ai_query import AIQueryParser
+            from ournotes_bot.application.replies import prepare_reply
             from ournotes_bot.application.haneoka_link import HaneokaLink
             from ournotes_bot.application.haneoka_group_link import HaneokaGroupLink
             from ournotes_bot.sources.chart_data import score_name
             from ournotes_bot.commands import CommandResult, handle_command, resolve_command
-            from ournotes_bot.config import Settings
             from ournotes_bot.data import Chart, Song, SongRepository
             from ournotes_bot.structured_query import QueryResult, QuerySpec, resolve_query
             from ournotes_bot.visuals import render_song_list
@@ -133,13 +134,9 @@ class PlatformBoundaryTests(unittest.TestCase):
                 assert list(result.songs) == [song]
                 empty = resolve_query(QuerySpec(intent='song', comparison='>=', level=99), repo)
                 assert not empty.songs
-                parser = AIQueryParser(Settings('', '', repo.data_base, repo.cache_file, 6))
-                with patch.object(parser, '_request', side_effect=AssertionError('Unexpected model call')) as request:
-                    answer, plan = parser.answer_with_plan('/问 MyGO的歌有哪些', repo)
-                    assert '迷星叫' in answer
-                    assert isinstance(plan, QueryResult)
-                    assert list(plan.songs) == [song]
-                    request.assert_not_called()
+                reply = prepare_reply('/查曲 MyGO', repo)
+                assert reply.business_status == 'success' and '迷星叫' in reply.text
+                assert reply.context.visible[0].entity_id == song.id
                 assert score_name(song, song.charts[0]) == '0001/0001_03'
                 with patch('ournotes_bot.visuals._asset', return_value=None):
                     picture = render_song_list(list(result.songs), 'MyGO!!!!!')

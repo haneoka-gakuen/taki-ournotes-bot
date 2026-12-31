@@ -92,7 +92,7 @@ class ChartRequestLimitTests(unittest.TestCase):
     def test_equal_limits_across_tempo_change_and_final_long_note_can_draw(self):
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=self.score), \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as draw:
-            reply = prepare_reply("/查谱面 迷星叫 7/4/9/7.5/5", self.repo, None)
+            reply = prepare_reply("/查谱面 迷星叫 7/4/9/7.5/5", self.repo)
         self.assertEqual(reply.image, b"chart")
         self.assertEqual(draw.call_args.kwargs["skill_durations"], (7, 4, 9, 7.5, 5))
 
@@ -103,7 +103,7 @@ class ChartRequestLimitTests(unittest.TestCase):
                  patch("ournotes_bot.rendering.html_sheet.enabled", return_value=html), \
                  patch("ournotes_bot.rendering.song_html.build_chart") as build, \
                  patch("ournotes_bot.rendering.chart_layout.render") as draw:
-                reply = prepare_reply("/查谱面 迷星叫 7.001/4/10/7.5/5.001", self.repo, None)
+                reply = prepare_reply("/查谱面 迷星叫 7.001/4/10/7.5/5.001", self.repo)
                 self.assertIsNone(reply.image)
                 self.assertEqual(reply.business_status, "invalid_arguments")
                 self.assertIn("S1 7秒 / S3 9秒 / S5 5秒", reply.text)
@@ -117,7 +117,7 @@ class ChartRequestLimitTests(unittest.TestCase):
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=self.score), \
              patch("ournotes_bot.rendering.chart_layout.render") as draw:
             for suffix in ("", " EX 5", " 5 5 5 5 5"):
-                reply = prepare_reply("/查谱面 迷星叫" + suffix, self.repo, None)
+                reply = prepare_reply("/查谱面 迷星叫" + suffix, self.repo)
                 self.assertIn("S2 4秒", reply.text)
                 self.assertEqual(reply.business_status, "invalid_arguments")
             draw.assert_not_called()
@@ -126,7 +126,7 @@ class ChartRequestLimitTests(unittest.TestCase):
         self.score["events"]["bpm"] = []
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=self.score), \
              patch("ournotes_bot.rendering.chart_layout.render") as draw:
-            reply = prepare_reply("/查谱面 迷星叫 3", self.repo, None)
+            reply = prepare_reply("/查谱面 迷星叫 3", self.repo)
         self.assertIn("无法确认技能覆盖上限", reply.text)
         self.assertEqual(reply.business_status, "data_unavailable")
         draw.assert_not_called()

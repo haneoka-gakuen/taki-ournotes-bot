@@ -41,7 +41,6 @@ class MenuLimitsTests(unittest.TestCase):
                 stack.enter_context(patch("ournotes_bot.main.Settings.from_env", return_value=settings))
                 stack.enter_context(patch("ournotes_bot.application.data_owner.DataOwner"))
                 stack.enter_context(patch("ournotes_bot.sources.cutoff_history.configure_sources"))
-                stack.enter_context(patch("ournotes_bot.main.AIQueryParser"))
                 repo = stack.enter_context(patch("ournotes_bot.main.SongRepository")).return_value
                 connect = stack.enter_context(patch("ournotes_bot.platforms.qq.qq.run_bot"))
                 menu = stack.enter_context(patch("ournotes_bot.platforms.qq.menu.setup_menu"))
@@ -55,17 +54,15 @@ class MenuLimitsTests(unittest.TestCase):
                 connect.assert_not_called()
                 menu.assert_not_called()
 
-    def test_menu_setup_does_not_load_game_data_or_ai(self):
+    def test_menu_setup_does_not_load_game_data(self):
         from ournotes_bot.main import main
         with patch('sys.argv', ['ournotes', 'setup-menu']), \
              patch('ournotes_bot.main.Settings.from_env', return_value=SimpleNamespace(app_id='fake', app_secret='fake')), \
              patch('ournotes_bot.main.SongRepository') as repository, \
-             patch('ournotes_bot.main.AIQueryParser') as ai, \
              patch('ournotes_bot.platforms.qq.menu.setup_menu', new_callable=AsyncMock, return_value=[]) as setup:
             main()
         setup.assert_awaited_once_with('fake', 'fake')
         repository.assert_not_called()
-        ai.assert_not_called()
 
     def test_qq_menu_limits(self):
         self.assertLessEqual(len(MENU_ITEMS), 5)

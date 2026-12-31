@@ -4,7 +4,7 @@
 # Pos: Query / Deterministic 的共享结构化契约与执行入口；见 query/L2-2.md。
 # Effects/Dependencies: 调用 query 专项模块及根 commands；详情可经 Data 联网或读写缓存，不绘图或导入 QQ。
 
-"""Execute /问 query conditions without reparsing a generated command string."""
+"""Execute typed query conditions against the selected catalog."""
 
 from __future__ import annotations
 

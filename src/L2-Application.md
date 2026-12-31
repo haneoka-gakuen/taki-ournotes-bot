@@ -2,7 +2,7 @@
 
 [replies.py](ournotes_bot/application/replies.py) 在查询图鉴前处理帮助。图解和上传失败后的文字共用指令示例。[conversation_state.py](ournotes_bot/application/conversation_state.py) 保留帮助消息的显式引用，单独的帮助回复不参与后续未引用消息的候选选择。
 
-`backend_bootstrap.build_backend` 保持个人入口；`build_query_backend` 是显式开发验证组合根，使用 `natural_query.parser.LocalQueryParser` 和 [query_runtime.py](ournotes_bot/application/query_runtime.py)，不初始化聊天、模型用量账、知识服务或公告。它不是已批准的定制发行入口。个人初始化移至 [personal_runtime.py](ournotes_bot/application/personal_runtime.py)；ModelRuntime 委托同一 QueryRuntime 完成当前目录详情与双重有效性检查。共享 `ReadOnlyContext` 位于 [domain/query_context.py](ournotes_bot/domain/query_context.py)，conversation_state 保留兼容导出。新组合证据及物理裁剪剩余项见 [任务08集成](../docs/TASK08_INTEGRATION.md)。
+`backend_bootstrap.build_backend` 保持个人入口；`build_query_backend` 是显式开发验证组合根，使用 [query_runtime.py](ournotes_bot/application/query_runtime.py)，不初始化聊天、模型用量账、知识服务或公告。它不是已批准的定制发行入口。个人初始化移至 [personal_runtime.py](ournotes_bot/application/personal_runtime.py)；ModelRuntime 委托同一 QueryRuntime 完成当前目录详情与双重有效性检查。共享 `ReadOnlyContext` 位于 [domain/query_context.py](ournotes_bot/domain/query_context.py)，conversation_state 保留兼容导出。新组合证据及物理裁剪剩余项见 [任务08集成](../docs/TASK08_INTEGRATION.md)。
 
 [主服解析](ournotes_bot/domain/regions.py) 用于个人设置、资料直查、榜线和激奏舞台。网关可给群命令及首行是问句的多行群消息附加 `policy.group_region`。后端逐行解析临时选择和主服，按本次权限捕获目录后再选服，续查保留原服。缺少该服资料就返回缺失状态。单发、有效的主服查看、设置或重置在 `/v1/classify` 返回 `region_preference: true`，网关无需未公开资料授权即可发送回执。后端在受理时以消息的实例、应用、平台、会话类型、会话 ID 和发送者 ID 摘要为键，在投递账本的 `personal_regions` 表中读写个人主服。变更和首次受理同事务，重试不重复写。榜线和舞台续查按发起人隔离，翻页沿用确认过的快照。
 
@@ -16,7 +16,7 @@ QQ 群聊统一由原生路径执行，在接纳时确定试点策略。`OURNOTE
 
 ChatStore 启动会删除缺少投影来源证明的旧回复、派生摘要及审计副本；保留可识别的人类参与消息、有效候选和新投影。来源清理与 schema 4 升级同事务完成，旧版不得绕过这一迁移。
 
-`/查`（兼容 `/问`、`/ask`）固定走查询；`/聊`、点名普通文本与正文名字触发走可选聊天，模式控制 Plan 的回复 @策略，见 [聊天架构](../docs/CHAT_AGENT_ARCHITECTURE.md)。
+明确指令和续查走查询。`/聊`、`/查`、`/问`、`/ask` 及点名普通文本走可选聊天，模式控制 Plan 的回复 @策略，见 [聊天架构](../docs/CHAT_AGENT_ARCHITECTURE.md)。
 
 可选聊天由 [application/chat_agent.py](ournotes_bot/application/chat_agent.py) 编排，复用 ModelRuntime 许可与结算；[chat_context.py](ournotes_bot/application/chat_context.py) 恢复有界参与片段和成功 ACK 回复；[chat_store.py](ournotes_bot/application/chat_store.py) 独占 30 日记忆、派生关系与删除墓碑。预算、规范化消息、人格 v0 和已确认的社区用语说明在 [domain/chat.py](ournotes_bot/domain/chat.py)；连续群聊的输入保留与用语边界见[聊天基线](../docs/CHAT_AGENT_BASELINE.md#连续群聊与社区用语)。旧 persona 话题卡仅用于 legacy，以下 U2/U3 保留该范围；协议 2.2 与现状见 [聊天架构](../docs/CHAT_AGENT_ARCHITECTURE.md)。
 
@@ -40,7 +40,7 @@ CLI 模式与组合、配置根/数据路径、包身份；为多个系统域提
 
 ## Non-Responsibilities
 
-不拥有游戏领域事实、查询语义、渲染原语或发布通知。版本化模型用量账属于请求编排，旧查询次数账仍在 Natural。业务兼容入口仍归原域；`bot_info.py` 只被直接命令使用，归 Query。没有独立“Shared Boundary” L2 或通用服务容器。
+不拥有游戏领域事实、查询语义、渲染原语或发布通知。版本化模型用量账属于请求编排。业务兼容入口仍归原域；`bot_info.py` 只被直接命令使用，归 Query。没有独立“Shared Boundary” L2 或通用服务容器。
 
 ## Core Contracts
 

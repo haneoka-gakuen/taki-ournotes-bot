@@ -30,7 +30,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True);args=parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder);now=time.time()
-        b=Backend(None,None,Settings('','','fixture',root/'cache.json',6),instance_id='fixture',app_id='app',ledger_path=root/'ledger.sqlite3',clock=lambda:now)
+        b=Backend(None,Settings('','','fixture',root/'cache.json',6),instance_id='fixture',app_id='app',ledger_path=root/'ledger.sqlite3',clock=lambda:now)
         with b.ledger.db:
             b.ledger.db.executemany('INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?)',
                 ((f'{i:064x}','fixture-digest','epoch',b.runtime,'finished',now-4096+i,now+100,f'{i:032x}','hashed-context',i+1) for i in range(4096)))
@@ -62,7 +62,6 @@ def main():
         # Explicit controlled source: no network, but the actual decode/write/cache
         # invalidation path and two-download worker limit remain in use.
         b.repository=SimpleNamespace(capture_catalog=lambda:SimpleNamespace(cache_state='fresh',songs=(),metadata={},last_successful_sync_at=None))
-        b.parser=SimpleNamespace(metrics_snapshot=lambda:{'available':False,'reason_code':'benchmark_not_collected'})
         result['ops_list']=measure(b.operations.listing)
         result['export']=measure(b.admin.export)
         result['poll_five_panels']=measure(lambda:(b.admin.overview(),b.admin.listing({}),b.admin.sources(),b.admin.notices(),b.operations.listing()))
@@ -70,7 +69,7 @@ def main():
         from PIL import Image
         raw=io.BytesIO();Image.new('RGB',(512,512),(140,110,170)).save(raw,format='PNG');image=raw.getvalue()
         entered=threading.Event()
-        def download(url,timeout):
+        def download(url,*,timeout,cache_dir):
             entered.set();time.sleep(.04);return image
         source=SourceOperations(b)
         urls=tuple('https://bestdori.com/assets/fixture-'+str(i)+'.png' for i in range(256))

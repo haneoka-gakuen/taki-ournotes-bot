@@ -2,7 +2,7 @@
 # Input: 命令文本、SongRepository；handle_command 可复用已捕获的 CommandResult。
 # Output: resolve_command → CommandResult | None；handle_command → str | None，含确定性查询、帮助或状态文本。
 # Pos: Query / Deterministic 的直接命令入口与结果契约；见 query/L2-2.md。
-# Effects/Dependencies: 依赖 query 专项模块、文案与进程内调试计数；实体解析可读别名，详情可经 Data 联网或读写缓存，不调用模型。
+# Effects/Dependencies: 依赖 query 专项模块、文案与资料状态；实体解析可读别名，详情可经 Data 联网或读写缓存，不调用模型。
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from .query.chart_parameters import parse_chart_parameters
 from .query.release_query import release_query, split_dated_head, unquote_title
 from .query.song_parameters import DECIMAL_LEVEL, SongFilter
 from .i18n import tr
-from .natural_query.query_debug import QUERY_DEBUG_COUNTERS
 from .query.song_query import SongAnswer, parse_filter, execute as execute_song_filter, song_order
 from .query.song_identity import direct_song_names, exact_songs, song_suggestions, song_suggestion_text
 from .sources.haneoka.song_traits import describe as describe_song
@@ -883,20 +882,15 @@ def handle_command(content: str, repository: SongRepository,
     from .query.continuation import parse_operation, MISSING
     if parse_operation(text) is not None:
         return MISSING
+    if text.split(None, 1)[0].casefold() in {'聊', '问', '查', 'ask'}:
+        return '聊天功能尚未启用，请使用直接查询指令。'
     if (help_topic := command_help(text)) is not None:
         return help_topic.text() if isinstance(help_topic, Guide) else help_topic
     if text.casefold() in {"语言", "language", "言語"}:
         return tr(locale, "language")
     if text.split(None, 1)[0].casefold() in UNAVAILABLE_COMMANDS:
         return tr(locale, "unavailable")
-    if text.casefold() == "调试数据":
-        snapshot = QUERY_DEBUG_COUNTERS.snapshot()
-        return (
-            "AI 调试数据（本次进程启动后）\n"
-            f"成功 API 调用：{snapshot.successful_api_calls} 次\n"
-            f"产生实际检索内容的 AI 查询：{snapshot.useful_ai_queries} 次"
-        )
-    if text.casefold() in {"数据状态", "状态", "版本", "status", "状態"}:
+    if text.casefold() in {"调试数据", "数据状态", "状态", "版本", "status", "状態"}:
         repository = getattr(repository, "_query_owner", None) or repository
         catalog = repository.capture_catalog()
         state = catalog.cache_state

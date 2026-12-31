@@ -31,7 +31,7 @@ class MentionPayloadTests(unittest.IsolatedAsyncioTestCase):
         gate = SimpleNamespace(prepare=AsyncMock(return_value=reply),
                                prepare_followup=AsyncMock(side_effect=_prepare_followup))
         await reply_commands(message, 'GROUP' if group else 'PRIVATE', group, [command],
-                             gate=gate, repository=None, ai_parser=None, limit=4,
+                             gate=gate, repository=None, limit=4,
                              sequencer=ReplySequencer(enabled=False), contexts=contexts if contexts is not None else ContextStore())
         return [payload for url, payload in self.requests if url.endswith('/messages')]
 

@@ -1,5 +1,7 @@
 # 任务08：共用源码组合与查询共享拆分
 
+> 以下记录对应当时的版本。现行查询入口与聊天依赖以[聊天架构](CHAT_AGENT_ARCHITECTURE.md)为准。
+
 后续 final4 网页后台接入、固定依赖和发行装配待办见 [Console 候选记录](task08-integration/CONSOLE_CANDIDATE.md)。该轮不改下述查询/聊天源码及已固定组合证据。
 
 ## PR200续轮：开发查询根完整网关握手

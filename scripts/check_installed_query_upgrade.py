@@ -6,6 +6,7 @@
 """Run with python -I from outside the checkout after wheel or sdist installation."""
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,7 +33,8 @@ def main():
                "domain.meta_query", "domain.card_query", "sources.haneoka.song_metrics", "query.song_metrics", "rendering.song_metrics_layout",
                "sources.haneoka.chart_rates", "query.song_analysis_intent", "query.song_analysis",
                "domain.knowledge", "sources.knowledge_files", "sources.knowledge_embeddings",
-               "domain.model_calls", "sources.model_provider", "natural_query.native_tools",
+               "domain.model_calls", "sources.model_provider", "application.chat_native_tools",
+               "application.chat_catalog_arguments", "application.chat_tool_validation", "application.chat_catalog_evidence",
                "application.model_runtime", "application.model_config", "application.model_admin", "application.usage_ledger",
                "query.knowledge_retrieval", "application.knowledge_service", "application.knowledge_cli",
                "sources.moenotes_open",
@@ -54,6 +56,8 @@ def main():
                "rendering.arena_layout", "rendering.arena_stage", "rendering.night_board", "rendering.night_plot",
                "sources.haneoka.card_readings", "sources.haneoka.arena_profiles", "sources.haneoka.song_release",
                "sources.haneoka.transport", "sources.haneoka.identity", "sources.haneoka.chart_paths")
+    for retired in ("ournotes_bot.ai_query", "ournotes_bot.natural_query"):
+        assert importlib.util.find_spec(retired) is None, f"retired module remains installed: {retired}"
     for name in modules:
         module = importlib.import_module("ournotes_bot." + name)
         assert not Path(module.__file__).resolve().is_relative_to(root), "imported source checkout"
@@ -62,10 +66,10 @@ def main():
     assert CardRequest is LegacyRequest and CardFilters is LegacyFilters, "card query types diverged"
     from ournotes_bot.platforms.qq.qq import _prepare_reply
     import hashlib
-    reply = _prepare_reply("/查卡 947", None, None)
+    reply = _prepare_reply("/查卡 947", None)
     assert hashlib.sha256(reply.image).hexdigest() == "4f0d407c54f31f9ed3c590b221ab7aabd91ea9aee6f739cb8416c7603be8b9bd"
     assert reply.context is None
-    sticker = _prepare_reply("ycm", None, None)
+    sticker = _prepare_reply("ycm", None)
     assert hashlib.sha256(sticker.image).hexdigest() == "7fe4279e35e38e16a149d1a222a1d54bb325653f0f0bad05832152f9cf0e744e"
     assert sticker.original_size and sticker.context is None
     distribution = importlib.metadata.distribution("taki-ournotes-bot")
@@ -95,12 +99,17 @@ def main():
         from ournotes_bot.application.backend_bootstrap import build_backend
         from ournotes_bot.application.usage_ledger import UsageLedger
         settings = Settings('', '', 'https://fixture.invalid', Path(folder)/'data/cache.json', 6,
-                            update_notices=False, knowledge_dir=Path(folder)/'knowledge')
+                            update_notices=False, chat_engine='agent', knowledge_dir=Path(folder)/'knowledge')
         args = SimpleNamespace(port=8765, instance_id='installed', app_id='fixture', state_dir=str(Path(folder)/'state'))
         with patch.dict(os.environ, {'OURNOTES_BACKEND_TOKEN':'fixture-'*8,'OURNOTES_RUNTIME_DATA_DIR':str(Path(folder)/'data')}), \
              patch('ournotes_bot.application.backend_bootstrap.create_app',side_effect=lambda backend,*_:backend):
             backend = build_backend(args, settings)
         try:
+            assert not hasattr(backend, 'parser') and backend.model_runtime.agent is not None
+            assert backend.model_runtime.is_chat("立希，MyGO的歌有哪些")
+            assert backend.model_runtime.is_chat("/问 MyGO的歌有哪些")
+            assert not backend.model_runtime.is_chat("/查曲 MyGO")
+            assert not backend.model_runtime.is_chat("/问 第三个")
             assert backend.model_runtime.config.status()['code'] == 'model_not_configured'
             assert backend.model_runtime.usage.summary()['attempts'] == 0
         finally:
@@ -150,10 +159,10 @@ def main():
             Song(100001, '安装测试', ('安装测试',), 'MyGO!!!!!', '', '', '', '', '', ()),
             Song(100002, '离线验证', ('离线验证',), 'MyGO!!!!!', '', '', '', '', '', ()),
         ]
-        reply = _prepare_reply("/查曲 MyGO", repository, None)
+        reply = _prepare_reply("/查曲 MyGO", repository)
         assert reply.business_status == "success" and reply.image
         assert "ID 100001 安装测试" in reply.text and "ID 100002 离线验证" in reply.text
-        short = _prepare_reply("/查曲 id1", repository, None)
+        short = _prepare_reply("/查曲 id1", repository)
         assert short.business_status == "invalid_arguments" and "完整歌曲 ID" in short.text and not short.image
     from ournotes_bot.query.contracts.info import InfoAnswer, InfoView, InfoRow, info_text
     from ournotes_bot.rendering.info_layout import render_info

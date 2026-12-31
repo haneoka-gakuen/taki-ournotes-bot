@@ -16,7 +16,6 @@ from ournotes_bot.application.delivery_ledger import Ledger
 from ournotes_bot.application.diagnostics import Diagnostics
 from ournotes_bot.application.replies import PreparedReply
 from ournotes_bot.config import Settings
-from ournotes_bot.natural_query.query_metrics import QueryMetrics
 
 
 class ChatDiagnosticsTests(unittest.TestCase):
@@ -211,15 +210,6 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(state('finished','success'), 'complete')
         self.assertEqual(state('finished','failure'), 'failed')
 
-    def test_metrics_read_never_creates_or_disables_writer(self):
-        with tempfile.TemporaryDirectory() as folder:
-            metrics=QueryMetrics(Path(folder)/'metrics.json')
-            self.assertFalse(metrics.snapshot()['available'])
-            self.assertFalse(metrics.path.exists())
-            metrics.path.write_text('broken')
-            self.assertEqual(metrics.snapshot()['reason_code'],'metrics_snapshot_invalid')
-            self.assertTrue(metrics.available)
-
 
 class LedgerCapacityTests(unittest.TestCase):
     def setUp(self):
@@ -330,7 +320,9 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         snapshot = SimpleNamespace(fingerprint='fixture', profile=SimpleNamespace(config_version=1),
                                    subject=lambda request:'subject')
         snapshot.for_group = lambda group:snapshot
-        runtime = SimpleNamespace(agent=None,config=SimpleNamespace(snapshot=lambda:snapshot),
+        from dataclasses import replace
+        self.backend.settings = replace(self.backend.settings, chat_engine='agent')
+        runtime = SimpleNamespace(agent=None, is_chat=lambda _: True, config=SimpleNamespace(snapshot=lambda:snapshot),
             usage=SimpleNamespace(configuration=Mock(side_effect=sqlite3.OperationalError('injected')),
                                   reconcile=lambda:None), quiesce=AsyncMock(), close=AsyncMock())
         runtime.capture = MethodType(ModelRuntime.capture, runtime)
@@ -391,7 +383,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.backend.maintenance_status()['exhausted_terminations'], 1)
         self.assertFalse(self.backend.accepting())
         await self.backend.close()
-        restarted = Backend(self.repo, self.backend.parser, self.backend.settings, instance_id='fixture', app_id='app',
+        restarted = Backend(self.repo, self.backend.settings, instance_id='fixture', app_id='app',
             ledger_path=self.root/'delivery.sqlite3', clock=lambda:self.now)
         self.addAsyncCleanup(restarted.close)
         restarted.ready=True
@@ -687,43 +679,13 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_metrics_busy_does_not_block_event_loop_or_disable_writer(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Event
-        metrics=QueryMetrics(self.root/'metrics.json')
-        entered, release=Event(), Event()
-        def writer():
-            with metrics._lock:
-                entered.set()
-                release.wait(2)
-        self.backend.parser.metrics_snapshot=metrics.snapshot
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            job=executor.submit(writer)
-            await asyncio.to_thread(entered.wait)
-            try:
-                loop=asyncio.get_running_loop()
-                heartbeat=loop.create_future()
-                loop.call_later(.01,heartbeat.set_result,None)
-                started=loop.time()
-                result=self.backend.admin.metrics()
-                await heartbeat
-                self.assertLess(loop.time()-started,.5)
-                self.assertEqual(result['sections']['metrics']['reason_code'],'metrics_snapshot_busy')
-                self.assertTrue(metrics.available)
-                self.assertFalse(metrics.path.exists())
-            finally:
-                release.set()
-                await asyncio.wrap_future(job)
-        self.assertTrue(metrics.increment('ask_total'))
-        self.assertTrue(metrics.snapshot()['available'])
-
     async def asyncSetUp(self):
         self.folder=tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.root=Path(self.folder.name)
         self.now=time.time()
         self.repo=SimpleNamespace(capture_catalog=lambda: SimpleNamespace(cache_state='stale',songs=[],last_successful_sync_at=None))
-        self.backend=Backend(self.repo,SimpleNamespace(metrics_snapshot=lambda: {'available':False,'reason_code':'metrics_not_collected'}),
+        self.backend=Backend(self.repo,
             Settings('','','fixture',self.root/'cache.json',6),instance_id='fixture',app_id='app',
             ledger_path=self.root/'delivery.sqlite3',clock=lambda:self.now)
         self.addAsyncCleanup(self.backend.close)
@@ -755,7 +717,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.fail(f'fixture expected {status}, observed {row["status"]}')
 
     async def test_capacity_diagnostics_and_request_replay_at_limit(self):
-        backend = Backend(self.repo,self.backend.parser,self.backend.settings,instance_id='fixture',app_id='app',
+        backend = Backend(self.repo,self.backend.settings,instance_id='fixture',app_id='app',
                           ledger_path=self.root/'limited.sqlite3',clock=lambda:self.now,
                           ledger_request_capacity=1,ledger_context_capacity=2,ledger_epoch_capacity=3)
         self.addAsyncCleanup(backend.close)
@@ -786,7 +748,6 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         self.backend.admin.sources()
         self.backend.admin.notices()
         self.assertEqual(self.backend.admin.groups()['sections']['groups']['data'][0]['group_id'],'group1')
-        self.backend.admin.metrics()
         self.assertEqual(before,list(self.backend.ledger.db.iterdump()))
         text=json.dumps(detail)
         self.assertNotIn('secret-user',text)
@@ -995,23 +956,6 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         for params in ({'limit':'101'},{'from':'0'},{'cursor':cursor+'bad'}):
             with self.assertRaises(ProtocolError):self.backend.admin.notices(params)
 
-    async def test_metrics_days_keep_missing_distinct_from_zero(self):
-        from datetime import datetime,timezone,timedelta
-        today=datetime(2026,10,20,0,1,tzinfo=timezone(timedelta(hours=8)))
-        day=[today-timedelta(minutes=2)]
-        metrics=QueryMetrics(self.root/'metrics.json',clock=lambda:day[0])
-        metrics.increment_many({'ask_total':2,'route_local':2})
-        day[0]=today;metrics.increment_many({'ask_total':1,'route_model':1})
-        self.backend.parser=SimpleNamespace(metrics_snapshot=metrics.snapshot)
-        self.backend.clock=lambda:today.timestamp()
-        data=self.backend.admin.metrics()['sections']['metrics']['data']
-        self.assertEqual(data['today']['ask_total'],1)
-        self.assertEqual(data['last_seven_days']['ask_total'],3)
-        self.assertEqual((data['observed_days'],data['missing_days']),(2,5))
-        metrics.path.write_text('broken')
-        self.assertEqual(self.backend.admin.metrics()['sections']['metrics']['availability'],'unavailable')
-        self.assertTrue(metrics.available)
-
     async def test_command_metadata_is_bounded_and_counts_overflow(self):
         payload=self.payload();payload['body']='\n'.join(['/帮助']*1000)
         await self.backend.submit(payload);await self.wait_status(payload['request_id'],'prepared')
@@ -1188,7 +1132,7 @@ class HTTPV2ContractTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
             repo=SimpleNamespace(capture_catalog=lambda: SimpleNamespace(cache_state='stale',songs=[],last_successful_sync_at=None))
-            backend=Backend(repo,SimpleNamespace(),Settings('','','fixture',root/'cache.json',6),
+            backend=Backend(repo,Settings('','','fixture',root/'cache.json',6),
                 instance_id='fixture',app_id='app',ledger_path=root/'ledger.sqlite3',clock=lambda:stamp)
             backend.runtime='b'*32
             backend.ready=True

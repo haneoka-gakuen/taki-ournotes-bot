@@ -1,7 +1,7 @@
 from __future__ import annotations
 import argparse,hashlib,json,os,subprocess,sys,time
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--base',type=Path,required=True);p.add_argument('--new',type=Path,required=True);p.add_argument('--node',required=True);p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--rounds',type=int,default=5);p.add_argument('--scenarios',default='light,cold,ask-mixed');p.add_argument('--requests',type=int,default=8);a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--base',type=Path,required=True);p.add_argument('--new',type=Path,required=True);p.add_argument('--node',required=True);p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--rounds',type=int,default=5);p.add_argument('--scenarios',default='light,cold');p.add_argument('--requests',type=int,default=8);a=p.parse_args()
 a.output.mkdir(parents=True,exist_ok=False)
 cg=Path('/sys/fs/cgroup')/next(line.split(':',2)[2].lstrip('/') for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0:'))
 limits={name:(cg/name).read_text().strip() for name in ['cpu.max','memory.max','memory.swap.max']}

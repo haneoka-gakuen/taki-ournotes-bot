@@ -243,7 +243,7 @@
 .taki-console .selected-group-name { font-weight: 700; }
 .taki-console .overview-stats { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin-bottom: 14px; }
 .taki-console .overview-stat { display: grid; gap: 4px; align-content: start; margin: 0; padding: 14px; }
-.taki-console .overview-stat > strong, .taki-console .ask-total { font-size: 25px; font-variant-numeric: tabular-nums; }
+.taki-console .overview-stat > strong { font-size: 25px; font-variant-numeric: tabular-nums; }
 .taki-console .overview-stat button { justify-self: start; }
 .taki-console .overview-side > section:first-child { margin-top: 0; }
 .taki-console .overview-side > section:last-child { margin-bottom: 0; }

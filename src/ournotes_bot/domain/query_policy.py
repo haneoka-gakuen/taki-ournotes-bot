@@ -34,9 +34,6 @@ def prepared_resource(url):
     return None
 
 
-CURRENT_QUERY_SCOPE = ContextVar('taki_query_scope', default=None)
-CURRENT_MODEL_START = ContextVar('taki_model_start', default=None)
-CURRENT_EXECUTION_CHECK = ContextVar('taki_execution_check', default=None)
 CURRENT_CONTENT_DEADLINE = ContextVar('taki_content_deadline', default=None)
 
 

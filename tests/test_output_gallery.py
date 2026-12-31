@@ -67,7 +67,7 @@ class OutputGalleryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             command = [sys.executable, "-B", str(ROOT / "scripts/export_output_gallery.py"), "--output", str(output)]
-            for case in ("song-list-17-page1", "song-list-17-page2", "member-art-missing", "easter-947-normal", "text-help"):
+            for case in ("song-list-ids", "song-list-17-page1", "song-list-17-page2", "member-art-missing", "easter-947-normal", "text-help"):
                 command += ["--only", case]
             result = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8", timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -75,7 +75,8 @@ class OutputGalleryTests(unittest.TestCase):
             self.assertEqual(manifest["network"], "blocked")
             self.assertTrue(manifest["inputs_unchanged"])
             rows = {r["id"]: r for r in manifest["samples"]}
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows["song-list-ids"]["continuation_choices"], 2)
             self.assertEqual(rows["song-list-17-page1"]["continuation_choices"], 17)
             self.assertEqual(rows["song-list-17-page2"]["continuation_choices"], 17)
             self.assertEqual(rows["song-list-17-page2"]["context_pages"], 1)

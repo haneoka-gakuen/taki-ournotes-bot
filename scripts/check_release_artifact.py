@@ -80,6 +80,8 @@ def check(path: Path) -> None:
         elif path.name.endswith(".whl") and parts[0].endswith(".dist-info"):
             project_license |= parts[1:] in {("licenses", "LICENSE"), ("LICENSE",)}
         leaf = parts[-1]
+        if "natural_query" in parts or parts[-2:] == ("ournotes_bot", "ai_query.py"):
+            raise ValueError(f"retired natural query module in {path.name}: {name}")
         aliases |= leaf == "query_aliases.json"
         code |= len(parts) >= 2 and parts[-2:] == ("ournotes_bot", "commands.py")
         documents.add(leaf)
@@ -111,7 +113,8 @@ def check(path: Path) -> None:
                 "continuation.py", "field_query.py", "card_query.py", "cutoff_history.py", "cutoff_sampler.py", "cutoff_trends.py",
                 "knowledge.py", "knowledge_files.py", "knowledge_embeddings.py", "knowledge_retrieval.py",
                 "knowledge_service.py", "knowledge_cli.py", "QUERY_CHAT_PACKAGE2B.md", "knowledge-draft.md",
-                "model_calls.py", "model_provider.py", "native_tools.py", "model_runtime.py", "model_config.py", "usage_ledger.py", "QUERY_CHAT_PACKAGE3.md",
+                "model_calls.py", "model_provider.py", "chat_native_tools.py", "chat_catalog_arguments.py", "chat_tool_validation.py",
+                "chat_catalog_evidence.py", "model_runtime.py", "model_config.py", "usage_ledger.py", "QUERY_CHAT_PACKAGE3.md",
                 "runtime_tasks.py", "notice_gateway.py", "notice_reports.py", "data_owner.py", "backend.py", "backend_protocol.py", "backend_bootstrap.py", "delivery_ledger.py", "replies.py", "KOISHI_BACKEND_V1.md",
                 "CUTOFF_HISTORY.md", "QUERY_UPGRADE_V1.md", "query-upgrade-v1.env.example",
                 "moenotes_open.py", "META_OPEN.md", "THIRD_PARTY.md",

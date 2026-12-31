@@ -1592,7 +1592,7 @@ class CatalogTests(unittest.TestCase):
             bot.refresh()
             self.assertEqual(len(self.calls) - calls, 27 if mode == "foreign" else 32)
             calls = len(self.calls)
-            status = prepare_reply("/数据状态", bot, None, log_content=False).text
+            status = prepare_reply("/数据状态", bot, log_content=False).text
             report = json.loads(health.read_bytes())
             self.assertEqual(report["attempted_at"], self.now)
             self.assertEqual(status.count("缺图标"), 0 if mode == "repair" else 3)
@@ -2133,7 +2133,7 @@ class CatalogTests(unittest.TestCase):
                  patch.object(replies, "_art_bytes", return_value=None), \
                  patch("ournotes_bot.sources.haneoka.game_assets.asset_bytes", return_value=None), \
                  patch.object(replies, "_capture", side_effect=[b"image", ValueError("offline")]) as capture:
-                image = replies.prepare_reply(q, bot, None)
+                image = replies.prepare_reply(q, bot)
                 self.assertEqual(image.image, b"image")
                 self.assertIsNone(image.context)
                 model = capture.call_args.args[0].model
@@ -2141,7 +2141,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(model["title"], title)
                 self.assertCountEqual(((s["kind"], n) for s in model["sections"] for col in s["columns"]
                                        for row in col["rows"] for n in row["ids"]), expected)
-                failed = replies.prepare_reply(q, bot, None)
+                failed = replies.prepare_reply(q, bot)
                 self.assertIsNone(failed.image)
                 self.assertTrue(failed.complete_text)
                 self.assertEqual(image.text, failed.text)

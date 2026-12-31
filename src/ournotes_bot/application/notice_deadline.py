@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from ..data import normalize
 from ..domain.model_calls import ModelError
-from ..natural_query.native_tools import chat_query_question, requested_server
+from .chat_native_tools import chat_query_question, requested_server
 from ..sources.haneoka.activity_announcements import BODY_CHANGED, CHANGED, DATE, EN_TITLE, JP_TITLE
 
 

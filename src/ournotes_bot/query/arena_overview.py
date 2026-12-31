@@ -66,7 +66,7 @@ def season_choices(request, matches):
         sid = season['seasonId']
         start, end = (datetime.fromtimestamp(season[k]/1000, region.tz).strftime('%Y/%m/%d %H:%M')
                       for k in ('startAt', 'endAt'))
-        rows.append(InfoRow(f'第 {sid} 赛季', (f'{start} 至 {end}',), command=_command(request, sid)))
+        rows.append(InfoRow(f'第 {sid} 赛季', (f'{start} 至 {end}',), command=_command(request, sid), selection=True))
     return answer((InfoView(f'{region.label}激奏榜线 · 选择赛季', subtitle, rows=tuple(rows)),))
 
 

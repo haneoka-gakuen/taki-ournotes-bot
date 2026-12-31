@@ -205,11 +205,9 @@ class CardAnswer:
             return ""
         lines = []
         for card in cards:
-            line = f"{localized_text(card, 'title', locale)} · ID {card.id}"
             evidence = self.live_evidence(card, locale)
             if evidence:
-                line += " · " + evidence
-            lines.append(f"{line} · {self.request.command} {card.id}")
+                lines.append(f"{localized_text(card, 'title', locale)} · ID {card.id} · {evidence}")
         return "\n".join(lines)
 
     def text(self, locale="zh"):
@@ -232,15 +230,13 @@ class CardAnswer:
             evidence = self.live_evidence(card, locale)
             if evidence:
                 text += "\n  " + evidence
-            if self.is_candidate_list:
-                text += f"\n  {req.command} {card.id}"
             lines.append(text)
         lines.append(self.footer)
         if req.direct:
             return "\n".join(lines)
         if any(not c.catalog.get("detail_loaded") for c in self.cards):
             lines.append("部分技能资料未获取，未知分类不会当作无技能。")
-        lines.append("按稀有度降序、ID升序；查询详情请指定ID。")
+        lines.append("按稀有度降序、ID升序。")
         return "\n".join(lines)
 
 

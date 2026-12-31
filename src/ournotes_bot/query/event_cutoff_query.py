@@ -863,7 +863,7 @@ def _choose_event(request, matches):
         start = event.start_ms or event.api_start_ms
         dates = (display_time(start, request.server),) if start else ()
         rows.append(InfoRow(f'第 {event.event_id} 期  {event.title}', dates, event.banner,
-                            '/' + cmd.command_label(), image_kind='wide'))
+                            '/' + cmd.command_label(), image_kind='wide', selection=True))
     choices = info_answer((InfoView(title, subtitle, rows=tuple(rows)),))
     return CutoffAnswer(request, message=choices.text, choices=choices)
 

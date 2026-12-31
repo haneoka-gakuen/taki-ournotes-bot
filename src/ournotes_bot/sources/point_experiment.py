@@ -68,7 +68,7 @@ class PointExperiment:
     def _has_conflicts(db):
         return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_conflicts'").fetchone()
 
-    def frames(self, event, profiles, through, *, start=0, include_all=False, top_endpoint=False):
+    def frames(self, event, profiles, through, *, start=0, include_all=False, top_endpoint=False, current_at=None):
         """Only reconstruct requested identities. Names and raw IDs never enter SQLite."""
         if not profiles or not self.path.is_file():
             return []
@@ -80,6 +80,7 @@ class PointExperiment:
                     return []
                 key, = db.execute('SELECT key FROM salt WHERE id=1').fetchone()
                 lookup = {hmac.digest(key, pid.encode('ascii'), 'sha256')[:16]: pid for pid in profiles}
+                expected = {row.position: pid for pid, row in profiles.items() if row.position is not None}
                 where = ' OR '.join('instr(tags,?)' for _ in lookup)
                 since = max(start, event.start_ms, int(self.clock()*1000)-30*86400000)
                 # A page observed without the target is evidence of a missing
@@ -111,6 +112,9 @@ class PointExperiment:
                     for i, (position, rank, score) in enumerate(json.loads(unenvelope(payload))):
                         tag = tags[16*i:16*i+16]
                         pid = lookup.get(tag)
+                        # Compare known occupants before filtering other identities out.
+                        if stamp == current_at and position in expected and expected[position] != pid:
+                            disputed.add(stamp)
                         if include_all and position <= 10 and not pid:
                             pid = tag
                         if pid:

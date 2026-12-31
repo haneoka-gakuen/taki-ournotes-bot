@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 from ..domain.player_watch import Entry, Frame
-from ..domain.point_lines import active_points, hourly_speed
+from ..domain.point_lines import active_points, continuous_window, hourly_speed
 from ..domain.public_queries import PublicQueryError
 from ..domain.ranking_history import period_blocks, personal_history
 from ..domain.ranking_insights import Block, Occupant, occupants_at, signed
@@ -104,7 +104,11 @@ def _fixed(reader, event, answer):
             blocks.extend(replace(b, leaders=occupants_at(owners, group, start, end))
                           for b in cutoff_changes(group, start, end, r.region))
         else:
-            values = tuple(rates[p] for p in group) if rates else cutoff_rates(group, start, end)
+            if rates:
+                values = tuple(rates[p] for p in group)
+            else:
+                windows = {p: continuous_window(series, start, end) for p, series in group.items()}
+                values = cutoff_rates(windows, start, end)
             blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (values,),
                                 players=(occupants_at(owners, group, start, end),)))
     if not any(v != '—' for block in blocks for row in block.rows for v in row):
@@ -195,6 +199,14 @@ def _history(reader, answer, profile):
     raise PublicQueryError('no_history', '暂无符合条件的活动 PT 榜记录。')
 
 
+def _disagrees(previous, current):
+    if previous is None:
+        return False
+    return (previous.score != current.score or previous.rank != current.rank
+            or previous.position is not None and current.position is not None
+            and previous.position != current.position)
+
+
 def _frames(reader, event, targets, start, end):
     last = targets[0].observed_ms
     rows = {e.profile: _entry(e) for e in targets}
@@ -202,10 +214,13 @@ def _frames(reader, event, targets, start, end):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
     remote = getattr(reader.repository, 'pt_history', None)
     remote_start, remote_end = max(start, event.start_ms), min(end, last)
+    # Projecting current UIDs cannot recover former top-ten occupants.
+    past_race = reader.request.mode == 'race' and end < last
+    include_all = past_race or reader.request.include_all
     # Head-only history is an optional source for short, live advanced queries.
     # Choose the legacy source before any read for unsupported scope. In particular,
     # basic 查岗 and deep/archived commands must not lose their previous behavior.
-    if (remote is not None and event.server in remote.regions
+    if (not include_all and remote is not None and event.server in remote.regions
             and reader.request.mode in ('race', 'duel', 'rest', 'activity')
             and event.point_ranking_status == 'collecting'
             and event.start_ms <= reader.repository.public_queries.clock()*1000 < event.end_ms
@@ -219,15 +234,13 @@ def _frames(reader, event, targets, start, end):
             raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
         return _continuous_points(frames)
     store = getattr(reader.repository, 'point_experiment', None)
-    past_race = reader.request.mode == 'race' and end < last
-    options = {'top_endpoint': True} if past_race else {}
     frames = store.frames(event, rows, min(end, last), start=start,
-                          include_all=past_race or reader.request.include_all, **options) if store else []
+                          include_all=include_all, top_endpoint=past_race, current_at=last) if store else []
     unreliable = False
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
         unreliable = prior.unreliable or any(
-            k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
+            _disagrees(prior.rows.get(k), v)
             for k, v in rows.items())
         if unreliable:
             frames = []

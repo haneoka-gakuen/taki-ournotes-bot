@@ -1,6 +1,7 @@
 """Activity PT only. A forecast is an estimate of the final cutoff at a fixed rank."""
 from bisect import bisect_right
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .point_forecasting import DAY, HOUR, forecasts
 
@@ -11,6 +12,12 @@ def active_points(event, now):
             and event.point_ranking_enabled is True and event.point_ranking_status == 'collecting'
             and event.status == 'nowOn' and event.start_ms and event.end_ms
             and event.start_ms <= now * 1000 < event.end_ms)
+
+
+class RecordedPoints(NamedTuple):
+    samples: dict[int, int | None]
+    decisions: dict[int, tuple[str, int]]
+    conflicts: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)

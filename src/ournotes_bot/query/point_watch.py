@@ -107,9 +107,11 @@ def _fixed(reader, event, answer):
             values = tuple(rates[p] for p in group) if rates else cutoff_rates(group, start, end)
             blocks.append(Block('时速 PT/h', tuple(f'T{p}' for p in group), (values,),
                                 players=(occupants_at(owners, group, start, end),)))
-    if limited:
-        if not any(v != '—' for block in blocks for row in block.rows for v in row):
+    if not any(v != '—' for block in blocks for row in block.rows for v in row):
+        if limited:
             raise PublicQueryError('rate_limited', '来源限流，请稍后重试。')
+        raise PublicQueryError('no_history', '暂无该时段的 PT 观测。')
+    if limited:
         answer = replace(answer, status='partial')
     return _report(answer, 'PT 分速表' if r.mode == 'speed' else 'PT 时速表', end, blocks, r.window.label(60))
 
@@ -200,18 +202,25 @@ def _frames(reader, event, targets, start, end):
         raise PublicQueryError('no_history', '没有找到可核对的同时观测。')
     store = getattr(reader.repository, 'point_experiment', None)
     past_race = reader.request.mode == 'race' and end < last
+    options = {'top_endpoint': True} if past_race else {}
     frames = store.frames(event, rows, min(end, last), start=start,
-                          include_all=past_race or reader.request.include_all) if store else []
+                          include_all=past_race or reader.request.include_all, **options) if store else []
+    unreliable = False
     if frames and frames[-1].stamp == last:
         prior = frames.pop()
-        if any(k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
-               for k, v in rows.items()):
+        unreliable = prior.unreliable or any(
+            k in prior.rows and (prior.rows[k].score, prior.rows[k].rank) != (v.score, v.rank)
+            for k, v in rows.items())
+        if unreliable:
             frames = []
-    if not past_race:
-        frames.append(Frame(last, rows, False))
+    # Corrections after a dated window must not invalidate observations inside it.
+    if start <= last <= end:
+        frames.append(Frame(last, rows, False, unreliable=unreliable))
     # A decrease in cumulative points is a discontinuity, never a negative gain.
     seen = {}
     for i in range(len(frames)-1, -1, -1):
+        if frames[i].unreliable:
+            continue
         for k, entry in frames[i].rows.items():
             if k in seen and entry.score > seen[k]:
                 return frames[i+1:]
@@ -276,6 +285,8 @@ def _execute(reader):
         raise PublicQueryError('no_history', '暂无该时段的连续 PT 观测。')
     if r.mode == 'race':
         finish = frames[-1]
+        if finish.unreliable:
+            raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')
         selected = {e.position: key for key, e in finish.rows.items() if e.position and e.position <= 10}
         if not selected:
             raise PublicQueryError('no_history', '暂无该时段的前十 PT 观测。')

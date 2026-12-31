@@ -33,6 +33,20 @@ class PointLine:
     model: str | None = None
 
 
+def continuous_window(series, start, end):
+    """Keep PT endpoints only when every observation between them is continuous."""
+    window = {}
+    previous = None
+    for at, value in series.items():
+        if not start <= at <= end:
+            continue
+        if value is None or previous is not None and (at - previous > HOUR or value < window[previous]):
+            return {}
+        window[at] = value
+        previous = at
+    return window
+
+
 def hourly_speed(samples):
     """PT per hour at the last measured point, within one continuous run."""
     if not samples or samples[-1][1] is None:

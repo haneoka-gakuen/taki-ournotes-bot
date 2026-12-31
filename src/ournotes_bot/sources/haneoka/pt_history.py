@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -81,7 +82,7 @@ class PtHistoryReader:
                 raise _error()
         except HTTPError as exc:
             raise _error('rate_limited' if exc.code == 429 else 'no_history') from None
-        except (URLError, TimeoutError, OSError, ValueError):
+        except (HTTPException, URLError, TimeoutError, OSError, ValueError):
             raise _error() from None
 
     def frames(self, event, targets, start, end, deadline):
@@ -131,8 +132,15 @@ class PtHistoryReader:
                         raise _error()
                     positions.add(position)
                     target = targets[index]
-                    detail = getattr(target, 'detail', None) if (stamp == target.observed_ms and int(score) == target.value and rank == target.rank) else None
-                    rows[uids[index]] = Entry(position, rank, int(score), target.name, detail)
+                    value = int(score)
+                    detail = None
+                    if stamp == target.observed_ms:
+                        ordinal = getattr(target, 'position', None)
+                        if (value != target.value or rank != target.rank
+                                or position is not None and ordinal is not None and position != ordinal):
+                            raise _error()
+                        detail = getattr(target, 'detail', None)
+                    rows[uids[index]] = Entry(position, rank, value, target.name, detail)
                 # A complete head certifies ordinal positions in this page, not
                 # absence from the whole board; never infer whole-board dropout.
                 frame = Frame(stamp, rows, False, unreliable=status not in {'complete', 'partial'})

@@ -441,8 +441,13 @@ def _static(query, repository, now):
         controls = {'列表', '全部', 'all', '历史'}
         modes = {word.casefold() for word in words if word.casefold() in controls}
         mode = 'history' if '历史' in modes else 'list' if modes else 'search'
-        if region.code not in CALENDAR_SOURCES and (selection.date_label or mode == 'history'):
-            return unavailable(region.label + '活动日程')
+        if region.code not in CALENDAR_SOURCES:
+            if mode == 'history':
+                return unavailable(region.label + '活动日程')
+            if selection.date_label:
+                # Date filters report confirmed matches only. Explain why
+                # the empty selection says nothing about the actual schedule.
+                return InfoAnswer(f'{region.label}日历资料不可用，无法确认{selection.date_label}的活动。', 'no_results')
         term = ' '.join(word for word in words if word.casefold() not in controls)
         term, filters = _read_activity_filters(term, catalog)
         term = ' '.join(filter(None, (selection.title, term)))

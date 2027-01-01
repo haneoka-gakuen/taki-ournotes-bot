@@ -257,7 +257,11 @@ class InformationQueryTests(unittest.TestCase):
             token = CURRENT_REGION.set(REGIONS['en'])
             try:
                 repo.snapshot.metadata['catalog_server'] = 'intl'
-                self.assertEqual(execute('11月29日', repo, now=NOW).status, 'no_results')
+                dated = execute('11月29日', repo, now=NOW)
+                self.assertEqual(dated.status, 'no_results')
+                if key == 'activities':
+                    self.assertIn('英服日历资料不可用', dated.text)
+                    self.assertNotIn('过零点', dated.text)
             finally:
                 CURRENT_REGION.reset(token)
 

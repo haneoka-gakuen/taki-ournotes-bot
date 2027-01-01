@@ -5,10 +5,45 @@ import { chatEventsView, money, proactiveBudgetObservation } from './costs.js';
 const names={primary:'主模型',fallback:'备用模型',web:'联网搜索',vision:'图片理解',proactive:'主动发言',summary:'摘要'};
 const reasons={dedicated_proactive_model:'主动发言使用独立模型',approved:'已有批准记录',agent_disabled:'Agent 尚未启用',group_required:'请在群详情核对批准范围',approval_absent_or_profile_changed:'未批准或批准绑定的模型版本已变化',model_not_configured:'模型尚未配置',chat_services_absent:'群服务未配置',chat_service_unapproved:'本群服务未批准',chat_service_profile_mismatch:'群服务绑定的模型版本已变化',service_disabled:'群服务配置为关闭',proactive_limits_unsupported:'主动发言限额超出当前支持范围',ready:'已有本群服务批准',chat_capability_configuration:'能力配置格式需要核对',chat_capability_unverified:'接口或币种不符合批准要求',capability_read_failed:'能力文件读取失败'};
 const reason=v=>reasons[v]||v||'尚未采集';
+// Alias only at the display boundary. A label edit must never rewrite an older grant or pause.
+export const aiChoice=mode=>mode==='local'?'off':mode;
+export const aiOptions=[['inherit','继承默认'],['off','关闭 AI'],['model','允许 AI']];
+export const aiNames=Object.fromEntries(aiOptions);
+function groupAccess(effective){
+ if(effective?.queries===false)return 'paused';
+ const mode=aiChoice(effective?.natural_query);
+ return effective?.queries===true&&(mode==='model'||mode==='off')?mode:'unknown';
+}
+const accessLabels={...aiNames,paused:'查询暂停',unknown:'待确认'};
+const profileFor=(service,role)=>service?.profiles?.find(p=>p.role===role);
+const participation=profile=>profile?.capabilities?.find(c=>c.kind==='proactive');
+export function groupAiStatus(id,effective,chat,proactive,service){
+ const access=groupAccess(effective);
+ const follow=chat?.group_id===id?chat.settings?.followup_enabled:undefined;
+ const primary=profileFor(service,'primary'),selected=profileFor(service,service?.proactive_role);
+ const separate=service?.proactive_role==='proactive';
+ const limits=separate?(proactive?.group_id===id?proactive.limits:undefined):selected?.services?.proactive;
+ function preference(enabled,active,off='已关闭'){
+   if(access==='unknown')return '待确认';
+   if(enabled===false)return off;
+   if(access!=='model'||service?.engine==='legacy')return '已暂停';
+   if(service?.engine!=='agent')return '待确认';
+   if(enabled!==true)return '待确认';
+   return primary?.configured?active:'未配置';
+ }
+ // Follow-up needs platform approval but does not depend on the proactive switch.
+ const platform=participation(primary)?.approved||participation(selected)?.approved;
+ const approved=separate?proactive?.approved&&proactive.capability_approved:participation(selected)?.approved;
+ const eligible=separate?proactive?.eligible:participation(selected)?.eligible;
+ const eligibility=!approved?'待批准':eligible?'符合条件':'条件不足';
+ const needsService=!separate&&selected?.services?.approved===false;
+ return {policy:accessLabels[access],conversation:preference(follow,platform?'免 @ 开启':'待批准','免 @ 关闭'),
+   proactive:needsService&&access==='model'&&service.engine==='agent'?'待批准':preference(limits?.enabled,eligibility)};
+}
 export function capabilityView(value,effective=null){
  return h('section',[h('h2','能力与批准状态'),!value?h('p','尚未取得能力状态'):h('div',[h('p',`运行引擎：${value.engine} · 读取不会发起模型探测`),
  h('p','下列批准来自管理员登记的证据；当前面板未进行联网、图片或平台收发测试。模型版本变化后需重新核对批准。'),
- effective&&h('p',`本群查询：${effective.queries===true?'允许':effective.queries===false?'暂停':'未知'} · 聊天模型权限：${({model:'允许模型',local:'仅直接指令，聊天关闭',off:'聊天关闭',inherit:'继承后端能力'})[effective.natural_query]||'未知'}。实际执行还受本群策略与额度限制。`),
+ effective&&h('p','本群策略 · '+accessLabels[groupAccess(effective)]+'。执行时核对配置、批准和额度。'),
  ...(value.profiles||[]).map(p=>h('details',[h('summary',`${p.role==='proactive'?'主动接话模型':names[p.role]} · ${p.model||'未配置'} · ${p.config_version||'无版本'}`),!p.configured&&h('p',reason(p.reason)),
  h('ul',(p.capabilities||[]).map(c=>h('li',[h('strong',names[c.kind]),h('p',`实现：${c.implemented?'已有':'未知'} · 批准：${c.approved?'已有记录':'无有效记录'} · 批准前置条件：${c.eligible?'条件满足，仍需权限与额度':'条件未满足'} · ${reason(c.reason)}`),c.evidence_ref&&h('small','证据编号：'+c.evidence_ref)]))),
  p.services&&h('div',[h('h3','群服务预算'),h('p',reason(p.services.reason)),...['summary','proactive'].filter(k=>p.services[k]).map(k=>{const v=p.services[k];return h('p',`${names[k]}：${v.enabled?'已配置开启':'关闭'} · 每小时费用上限 ${p.services.currency} ${v.max_cost_micro_per_hour/1e6} · ${k==='summary'?'最多任务 '+v.max_jobs_per_hour:'最多调用 '+v.max_calls_per_hour+' / 回复 '+v.max_replies_per_hour+' · 主动发起间隔 '+v.cooldown_seconds+' 秒 · 每日费用 '+(v.max_cost_micro_per_day?p.services.currency+' '+v.max_cost_micro_per_day/1e6:'未单设')+' · 判断上限 '+(v.max_evaluations_per_hour||v.max_calls_per_hour)}`);})])]))])]);
@@ -16,7 +51,12 @@ export function capabilityView(value,effective=null){
 export function groupChatView(s,effective){
  const m=s.memory.value?.availability==='unavailable'?null:s.memory.value,disabled=s.busy.value||s.stale.value||!m||!s.guard.value?.gateway_epoch;
  const confirm=action=>{const label=s.groups.value?.policy?.groups?.[s.groupId.value]?.label||'…'+s.groupId.value.slice(-6);if(window.confirm(`${action==='clear'?'清空':'删除指定消息的'}群记忆（${label}）？关联摘要与在途回答会失效，历史费用继续保留。`))void s.updateMemory(action);};
- return h('div',{class:'chat-management'},[conversationSettings(s),capabilityView(s.chatGroup.value,effective),h('section',[h('h2','群记忆'),button('刷新记忆统计',()=>s.load(s.memory,'chat/group/memory',s.groupId.value),s.busy.value),!m?h('p','记忆统计尚未取得，Agent 未启用时不可用。'):h('div',[h('p',`保留 ${m.retention_days} 天 · 消息 ${m.messages} · 摘要 ${m.summaries} · 图片来源 ${m.media_sources}`),h('small',`删除标记 ${m.message_tombstones} · 记忆版本 ${m.revision}${m.clear_before_ms?' · 已清空至 '+stamp(m.clear_before_ms/1000):''}`),h('p','这里只展示统计。删除会同时失效关联摘要与在途回答，不删除计费账本。'),h('label',['待删除消息 ID（每行一个，最多 100 个）',h('textarea',{rows:3,value:s.memoryIds.value,onInput:e=>s.memoryIds.value=e.target.value})]),button('删除指定消息记忆',()=>confirm('delete'),disabled||!s.memoryIds.value.trim()),button('清空本群记忆',()=>confirm('clear'),disabled)])])]);
+ const memory=h('section',[h('h2','群记忆'),button('刷新记忆统计',()=>s.load(s.memory,'chat/group/memory',s.groupId.value),s.busy.value),!m?h('p','记忆统计尚未取得，Agent 未启用时不可用。'):h('div',[h('p',`保留 ${m.retention_days} 天 · 消息 ${m.messages} · 摘要 ${m.summaries} · 图片来源 ${m.media_sources}`),h('small',`删除标记 ${m.message_tombstones} · 记忆版本 ${m.revision}${m.clear_before_ms?' · 已清空至 '+stamp(m.clear_before_ms/1000):''}`),h('p','这里只展示统计。删除会同时失效关联摘要与在途回答，不删除计费账本。'),h('label',['待删除消息 ID（每行一个，最多 100 个）',h('textarea',{rows:3,value:s.memoryIds.value,onInput:e=>s.memoryIds.value=e.target.value})]),button('删除指定消息记忆',()=>confirm('delete'),disabled||!s.memoryIds.value.trim()),button('清空本群记忆',()=>confirm('clear'),disabled)])]);
+ return h('div',{class:'chat-management'},[
+   conversationSettings(s),
+   h('details',{class:'technical'},[h('summary','群记忆管理'),memory]),
+   h('details',{class:'technical'},[h('summary','群服务和能力批准'),capabilityView(s.chatGroup.value,effective)]),
+ ]);
 }
 
 export function conversationSettings(s){
@@ -31,6 +71,7 @@ export function conversationSettings(s){
    !settings?h('p','正在读取本群交流设置。'):h('div',[
      h('label',{class:'toggle'},[h('input',{type:'checkbox','aria-label':'启用免 @ 续聊',checked:settings.followup_enabled,disabled,onChange:e=>{settings.followup_enabled=e.target.checked;mark();}}),'免 @ 续聊']),
      h('p','用户主动找 Taki 聊过后，可直接继续说。Taki 会结合上下文判断是否仍在和她交流。'),
+     h('details',{class:'technical'},[h('summary','续聊时间和不主动搭话名单'),
      h('div',{class:'conversation-timing'},[
        h('label',['续聊窗口（秒）',h('input',{type:'number',min:60,max:600,step:1,'aria-label':'续聊窗口（秒）',value:settings.followup_window_seconds,disabled,onInput:e=>{settings.followup_window_seconds=Number(e.target.value);mark();}})]),
        h('label',['合并消息等待（秒）',h('input',{type:'number',min:1,max:2,step:0.1,'aria-label':'合并消息等待（秒）',value:settings.coalesce_seconds,disabled,onInput:e=>{settings.coalesce_seconds=Number(e.target.value);mark();}})])]),
@@ -46,6 +87,7 @@ export function conversationSettings(s){
      h('p',{class:'field-note'},`本群名单 ${settings.excluded_users.length} / 200 人；保存后生效，重启和切换模型后保留。`),
      settings.excluded_users.length?h('ul',{class:'conversation-exclusions'},settings.excluded_users.map(user=>h('li',{key:user.user_id},[
        h('div',[h('strong',userLabel(user)),h('code',user.user_id)]),h('button',{disabled,'aria-label':'移除 '+userLabel(user),onClick:()=>s.removeExcludedUser(user.user_id)},'移除')]))):h('p',{class:'empty-copy'},'名单为空，所有用户均可触发正常的主动参与判断。'),
+     ]),
      edit.conflict&&h('div',{class:'conversation-conflict',role:'alert'},[
        h('p','服务器设置已变化或保存未确认，草稿保留。请核对当前值后继续。'),
        value&&h('details',{open:true},[h('summary','服务器当前值'),h('p',`免 @ 续聊${value.settings.followup_enabled?'开启':'关闭'} · ${value.settings.followup_window_seconds} 秒 · 合并等待 ${value.settings.coalesce_seconds} 秒`),h('ul',value.settings.excluded_users.map(user=>h('li',`${user.label||'无备注'} · ${user.user_id}`)))]),
@@ -74,22 +116,34 @@ export function lightweightStatus(value){
 }
 export function proactiveStatus(value){
  if(!value)return '尚未取得';
+ if(!value.limits.enabled)return '已关闭';
  if(!value.approved)return '群服务待批准';
  if(!value.capability_approved)return '能力待批准';
- if(!value.limits.enabled)return '已关闭';
  return value.eligible?'已满足配置条件':'配置条件未满足';
 }
 
 export function proactiveSettings(s,openGroup){
  const id=s.groupId.value,stored=s.proactiveLimits.value,edit=s.proactiveEdit.value,error=s.proactiveReadError.value;
  const value=stored?.group_id===id?stored:null;
- const refresh=()=>s.refreshProactiveLimits(id);
+ const refresh=()=>Promise.all([s.refreshProactiveLimits(id),s.load(s.chatGroup,'chat/group/status',id)]);
  const mark=()=>{edit.dirty=true;s.proactiveMessage.value='';};
  const otherDraft=edit?.dirty&&edit.group_id!==id;
  if(otherDraft)return h('section',{class:'proactive-quota'},[
    h('h3','主动参与限额'),h('p','另一个群还有未保存的主动参与限额。'),
    button('返回草稿所属群',()=>openGroup(edit.group_id),s.busy.value),
  ]);
+ const service=s.chatGroup.value;
+ if(!value&&service?.proactive_role==='primary'){
+   const primary=profileFor(service,'primary');
+   return h('section',{class:'proactive-quota'},[
+     h('h3','主动接话 · 沿用主模型'),
+     h('p',service.engine==='legacy'?'聊天服务尚未启用。':!primary?.configured?'主模型尚未配置。':
+       !primary.services?.approved?reason(primary.services?.reason):reason(participation(primary)?.reason)),
+     h('p','此处的限额编辑仅用于独立的主动接话模型。沿用主模型时按原有群服务批准执行。'),
+     h('details',{class:'technical'},[h('summary','查看群服务配置'),capabilityView(service),error&&h('p',error)]),
+     button('刷新主动接话状态',refresh,s.busy.value),
+   ]);
+ }
  if(!value||edit?.group_id!==id)return h('section',{class:'proactive-quota'},[
    h('h3','主动参与限额'),
    error?h('p',{role:'alert'},error):h('p','正在读取本群主动接话状态。'),
@@ -135,6 +189,7 @@ export function proactiveSettings(s,openGroup){
      h('form',{class:'inline-form',onSubmit:e=>{e.preventDefault();void s.saveProactiveLimits();}},[
        h('label',{class:'toggle'},[h('input',{type:'checkbox',checked:edit.limits.enabled,disabled:s.busy.value,
          onChange:e=>{edit.limits.enabled=e.target.checked;mark();}}),'启用本群主动接话']),
+       h('details',{class:'technical'},[h('summary','接话频率和费用上限'),
        h('h4','频率与间隔'),
        h('div',{class:'form-grid'},limitFields.slice(0,4).map(field)),
        h('h4','费用限额'),
@@ -142,6 +197,7 @@ export function proactiveSettings(s,openGroup){
        h('details',{class:'technical'},[h('summary','限额如何计算'),
          h('p','模型请求包含判断、正文生成和工具续接。成功回复另计次数。接话判断还有独立的每小时上限。'),
          h('p','每次按实际输入上界预留。待核账的预留继续占用相应限额，费用以登记价格和用量为参考。'),
+       ]),
        ]),
        edit.conflict&&h('div',{class:'inline-callout'},[
          h('p',{role:'alert'},'服务器配置已变化或保存未确认，草稿已保留。'),

@@ -1,8 +1,8 @@
 import { capabilityView } from './chat.js';
-import { costsView, costAlerts, budgetEditor } from './costs.js';
+import { costsView, costAlerts } from './costs.js';
 import { h, reactive, ref, watch, onMounted, onUnmounted, resolveComponent } from './runtime.js';
 import { sessionState } from './state.js';
-import { button, overviewView, requestsView, groupsView, settingsView } from './views.js';
+import { button, modelSnapshot, overviewView, requestsView, groupsView, settingsView } from './views.js';
 import { attentionView, sourcesView, operationsSettings } from './ops.js';
 import { modelOverview, modelSettings, trustedView } from './model.js';
 const navigation=[
@@ -50,7 +50,7 @@ const Page={setup() {
   if(recovery.current)releaseState(recovery.current);
   const s=sessionState();s.restoreEdits(recovery.snapshot||takeRecovery());recovery.snapshot=null;recovery.current=s;
   const media=window.matchMedia('(max-width: 760px)');
-  const password=ref(''),ownerPassword=ref(''),tab=ref('overview'),drawer=ref(false),groupOpen=ref(false),groupPane=ref('proactive'),groupFilter=ref(''),narrow=ref(media.matches),theme=ref(''),storageAvailable=ref(true),recoveryWarning=ref(recoveryReadError),params=reactive({});recoveryReadError=false;
+  const password=ref(''),ownerPassword=ref(''),tab=ref('overview'),drawer=ref(false),groupOpen=ref(false),groupPane=ref('policy'),groupFilter=ref(''),narrow=ref(media.matches),theme=ref(''),storageAvailable=ref(true),recoveryWarning=ref(recoveryReadError),params=reactive({});recoveryReadError=false;
   try{theme.value=localStorage.getItem('taki.console.theme')||'';}catch{}
   let timer,ticks=0,currentRequest=null,polling=false,inspectorTrigger=null,focusedRequest=null;
   const open=id => {inspectorTrigger=document.activeElement;focusedRequest=null;if(currentRequest!==id)s.detail.value=null;currentRequest=id;selectTab('requests');const url=new URL(window.location.href);url.searchParams.set('request_id',id);window.history.replaceState(null,'',url);void s.load(s.detail,'requests/detail',id);};
@@ -70,7 +70,7 @@ const Page={setup() {
     s.selectGroup(id);
     if(s.groupId.value!==id)return;
     if(!groupOpen.value||id!==previous){
-      groupPane.value=s.groupDirty.value?'policy':s.chatEdit.value?.dirty?'conversation':'proactive';
+      groupPane.value=s.groupDirty.value?'policy':s.chatEdit.value?.dirty?'conversation':s.proactiveEdit.value?.dirty?'proactive':'policy';
     }
     groupOpen.value=true;
     void s.refreshProactiveLimits(id);
@@ -162,8 +162,9 @@ const Page={setup() {
   const pageContent=()=>({
     overview:()=>h('div',[overviewView(s,open,()=>{selectTab('requests');search(true);}),
       h('div',{class:'dashboard-grid'},[attentionView(s,()=>{selectTab('requests');search(true);}),costAlerts(s)]),modelOverview(s)]),
-    model:()=>h('div',[h('h1','模型配置'),h('p',{class:'page-intro'},'管理主模型、备用模型和主动接话模型的连接、参数与能力批准。'),modelSettings(s),capabilityView(s.chat.value)]),
-    costs:()=>h('div',[costsView(s),budgetEditor(s),costAlerts(s)]),
+    model:()=>h('div',[h('h1','模型配置'),modelSnapshot(s,true),modelSettings(s),
+      h('details',{class:'technical'},[h('summary','能力批准与版本记录'),capabilityView(s.chat.value)])]),
+    costs:()=>h('div',[costsView(s),costAlerts(s)]),
     requests:()=>requestsView(s,open,params,search,cursor=>{const query={...params,cursor};if(query.attention==='true'){delete query.from;delete query.to;}void s.load(s.requests,'requests/list',query);},id=>{selectTab('groups');openGroup(id);},closeDetail,currentRequest,narrow.value),
     groups:()=>groupsView(s,id=>{params.group_id=id;selectTab('requests');search(false);},openGroup,closeGroup,groupOpen.value,narrow.value,groupPane,groupFilter,message),
     sources:()=>sourcesView(s),

@@ -117,6 +117,7 @@ export function sessionState() {
       if(unauthorized(error))return;
       failed.add(target); stale.value=true; readMessage.value='读取失败，保留上次数据和草稿。会话过期时请重新登录。';
       if(target===groups&&target.value)target.value.policyStale=true;
+      if(target===chatGroup||target===chat)target.value=null;
       if(target.value?.sections)for(const item of Object.values(target.value.sections))item.stale=true;
     }
   }

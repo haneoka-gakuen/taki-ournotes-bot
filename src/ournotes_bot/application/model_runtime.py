@@ -159,11 +159,17 @@ class ModelRuntime:
                     if getattr(backend.settings,'chat_engine','legacy')=='agent' else None)
         if self.agent:self.agent.recovery.recover()
 
-    def dedicated_proactive(self):
-        # Latch the selected route: removing/revoking its files must never select a dearer model.
+    @property
+    def proactive_role(self):
+        """Report the next route without making an admin read select a model."""
         paths=(self.proactive_config.path,self.proactive_capabilities.path,
                self.usage.path.with_name('chat-proactive-services-v1.json'))
-        if any(path.exists() or path.is_symlink() for path in paths):self._dedicated_proactive=True
+        dedicated = self._dedicated_proactive or any(path.exists() or path.is_symlink() for path in paths)
+        return 'proactive' if dedicated else 'primary'
+
+    def dedicated_proactive(self):
+        # Latch the selected route: removing/revoking its files must never select a dearer model.
+        self._dedicated_proactive = self.proactive_role == 'proactive'
         return self._dedicated_proactive
 
     def proactive_snapshot(self,group_id):

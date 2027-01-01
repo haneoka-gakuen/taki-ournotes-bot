@@ -806,7 +806,9 @@ class ModelAdminTests(unittest.IsolatedAsyncioTestCase):
                     api_key='NEW_PRIVATE_KEY',api_url=settings['api_url'])
 
     async def test_dedicated_profile_restart_uses_either_marker_and_latches_on_removal(self):
+        from ournotes_bot.application.chat_admin import status
         from ournotes_bot.application.model_runtime import ModelRuntime
+        self.assertEqual(status(self.runtime)['proactive_role'], 'primary')
         for marker in ('model-proactive-v1.json', 'chat-proactive-capabilities-v1.json',
                        'chat-proactive-services-v1.json'):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as temp:
@@ -816,9 +818,15 @@ class ModelAdminTests(unittest.IsolatedAsyncioTestCase):
                 runtime = ModelRuntime(self.runtime.backend, root / 'usage.sqlite3', client=self.client)
                 try:
                     self.assertEqual(runtime.proactive_config.path, root / 'model-proactive-v1.json')
+                    self.assertEqual(status(runtime)['proactive_role'], 'proactive')
+                    path.unlink()
+                    self.assertEqual(status(runtime)['proactive_role'], 'primary', 'a read must not change routing')
+                    path.write_text('{}', encoding='utf-8')
                     self.assertTrue(runtime.dedicated_proactive())
                     path.unlink()
                     self.assertTrue(runtime.dedicated_proactive())
+                    self.assertEqual(status(runtime)['proactive_role'], 'proactive')
+                    self.client.request.assert_not_called()
                     self.assertEqual(runtime.config.snapshot().profile.api_key, 'OLD_KEY')
                     from ournotes_bot.domain.model_calls import ModelError
                     with self.assertRaisesRegex(ModelError, '^model_configuration$'):

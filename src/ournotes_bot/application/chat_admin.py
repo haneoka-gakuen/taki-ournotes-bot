@@ -5,7 +5,8 @@ from ..domain.model_calls import ModelError
 
 
 def status(runtime, group_id=None):
-    result={'engine':'agent' if runtime.agent else 'legacy','profiles':[]}
+    result={'engine':'agent' if runtime.agent else 'legacy','profiles':[],
+            'proactive_role':runtime.proactive_role}
     for role,config in (('primary',runtime.config),('fallback',runtime.fallback),('proactive',runtime.proactive_config)):
         item={'role':role,'configured':False,'capabilities':[]}
         try:
@@ -38,7 +39,7 @@ def status(runtime, group_id=None):
                 proactive=next(c for c in item['capabilities'] if c['kind']=='proactive')
                 if not policy or not policy.proactive.enabled:
                     proactive.update(eligible=False,reason=services.code if not policy else 'service_disabled')
-                elif role=='primary' and runtime.dedicated_proactive():
+                elif role=='primary' and result['proactive_role']=='proactive':
                     proactive.update(eligible=False,reason='dedicated_proactive_model')
                 elif max(policy.proactive.max_calls_per_hour,policy.proactive.max_replies_per_hour)>120:
                     proactive.update(eligible=False,reason='proactive_limits_unsupported')

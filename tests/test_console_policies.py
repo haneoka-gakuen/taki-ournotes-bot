@@ -6400,6 +6400,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             plan, attempts = await self.prepare_native(
                 '/聊 当前卡池双UP角色和快照满破的期望抽数、95%达成抽数，以及考虑贴纸兑换、SP机制、免费抽和SSR碎片购买后的最优策略'
             )
+            # Keep the verified publication installed until delivery is acknowledged.
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
         self.assertEqual(plan['parts'][0]['business_status'], 'success')
         self.assertEqual(len(attempts), 4)
         reply_text = plan['parts'][0]['text']
@@ -6422,7 +6425,6 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertLess(calc_out['result']['completion_rate'], .95)
         else:
             self.assertLessEqual(calc_out['result']['opt_mean'], calc_out['result']['eager_mean'])
-        self.event(plan, 'intent'); self.event(plan, 'ack')
 
     async def test_autonomous_halloween_mujica_snapshot_microplay_and_followup(self):
         from types import SimpleNamespace

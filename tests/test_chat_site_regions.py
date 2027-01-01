@@ -263,3 +263,16 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outputs['site']['status'], 'source_unavailable')
         self.assertEqual(outputs['jp']['status'], 'query_server_mismatch')
         self.assertNotIn('jp卡池', str(outputs))
+
+    async def test_site_only_answer_is_revoked_if_publication_changes_before_intent(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        case = self.case
+        raw = dict(self.request(), trigger='ask')
+        search = ToolCall('site', 'site_search', json.dumps(dict(resource='gachas', server='intl', query='当前')))
+        case.client.request.side_effect = [case.result(calls=(search,)), case.result('查过了。')]
+        with patch.object(case, 'request', return_value=raw), patch('ournotes_bot.application.site_lookup.verify_catalog'):
+            plan, _ = await case.prepare_native('/问 EN这期卡池有哪些', seq=self.seq)
+        self.assertTrue(plan['send_allowed'])
+        case.repo.metadata['text_version'] = 'new-intl'
+        with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+            case.event(plan, 'intent')

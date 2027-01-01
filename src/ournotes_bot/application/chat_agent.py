@@ -28,7 +28,6 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from .chat_catalog_evidence import calendar_command
 from .chat_native_tools import can_illustrate, catalog_selection, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import CAPABILITIES, EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
@@ -5412,13 +5411,9 @@ class ChatAgent:
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
-            if str(exc) == 'knowledge_server_unsupported' and (
-                    tool.kind in ('site', 'research') or
-                    tool.kind in ('knowledge', 'knowledge_read') and site is not None and
-                    await finish_thread(partial(calendar_command, chat_query_question(question), site.repository))):
-                # This optional source cannot answer for the requested region.
-                # No notice or entity read is authorized by a catalog match.
-                return rejected({'status':'query_server_unsupported','retryable':False})
+            if str(exc) == 'knowledge_server_unsupported':
+                return rejected({'status':'query_server_unsupported','retryable':False,
+                        'data':'该资料源不支持本次区服范围。可从其他出处核对同一规则并标明来源。'+REGION_RULE})
             if tool_trace is not None and str(exc) in (
                     'query_server_mismatch','query_server_unsupported','query_date_mismatch','query_version_mismatch',
                     'knowledge_scope_ambiguous'):

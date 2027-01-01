@@ -3149,6 +3149,32 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         args=json.dumps(dict(server='intl',date=None,version=None))
         return knowledge, self.result(calls=(ToolCall('approved','knowledge_search',args),))
 
+    async def test_unsupported_knowledge_scope_still_allows_reading_the_same_mechanic(self):
+        question = '韩服 JUST 扩窗怎么叠？'
+        draft = '扩窗按基础窗分别计算。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('unrelated', '卡池', '另一条规则。', ('jp',))])
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.rule_search('intl', query=question),
+            self.tool_step('guide_search', query='JUST 判定范围'),
+            self.tool_step('guide_read', article_id='just-window'),
+            self.result(draft)]
+        response = self.mechanic_guide('just-window', draft, 'jp')
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=response):
+            plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 4, plan['parts'])
+        rejected, search, guide = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual(rejected['status'], 'query_server_unsupported')
+        self.assertFalse(rejected['retryable'])
+        self.assertIn('just-window', {row['article_id'] for row in search['candidates']})
+        self.assertIn(draft, guide['content'])
+        text = plan['parts'][0]['text']
+        self.assertEqual(text.splitlines()[0], draft)
+        self.assertIn(guide['canonical_url'], text)
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
+
     async def test_mechanic_guide_then_approved_cross_check_keeps_explanation_and_attribution(self):
         question = 'Our Notes 国际服抽卡保底多少抽？'
         passage = '国际服抽卡保底：本期每抽获得一点，200 点可兑换指定成员卡。'

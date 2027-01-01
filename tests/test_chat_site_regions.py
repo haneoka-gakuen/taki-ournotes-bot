@@ -261,14 +261,18 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
         case = self.case
         raw = self.request()
         raw['trigger'] = 'ask'
-        case.client.request.side_effect = [case.result(calls=(self.knowledge_call(),)), case.result('查过了')]
+        draft = '需要再核对这期卡池的说明'
+        case.client.request.side_effect = [case.result(calls=(self.knowledge_call(),)), case.result(draft)]
         with patch.object(case, 'request', return_value=raw):
             plan, attempts = await case.prepare_native('/问 EN怎么根据攻略确认卡池兑换规则', seq=self.seq)
         case.acknowledge(plan)
-        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(attempts), 2)
+        rejected = self.tool_outputs()['knowledge']
+        self.assertEqual(rejected['status'], 'query_server_unsupported')
+        self.assertFalse(rejected['retryable'])
         part, = plan['parts']
         self.assertEqual(part['kind'], 'text')
-        self.assertEqual(part['business_status'], 'knowledge_server_unsupported')
+        self.assertEqual(part['text'], draft)
         case.repo.for_query_region.assert_not_called()
 
     async def test_shared_songs_do_not_switch_editions_with_the_operating_default(self):

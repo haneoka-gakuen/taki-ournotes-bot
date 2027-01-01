@@ -174,6 +174,50 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
         self.assertIsNone(self.store.final_candidate(follow['delivery_id'], '0'))
 
+    async def cascade(self, failed_owner, failed_write):
+        original = await self.prepare()
+        self.case.acknowledge(original)
+        follow = await self.prepare(seq=2)
+        delivery = follow['delivery_id']
+        self.assertIn(self.receipt(original)['message'], self.backend.works[delivery].memory_sources)
+        self.case.event(follow, 'intent')
+        with patch.object(failed_owner, failed_write, side_effect=sqlite3.OperationalError):
+            self.case.event(follow, 'ack')
+        receipt = self.receipt(follow)
+        self.assertEqual((receipt['state'], receipt['part']), ('pending', '0:f'))
+        self.ack(original, allow=False)
+        self.agent.recovery.recover()
+        self.assertIsNone(self.store.projected(delivery, '0:f'))
+        self.assertIsNone(self.store.final_candidate(delivery, '0:f'))
+        self.assertTrue(self.ack(follow, allow=True)['duplicate'])
+        self.assertEqual(self.receipt(follow), {**receipt, 'state': 'blocked'})
+
+    async def test_known_cascade_over_pending_candidate_is_not_a_gap(self):
+        await self.cascade(self.store, 'project_final')
+
+    async def test_known_cascade_over_pending_history_is_not_a_gap(self):
+        await self.cascade(self.ledger, 'projection_done')
+
+    async def test_cascade_before_the_first_fallback_intent_never_grants_a_send(self):
+        original = await self.prepare()
+        self.case.acknowledge(original)
+        follow = await self.prepare(seq=2)
+        self.assertIsNotNone(self.store.final_candidate(follow['delivery_id'], '0'))
+        self.ack(original, allow=False)
+        self.assertEqual(self.receipt(follow)['state'], 'blocked')
+        with self.assertRaises(ProtocolError):
+            self.case.event(follow, 'intent')
+        self.assertIsNone(self.receipt(follow)['attempt'])
+
+    async def test_cascade_cannot_resolve_a_preexisting_gap(self):
+        original, follow = await self.derived()
+        with patch.object(self.store, 'project_final', side_effect=sqlite3.OperationalError):
+            self.case.acknowledge(follow)
+        self.ledger.projection_done(follow['delivery_id'], '0', 'gap')
+        self.ack(original, allow=False)
+        self.assertIsNone(self.store.final_candidate(follow['delivery_id'], '0'))
+        self.assertEqual(self.receipt(follow)['state'], 'gap')
+
     async def test_failed_revoke_is_scoped_and_direct_commands_do_not_need_chat_history(self):
         plan = await self.prepare()
         scope = self.backend.works[plan['delivery_id']].request.scope

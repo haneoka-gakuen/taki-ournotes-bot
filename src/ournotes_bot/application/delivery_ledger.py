@@ -268,9 +268,15 @@ class Ledger:
             FROM projections p JOIN parts s ON s.delivery=p.delivery AND s.id=p.part
             WHERE (? IS NULL OR p.delivery=?)''',(delivery,delivery))]
 
-    def projection_done(self,delivery,part,state):
+    def projection_done(self,delivery,part,state,*,revoked=()):
         require(state in ('done','blocked','expired','gap'),'projection_state')
         with self.db:
-            self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part=? AND state!='blocked'",(state,delivery,part))
+            self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part=? "
+                            "AND state IN ('candidate','pending','done')", (state,delivery,part))
             if state == 'blocked':
+                # ChatStore confirmed the exact rows it purged. Only an unsent
+                # fallback candidate can still have its original staging key.
+                self.db.executemany("""UPDATE projections SET state='blocked'
+                    WHERE delivery=?1 AND digest=?3 AND state IN ('candidate','pending','done')
+                    AND (part=?2 OR (state='candidate' AND part=?2 || ':f'))""", revoked)
                 self.db.execute("DELETE FROM unverified_revocations WHERE delivery=? AND part=?", (delivery,part))

@@ -348,7 +348,7 @@ class ChatStore:
             else:
                 self.db.execute('UPDATE runs SET status=? WHERE id=?',(status,run_id))
 
-    def _purge(self,scope,message_ids):
+    def _purge(self,scope,message_ids,*,revoked=None):
         removed=set(message_ids)
         while removed:
             derived={r[0] for mid in removed for r in self.db.execute(
@@ -362,6 +362,10 @@ class ChatStore:
             self.db.execute('DELETE FROM memory_fts WHERE scope=? AND item_id=? AND kind=\'summary\'',(scope,sid))
             self.db.execute('DELETE FROM memory_summaries WHERE scope=? AND summary_id=?',(scope,sid))
             self.db.execute('DELETE FROM memory_summary_sources WHERE scope=? AND summary_id=?',(scope,sid))
+        if revoked is not None:
+            revoked.extend(self.db.execute("""SELECT delivery,part,digest FROM chat_projection_history
+                WHERE scope=? AND message_id IN (SELECT value FROM json_each(?))""",
+                (scope, encoded(sorted(removed)))))
         for mid in removed:
             self.db.execute('DELETE FROM chat_projection_history WHERE scope=? AND message_id=?',(scope,mid))
             self.db.execute('DELETE FROM memory_fts WHERE scope=? AND item_id=? AND kind=\'message\'',(scope,mid))
@@ -375,8 +379,10 @@ class ChatStore:
             self.db.execute('DELETE FROM events WHERE run_id=?',(run,))
             self.db.execute('DELETE FROM runs WHERE id=?',(run,))
             self.db.execute('DELETE FROM memory_run_sources WHERE run_id=?',(run,))
-        for row in self.db.execute('SELECT delivery,part,payload FROM chat_final_candidates WHERE scope=?',(scope,)).fetchall():
+        for row in self.db.execute('SELECT delivery,part,payload,digest FROM chat_final_candidates WHERE scope=?',(scope,)).fetchall():
             if any(source['message_id'] in removed for source in json.loads(row['payload'])['sources']):
+                if revoked is not None:
+                    revoked.append((row['delivery'], row['part'], row['digest']))
                 self.drop_final(row['delivery'],row['part'])
         if removed or summary_ids or run_ids: self._changed()
         return removed
@@ -782,8 +788,8 @@ class ChatStore:
             self._unverified.add((scope,message))
         return True
 
-    def revoke_projection(self,row):
-        with self.db:return self._purge(row['scope'],[row['message_id']])
+    def revoke_projection(self,row,*,revoked=None):
+        with self.db:return self._purge(row['scope'],[row['message_id']],revoked=revoked)
 
     def close(self):
         self.db.close()

@@ -120,10 +120,11 @@ class ChatRecovery:
         return True
 
     def _revoke(self, stored):
-        removed = self.store.revoke_projection(stored)
+        revoked = []
+        removed = self.store.revoke_projection(stored, revoked=revoked)
         if self.on_revoke is not None:
             self.on_revoke(json.loads(stored['scope']), removed)
-        self.ledger.projection_done(stored['delivery'], stored['part'], 'blocked')
+        self.ledger.projection_done(stored['delivery'], stored['part'], 'blocked', revoked=revoked)
 
     def revocations_current(self, scope):
         """Reconcile prior denials before validating any derived model or send permit."""

@@ -225,7 +225,7 @@ class Conversations:
         self.sweep()
         return self.snapshots.get(work.delivery)
 
-    def confirm(self, work, message_id, page, context, *, fallback_notice=False, implicit=True, pending=()):
+    def confirm(self, work, message_id, page, context, *, fallback_notice=False, implicit=True):
         self.sweep()
         is_page = self._page_turn(work)
         snapshot = self.snapshots.get(work.anchor.snapshot_id if is_page else work.delivery)
@@ -265,13 +265,10 @@ class Conversations:
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.
             return False
-        if indices and isinstance(query, QueryContext):
-            if snapshot.chat:
-                # A queued detail can outlive either anchor index. Keep its
-                # source on the display it actually used, through page turns.
-                self.snapshots[snapshot.snapshot_id] = replace(snapshot, chat_source=message_id)
-            elif not work.anchor:
-                implicit = self.supersede_lists(work, pending)
+        if snapshot.chat and indices and isinstance(query, QueryContext):
+            # A queued detail can outlive either anchor index. Keep its
+            # source on the display it actually used, through page turns.
+            self.snapshots[snapshot.snapshot_id] = replace(snapshot, chat_source=message_id)
         self.anchors[(snapshot.scope, message_id)] = anchor
         # Help and explicit references are quotable without stealing focus.
         # A queued detail may finish after a different list superseded its topic.

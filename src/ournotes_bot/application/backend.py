@@ -1006,12 +1006,17 @@ class Backend:
                 if context_revoked or changed and payload['result']!='success':
                     self.finish(work,'aborted',reason='hint_delivery_failed')
                 return {'recorded':True,'duplicate':not changed,**self.snapshot(self.ledger.by_delivery(delivery),payload['gateway_epoch'])}
-            # A delivery can be confirmed long after a newer list was sent.
-            # A chat caption fallback must retire older lists without exposing rows.
+            # A delivered list supersedes older choices even when its first
+            # ACK denies context. Publishing its own rows still needs permission.
+            part = next(p for p in parts if p['id'] == part_id)
             implicit = True
-            if (changed and work and work.active and work.chat and payload['result'] == 'success'
-                    and part_id == parts[-1]['id'] and work.chat_list_requested):
-                implicit = self.conversations.supersede_lists(work, self.works.values())
+            if changed and work and work.active and payload['result'] == 'success':
+                if work.chat:
+                    list_sent = part_id == parts[-1]['id'] and work.chat_list_requested
+                else:
+                    list_sent = work.anchor is None and bool(work.prepared[part['position']].visible_indices)
+                if list_sent:
+                    implicit = self.conversations.supersede_lists(work, self.works.values())
             history_ready = projection is None or projection['state']=='done'
             if (changed and work and work.chat and payload['result']=='success' and part_id==parts[-1]['id']
                     and (not live or context_revoked or not history_ready)):
@@ -1025,7 +1030,6 @@ class Backend:
                 if payload['result']!='success' or part_id==parts[-1]['id']:
                     self.finish(work,'finished' if payload['result']=='success' else payload['result'])
             elif changed and live:
-                part = next(p for p in parts if p['id'] == part_id)
                 reply = work.prepared[part['position']]
                 if (not work.chat and work.request.catalog_grant is None
                         and work.request.kind=='group' and part['mode']=='primary'
@@ -1060,7 +1064,7 @@ class Backend:
                             committed = self.contexts.commit(work.lease, candidate, confirmed=True)
                             confirmed = committed and self.conversations.confirm(
                                 work, payload['message_id'], part['position'], candidate,
-                                fallback_notice=long_fallback, pending=self.works.values())
+                                fallback_notice=long_fallback, implicit=implicit)
                         except Exception:
                             # ACK is already durable. Never retry its cursor projection.
                             self.invalidate_topic(work)

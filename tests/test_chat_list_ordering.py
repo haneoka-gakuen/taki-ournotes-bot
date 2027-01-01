@@ -129,6 +129,29 @@ class ChatListOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.case.select())
         self.assertEqual((await self.case.select(4, quote=old)).context.selected.entity_id, 100005)
 
+    async def denied_direct_ack(self, *, chat_pending):
+        chat = await self.prepare(True, 1)
+        self.case.event(chat, 'intent')
+        if not chat_pending:
+            self.case.event(chat, 'ack')
+        direct = await self.prepare(False, 2)
+        self.case.event(direct, 'intent')
+        # The direct image reached the group, but permission was withdrawn
+        # before the very first success receipt. Neither list should be implicit.
+        self.receipt(direct, allow=False)
+        if chat_pending:
+            self.case.event(chat, 'ack')
+        implicit = await self.case.select(3)
+        self.assertEqual((await self.case.select(4, quote=chat)).context.selected.entity_id, 100002)
+        self.assertIsNone(await self.case.select(5, quote=direct))
+        self.assertIsNone(implicit)
+
+    async def test_first_denied_direct_ack_retires_the_confirmed_chat_list(self):
+        await self.denied_direct_ack(chat_pending=False)
+
+    async def test_first_denied_direct_ack_retires_the_pending_chat_list(self):
+        await self.denied_direct_ack(chat_pending=True)
+
     async def test_older_receipt_does_not_reappear_after_newer_caption_fallback(self):
         old = await self.prepare(False, 1)
         self.case.event(old, 'intent')

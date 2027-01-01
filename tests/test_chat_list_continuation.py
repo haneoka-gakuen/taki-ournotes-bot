@@ -1,5 +1,6 @@
 """ACK-bound list selections across direct commands and one illustrated chat reply."""
 from dataclasses import replace
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -137,6 +138,41 @@ class ChatListContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
             message_id='accepted-' + latest['request_id'][:8], allow_context=False))
         self.assertIsNone(await self.select())
         self.assertIsNone(await self.select(4, quote=latest))
+
+    async def dependent_list(self):
+        parent = self.event(await self.illustrated(1, band='Ave Mujica'), 'upload_failed')
+        self.acknowledge(parent)
+        child = await self.illustrated()
+        self.acknowledge(child)
+        denial = dict(protocol=PROTOCOL, request_id=parent['request_id'], plan_version=1,
+                      gateway_epoch='e1', event='ack', part_id='0:f', attempt_id='a1',
+                      result='success', message_id='accepted-' + parent['request_id'][:8],
+                      allow_context=False)
+        return parent['delivery_id'], denial, child
+
+    async def test_revoking_parent_discards_dependent_image_and_detail(self):
+        delivery, denial, child = await self.dependent_list()
+        self.assertEqual((await self.select(3, quote=child)).context.selected.entity_id, 100002)
+        self.backend.apply_event(delivery, denial)
+        self.assertIsNone(await self.select(4, quote=child))
+        self.assertIsNone(await self.select(5))
+
+    async def test_failed_parent_purge_stops_prepared_and_new_selections(self):
+        delivery, denial, child = await self.dependent_list()
+        request = self.request('selection', 3)
+        request['body'] = '/查 第二个'
+        plan = await self.Helpers.prepare(self, request)
+        self.assertTrue(plan['send_allowed'])
+        store = self.backend.model_runtime.agent.store
+        with patch.object(store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.backend.apply_event(delivery, denial)
+            row = self.backend.ledger.by_delivery(plan['delivery_id'])
+            self.assertFalse(self.backend.live(row, 'e1'))
+            self.event(plan, 'aborted')
+            self.assertIsNone(await self.select(4, quote=child))
+        self.assertIsNone(await self.select(5))
+        self.assertIsNone(await self.select(6, quote=child))
+        await self.direct(7)
 
     async def test_model_permission_and_catalog_version_rechecked_for_chat_choices(self):
         await self.direct()

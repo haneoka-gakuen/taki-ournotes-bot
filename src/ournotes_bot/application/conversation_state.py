@@ -20,6 +20,7 @@ class Anchor:
     page: int
     expires: float
     delivery: str = ''
+    chat_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,13 @@ class Conversations:
                 if anchor.key == key and anchor.lineage == lineage:
                     mapping.pop(identity, None)
 
+    def revoke_messages(self, scope, removed):
+        """Retire dependent selections even after the original chat anchor was evicted."""
+        for mapping in (self.anchors, self.recent):
+            for (group, _), anchor in tuple(mapping.items()):
+                if group == scope and anchor.chat_source in removed:
+                    self.invalidate(anchor.key, anchor.lineage)
+
     def revoke_delivery(self, delivery):
         """A later denial can arrive after the delivery worker was removed."""
         snapshot = self.snapshots.get(delivery)
@@ -209,7 +217,9 @@ class Conversations:
             else:
                 context = (replace(context, query_context=None) if hasattr(context, 'query_context')
                            else ReadOnlyContext(snapshot.pages[page].text, query.origin))
-        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires, work.delivery)
+        source = message_id if snapshot.chat else getattr(work.anchor, 'chat_source', None)
+        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires,
+                        work.delivery, source)
         existing = self.anchors.get((snapshot.scope, message_id))
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.

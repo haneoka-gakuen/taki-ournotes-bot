@@ -1257,7 +1257,7 @@ class ChatAgent:
         self.service_budget=ServiceBudget(runtime.usage,runtime.backend.instance_id,runtime.backend.app_id)
         self.service_lock=asyncio.Lock()
         self.proactive=ProactiveChat(self)
-        self.recovery=ChatRecovery(self,on_revoke=self.discard_revoked_tasks)
+        self.recovery=ChatRecovery(self,on_revoke=self.discard_revoked_context)
 
     @staticmethod
     def named_group_turn(work):
@@ -1766,10 +1766,11 @@ class ChatAgent:
             if work.request.scope==scope:backend.finish(work,'aborted',reason='chat_memory_deleted')
         return result
 
-    def discard_revoked_tasks(self,scope,removed):
+    def discard_revoked_context(self,scope,removed):
         # An ACK may revoke an answer after its task was committed. The store
         # also purges replies derived from it, possibly for another speaker.
         group=tuple(scope[key] for key in SCOPE_FIELDS)
+        self.runtime.backend.conversations.revoke_messages(group, removed)
         for tasks in (self.tasks.tasks,self.tasks.paused):
             for key,task in list(tasks.items()):
                 if key[0]==group and task.delivery in removed:

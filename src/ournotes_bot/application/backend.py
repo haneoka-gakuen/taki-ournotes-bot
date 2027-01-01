@@ -629,6 +629,15 @@ class Backend:
             self.diagnostics.span(uuid.uuid4().hex,work.request.request_id,'prepare',
                 (time.perf_counter()-started)*1000,self.clock(),outcome=outcome)
 
+    def query_anchor_current(self, work):
+        if not work.anchor or not work.anchor.chat_source:
+            return True
+        # A denial can purge this list's parent while the detail is queued.
+        # Reconcile before checking the lease, including after a failed purge.
+        agent = self.model_runtime and self.model_runtime.agent
+        return bool(agent and agent.recovery.revocations_current(work.request.scope)
+                    and work.anchor.snapshot_id in self.conversations.snapshots)
+
     async def prepare(self, work, commands):
         overflow = 0
         text_limit = work.text_limit
@@ -665,7 +674,8 @@ class Backend:
             # Binding happened at admission. Never resolve again after queueing,
             # nor turn an unavailable old operation into a fresh sendable topic.
             if not work.chat and (work.operation or work.request.reference is not None):
-                if work.anchor is None or self.contexts.lineage(work.key) != work.lineage:
+                if (work.anchor is None or not self.query_anchor_current(work)
+                        or self.contexts.lineage(work.key) != work.lineage):
                     self.finish(work, 'aborted', reason='context_replaced')
                     return
             if work.request.catalog_grant is not None:
@@ -840,7 +850,7 @@ class Backend:
     def live(self, row, epoch, *, sending=True):
         if self.recovery_revoked: return False
         work = self.works.get(row['delivery'])
-        if work and not work.chat and not self.contexts.active(work.lease):
+        if work and not work.chat and (not self.contexts.active(work.lease) or not self.query_anchor_current(work)):
             return False
         if work and work.chat and getattr(self.settings,'chat_engine','legacy')!='agent':
             return False

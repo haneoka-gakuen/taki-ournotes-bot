@@ -98,6 +98,9 @@ class Work:
     chat_inline_quote_preview: bool = False
     chat_display_only: bool = False
     chat_list_requested: bool = False
+    # Epoch, source sequence and first granted non-hint intent in this backend.
+    send_order: tuple[str, int, int] | None = None
+    prior_lists: tuple[int, int] = (0, 0)
     memory_sources: tuple = ()
     image_sources: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     vision_capability: object = None
@@ -171,6 +174,7 @@ class Backend:
         self.repository, self.settings = repository, settings
         self.instance_id, self.app_id, self.clock = instance_id, app_id, clock
         self.runtime = uuid.uuid4().hex
+        self.intent_sequence = 0
         self.code_digest = hashlib.sha256(b''.join((Path(__file__).parent/name).read_bytes()
             for name in code_files)).hexdigest()
         self.ledger = Ledger(ledger_path, instance_id+'\0'+app_id, self.runtime, clock(),
@@ -1002,11 +1006,12 @@ class Backend:
                 if context_revoked or changed and payload['result']!='success':
                     self.finish(work,'aborted',reason='hint_delivery_failed')
                 return {'recorded':True,'duplicate':not changed,**self.snapshot(self.ledger.by_delivery(delivery),payload['gateway_epoch'])}
-            # A new numbered list supersedes implicit selection only after a
-            # successful delivery. A text fallback must not select stale rows.
-            if (changed and work and work.chat and payload['result'] == 'success'
+            # A delivery can be confirmed long after a newer list was sent.
+            # A chat caption fallback must retire older lists without exposing rows.
+            implicit = True
+            if (changed and work and work.active and work.chat and payload['result'] == 'success'
                     and part_id == parts[-1]['id'] and work.chat_list_requested):
-                self.conversations.supersede_lists(work.request, chat=True)
+                implicit = self.conversations.supersede_lists(work, self.works.values())
             history_ready = projection is None or projection['state']=='done'
             if (changed and work and work.chat and payload['result']=='success' and part_id==parts[-1]['id']
                     and (not live or context_revoked or not history_ready)):
@@ -1049,12 +1054,13 @@ class Backend:
                     if work.chat:
                         self.contexts.commit(work.lease, candidate, confirmed=True)
                         self.conversations.confirm(work, payload['message_id'], part['position'], candidate,
-                                                   fallback_notice=long_fallback)
+                                                   fallback_notice=long_fallback, implicit=implicit)
                     else:
                         try:
                             committed = self.contexts.commit(work.lease, candidate, confirmed=True)
                             confirmed = committed and self.conversations.confirm(
-                                work, payload['message_id'], part['position'], candidate, fallback_notice=long_fallback)
+                                work, payload['message_id'], part['position'], candidate,
+                                fallback_notice=long_fallback, pending=self.works.values())
                         except Exception:
                             # ACK is already durable. Never retry its cursor projection.
                             self.invalidate_topic(work)
@@ -1116,6 +1122,9 @@ class Backend:
         if work.send_deadline is not None:
             require(time.monotonic() < work.send_deadline, 'inactive_delivery', 409)
         granted = self.ledger.intent(delivery, part_id, payload['attempt_id'])
+        if granted == 'granted' and work.send_order is None and not (work.hint and part['position'] == 0):
+            self.intent_sequence += 1
+            work.send_order = work.request.gateway_epoch, work.request.ingress_seq, self.intent_sequence
         if granted == 'granted' and work.proactive is not None:
             self.model_runtime.agent.proactive.controller.mark_send_started(work.proactive)
         return {'permission': granted, 'msg_seq': part['position']+1}

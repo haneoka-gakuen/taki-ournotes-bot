@@ -20,6 +20,7 @@ class Anchor:
     page: int
     expires: float
     delivery: str = ''
+    order: tuple[str, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -136,15 +137,44 @@ class Conversations:
                 if anchor.delivery == delivery:
                     self.invalidate(anchor.key, anchor.lineage)
 
-    def supersede_lists(self, request, *, chat):
-        """Retire implicit selection only. Explicit references keep their original scope and checks."""
+    def supersede_lists(self, work, pending):
+        """Only promote when source order and first send grants agree."""
+        request = work.request
         scope = self.scope(request)
-        for key, anchor in tuple(self.recent.items()):
+        order = getattr(work, 'send_order', None)
+        chat = getattr(work, 'chat', False)
+        previous_source, previous_sent = getattr(work, 'prior_lists', (0, 0))
+        competing = []
+        for key, anchor in self.recent.items():
             if key[0] != scope:
                 continue
             query = getattr(anchor.context, 'query_context', anchor.context)
-            if isinstance(query, QueryContext) and (chat or query.origin == 'model'):
+            if not isinstance(query, QueryContext) or not (chat or query.origin == 'model'):
+                continue
+            competing.append(key)
+            if order and anchor.order and anchor.order[0] == order[0]:
+                previous_source = max(previous_source, anchor.order[1])
+                previous_sent = max(previous_sent, anchor.order[2])
+
+        if order is None:
+            for key in competing:
                 self.recent.pop(key)
+            return not competing
+        epoch, source, sent = order
+        if source < previous_source and sent < previous_sent:
+            return False  # A late success remains explicitly quotable.
+        # Preserve the order on overlapping requests even if the newer
+        # display is revoked, evicted, or only delivered as a caption.
+        for other in pending:
+            if (other is work or not other.active or not (chat or other.chat)
+                    or other.request.gateway_epoch != epoch or other.request.scope != request.scope):
+                continue
+            before, grant = other.prior_lists
+            other.prior_lists = max(before, source), max(grant, sent)
+        for key in competing:
+            self.recent.pop(key)
+        # A tie or contradictory orders cannot authorize an implicit choice.
+        return source > previous_source and sent > previous_sent
 
     def capture(self, work, pages):
         self.sweep()
@@ -184,7 +214,7 @@ class Conversations:
         self.sweep()
         return self.snapshots.get(work.delivery)
 
-    def confirm(self, work, message_id, page, context, *, fallback_notice=False):
+    def confirm(self, work, message_id, page, context, *, fallback_notice=False, implicit=True, pending=()):
         self.sweep()
         is_page = work.anchor is not None and work.operation is not None and work.operation.kind == 'page'
         snapshot = self.snapshots.get(work.anchor.snapshot_id if is_page else work.delivery)
@@ -218,7 +248,8 @@ class Conversations:
             else:
                 context = (replace(context, query_context=None) if hasattr(context, 'query_context')
                            else ReadOnlyContext(snapshot.pages[page].text, query.origin))
-        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires, work.delivery)
+        order = getattr(work.anchor, 'order', None) if work.anchor else getattr(work, 'send_order', None)
+        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires, work.delivery, order)
         existing = self.anchors.get((snapshot.scope, message_id))
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.
@@ -228,19 +259,23 @@ class Conversations:
                 # A queued detail can outlive either anchor index. Keep its
                 # source on the display it actually used, through page turns.
                 self.snapshots[snapshot.snapshot_id] = replace(snapshot, chat_source=message_id)
-            else:
-                self.supersede_lists(work.request, chat=False)
+            elif not work.anchor:
+                implicit = self.supersede_lists(work, pending)
         self.anchors[(snapshot.scope, message_id)] = anchor
-        if snapshot.chat_source and isinstance(query, QueryContext) and query.selected is not None:
-            # Quoting the detail sees only that entity. Unquoted selections keep
-            # the confirmed list's row numbers and follow the latest selection.
-            previous = self.recent.get((snapshot.scope, snapshot.key))
-            if (previous and previous.lineage == snapshot.lineage
+        # Help and explicit references are quotable without stealing focus.
+        # A queued detail may finish after a different list superseded its topic.
+        topic = (snapshot.scope, snapshot.key)
+        previous = self.recent.get(topic)
+        if (implicit and getattr(work.request, 'reference', None) is None
+                and (work.anchor is None or previous and previous.lineage == snapshot.lineage)
+                and (len(snapshot.pages) != 1 or not snapshot.pages[0].is_help)):
+            if (snapshot.chat_source and isinstance(query, QueryContext) and query.selected is not None
+                    and previous and previous.lineage == snapshot.lineage
                     and isinstance(previous.context, QueryContext) and previous.context.visible_indices):
+                # A quote sees only the detail. Unquoted choices still use the
+                # confirmed list's row numbers, with the latest selection.
                 anchor = replace(anchor, context=replace(previous.context, selected=query.selected))
-        # Help stays quotable but must not compete with the list it explains.
-        if len(snapshot.pages) != 1 or not snapshot.pages[0].is_help:
-            self.recent[(snapshot.scope, snapshot.key)] = anchor
+            self.recent[topic] = anchor
         scoped = [key for key in self.anchors if key[0] == snapshot.scope]
         for key in scoped[:-20]: self.anchors.pop(key,None)
         while len(self.anchors) > self.capacity:

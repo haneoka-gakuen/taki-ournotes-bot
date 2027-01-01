@@ -34,16 +34,16 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(plan['parts'][0]['id'], '0:f')
         return plan
 
-    def deny(self, plan):
+    def ack(self, plan, *, allow, result='success'):
         return self.backend.apply_event(plan['delivery_id'], dict(
             protocol=PROTOCOL, request_id=plan['request_id'], plan_version=1,
             gateway_epoch='e1', event='ack', part_id=plan['parts'][0]['id'],
-            attempt_id='a1', result='success', allow_context=False,
-            message_id='accepted-'+plan['request_id'][:8]))
+            attempt_id='a1', result=result, allow_context=allow,
+            message_id='accepted-'+plan['request_id'][:8] if result == 'success' else None))
 
     def receipt(self, plan):
         # The previous release joined on the stored wire part, with no alias for position.
-        return dict(self.ledger.db.execute('''SELECT p.*,s.receipt,s.message FROM projections p
+        return dict(self.ledger.db.execute('''SELECT p.*,s.receipt,s.message,s.attempt FROM projections p
             JOIN parts s ON s.delivery=p.delivery AND s.id=p.part WHERE p.delivery=?''',
             (plan['delivery_id'],)).fetchone())
 
@@ -52,6 +52,8 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 plan = await self.prepare(mode, seq)
                 delivery, part = plan['delivery_id'], plan['parts'][0]['id']
+                usage = self.backend.model_runtime.usage
+                original_usage = usage.request_view(plan['request_id'])
                 self.case.event(plan, 'intent')
                 with patch.object(self.store, 'project_final', side_effect=sqlite3.OperationalError):
                     self.case.event(plan, 'ack')
@@ -63,17 +65,73 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(self.case.event(plan, 'ack')['duplicate'])
                     self.backend.maintain()
                     project.assert_called_once()
-                self.assertEqual(self.receipt(plan)['state'], 'done')
+                self.assertEqual(self.receipt(plan), {**receipt, 'state': 'done'})
+                self.assertEqual(usage.request_view(plan['request_id']), original_usage)
                 self.assertEqual(self.store.projected(delivery, part)['message_id'], receipt['message'])
                 self.assertIsNone(self.store.final_candidate(delivery, part))
                 self.assertFalse(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+
+    async def test_projection_committed_before_ledger_done_is_not_replayed_or_rebilled(self):
+        plan = await self.prepare()
+        delivery = plan['delivery_id']
+        usage = self.backend.model_runtime.usage
+        original_usage = usage.request_view(plan['request_id'])
+        self.assertEqual(sum(a['state'] == 'settled' for a in original_usage), 2)
+        with patch.object(self.ledger, 'projection_done', side_effect=sqlite3.OperationalError):
+            self.case.acknowledge(plan)
+        pending = self.receipt(plan)
+        projected = self.store.projected(delivery, '0:f')
+        self.assertEqual(pending['state'], 'pending')
+        self.assertEqual((pending['part'], pending['attempt'], pending['message'], pending['acknowledged']),
+                         ('0:f', 'a1', projected['message_id'], projected['created']))
+        with patch.object(self.store, 'project_final', side_effect=AssertionError):
+            ChatRecovery(self.agent).recover()
+            self.assertTrue(self.ack(plan, allow=True)['duplicate'])
+        self.assertEqual(self.receipt(plan), {**pending, 'state': 'done'})
+        self.assertEqual(self.store.projected(delivery, '0:f'), projected)
+        self.assertEqual(usage.request_view(plan['request_id']), original_usage)
+        self.assertFalse(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+
+    async def test_delayed_denial_removes_the_fallback_and_its_derived_reply(self):
+        original = await self.prepare()
+        self.case.acknowledge(original)
+        bodies = self.case.capture_native_bodies()
+        derived = '由旧卡片联想到的玻璃灯'
+        self.case.client.request.side_effect = [self.case.result(derived), self.case.result('请再说一次')]
+        follow, _ = await self.case.prepare_native('/聊 你刚才说了什么', seq=2)
+        self.assertIn(self.answer, str(bodies[0]['messages']))
+        self.case.acknowledge(follow)
+        self.assertIsNotNone(self.store.projected(follow['delivery_id'], '0'))
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.assertTrue(self.ack(original, allow=False)['duplicate'])
+        ChatRecovery(self.agent).recover()
+        self.assertTrue(self.ack(original, allow=True)['duplicate'])
+        self.assertTrue(self.ack(follow, allow=True)['duplicate'])
+        next_plan, _ = await self.case.prepare_native('/聊 再说一次', seq=3)
+        self.assertNotIn(self.answer, str(bodies[1]['messages']))
+        self.assertNotIn(derived, str(bodies[1]['messages']))
+        self.assertIsNone(self.store.projected(original['delivery_id'], '0:f'))
+        self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
+        self.case.acknowledge(next_plan)
+
+    async def test_uncertain_fallback_cannot_be_replayed_or_converted_to_success(self):
+        plan = await self.prepare()
+        self.case.event(plan, 'intent')
+        self.assertFalse(self.ack(plan, result='uncertain', allow=True)['duplicate'])
+        self.assertTrue(self.ack(plan, result='uncertain', allow=True)['duplicate'])
+        with self.assertRaisesRegex(ProtocolError, 'receipt_conflict'):
+            self.ack(plan, allow=True)
+        self.assertEqual(self.receipt(plan)['state'], 'blocked')
+        self.assertIsNone(self.store.projected(plan['delivery_id'], '0:f'))
+        self.assertIsNone(self.store.final_candidate(plan['delivery_id'], '0:f'))
+        self.assertFalse(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
 
     async def test_failed_revoke_still_matches_the_receipt_before_the_next_model_input(self):
         plan = await self.prepare()
         delivery = plan['delivery_id']
         self.case.acknowledge(plan)
         with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
-            self.assertTrue(self.deny(plan)['duplicate'])
+            self.assertTrue(self.ack(plan, allow=False)['duplicate'])
         receipt = self.receipt(plan)
         self.assertEqual((receipt['part'], receipt['state'], receipt['receipt']), ('0:f', 'blocked', 'success'))
         self.assertEqual(self.store.projected(delivery, receipt['part'])['digest'], receipt['digest'])
@@ -100,7 +158,7 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.case.event(plan, 'intent')['permission'], 'existing')
             for part in ('0', '0:f:f'):
                 with self.assertRaises(ProtocolError):
-                    self.deny({**plan, 'parts':[{'id':part}]})
+                    self.ack({**plan, 'parts':[{'id':part}]}, allow=False)
             self.assertEqual(self.receipt(plan)['state'], 'candidate')
             self.case.event(plan, 'ack')
         self.assertEqual(self.receipt(plan)['state'], 'done')
@@ -117,7 +175,7 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.receipt(plan)['state'], 'done')
         self.assertIsNotNone(self.store.projected(delivery, '0:f'))
         with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
-            self.assertTrue(self.deny(plan)['duplicate'])
+            self.assertTrue(self.ack(plan, allow=False)['duplicate'])
         with self.store.db:
             self.store.db.execute("UPDATE chat_projection_history SET part='0' WHERE delivery=?", (delivery,))
         ChatRecovery(self.agent).recover()
@@ -160,7 +218,7 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
         plan = await self.prepare()
         self.case.acknowledge(plan)
         with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
-            self.deny(plan)
+            self.ack(plan, allow=False)
         self.ledger.request_capacity = 1
         later = self.case.now + self.ledger.retention + 1
         request = SimpleNamespace(request_id='next', content_digest='next', gateway_epoch='e1',
@@ -181,7 +239,7 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
         plan = await self.prepare()
         self.case.acknowledge(plan)
         with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
-            self.deny(plan)
+            self.ack(plan, allow=False)
         path = self.ledger.path
         await self.backend.close()
         ledger = Ledger(path, 'fixture\0app', 'query', self.case.now, request_capacity=1)

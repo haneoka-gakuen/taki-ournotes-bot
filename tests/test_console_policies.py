@@ -3296,6 +3296,25 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(intent.questions[0][0], '')
         self.assertFalse(activity_time_intent('活动什么时候结束，韩服').standalone)
 
+    def test_calendar_comma_list_belongs_to_one_question(self):
+        from ournotes_bot.application.persona import activity_schedule_regions, activity_time_intent
+
+        for question, labels in (
+            ('KR, EN 活动几点结束', ('韩服', '英服')),
+            ('请问 JP, KR, EN, TW 活动什么时候结束', ('日服', '韩服', '英服', '港澳台服')),
+            ('日服，韩服，活动到几点', ('日服', '韩服')),
+            ('TW, 港服, 韩服活动什么时候结束', ('港澳台服', '韩服')),
+        ):
+            with self.subTest(question=question):
+                intent = activity_time_intent(question)
+                self.assertTrue(intent.standalone)
+                self.assertEqual(intent.questions, tuple((label, '结束') for label in labels))
+                self.assertEqual(activity_schedule_regions(question), labels)
+        self.assertEqual(activity_time_intent('我在韩服, 英服活动几点结束').questions, (('英服', '结束'),))
+        self.assertEqual(activity_time_intent('韩服活动几点开, 英服活动几点结束').questions,
+                         (('韩服', '开始'), ('英服', '结束')))
+        self.assertIsNone(activity_schedule_regions('KR, EN 活动几点结束', 'EN 活动几点结束'))
+
     def test_activity_countdown_intent_keeps_duration_separate_from_deadline(self):
         from ournotes_bot.application.persona import activity_time_intent, explicit_evidence_route
 

@@ -189,7 +189,23 @@ def activity_regions(text):
 
 def _activity_clauses(question, separator):
     text = _ACTIVITY_ADDRESS.sub('', unicodedata.normalize('NFKC', question).strip())
-    return tuple(part for clause in separator.split(text) if (part := clause.strip()))
+    # Keep enumerated regions together, but let a complete question or a
+    # background statement end at its comma as before.
+    clauses, names = [], []
+    start = 0
+    for boundary in separator.finditer(text):
+        part = text[start:boundary.start()].strip()
+        start = boundary.end()
+        if (boundary.group() == ',' and _ACTIVITY_REGIONS.match(text[start:].lstrip())
+                and _ACTIVITY_REGIONS.search(part) and _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', part))):
+            names.append(part)
+            continue
+        if part:
+            clauses.append('、'.join((*names, part)))
+            names.clear()
+    if tail := text[start:].strip():
+        clauses.append('、'.join((*names, tail)))
+    return tuple(clauses)
 
 
 def activity_schedule_regions(question, selected_clause=None):

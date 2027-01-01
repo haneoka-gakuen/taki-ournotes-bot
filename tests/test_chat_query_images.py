@@ -251,6 +251,8 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
             ('/问 EN这期活动什么时候结束', '英服《合成en》2026-12-31 16:30:00（UTC）结束'),
             ('/查 JP这期活动什么时候结束', '日服《合成日服》2027-01-01 01:30:00（UTC+9）结束'),
             ('/问 这期活动还剩多久', '韩服《合成kr》还剩1小时，2027-01-01 01:30:00（UTC+9）结束'),
+            ('/查 KR, EN 活动什么时候结束', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束。\n'
+                                        '英服《合成en》2026-12-31 16:30:00（UTC）结束'),
         )
         with patch.object(self.repo.event_cutoffs,'event',side_effect=event) as read, \
                 patch.object(self.backend.model_runtime.agent.store, 'clock', lambda:self.now):
@@ -266,7 +268,7 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
                         self.assertIn(expected, plan['parts'][0]['text'])
                     else:
                         self.assertEqual(plan['parts'][0]['text'], expected)
-            self.assertEqual([call.args[0] for call in read.call_args_list], ['kr', 'kr', 'en', 'kr', 'kr', 'en', 'kr'])
+            self.assertEqual([call.args[0] for call in read.call_args_list], ['kr', 'kr', 'en', 'kr', 'kr', 'en', 'kr', 'kr', 'en'])
             read.side_effect = SourceError('not_found')
             plan, attempts = await self.prepare_native('/问 韩服活动什么时候结束', seq=seq+1)
             self.acknowledge(plan)

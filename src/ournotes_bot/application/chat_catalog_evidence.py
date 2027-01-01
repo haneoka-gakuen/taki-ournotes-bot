@@ -123,9 +123,9 @@ def calendar_command(question, repository):
     if listing:
         region, history, kind = listing.groups()
         return f"/查{kind} " + (region + " " if region else "") + ("历史" if history else "列表")
-    detail = re.fullmatch(r"(?:活动|卡池)\s*(.+?)\s*(?:的)?详情", text)
+    detail = re.fullmatch(REGION_PREFIX + r"(活动|卡池)\s*(.+?)\s*(?:的)?详情", text, re.I)
     if detail:
-        return ("/查活动 " if text.startswith("活动") else "/查卡池 ") + restore(detail[1], saved)
+        return "/查" + detail[2] + " " + (detail[1] + " " if detail[1] else "") + restore(detail[3], saved)
     detail = re.fullmatch(r"(.+?)\s*的?\s*(活动|卡池)详情", text)
     if detail:
         return ("/查活动 " if detail[2] == "活动" else "/查卡池 ") + restore(detail[1], saved).removesuffix("的")

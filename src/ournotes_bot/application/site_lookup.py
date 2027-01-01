@@ -533,6 +533,14 @@ def card_skill_fields(card, source_catalog, server, requested, *, compact=False)
 SKILL_VIEWS = {'none': (), 'text': ('skills',), 'mechanics': ('skill_mechanics',), 'all': ('skills', 'skill_mechanics')}
 
 
+def check_catalog_edition(source, view, server):
+    # The owner pins both releases. A regional view may only project that publication.
+    require(view is not None and view.metadata.get('catalog_server', 'jp') == server,
+            'source_unavailable')
+    release = source.metadata.get('text_version' if server == 'intl' else 'data_version')
+    require(not release or view.metadata.get('data_version') == release, 'source_unavailable')
+
+
 class SiteLookup:
     def __init__(self,repository,question,*,notices=None,verify=None,allow_rewrite=False,max_operations=3,
                  max_chars=6000,allow_intl_catalog=False,rich_details=False,clock=None):
@@ -540,6 +548,7 @@ class SiteLookup:
         self.notices,self.verify=notices or Notices(),verify or verify_catalog
         self.catalog=None;self.catalogs={};self.notice_snapshots={};self.handles={};self.records={}
         self.handle_servers={}
+        self.regions={}
         self.source_catalog=None
         self.operations=0;self.evidence=[];self.expires_at=None;self.source_notes=[]
         self.reader_links={}
@@ -570,8 +579,11 @@ class SiteLookup:
     def label(self,row):
         return row['title'] if isinstance(row,dict) else getattr(row,'title',None) or row.name
 
-    def catalog_view(self,deadline,server='jp'):
+    def catalog_view(self,deadline,server='jp',*,region=None):
         require(server in ('jp','intl'),'tool_arguments_invalid')
+        if region is not None:
+            require(region.catalog == server, 'query_server_mismatch')
+            require(self.regions.setdefault(server, region) == region, 'query_server_mismatch')
         if server!='jp':
             require(self.allow_intl_catalog,'query_server_mismatch')
         if self.source_catalog is None:
@@ -592,10 +604,10 @@ class SiteLookup:
             select_region=getattr(self.repository,'for_query_region',None)
             if callable(select_region):
                 try:
-                    intl_view=regional_catalog(select_region(REGIONS['tw']).capture_catalog())
+                    intl_view=regional_catalog(select_region(region or REGIONS['tw']).capture_catalog())
                 except DataError:
                     intl_view=None
-            require(intl_view is not None,'source_unavailable')
+            check_catalog_edition(self.source_catalog, intl_view, server)
             self.catalogs['intl']=intl_view
             return intl_view
         require(False,'source_unavailable')
@@ -608,15 +620,18 @@ class SiteLookup:
         release=(cat.metadata.get('data_version')
                  if server=='jp' or cat.metadata.get('catalog_server')=='intl'
                  else cat.metadata.get('text_version') or cat.metadata.get('data_version'))
-        return dict(source='Haneoka 固定主资料',server=server,release=release,
-                    text_release=cat.metadata.get('text_version'),observed_at=cat.metadata.get('cached_at'))
+        source = dict(source='Haneoka 固定主资料',server=server,release=release,
+                      text_release=cat.metadata.get('text_version'),observed_at=cat.metadata.get('cached_at'))
+        if region := self.regions.get(server):
+            source.update(region=region.code, timezone=region.zone_label)
+        return source
 
-    def execute(self,name,args,deadline):
+    def execute(self,name,args,deadline,*,region=None):
         self.notice_read_status = None
         require(self.operations<self.max_operations and time.monotonic()<deadline,'execution_timeout')
         self.operations+=1
         if name == 'site_search':
-            result = self.search(args, deadline)
+            result = self.search(args, deadline, region=region)
         else:
             require(name=='site_read' and args['handle'] in self.handles,'query_entity_mismatch')
             offset = args.get('offset', 0)
@@ -776,11 +791,11 @@ class SiteLookup:
                 item['band'] = row.band
         return item
 
-    def search(self,args,deadline):
+    def search(self,args,deadline,*,region=None):
         resource,server,query=args['resource'],args['server'],args['query']
         require(query==query.strip() and (self.allow_rewrite or not query or normalize(query) in normalize(self.question)),
                 'query_entity_mismatch')
-        # Explicit server/date checks are performed by native scope_for before entry.
+        # The host checks operating scope or notice permissions before entry.
         card_lookup = None
         if resource=='notices':
             if server not in self.notice_snapshots:
@@ -789,7 +804,7 @@ class SiteLookup:
                 self.expires_at=min(self.expires_at or expires,expires)
             rows=self.notice_snapshots[server]['rows'];resource='notices:'+server
         else:
-            view=self.catalog_view(deadline,server=server)
+            view=self.catalog_view(deadline,server=server,region=region)
             require(resource in RESOURCES,'tool_arguments_invalid')
             if resource in ('characters','events','gachas'):
                 require(view.metadata.get('info_catalog_available',{}).get(RESOURCES[resource]) is True,'source_unavailable')

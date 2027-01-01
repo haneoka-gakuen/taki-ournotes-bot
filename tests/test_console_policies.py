@@ -6826,6 +6826,14 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.repo.metadata.update(data_source='haneoka',data_version='r-fixture',text_version='t-fixture')
         verify=patch('ournotes_bot.application.site_lookup.verify_catalog');verify.start();self.addCleanup(verify.stop)
 
+    def intl_view(self, region):
+        from copy import copy
+        self.assertEqual(region.catalog, 'intl')
+        view = copy(self.repo)
+        view.metadata = {**self.repo.metadata, 'catalog_server':'intl',
+                         'data_version':self.repo.metadata['text_version']}
+        return view
+
     def analysis_catalog(self):
         from ournotes_bot.domain.meta_query import ChartReference, LiveRates, MetaSong, MetaSource, MetaSnapshot
 
@@ -7309,7 +7317,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
     async def test_identical_card_text_in_two_regions_retains_both_sources(self):
         self.skill_cards()
         bodies = self.capture_native_bodies()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.client.request.side_effect = [
             self.result(calls=tuple(self.call('site_search', resource='support_cards', server=server, query='合成留影81')
                                     for server in ('jp', 'intl'))),
@@ -9092,7 +9100,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         ref = self.skill_cards()[0]
         self.snapshot = snapshot
         self.repo.support_cards = [replace(self.repo.support_cards[0], title='青羽牌')]
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(self, [
             ('intl-blue', '青羽牌', '青羽牌的领取条件为提交紫章。', ('intl',))])
         labels = ['琥珀牌领取条件', '青羽牌领取条件', '琥珀牌归还时间']
@@ -10250,7 +10258,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.repo.support_cards = [replace(card, skills=(Skill('fixture', '焰环', '持续14秒。'),))
                                    for card in self.repo.support_cards]
         bodies = self.capture_native_bodies()
@@ -10397,7 +10405,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         refs = self.skill_cards()[:1]
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         reqs = [dict(label=name, entity_refs=refs, fields=[name], knowledge=False, difficulty='')
                 for name in ('summary', 'skills', 'skill_mechanics')]
         for first, second in (('jp', 'intl'), ('intl', 'jp')):
@@ -10468,7 +10476,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         for seq, (levels, effect, expect) in enumerate((
                 (('持续14秒。', '持续7秒。'), {}, False),
                 (('持续14秒。', '持续14秒。'), {}, True),
@@ -10512,7 +10520,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         for seq, (reverse, seconds, same) in enumerate(((False, 20, True), (True, 20, True),
                                                         (True, 14, True), (False, 20, False)), 1):
             with self.subTest(reverse=reverse, seconds=seconds, same=same):
@@ -10541,7 +10549,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.repo.support_cards = [replace(self.repo.support_cards[0],
             skills=(Skill('fixture', '焰环', '持续14秒。'),),
             catalog=dict(detail_loaded=True, skill_index_complete=True))]
@@ -10598,7 +10606,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2, 10000, 'fixture'))
         native = ChatWebTests.web_result(self)
         duration = '国际服焰环技能持续26秒吗？'
@@ -10738,7 +10746,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         from ournotes_bot.data import Skill
 
         self.skill_cards()
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(
             self, [('unread', '星砂', '星砂加成为17%。', ('jp',))])
         self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2, 10000, 'fixture'))
@@ -11027,7 +11035,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.skill_cards()
         self.backend.knowledge, _ = ChatAgentTests._autonomy_knowledge(
             self, [('unread', '星砂', '星砂加成为17%。', ('jp',))])
-        self.repo.for_query_region = Mock(return_value=self.repo)
+        self.repo.for_query_region = Mock(side_effect=self.intl_view)
         self.backend.model_runtime.capabilities.web = Mock(return_value=WebCapability(2, 10000, 'fixture'))
         question = '国际服焰环技能持续26秒吗？'
         requirements = [dict(label='焰环技能持续时间', knowledge=True, entity_refs=[], fields=[], difficulty='')]

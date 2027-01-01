@@ -26,7 +26,7 @@ from .chat_tool_validation import (
     AMBIGUOUS_ENTITY, CAPABILITIES, UNKNOWN_ENTITY, EntityEvidence, OutcomeCode, validate_arguments,
 )
 from .replies import PreparedReply, regional_view
-from .site_lookup import SKILL_VIEWS
+from .site_lookup import SKILL_VIEWS, check_catalog_edition
 
 
 def obj(properties,required=()):
@@ -107,7 +107,7 @@ for capability in CAPABILITIES.values():
                      obj(parameters),capability.id)
 TOOLS.update({
     'site_search':Tool('site_search',
-        '仅查 Haneoka 游戏目录和游戏公告（日服与国际服，支持多词、别名和关联，gachas/events 可用 query="当前"/"最近"）。公告默认正文，索引用 index。',
+        '查 Haneoka 目录（日服 jp，港澳台、韩、英服 intl），gachas/events 支持“当前”“最近”。公告仅日服与国际服，默认正文，索引用 index。',
         obj({'resource':enum(('songs','cards','support_cards','characters','events','gachas','notices')),
              'server':enum(('jp','intl')),'query':string(80),'page':{'type':'integer','minimum':1,'maximum':10},
              'notice_view':enum(('body','index'))},
@@ -206,12 +206,16 @@ def _separate_dates(question):
     return _SCOPE_DATE.sub(r' \g<0> ', question)
 
 
+def _without_substitute(question):
+    # A forbidden substitute is not a second requested region.
+    return re.sub(rf'(?:不能|不要|不可|别)用\s*{_SERVER_TERM}\s*'
+                  r'(?:资料|公告)?(?:代替|替代)', '', question, flags=re.I)
+
+
 def requested_server(question):
     question = _DENIED_PAIR.sub(_affirmed_scope, _separate_dates(question))
     require(not re.search(_OTHER_SERVER,question,re.I),'knowledge_server_unsupported')
-    # An explicitly forbidden substitute is not a requested second region.
-    region_question=re.sub(rf'(?:不能|不要|不可|别)用\s*(?:{_JP_SERVER}|{_INTL_SERVER})\s*'
-                           r'(?:资料|公告)?(?:代替|替代)', '', question, flags=re.I)
+    region_question = _without_substitute(question)
     # A comparison may leave both region names implicit. A named choice
     # (including a correction) takes precedence over shorthand.
     target = _supported_server(region_question)
@@ -293,6 +297,10 @@ def scope_for(question,args,previous=None,*,reset_on_server_change=False,pending
     if not server:
         common = allow_common and args['server']=='common' and args['version'] is None and args['date'] is None
         server='common' if common else 'jp'
+    return _checked_scope(question, args, server, previous, reset_on_server_change, default_version)
+
+
+def _checked_scope(question, args, server, previous=None, reset_on_server_change=False, default_version=None):
     # Losing a previously earned score is a question about existing progress.
     # Keep every other historical qualifier, including a second one in the same turn.
     history_text = re.sub(r'以前(?=(?:打[出到]来?|拿到|取得)?的\s*(?:ap\+?|fc|全[连連]|成[绩績])'
@@ -322,6 +330,37 @@ def scope_for(question,args,previous=None,*,reset_on_server_change=False,pending
     require(not versions or len(set(versions))==1 and args['version']==versions[0],'query_version_mismatch')
     require(not historical or args['version'] is not None or args['date'] is not None,'knowledge_scope_ambiguous')
     return KnowledgeScope(server=server,version=args['version'],date=args['date'])
+
+
+def catalog_region(question, default_region, *, edition=None, shared=False):
+    """Bind an operating region first. A site edition can only narrow a comparison."""
+    text = _without_substitute(_DENIED_PAIR.sub(_affirmed_scope, unicodedata.normalize('NFKC', question)))
+    selected, denied = set(), set()
+    names = list(_CATALOG_REGION.finditer(text))
+    for match in names:
+        code = REGION_ALIASES.get(match[0].casefold())
+        require(code is not None, 'query_server_unsupported')
+        negative = re.search(r'(?:不是|并非|不(?:要|用|必|许|能)?|[别別])\s*(?:再)?(?:查|看|用|选|選|算|比较|对比)?\s*$', text[:match.start()])
+        (denied if negative else selected).add(code)
+    codes = selected - denied
+    require(not names or codes, 'query_server_mismatch')
+    both = re.search(_BOTH, _DENIED_BOTH.sub('', text))
+    if len(codes) > 1:
+        # Two mentions are not by themselves permission to compare editions.
+        joined = any(re.fullmatch(r'\s*(?:和|与|與|跟|、|/|\+|vs\.?|对比|相比)\s*',
+                                  text[a.end():b.start()], re.I) for a, b in zip(names, names[1:]))
+        require(both or joined or re.search(r'比较|对比|分别|区别|差异', text), 'query_server_mismatch')
+    elif not codes and both:
+        codes = {'jp', 'tw'}
+    regions = [REGIONS[code] for code in codes] or [default_region or CURRENT_REGION.get()]
+    if edition is not None:
+        regions = [region for region in regions if region.catalog == edition]
+        require(regions, 'query_server_mismatch')
+        # Site queries cannot bind a historical version or date.
+        _checked_scope(question, dict(server=edition, date=None, version=None), edition)
+    require(len(regions) == 1, 'query_server_unsupported')
+    # A shared-guide search without a selector does not assert a JP operating scope.
+    return None if shared and not codes else regions[0]
 
 
 def meta_questions(question):
@@ -415,14 +454,12 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
     calendar=calendar_command(question,repository) if calendar_kind else None
     current_event=bool(calendar and calendar.startswith('/查活动 ') and calendar.split()[-1] in {'当前','日程','日程开始','下期'})
     region = None
-    if tool.servers==('jp',) and not current_event:
+    if calendar_kind and not current_event:
+        region = catalog_region(question, default_region)
+    elif tool.servers==('jp',) and not current_event:
         servers = {REGION_ALIASES.get(name.casefold())
                    for name in _CATALOG_REGION.findall(unicodedata.normalize('NFKC', question))}
-        if calendar_kind:
-            require(None not in servers and len(servers) <= 1, 'query_server_unsupported')
-            region = REGIONS[servers.pop()] if servers else default_region or CURRENT_REGION.get()
-        else:
-            require(servers <= {'jp'}, 'query_server_unsupported')
+        require(servers <= {'jp'}, 'query_server_unsupported')
     if tool.kind in CAPABILITIES:
         capability=CAPABILITIES[tool.kind]
         if tool.kind=='chart.get':
@@ -487,7 +524,7 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
         # and schedules use their own operating-server sources, not this projection.
         view = regional_view(repository, region) if region.catalog != 'jp' else repository
         require(not isinstance(view, PreparedReply), 'source_unavailable')
-        require(view.capture_catalog().metadata.get('catalog_server', 'jp') == region.catalog, 'source_unavailable')
+        check_catalog_edition(repository.capture_catalog(), view.capture_catalog(), region.catalog)
         catalog = (region, view)
     with catalog_scope(catalog, repository) as view:
         result=resolve_command(command,view,calendar_lookup=bool(current_event))

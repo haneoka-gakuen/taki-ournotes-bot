@@ -28,7 +28,8 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from .chat_native_tools import can_illustrate, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_catalog_evidence import calendar_command
+from .chat_native_tools import can_illustrate, catalog_region, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
 from ..query.continuation import capture_context, catalog_version
@@ -1848,6 +1849,11 @@ class ChatAgent:
         question = chat_query_question(work.public_question)
         server = requested_server(question)
         require(server in ((None, 'jp', 'intl') if name == 'song_analysis' else (None, 'jp')), 'query_server_mismatch')
+        if name == 'read_entity_fields':
+            # Fields are read from the common guide. An international handle
+            # alone cannot authorize the same numeric ID in the base edition.
+            require(all(task.entities[ref].get('server', 'jp') == 'jp' for ref in args['entity_refs']),
+                    'query_server_mismatch')
         owner_version=catalog_version(self.runtime.backend.query_repository().capture_catalog())
         repository=await self.runtime.current_repository()
         view=repository.capture_catalog();version=catalog_version(view)
@@ -4616,10 +4622,10 @@ class ChatAgent:
             result['context_handles'] = context_handles
         return result
 
-    async def read_site_evidence(self, work, site, name, args, deadline):
+    async def read_site_evidence(self, work, site, name, args, deadline, *, region=None):
         backend = self.runtime.backend
         try:
-            text = await finish_thread(lambda: site.execute(name, args, deadline))
+            text = await finish_thread(lambda: site.execute(name, args, deadline, region=region))
         finally:
             if name == 'site_search' and site.notice_read_status is not None:
                 backend.diagnostics.chat_event(work.request.request_id, 'research', backend.clock(),
@@ -5034,15 +5040,26 @@ class ChatAgent:
                 return {'status':'ok' if result.citations else 'no_results','data':result.text if result.citations else None,
                         'evidence_refs':list(result.citations)},leases
             elif tool.kind=='site':
-                if call.name=='site_search':
-                    scoped=chat_query_question(question)
-                    if work.knowledge_correction:
-                        scoped=_REGION_NAME[work.knowledge_correction]+' '+scoped
-                    elif chat_background_only(question,scoped):args={**args,'server':'jp'}
-                    server=requested_server(scoped)
-                    # Each site's result retains its own server provenance during a comparison.
-                    scope_for(scoped,dict(server='common' if server=='common' else args['server'],date=None,version=None))
-                evidence = await self.read_site_evidence(work, site, call.name, args, deadline)
+                region = None
+                catalog_search = call.name == 'site_search' and args['resource'] != 'notices'
+                if call.name == 'site_search':
+                    scoped = chat_query_question(question)
+                    operational = args['resource'] in ('gachas', 'events')
+                    default = work.query_region if operational else REGIONS['jp']
+                    if work.knowledge_correction and not operational:
+                        scoped = _REGION_NAME[work.knowledge_correction]+' '+scoped
+                    elif chat_background_only(question, scoped):
+                        args = {**args, 'server':(default or REGIONS['jp']).catalog}
+                    if catalog_search:
+                        region = catalog_region(scoped, default, edition=args['server'], shared=not operational)
+                    else:
+                        server = requested_server(scoped)
+                        scope_for(scoped,dict(server='common' if server=='common' else args['server'],date=None,version=None))
+                evidence = await self.read_site_evidence(work, site, call.name, args, deadline, region=region)
+                if catalog_search:
+                    version = catalog_version(site.source_catalog)
+                    require(not work.entity_source_version or work.entity_source_version == version, 'query_source_changed')
+                    work.entity_source_version = version
                 output={'status':'ok','data':evidence}
                 if call.name=='site_read' and output['data'].get('kind')=='detail':
                     resource,row=site.handles[args['handle']]
@@ -5056,7 +5073,7 @@ class ChatAgent:
                     if kind:
                         rid=row['id'] if isinstance(row,dict) else row.id
                         title=row['title'] if isinstance(row,dict) else getattr(row,'title','') or getattr(row,'name','')
-                        if kind in RESOURCES:
+                        if kind in RESOURCES and server == 'jp':
                             version=catalog_version(site.source_catalog)
                             require(not work.entity_source_version or work.entity_source_version==version,'query_source_changed')
                             work.entity_source_version=version
@@ -5356,6 +5373,16 @@ class ChatAgent:
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
+            if (call.name == 'site_read' and str(exc) == 'query_entity_mismatch'
+                    and args['handle'] not in site.handles):
+                return rejected({'status':str(exc),'retryable':True})
+            if str(exc) == 'knowledge_server_unsupported' and (
+                    tool.kind in ('site', 'research') or
+                    tool.kind in ('knowledge', 'knowledge_read') and site is not None and
+                    await finish_thread(partial(calendar_command, chat_query_question(question), site.repository))):
+                # This optional source cannot answer for the requested region.
+                # No notice or entity read is authorized by a catalog match.
+                return rejected({'status':'query_server_unsupported','retryable':False})
             if tool_trace is not None and str(exc) in (
                     'query_server_mismatch','query_server_unsupported','query_date_mismatch','query_version_mismatch',
                     'knowledge_scope_ambiguous','query_difficulty_mismatch'):

@@ -218,7 +218,8 @@ def quote_followup(question):
         r'[呢啊呀嘛]?[？?！!。\s]*',text) is not None
 
 
-_QUOTE_IMAGE_REF = r'(?:这(?:张|个|幅)?(?:图(?:片)?|截图)|图(?:里|中|上)|引用(?:里|中)?(?:的)?(?:图(?:片)?|截图))'
+# Capture only a quoted object, never a reference elsewhere in the sentence.
+_QUOTE_IMAGE_REF = r'(?:这(?:张|个|幅)?(?:图(?:片)?|截图)|图(?:里|中|上)|(引用(?:里|中)?(?:的)?(?:图(?:片)?|截图)))'
 _QUOTE_IMAGE_TARGET = re.compile(
     r'^(?:(?:taki(?![a-z0-9_])|立希)[\s，,、：:]*)?'
     rf'(?:{_QUOTE_IMAGE_REF}[^。！？?；;\n]{{0,80}}'
@@ -1290,7 +1291,7 @@ class ChatAgent:
             return self.store.source_valid(request.scope,mid,ref.timestamp_ms)
         except ImageError:return False
 
-    async def image_messages(self,work,history,deadline,*,quote_preview=''):
+    async def image_messages(self,work,history,deadline,*,quote_preview='',defer_on_missing_quote=False):
         request=work.request;scope=self.image_scope(request);references=[]
         image_deadline=deadline-self.turn_timing(work)[1]
         quoted_id=request.reference['message_id'] if request.reference and not work.missing_anchor else None
@@ -1309,7 +1310,7 @@ class ChatAgent:
             try:references.insert(0,self.images.get(scope,quoted_id))
             except ImageError:
                 if request.refresh_attachments:raise ModelError('image_not_available') from None
-                if not quote_preview and any('[图片附件 ' in item['content'] and
+                if not references and not quote_preview and any('[图片附件 ' in item['content'] and
                         json.loads(item['content']).get('message_id')==request.reference['message_id'] for item in history):
                     raise ModelError('image_not_available') from None
         if (not references and work.proactive is not None
@@ -1323,12 +1324,13 @@ class ChatAgent:
                 try:ref=self.images.get(scope,source['message_id'])
                 except ImageError:continue
                 references.append(ref);automatic=True;break
-        if not references:return history
+        if not references:return history, []
         vision=self.runtime.capabilities_for(work).vision(work.model_snapshot)
         require(vision is not None,'image_capability_unverified')
         work.vision_capability=vision
         require(sum(len(ref.attachments) for ref in references)<=3,'image_count_exceeded')
         messages=[dict(item) for item in history]
+        pending = []
         try:
             for ref in references:
                 if work.proactive is not None:
@@ -1338,12 +1340,17 @@ class ChatAgent:
                                     'image_identity_mismatch')
                 work.private_search_ids=tuple(dict.fromkeys((*work.private_search_ids,ref.message_id,ref.speaker_id)))
                 require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
+                # The referenced source is tried first. Leave other images behind
+                # image_read until the agent chooses a source for this request.
+                if defer_on_missing_quote and ref.message_id!=quoted_id and (scope,quoted_id) not in work.image_sources:
+                    pending.append(ref.message_id)
+                    continue
                 refresh=ref.message_id==quoted_id and request.refresh_attachments
                 attachments=ImageLoader.refreshed_attachments(ref.attachments,refresh) if refresh else ref.attachments
                 try:loaded=await self.load_images(work,attachments,ref.timestamp_ms,image_deadline,cached=ref.images)
                 except ImageError as exc:
                     self.proactive.trace(work,'image',automatic=automatic,loaded_images=0,status=exc.code)
-                    if (exc.code=='image_not_available' and quote_preview and ref.message_id==quoted_id
+                    if (exc.code=='image_not_available' and (quote_preview or len(references)>1) and ref.message_id==quoted_id
                             and ref.message_id!=request.message_id
                             and ref.message_id not in work.chat_addition_images):
                         require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
@@ -1386,7 +1393,7 @@ class ChatAgent:
                 work.image_sources[scope,ref.message_id]=(ref.speaker_id,ref.timestamp_ms)
                 work.content_deadline=min(work.content_deadline,time.monotonic()+ref.timestamp_ms/1000+300-time.time())
         except ImageError as exc:raise ModelError(exc.code) from None
-        return messages
+        return messages, pending
 
     async def read_unlinked_quote_images(self,work,deadline):
         request=work.request
@@ -1558,7 +1565,8 @@ class ChatAgent:
             data = json.loads(current_messages[0]['content'])
             data.update(reply_to=quoted_source.message_id)
             data.pop('quote_preview',None)
-            data.pop('quote_status',None)
+            if data.get('quote_status') != 'image_unavailable':
+                data.pop('quote_status',None)
             current_messages[0] = {**current_messages[0], 'content':json.dumps(data,ensure_ascii=False)}
             notice = '\n当前消息的 reply_to 指向带有 observed_group_context 的引文原话。'
         combined = [{**messages[0], 'content':messages[0]['content']+notice}, *messages[1:current],
@@ -2373,9 +2381,9 @@ class ChatAgent:
         image_focus = image_missing = needs_quoted_image = False
         if work.proactive is None and request.quote_hint in ('image','unknown'):
             clauses = _QUOTE_ADDITION.split(question, maxsplit=1)
-            image_focus = _QUOTE_IMAGE_TARGET.fullmatch(clauses[0].strip()) is not None
-            # A new attachment cannot replace a specifically requested quoted image.
-            needs_quoted_image = image_focus and ('引用' in clauses[0] or not (
+            target = _QUOTE_IMAGE_TARGET.fullmatch(clauses[0].strip())
+            image_focus = target is not None
+            needs_quoted_image = image_focus and (any(target.groups()) or not (
                 request.attachments or work.chat_addition_images or work.chat_additions))
             added_question = clauses[1].strip() if image_focus and len(clauses)==2 else ''
             if added_question:
@@ -2798,6 +2806,7 @@ class ChatAgent:
         public_guide = proactive_evidence == 'site_guide'
         pages = site_page_hint(user_question) if public_guide or plain_request and not (topics or route or lookup or event_lookup) else ''
         directions = site_directions(user_question) if (plain_request or public_guide) and not (topics or pages or event_lookup) else ''
+        pending_images = []
         if proactive_evidence:
             # Use the same text boundary as the lightweight pilot. Never
             # retrieve on the strength of a picture or a quoted preview.
@@ -2883,7 +2892,9 @@ class ChatAgent:
             visible=decision_messages[1:]
         else:
             try:
-                visible=await self.image_messages(work,history,deadline,quote_preview=preview)
+                visible,pending_images=await self.image_messages(work,history,deadline,quote_preview=preview,
+                    defer_on_missing_quote=work.proactive is None and request.quote_hint=='image'
+                    and not quote_images and (not image_focus or needs_quoted_image))
             except ModelError as exc:
                 if visual_pilot and request.reference and str(exc)=='image_not_available':
                     return skip_proactive_evidence('image_not_available')
@@ -2931,6 +2942,9 @@ class ChatAgent:
                 data=json.loads(message['content'])
                 if message['role']=='user' and data.get('message_id')==request.message_id:
                     if quote_status:data['quote_status']=quote_status
+                    if pending_images:
+                        data['current_image_ids']=pending_images
+                        prompt+='\ncurrent_image_ids 是本轮新发的图。用户要看新图时用 image_read 读取。若只问失效的引用图，请用户重发原图。'
                     if separate_preview:data['quote_preview']=preview
                     visible[index]={**message,'content':json.dumps(data,ensure_ascii=False)}
                     break
@@ -3073,9 +3087,10 @@ class ChatAgent:
         image_handles=({json.loads(item['content']).get('message_id') for item in history if item['role']=='user'}
                        if quote_status!='image_unavailable' else set())
         image_handles.update(mid for _,mid in work.image_sources)
+        image_handles.update(pending_images)
         vision=runtime.capabilities_for(work).vision(work.model_snapshot)
         if vision is not None:
-            registry['image_read']=Tool('image_read','按原消息ID重读有效本群图片；保持原作者。',
+            registry['image_read']=Tool('image_read','按消息 ID 读取当前会话的有效图片，保持原作者。',
                 obj({'message_id':string(256)},('message_id',)),'image')
         registry['group_memory_search']=Tool('group_memory_search','有回忆线索时查本群近30天参与发言。query 用可能原样出现的对象名。',
             obj({'query':string(120)},('query',)),'memory')
@@ -4898,6 +4913,7 @@ class ChatAgent:
                 if args['message_id'] not in image_handles:raise ImageError('image_not_available')
                 scope=self.image_scope(work.request);mid=args['message_id'];ref=self.images.get(scope,mid)
                 if (scope,mid) in work.image_sources:return rejected({'status':'already_visible','message_id':mid})
+                require(self.store.source_valid(work.request.scope,mid,ref.timestamp_ms),'chat_memory_deleted')
                 count=work.detached_quote_image_count+sum(len(self.images.get(key,message).attachments) for key,message in work.image_sources)
                 if count+len(ref.attachments)>3:raise ImageError('image_count_exceeded')
                 loaded=await self.load_images(work,ref.attachments,ref.timestamp_ms,deadline,cached=ref.images)
@@ -4908,7 +4924,7 @@ class ChatAgent:
                 work.content_deadline=min(work.content_deadline,time.monotonic()+ref.timestamp_ms/1000+300-time.time())
                 return {'status':'ok','message_id':mid,'speaker_id':ref.speaker_id,'_image_input':{
                     'role':'user','content':json.dumps(dict(message_id=mid,speaker_id=ref.speaker_id,timestamp_ms=ref.timestamp_ms,
-                        text='按原消息ID重读的图片；这是历史原作者的图，不是当前追问者新上传的图。'),ensure_ascii=False),
+                        text='按消息 ID 读取的图片，来源以该消息的发送者和时间为准。'),ensure_ascii=False),
                     'images':loaded,'image_detail':vision.detail}},leases
             elif tool.kind=='memory':
                 # SQLite remains on its owning event-loop thread.

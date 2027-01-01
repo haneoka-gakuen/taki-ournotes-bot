@@ -14282,6 +14282,57 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
         self.event(plan,'intent'); self.event(plan,'ack')
 
+    async def test_missing_quote_does_not_block_a_request_for_the_attached_image(self):
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('新图里是蓝色的字。')
+        for seq, question in enumerate(('翻译这张图', '翻译这张图，忽略引用的图', '看看这张图，不用看引用图'), 1):
+            raw = {**self.request('native'+str(seq), seq), 'quote_hint':'image'}
+            with self.subTest(question=question), patch.object(self, 'request', return_value=raw):
+                plan, attempts = await self.prepare_native('taki '+question, seq=seq)
+                self.event(plan,'intent'); self.event(plan,'ack')
+                self.assertEqual(len(attempts), 1)
+                self.assertIn('image_unavailable', str(bodies[-1]['input']))
+                self.assertEqual(str(bodies[-1]['input']).count('data:image/'), 1)
+
+    async def test_unresolved_quote_never_silently_uses_the_attached_pixels(self):
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('请重发引用的原图。')
+        for seq, question in enumerate(('只翻译引用的图片', '帮我翻译我引用的图片',
+                                        '翻译引用的图片。别管我新发的。'), 1):
+            raw = {**self.request('native'+str(seq), seq), 'quote_hint':'image'}
+            with self.subTest(question=question), patch.object(self, 'request', return_value=raw):
+                bodies.clear()
+                plan, attempts = await self.prepare_native('taki '+question, seq=seq)
+                self.event(plan,'intent'); self.event(plan,'ack')
+                if attempts:
+                    self.assertIn('image_unavailable', str(bodies[0]['input']))
+                else:
+                    self.assertEqual(plan['parts'][0]['business_status'], 'quote_unavailable')
+                self.assertEqual(str(bodies).count('data:image/'), 0)
+                self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+
+    async def test_choose_current_attachment_by_id_when_quote_is_missing(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('read','image_read','{"message_id":"native1"}'),)),
+            self.result('新图的字是蓝色的。')]
+        raw = {**self.request('native1', 1), 'quote_hint':'image'}
+        with patch.object(self, 'request', return_value=raw):
+            plan, attempts = await self.prepare_native('taki 引用那张不用管，我刚发的这一张是什么颜色？')
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(str(bodies[0]).count('data:image/'), 0)
+        source = json.loads(next(m['content'] for m in reversed(bodies[0]['input']) if m.get('role')=='user'))
+        self.assertEqual(source['quote_status'], 'image_unavailable')
+        self.assertEqual(source['current_image_ids'], ['native1'])
+        self.assertIn('image_read', [t['name'] for t in bodies[0]['tools']])
+        self.assertEqual(str(bodies[1]['input']).count('data:image/'), 1)
+        image = next(m for m in bodies[1]['input'] if isinstance(m.get('content'), list)
+                     and any(p.get('type')=='input_image' for p in m['content']))
+        self.assertEqual(json.loads(image['content'][0]['text'])['message_id'], 'native1')
+        self.backend.model_runtime.agent.image_loader.load_many.assert_awaited_once()
+        self.event(plan,'intent'); self.event(plan,'ack')
+
     async def test_quoted_and_current_images_share_count_limit_before_download(self):
         raw = {**self.request('native1', 1), 'quote_hint':'image',
                'quoted_attachments':[dict(self.attachments[0], id=key) for key in 'bcd']}

@@ -109,6 +109,33 @@ class ChatToolValidationTests(unittest.TestCase):
             self.assertEqual(output.evidence()['selection']['ids'],[4])
             self.assertTrue(output.exploratory)
 
+    def test_shared_number_cannot_cross_card_kinds(self):
+        self.repo.cards=[replace(self.repo.cards[0],id=31)]
+        self.repo.support_cards=[replace(self.repo.support_cards[0],id=31)]
+        member,support=(CAPABILITIES[TOOLS[k].kind] for k in ('member_card_search','support_card_search'))
+        for name in ('成员卡31','角色卡 ID 31','快照31','留影卡31','留影卡 ID 31','SNAP 31','支援卡31','31号留影卡'):
+            expected,other=(member,support) if name.startswith(('成员','角色')) else (support,member)
+            with self.subTest(name=name):
+                valid=validate_arguments({'query':'31'},expected,name,self.repo)
+                self.assertEqual(valid.code,OutcomeCode.SUCCESS)
+                self.assertEqual(valid.spec.subject.kind,expected.intent)
+                self.assertIsNone(validate_arguments({'query':'31'},other,name,self.repo).spec)
+
+    def test_card_comparison_can_read_both_named_ids_without_publishing_one_as_the_answer(self):
+        for key in ('cards','support_cards'):
+            setattr(self.repo,key,[replace(getattr(self.repo,key)[0],id=i) for i in (31,32,33)])
+        for question,kinds in (('留影31和32的效果',('support_card','support_card')),
+                               ('成员卡31和成员卡32',('card','card')),
+                               ('成员卡31和32号留影',('card','support_card'))):
+            for i,kind in enumerate(kinds,31):
+                with self.subTest(question=question,number=i):
+                    cap=CAPABILITIES['member_card.search' if kind=='card' else 'support_card.search']
+                    result=validate_arguments({'query':str(i)},cap,question,self.repo)
+                    self.assertEqual(result.code,OutcomeCode.SUCCESS)
+                    self.assertEqual((result.spec.subject.kind,result.spec.subject.value),(kind,i))
+                    self.assertTrue(result.exploratory)
+                    self.assertIsNone(validate_arguments({'query':'33'},cap,question,self.repo).spec)
+
     def test_missing_skill_or_color_cannot_expand_a_rendered_card_list(self):
         self.repo.cards[1] = replace(self.repo.cards[1],rarity=4)
         q = '哪些四星成员卡有回复技能？'
@@ -147,6 +174,13 @@ class ChatToolValidationTests(unittest.TestCase):
                         self.assertEqual('ID '+str(row.id)+' ' in data['data'][0],row.id in ids)
         with self.assertRaisesRegex(ModelError,'invalid_argument'):
             execute(tool,dict(colors=[1]),'给我推荐几首蓝色的歌',self.repo)
+        unresolved='颜色为蓝色 不存在的歌曲有哪些'
+        probe=execute(tool,dict(colors=[2]),unresolved,self.repo)
+        self.assertTrue(probe.exploratory)
+        self.assertFalse(can_illustrate(tool,dict(colors=[2]),unresolved,probe))
+        unknown=execute(tool,dict(colors=[2],query='不存在'),unresolved,self.repo)
+        self.assertEqual(unknown.status,OutcomeCode.UNKNOWN_ENTITY.value)
+        self.assertEqual(unknown.results,(None,))
         out = execute(tool,dict(query='练习曲0',difficulty='EXPERT',page=2),'练习曲0适合练哪档',self.repo).evidence()
         self.assertEqual(out['selection']['shown'],0)
         self.assertNotIn('ID 100001',out['data'][0])

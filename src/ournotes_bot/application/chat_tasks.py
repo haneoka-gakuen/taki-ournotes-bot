@@ -8,7 +8,8 @@ import time
 import re
 import unicodedata
 
-from ..query.entity_lexicon import EntityRef, find_anchor, named_song_versions
+from ..query.entity_lexicon import (MEMBER_CUE, SUPPORT_CUE, EntityRef, expand_card_pairs,
+                                   find_anchor, named_song_versions)
 from ..query.song_analysis_intent import Deck, SongAnalysis
 from ..query.song_selection import SongSelection
 from ..structured_query import QuerySpec, resolve_query
@@ -27,8 +28,6 @@ _MAX_QUESTION_CHARS = 240
 _MAX_GAP_CHARS = 120
 _MAX_LABEL_CHARS = 80
 _MAX_SESSION_CONTEXT_CHARS = 800
-_SUPPORT_CUE = re.compile(r'SNAP|留影|快照|支援卡', re.I)
-_MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
 
 
 _JOIN = r'、|以及|(?<![涉以])及(?!时)|与|和(?!声)'
@@ -803,24 +802,20 @@ def entity_ref(kind, ident):
 def explicit_entities(repository, text):
     """Reuse the query lexicon for identities literally named in this request."""
     identities = {}
-    support = bool(_SUPPORT_CUE.search(text))
-    member = bool(_MEMBER_CUE.search(text))
+    support = bool(SUPPORT_CUE.search(text))
+    member = bool(MEMBER_CUE.search(text))
     default_intents = (('song', 'card', 'support_card') if support and member
                        else ('song', 'support_card') if support else ('song', 'card'))
     # Keep punctuation and conjunctions inside a quoted title. Independent
     # clauses can each contain an exact match, even for a one-character song.
     boundary = r'(?:[和与與跟、，,。？?；;\n]|比[较較]|[对對]比|[换換]成|改成|\bvs\.?\b)(?![^《》\n]{0,96}》)'
     song_clauses = []
-    card_kind = rf'(?:{_MEMBER_CUE.pattern}|卡牌|card|(?:{_SUPPORT_CUE.pattern})卡?)'
-    paired = re.sub(
-        rf'(({card_kind})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(#?\d+)(?:\s*[号號]\s*({card_kind}))?'
-        r'(?![^《》\n]{0,96}》)',
-        lambda m: m[1] + '和' + (m[4] or m[2]) + m[3], text, flags=re.I)
+    paired = expand_card_pairs(text)
     for part in re.split(boundary, paired, maxsplit=24, flags=re.I)[:24]:
         if not part.strip(): continue
         if support and member:
-            part_support = bool(_SUPPORT_CUE.search(part))
-            part_member = bool(_MEMBER_CUE.search(part))
+            part_support = bool(SUPPORT_CUE.search(part))
+            part_member = bool(MEMBER_CUE.search(part))
             part_intents = (('song', 'support_card') if part_support and not part_member
                             else ('song', 'card') if part_member and not part_support
                             else default_intents)

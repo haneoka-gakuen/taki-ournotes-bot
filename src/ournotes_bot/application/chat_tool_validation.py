@@ -17,11 +17,11 @@ from ..domain.attributes import attribute_id
 from ..query.card_catalog import LIVE, MEMBER_LIVE
 from ..query.song_query import parse_filter
 from ..query.skill_filters import mentions_skill_scope
-from ..query.entity_lexicon import AnchorResult, EntityRef, find_anchor, resolve_entity
+from ..query.entity_lexicon import AnchorResult, EntityRef, card_number_mentions, find_anchor, resolve_entity
 from ..query.song_conditions import extract_song_conditions
 from ..structured_query import QuerySpec
 from .chat_catalog_arguments import CARD_FIELDS, OPERATORS, card_conditions, card_filters, card_spec, song_filter
-from .chat_catalog_evidence import catalog_conditions, color_conditions, protected_text
+from .chat_catalog_evidence import UnresolvedSong, catalog_conditions, color_conditions, protected_text
 
 
 def obj(properties,required=()):
@@ -286,7 +286,8 @@ def _card_read(args, intent, repository, subject, requested, masked, page, explo
         exploratory |= not asks_skill or skill not in words or bool(kind and not mentions_skill_scope(words, kind))
     elif asks_skill and not (subject and subject.kind == "card"):
         exploratory = True
-    exploratory |= supplied != required or not (supplied or skill or kind)
+    # A keyword search alone is not a structured list request.
+    exploratory |= supplied != required or not supplied
     try:
         spec = card_spec(args, repository, intent, proposed, subject=subject, page=page,
                          requested=requested if not exploratory else None)
@@ -358,6 +359,8 @@ def validate_arguments(arguments: dict[str, Any], capability: Capability, questi
     text, explicit_page = split_page(masked)
     page = arguments.get("page", 1)
     parsed = catalog_conditions(question, repository, prepared=prepared) if intent != "chart" else None
+    if isinstance(parsed, UnresolvedSong) and intent == "song":
+        parsed = parsed.exploration
     if isinstance(parsed, str) and intent == "song":
         return _invalid("conditions")
     requested = parsed if isinstance(parsed, QuerySpec) and parsed.intent == intent else None
@@ -375,6 +378,13 @@ def validate_arguments(arguments: dict[str, Any], capability: Capability, questi
     anchor = (AnchorResult(None) if requested and requested.song_filter is None else find_anchor(
         intent, question, repository, explicit_card_ids=intent in ("card","support_card")
         and not masked.isdecimal()))
+    if intent in ("card", "support_card"):
+        mentioned = card_number_mentions(masked)
+        if len(mentioned) > 1:
+            # The agent can inspect one of the named cards without substituting it for the comparison.
+            exploratory = True
+            if (intent, term) in mentioned:
+                anchor = AnchorResult(EntityRef(intent, int(term)))
     if anchor.ambiguous:
         return ValidationResult(None, OutcomeCode.AMBIGUOUS)
     subject = anchor.entity

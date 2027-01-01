@@ -133,6 +133,14 @@ def calendar_command(question, repository):
     return None
 
 
+class UnresolvedSong(QueryProblem):
+    """An unresolved title is a diagnostic, never a directly executable list."""
+    def __new__(cls, req, page):
+        error = super().__new__(cls, "当前数据中无法确认这个查询对象，请用完整名称或 ID。", "unknown_entity")
+        error.exploration = QuerySpec("song", page=page, song_filter=replace(req, term=""))
+        return error
+
+
 def catalog_conditions(question, repository, *, prepared=None):
     """Compare typed card or song filters against the original text, preserving titles."""
     text, saved = prepared if prepared is not None else protected_text(question, repository)
@@ -234,5 +242,5 @@ def catalog_conditions(question, repository, *, prepared=None):
     if req.term and resolve_entity("song", req.term, repository) is None:
         # Free conversation often leaves words outside the command grammar.
         # Keep the parsed constraints, but never assert that those words matched a title.
-        return QuerySpec("song", page=page, song_filter=replace(req, term=""))
+        return UnresolvedSong(req, page)
     return QuerySpec("song", page=page, song_query=req.query)

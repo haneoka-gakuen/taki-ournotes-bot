@@ -666,12 +666,32 @@ def named_song_versions(text: str, repository: SongRepository, *, anchored_ids=(
     return pair
 
 
-def _explicit_card_id(text: str, number: int) -> bool:
-    text = unicodedata.normalize("NFKC", text)
-    card = r"(?:成员卡|角色卡|卡牌|卡|card)"
-    return bool(re.search(
-        rf"(?:{card}\s*(?:ID\s*[:：]?\s*)?#?\s*|(?:\bID|编号)\s*[:：#]?\s*)"
-        rf"{number}(?![\d.%])|(?<![\d.]){number}\s*号\s*{card}", text, re.I))
+SUPPORT_CUE = re.compile(r'SNAP|留影|快照|支援卡', re.I)
+MEMBER_CUE = re.compile(r'角色卡|成[员員]卡')
+_CARD_KIND = rf'(?:{MEMBER_CUE.pattern}|卡牌|card|(?:{SUPPORT_CUE.pattern})卡?)'
+_CARD_ID = re.compile(
+    rf"(?:(?P<kind>{_CARD_KIND}|卡)\s*(?:(?:ID|编号)\s*[:：]?\s*)?#?\s*|(?:\bID|编号)\s*[:：#]?\s*)"
+    rf"(?P<number>\d+)(?![\d.%])|(?<![\d.])(?P<before>\d+)\s*号\s*(?P<after>{_CARD_KIND}|卡)", re.I)
+
+
+def expand_card_pairs(text: str) -> str:
+    return re.sub(
+        rf'(({_CARD_KIND})\s*#?\d+)\s*(?:[和与與跟、]|vs\.?)\s*(#?\d+)(?:\s*[号號]\s*({_CARD_KIND}))?'
+        r'(?![^《》\n]{0,96}》)',
+        lambda m: m[1] + '和' + (m[4] or m[2]) + m[3], text, flags=re.I)
+
+
+def card_number_mentions(text: str) -> set[tuple[str | None, str]]:
+    """Consume the entire kind and number once, so 留影卡31 cannot also mean 卡31."""
+    text = expand_card_pairs(unicodedata.normalize("NFKC", text))
+    text = re.sub(r'(?<!\d)\d+(?:\.\d+)?(?=\s*(?:[%★☆]|星|-?stars?(?![A-Za-z])|页|頁|张|張|级|級|秒|格|点|點|次|倍|pt|分[钟鐘]|分(?=$|[\s,。!?、])))',
+                  ' ', text, flags=re.I)
+    ids = set()
+    for match in _CARD_ID.finditer(text):
+        cue = match['kind'] or match['after']
+        kind = None if not cue else 'support_card' if SUPPORT_CUE.match(cue) else 'card'
+        ids.add((kind, match['number'] or match['before']))
+    return ids
 
 
 def find_anchor(intent: str, text: str, repository: SongRepository, *,
@@ -733,21 +753,18 @@ def find_anchor(intent: str, text: str, repository: SongRepository, *,
                 for band in card.catalog.get("bands", ()):
                     if band and any(_mentioned(text, name) for name in band_name_variants(band)):
                         bands.setdefault(band.casefold(), band)
-    numeric_text = text
+    numbers = None
     if explicit_card_ids and intent in ("card", "support_card"):
-        numeric_text = re.sub(r'(?<!\d)\d+(?:\.\d+)?(?=\s*(?:[%％★☆]|星|页|頁|张|張|级|級|秒|格|点|點|次|倍|pt|分[钟鐘]|分(?=$|[\s，。！？、])))',
-                              ' ', text, flags=re.I)
+        numbers = {n for kind,n in card_number_mentions(text) if kind in (None,intent)}
     if "card" in allowed:
         for card in repository.cards:
             names = {card.title, *card.localized.get("title", {}).values()}
-            id_matches = (_explicit_card_id(numeric_text, card.id) if explicit_card_ids
-                          else _mentioned(text, str(card.id)))
+            id_matches = str(card.id) in numbers if numbers is not None else _mentioned(text, str(card.id))
             if id_matches or any(_mentioned(text, name) for name in names):
                 found.add(EntityRef("card", card.id))
     if "support_card" in allowed:
         for card in repository.support_cards:
-            id_matches = (_explicit_card_id(numeric_text, card.id) if explicit_card_ids
-                          else _mentioned(text, str(card.id)))
+            id_matches = str(card.id) in numbers if numbers is not None else _mentioned(text, str(card.id))
             if id_matches or any(_mentioned(text, name) for name in
                    {card.title, *card.localized.get("title", {}).values()}):
                 found.add(EntityRef("support_card", card.id))

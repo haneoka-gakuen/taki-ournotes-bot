@@ -8363,7 +8363,7 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
             (song, [search, fields], '是99吧', miss, ['missing', 'ok']),
             ('这期日服活动什么时候结束？合成曲得分加成是多少？', [calendar], '加成是99。', '结束', ['ok']),
             ('这期日服活动什么时候开始？合成曲得分加成是多少？', [calendar], '加成是99。', '开始', ['ok']),
-            ('合成曲得分加成是多少？顺便也说下活动啥时截止。', [schedule, search], '是99。', '结束', ['partial', 'missing']),
+            ('合成曲得分加成是多少？顺便也说下活动啥时截止。', [schedule, search], '是99。', '结束', ['ok', 'missing']),
             (song + '？', [fields], '你说的是合成曲100001吗？', '合成曲100001', ['ok']),
             ('假设得分加成是50%，两次加成相乘是多少？', [], '加成是125%。', '125%', []),
         ), 1):
@@ -8386,6 +8386,8 @@ class ChatResearchTaskTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 text = plan['parts'][0]['text']
                 self.assertIn(expected, text)
                 if expected in ('开始', '结束'):
+                    items = outputs[0]['data']['items']
+                    self.assertEqual([(item['server'], item['timezone']) for item in items], [('jp', 'UTC+9')])
                     self.assertIn('日服《合成当前》', text)
                     self.assertIn(miss, text)
                     self.assertNotIn('99', text.split('\n')[-1])

@@ -167,7 +167,7 @@ def lightweight_image_reference(text, *, context_source=False):
 
 def _activity_time_match(clause):
     for match in (_ACTIVITY_RELATIVE_END.search(clause), _LIVE_ACTIVITY_TIME.search(clause)):
-        if match is None or not _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause[:match.start()])):
+        if match is None or not _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause[:match.start()].rstrip(' :'))):
             continue
         if match.re is _ACTIVITY_RELATIVE_END and not (match['ask_before'] or match['ask_after'] or match['ask_end']):
             continue
@@ -216,17 +216,20 @@ class ActivityTimeIntent:
 def activity_time_intent(question):
     """Bind calendar fields, relative date and scope from the same clauses."""
     questions = []
-    regions = []
+    regions = pending_regions = ()
     days = set()
     asks_end_day = True
     standalone = True
     for clause in _activity_clauses(question, _ACTIVITY_CLAUSE):
         match = _activity_time_match(clause)
         if not match:
-            if _ACTIVITY_PREFIX.fullmatch(clause):
+            # “请问韩服，活动什么时候结束” scopes the next schedule only.
+            # A separate topic (including “我在韩服”) cancels the preface.
+            if _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause)):
+                pending_regions = activity_regions(clause) or pending_regions
                 continue
             standalone = False
-            regions = []
+            regions = pending_regions = ()
             continue
         fields = match.groupdict()
         action = fields.get('verb') or fields.get('field') or ''
@@ -234,11 +237,12 @@ def activity_time_intent(question):
         if fields.get('current') in ('下期', '下一期', '下次', '下一次'):
             if verb != '开始':
                 standalone = False
-                regions = []
+                regions = pending_regions = ()
                 continue
             verb = '下期开始'
         # Keep an explicitly named region across consecutive calendar questions.
-        regions = activity_regions(clause) or regions
+        regions = activity_regions(clause) or pending_regions or regions
+        pending_regions = ()
         questions.extend((label, verb) for label in (regions or ('',)))
         confirmation_day = fields.get('before') or fields.get('after')
         today = fields.get('today_before') or fields.get('today_after')
@@ -247,7 +251,7 @@ def activity_time_intent(question):
         asks_end_day &= bool(confirmation_day)
     pairs = tuple(dict.fromkeys(questions))
     return ActivityTimeIntent(pairs, next(iter(days)) if len(days) == 1 else '',
-                              standalone and bool(pairs), asks_end_day and bool(pairs))
+                              standalone and not pending_regions and bool(pairs), asks_end_day and bool(pairs))
 
 
 def referenced_story_question(question, reference):

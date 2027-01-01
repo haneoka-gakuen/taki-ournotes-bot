@@ -3271,6 +3271,31 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(activity_time_intent(question).questions, ())
                 self.assertNotEqual(explicit_evidence_route(question), 'activity_time')
 
+    def test_calendar_carries_a_region_preface_only_into_an_adjacent_schedule(self):
+        from ournotes_bot.application.persona import activity_time_intent
+
+        cases = (
+            ('请问韩服，活动什么时候结束', (('韩服', '结束'),)),
+            ('我想问 EN, 活动什么时候结束', (('英服', '结束'),)),
+            ('英服：活动什么时候结束', (('英服', '结束'),)),
+            ('韓服和日服，活動何時結束', (('韩服', '结束'), ('日服', '结束'))),
+            ('韩服，活动什么时候开始？英服，活动什么时候结束', (('韩服', '开始'), ('英服', '结束'))),
+            ('韩服，请问，港服活动还剩多久', (('港澳台服', '剩余'),)),
+            ('美服，活动什么时候结束', (('美服', '结束'),)),
+        )
+        for question, pairs in cases:
+            with self.subTest(question=question):
+                intent = activity_time_intent(question)
+                self.assertEqual(intent.questions, pairs)
+                self.assertTrue(intent.standalone)
+        for question in ('我在韩服，活动什么时候结束', '韩服，今天好累，活动什么时候结束',
+                         '韩服，卡池什么时候结束，活动什么时候开始'):
+            with self.subTest(question=question):
+                intent = activity_time_intent(question)
+                self.assertFalse(intent.standalone)
+                self.assertEqual(intent.questions[0][0], '')
+        self.assertFalse(activity_time_intent('活动什么时候结束，韩服').standalone)
+
     def test_activity_countdown_intent_keeps_duration_separate_from_deadline(self):
         from ournotes_bot.application.persona import activity_time_intent, explicit_evidence_route
 

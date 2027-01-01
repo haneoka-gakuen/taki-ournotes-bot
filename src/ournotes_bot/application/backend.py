@@ -151,8 +151,13 @@ class Work:
     chat_expired: bool = False
 
     @property
+    def unverified_selection(self):
+        return bool(not self.chat and self.operation and self.request.reference is None
+                    and (self.request.quote_hint or self.request.quoted_text))
+
+    @property
     def quote_turn_only(self):
-        return bool(self.quote_preview_reference or self.detached_quote_image_count
+        return bool(self.unverified_selection or self.quote_preview_reference or self.detached_quote_image_count
                     or self.chat_inline_quote_preview or self.chat_display_only)
 
     @property
@@ -547,7 +552,7 @@ class Backend:
                     work.ranking_owner = self.conversations.snapshots[work.anchor.snapshot_id].ranking_owner
                     work.key, work.lineage = work.anchor.key, work.anchor.lineage
                     work.content_deadline = min(work.content_deadline, work.anchor.expires)
-                if not work.operation and work.anchor is None:
+                if (not work.operation or work.unverified_selection) and work.anchor is None:
                     work.lease = self.contexts.begin(work.key)
                 if chat and not mixed_modes:
                     if proactive is None:self.model_runtime.capture(work)
@@ -680,7 +685,7 @@ class Backend:
                 return
             # Binding happened at admission. Never resolve again after queueing,
             # nor turn an unavailable old operation into a fresh sendable topic.
-            if not work.chat and (work.operation or work.request.reference is not None):
+            if not work.chat and not work.unverified_selection and (work.operation or work.request.reference is not None):
                 if (work.anchor is None or not self.query_anchor_current(work)
                         or self.contexts.lineage(work.key) != work.lineage):
                     self.finish(work, 'aborted', reason='context_replaced')
@@ -693,7 +698,9 @@ class Backend:
                         self.invalidate_topic(work)
                         self.finish(work, 'aborted', reason='anchor_catalog_changed')
                         return
-            if work.missing_anchor and not work.chat:
+            if work.unverified_selection or work.missing_anchor and not work.chat:
+                # A preview can receive only this fixed, turn-only reply. It
+                # never reads a recent row, issues a cursor or replaces a list.
                 parts = [replies.PreparedReply(MISSING)]
             elif work.chat:
                 # Triggered chat keeps a whole multiline message and serializes

@@ -87,11 +87,30 @@ class Conversations:
         if request.reference is not None:
             anchor = self.anchors.get((scope, request.reference['message_id']))
             return anchor if anchor and visible(anchor) else None
-        # Explicit references win; never guess which of two group topics was intended.
+        # A quote preview carries no verified display ID. An operation on
+        # that quote must not silently switch to the group's recent list.
+        if query_only and (getattr(request, 'quote_hint', None) or getattr(request, 'quoted_text', '')):
+            return None
         choices = [a for (s, _), a in self.recent.items() if s == scope and visible(a)
                    and (not query_only or not self.snapshots[a.snapshot_id].chat
                         or isinstance(a.context, QueryContext))]
-        return choices[0] if len(choices) == 1 else None
+        if not query_only or len(choices) <= 1:
+            return choices[0] if len(choices) == 1 else None
+        # An older one-page notice has no selectable rows. Keep cursors,
+        # competing lists and newer or unordered notices ambiguous.
+        topics = [a for a in choices if not isinstance(a.context, ReadOnlyContext)
+                  or len(self.snapshots[a.snapshot_id].pages) > 1]
+        if len(topics) != 1:
+            return None
+        focus = topics[0]
+        query = getattr(focus.context, 'query_context', focus.context)
+        if not focus.order or not isinstance(query, QueryContext) or not query.visible_indices:
+            return None
+        epoch, source, sent = focus.order
+        if all(a is focus or a.order and a.order[0] == epoch
+               and a.order[1] < source and a.order[2] < sent for a in choices):
+            return focus
+        return None
 
     def revoke_catalog(self, scope):
         topics = {(s.key, s.lineage) for s in self.snapshots.values()

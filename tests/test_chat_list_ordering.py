@@ -26,6 +26,70 @@ class ChatListOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['parts'][0]['kind'], 'image')
         return plan
 
+    async def test_unresolved_quote_cannot_choose_a_recent_row_or_detail(self):
+        original = await self.prepare(True, 1)
+        self.case.acknowledge(original)
+        self.assertEqual((await self.case.select(2)).context.selected.entity_id, 100002)
+        detail = self.case.request('select2', 2)
+        self.case.current_user = 'u2'
+        for seq, preview in enumerate((dict(quote_hint='image'), dict(quote_hint='unknown'),
+                                       dict(quoted_text='合成的另一条消息')), 3):
+            with self.subTest(preview=preview):
+                request = dict(self.case.request('select' + str(seq), seq), **preview)
+                with patch.object(self.case, 'request', return_value=request):
+                    reply = await self.case.select(seq, number='一')
+                    self.assertIn('请重新发送完整查询', reply.text)
+                    self.assertFalse(reply.image)
+        self.assertIsNone(await self.case.select(6, quote={'request_id': 'missing'}, number='一'))
+        self.assertEqual((await self.case.select(7, quote=detail, number='一')).context.selected.entity_id, 100002)
+        self.assertEqual((await self.case.select(8, quote=original, number='一')).context.selected.entity_id, 100001)
+        self.assertEqual((await self.case.select(9, number='三')).context.selected.entity_id, 100003)
+
+    async def test_image_preview_does_not_authorize_a_direct_selection(self):
+        original = await self.case.direct(1)
+        request = dict(self.case.request('select2', 2), quote_hint='image')
+        with patch.object(self.case, 'request', return_value=request):
+            reply = await self.case.select(2, number='一')
+            self.assertIn('请重新发送完整查询', reply.text)
+            self.assertFalse(reply.image)
+        verified = dict(self.case.request('select3', 3), quote_hint='image')
+        with patch.object(self.case, 'request', return_value=verified):
+            chosen = await self.case.select(3, quote=original, number='一')
+        self.assertEqual(chosen.context.selected.entity_id, 100004)
+
+    async def no_results(self, seq):
+        plan, attempts = await self.case.prepare_native('/查曲 不存在的合成曲目', seq=seq)
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['kind'], 'text')
+        return plan
+
+    async def test_prior_no_results_does_not_compete_with_a_new_chat_list(self):
+        old = await self.no_results(1)
+        self.case.acknowledge(old)
+        self.case.acknowledge(await self.prepare(True, 2))
+        self.case.current_user = 'u2'
+        self.assertEqual((await self.case.select(3)).context.selected.entity_id, 100002)
+        self.assertFalse((await self.case.select(4, quote=old)).image)
+
+    async def test_delayed_no_results_ack_does_not_obstruct_a_new_direct_list(self):
+        old = await self.no_results(1)
+        self.case.event(old, 'intent')
+        await self.case.direct(2, 'MyGO')
+        self.case.event(old, 'ack')
+        self.assertEqual((await self.case.select(3)).context.selected.entity_id, 100002)
+
+    async def test_conflicting_no_results_order_requires_an_explicit_quote(self):
+        old = await self.no_results(1)
+        latest = await self.case.direct(2, 'MyGO')
+        self.case.acknowledge(old)
+        self.assertIsNone(await self.case.select(3))
+        self.assertEqual((await self.case.select(4, quote=latest)).context.selected.entity_id, 100002)
+
+    async def test_newer_no_results_does_not_redirect_to_an_older_chat_list(self):
+        self.case.acknowledge(await self.prepare(True, 1))
+        self.case.acknowledge(await self.no_results(2))
+        self.assertIsNone(await self.case.select(3))
+
     async def delayed(self, first_chat):
         first = await self.prepare(first_chat, 1)
         self.case.event(first, 'intent')

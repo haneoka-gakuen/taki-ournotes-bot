@@ -114,6 +114,81 @@ class ChatFallbackRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
         self.case.acknowledge(next_plan)
 
+    async def test_revoke_before_model_dispatch_cannot_use_a_previous_permission(self):
+        plan = await self.prepare()
+        self.case.acknowledge(plan)
+        calls = self.case.client.request.await_count
+
+        def allow(_):
+            self.assertTrue(self.ack(plan, allow=False)['duplicate'])
+            return True
+
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            follow, attempts = await self.case.prepare_native('/聊 你刚才说了什么', seq=2, allow=allow)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(self.case.client.request.await_count, calls)
+            self.assertFalse(follow['send_allowed'])
+            charges = self.backend.model_runtime.usage.request_view(follow['request_id'])
+            self.assertFalse(any(row['started_at'] is not None for row in charges))
+
+    async def derived(self):
+        original = await self.prepare()
+        self.case.acknowledge(original)
+        self.case.client.request.side_effect = [self.case.result('派生回复')]
+        follow, _ = await self.case.prepare_native('/聊 你刚才说了什么', seq=2)
+        self.assertIn(self.receipt(original)['message'], self.backend.works[follow['delivery_id']].memory_sources)
+        return original, follow
+
+    async def test_prepared_reply_requires_live_sources_before_send_intent(self):
+        original, follow = await self.derived()
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.assertTrue(self.ack(original, allow=False)['duplicate'])
+            self.assertFalse(self.backend.lookup(follow['request_id'], 'e1')['send_allowed'])
+            with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+                self.case.event(follow, 'intent')
+            self.assertIsNone(self.receipt(follow)['attempt'])
+        self.assertFalse(self.backend.lookup(follow['request_id'], 'e1')['send_allowed'])
+        self.assertIsNone(self.store.final_candidate(follow['delivery_id'], '0'))
+
+    async def test_already_granted_receipt_remains_durable_but_cannot_restore_context(self):
+        original, follow = await self.derived()
+        self.case.event(follow, 'intent')
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.ack(original, allow=False)
+            self.assertFalse(self.ack(follow, allow=True)['duplicate'])
+            self.assertEqual(self.receipt(follow)['receipt'], 'success')
+            self.assertEqual(self.receipt(follow)['state'], 'blocked')
+        self.assertTrue(self.ack(follow, allow=True)['duplicate'])
+        self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
+
+    async def test_retry_cannot_project_a_pending_reply_with_an_unresolved_denial(self):
+        original, follow = await self.derived()
+        with patch.object(self.store, 'project_final', side_effect=sqlite3.OperationalError):
+            self.case.acknowledge(follow)
+        self.assertEqual(self.receipt(follow)['state'], 'pending')
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.ack(original, allow=False)
+            self.assertTrue(self.ack(follow, allow=True)['duplicate'])
+            self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
+        self.agent.recovery.recover()
+        self.assertIsNone(self.store.projected(follow['delivery_id'], '0'))
+        self.assertIsNone(self.store.final_candidate(follow['delivery_id'], '0'))
+
+    async def test_failed_revoke_is_scoped_and_direct_commands_do_not_need_chat_history(self):
+        plan = await self.prepare()
+        scope = self.backend.works[plan['delivery_id']].request.scope
+        self.case.acknowledge(plan)
+        with patch.object(self.store, 'revoke_projection', side_effect=sqlite3.OperationalError):
+            self.ack(plan, allow=False)
+            self.assertFalse(self.agent.recovery.revocations_current(scope))
+            self.assertTrue(self.agent.recovery.revocations_current({**scope, 'conversation_id': 'g2'}))
+            direct, attempts = await self.case.prepare_native('/查曲 迷星叫', seq=2)
+            self.assertFalse(attempts)
+            self.assertTrue(direct['send_allowed'])
+            self.case.acknowledge(direct)
+        self.assertTrue(self.agent.recovery.revocations_current(scope))
+        self.assertIsNone(self.store.projected(plan['delivery_id'], '0:f'))
+
     async def test_uncertain_fallback_cannot_be_replayed_or_converted_to_success(self):
         plan = await self.prepare()
         self.case.event(plan, 'intent')

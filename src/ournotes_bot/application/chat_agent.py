@@ -1489,6 +1489,8 @@ class ChatAgent:
 
     def memory_valid(self,work):
         request=work.request
+        if not self.recovery.revocations_current(request.scope):
+            return False
         try:
             if work.addressed_context_sources:
                 snapshot = self.runtime.config.snapshot().for_group(request.conversation_id)

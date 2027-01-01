@@ -260,6 +260,9 @@ class Ledger:
                 ('pending' if status=='success' and allow_context else 'blocked',time.time() if now is None else now,delivery,part_id))
         return True
 
+    def unverified_revocations(self):
+        return self.db.execute("SELECT delivery,part FROM unverified_revocations").fetchall()
+
     def projection_rows(self,delivery=None):
         return [dict(row) for row in self.db.execute('''SELECT p.*,s.receipt,s.message,s.attempt
             FROM projections p JOIN parts s ON s.delivery=p.delivery AND s.id=p.part

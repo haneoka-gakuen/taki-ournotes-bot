@@ -3169,7 +3169,8 @@ async function main() {
             const raw=event({kind,id,author:{id:user},timestamp:new Date().toISOString(),content:'这是什么？',...data})
             f.receiver.capture(f.bot.session({type:'internal',_type:kind==='group'?'qq/group-at-message-create':'qq/c2c-message-create',_data:raw.d}))
             const session=await adaptSession(f.bot,raw)
-            if (data.msg_elements?.[0].attachments?.length) assert.equal(session.event.message.quote.elements[0].type,'img')
+            if (data.msg_elements?.[0].attachments?.[0]?.content_type.startsWith('image/'))
+              assert.equal(session.event.message.quote.elements[0].type,'img')
             assert.equal(await f.receiver.receive(f.ctx.reflect.trace(session)),true)
             return f.submitted.at(-1).input
           }
@@ -3183,7 +3184,8 @@ async function main() {
           }
           for(const [n,attachments] of [[{...renewed,url:'https://not-qq.invalid/file'}],
             [{...renewed,url:renewed.url.replace('fixture','other')}],[{...renewed,content_type:'image/jpeg'}],
-            [original,renewed],Array(4).fill(original),[{...original,width:20000}]].entries()) {
+            [original,renewed],Array(4).fill(original),[{...original,width:20000}],
+            [{content_type:'file',url:'https://unused.invalid/a'}]].entries()) {
             const input=await send('conflict-'+n,quote(attachments))
             assert.equal(input.reference,undefined)
             assert.equal(input.quotedAttachments,undefined)

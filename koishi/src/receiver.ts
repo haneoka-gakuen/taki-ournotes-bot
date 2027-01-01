@@ -199,6 +199,7 @@ export class Receiver {
       delete input.quotedText
       input.quoteHint ??= 'unknown'
     }
+    if (matched?.images && input.quotedNonImage) input.quoteHint='image'
     if (input.quoteHint==='image') {
       // A conflicting or unreadable attachment must not resolve to an unrelated cached image.
       const renewed = profile && matched?.signedImages && matched.signedImages===signedImageFingerprint(input.quotedAttachments)

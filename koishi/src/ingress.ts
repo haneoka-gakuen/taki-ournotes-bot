@@ -33,6 +33,7 @@ export interface Inbound {
   quotedText?: string
   quoteHint?: 'image' | 'unknown'
   quotedAttachments?: ImageAttachment[]
+  quotedNonImage?: true
   senderName?: string
   attachments?: ImageAttachment[]
   imageIssue?: 'too_large' | 'too_many' | 'unsupported'
@@ -133,7 +134,7 @@ function quoteIndices(data: Record<string,unknown>): Pick<Inbound,'ownQuoteIndex
 }
 
 /** Keep quoted media separate from the sender's own attachments. */
-function quotePreview(data: Record<string,unknown>, messageId: string): Pick<Inbound,'quotedText'|'quoteHint'|'quotedAttachments'> {
+function quotePreview(data: Record<string,unknown>, messageId: string): Pick<Inbound,'quotedText'|'quoteHint'|'quotedAttachments'|'quotedNonImage'> {
   if (data.message_type !== 103) return {}
   const first = Array.isArray(data.msg_elements) ? record(data.msg_elements[0]) : undefined
   const text = first?.content
@@ -142,6 +143,7 @@ function quotePreview(data: Record<string,unknown>, messageId: string): Pick<Inb
   const images = imageAttachments(first?.attachments, 'quote:' + messageId)
   const hasImage = !Array.isArray(images) || images.length>0
   return { ...(quotedText ? { quotedText } : {}),
+    ...(!hasImage && Array.isArray(first?.attachments) && first.attachments.length ? {quotedNonImage:true as const} : {}),
     ...(Array.isArray(images) && images.length ? { quotedAttachments:images } : {}),
     ...(hasImage ? { quoteHint:'image' as const } : !quotedText ? { quoteHint:'unknown' as const } : {}) }
 }

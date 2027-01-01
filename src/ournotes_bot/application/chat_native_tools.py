@@ -489,5 +489,5 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
         result=resolve_command(command,view,calendar_lookup=bool(current_event))
         text=handle_command(command,view,resolved=result)
     require(bool(text),'invalid_argument')
-    status = result.status if catalog and result.status != 'success' else None
+    status = result.status if calendar_kind and result.status != 'success' else None
     return ToolOutput((text,), (result,), status, catalog)

@@ -549,6 +549,8 @@ def _current(server, repository, now):
         with source.foreground():
             deadline = source.deadline()
             event = source.event(server, deadline)
+            if event.server != server:
+                return unavailable('活动')
             total_command = _total_command(event)
     except SourceError as exc:
         return InfoAnswer({'not_found': '当前没有可用活动资料。', 'pending': '活动资料尚未就绪，请稍后重试。',

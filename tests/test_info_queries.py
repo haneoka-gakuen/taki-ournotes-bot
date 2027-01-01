@@ -422,13 +422,14 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('暂不能唯一确定最近一期', execute_activity('日程', repo, now=NOW).text)
 
     def test_activity_pool_links_require_jp_identity_and_local_pool(self):
+        from dataclasses import replace
         from ournotes_bot.domain.info_catalog import ActivityCalendar
         from ournotes_bot.sources.haneoka.activity_details import project_details
 
         details = project_details({'recruitments': [{'id': '18', 'title': '已确认卡池'},
                                                      {'id': '19', 'title': '本地缺少详情'}]})
         record = activity(1, '静态活动', details=details)
-        repo, _ = self._current_repository(record)
+        repo, source = self._current_repository(record)
         repo.capture_catalog = lambda: catalog(activities=(record,), gachas=(gacha(18, '已确认卡池'),),
                                                activity_calendars={'intl': ActivityCalendar((record,), '', '', '')})
         for query in ('jp', '1'):
@@ -437,6 +438,8 @@ class InformationQueryTests(unittest.TestCase):
                 self.assertIn('/查卡池 18', captured_commands(result))
                 self.assertNotIn('/查卡池 18', result.text)
                 self.assertNotIn('/查卡池 19', captured_commands(result))
+        self.assertEqual(execute_activity('en', repo, now=NOW).status, 'data_unavailable')
+        source.value = replace(source.value, server='en')
         result = execute_activity('en', repo, now=NOW)
         self.assertIn('Haneoka intl', result.text)
         self.assertNotIn('/查卡池 18', captured_commands(result))

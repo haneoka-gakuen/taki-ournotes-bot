@@ -438,3 +438,25 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
         with self.assertRaises(ProtocolError):
             self.event(plan, 'intent')
+
+    async def test_current_activity_rejects_another_server_and_reports_source_errors(self):
+        from ournotes_bot.sources.moenotes_events import EventSnapshot, SourceError
+
+        bodies = self.capture_native_bodies()
+        now = int(self.now * 1000)
+        tw = EventSnapshot('tw', '3', '合成港服活动', 'nowOn', now-60000, now+60000, ())
+        for seq, (alias, server, source, status) in enumerate((
+            ('韩服', 'kr', tw, 'data_unavailable'),
+            ('EN', 'en', SourceError('not_found'), 'not_found'),
+            ('HK', 'tw', tw, 'ok'),
+        ), 1):
+            call = self.call('catalog_info', kind='event', query='当前', show_image=True)
+            self.client.request.side_effect = [self.result(calls=(call,)), self.result('查过了。')]
+            with self.subTest(alias=alias), patch.object(self.repo.event_cutoffs, 'event', side_effect=[source]) as read:
+                plan, _ = await self.prepare_native(f'/问 {alias}这期活动是什么', seq=seq)
+                self.acknowledge(plan)
+                self.assertEqual([item.args[0] for item in read.call_args_list], [server])
+                tool = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool')
+                self.assertEqual(tool['status'], status)
+                self.assertEqual('合成港服活动' in str(tool), server == 'tw')
+                self.assertEqual(plan['parts'][0]['kind'], 'image' if server == 'tw' else 'text')

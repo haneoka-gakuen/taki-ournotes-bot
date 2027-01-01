@@ -31,7 +31,7 @@ from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
 from .chat_native_tools import can_illustrate, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
-from ..query.continuation import catalog_version
+from ..query.continuation import capture_context, catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
 from ..query.info_query import available as info_available, text_value
 from ..query.song_metrics import analysis_request, execute_chat_ranking, parse_chat_ranking_question
@@ -1105,8 +1105,7 @@ def band_alias_reference():
 class QueryImage:
     """One optional illustration per addressed turn. No new query or send."""
     attempted: bool = False
-    image: bytes | None = None
-    expires: float | None = None
+    prepared: PreparedReply | None = None
 
     async def render(self, backend, output, repository, deadline):
         deadline = min(CURRENT_CONTENT_DEADLINE.get() or deadline, deadline)
@@ -1116,7 +1115,9 @@ class QueryImage:
 
         def draw():
             if time.monotonic() < deadline:
-                return render_prepared(output.texts[0], output.results[0], repository, 'zh')
+                result = output.results[0]
+                candidate = capture_context(result, repository, complete=True)
+                return render_prepared(output.texts[0], result, repository, 'zh', candidate)
 
         # Stop waiting at the tool deadline. The backend keeps ownership of the
         # worker (and its gate slot) until finish_thread drains the cancelled read.
@@ -1141,19 +1142,23 @@ class QueryImage:
         # A chat has one caption and one ACK. Never send a partial set of pages.
         if not prepared or prepared.pages or not prepared.image or time.monotonic() >= deadline:
             return False
-        self.image = prepared.image
-        self.expires = prepared.evidence_deadline
+        self.prepared = prepared
         return True
 
     def attach(self, reply):
-        if not self.image or reply.business_status != 'success':
+        prepared = self.prepared
+        if prepared is None or reply.business_status != 'success':
             return reply
         expires = reply.evidence_deadline
-        if self.expires is not None:
-            if time.monotonic() >= self.expires:
+        if prepared.evidence_deadline is not None:
+            if time.monotonic() >= prepared.evidence_deadline:
                 return reply
-            expires = min(expires, self.expires) if expires is not None else self.expires
-        return replace(reply, image=self.image, image_commands=(chat_text(reply.text),), evidence_deadline=expires)
+            expires = min(expires, prepared.evidence_deadline) if expires is not None else prepared.evidence_deadline
+        # The renderer owns display order, including cards regrouped by character.
+        context = (replace(prepared.context, origin='model')
+                   if prepared.context is not None and prepared.visible_indices else None)
+        return replace(reply, image=prepared.image, image_commands=(chat_text(reply.text),), evidence_deadline=expires,
+                       context=context, visible_indices=prepared.visible_indices)
 
 
 def offer_query_images(registry):
@@ -5294,8 +5299,13 @@ class ChatAgent:
                 if draw and not isinstance(output, PreparedReply) and can_illustrate(tool, args, query_text, output):
                     runtime.check(work, turn_deadline, leases)
                     if await query_image.render(runtime.backend, output, repository, deadline):
+                        work.chat_list_requested = bool(query_image.prepared.visible_indices)
                         work.entity_source_version = version
                         work.entity_owner_version = work.entity_owner_version or owner_version
+                    else:
+                        # A multi-page or failed render leaves only the chat caption.
+                        result = output.results[0]
+                        work.chat_list_requested = len(result.songs or result.cards or result.support_cards) > 1
                 if isinstance(output,PreparedReply):
                     output={'status':output.business_status or 'not_available','retryable':True}
                 elif tool.kind=='meta':

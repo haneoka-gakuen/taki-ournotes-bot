@@ -87,7 +87,8 @@ class Conversations:
             return anchor if anchor and visible(anchor) else None
         # Explicit references win; never guess which of two group topics was intended.
         choices = [a for (s, _), a in self.recent.items() if s == scope and visible(a)
-                   and (not query_only or not self.snapshots[a.snapshot_id].chat)]
+                   and (not query_only or not self.snapshots[a.snapshot_id].chat
+                        or isinstance(a.context, QueryContext))]
         return choices[0] if len(choices) == 1 else None
 
     def revoke_catalog(self, scope):
@@ -127,6 +128,16 @@ class Conversations:
                 if anchor.delivery == delivery:
                     self.invalidate(anchor.key, anchor.lineage)
 
+    def supersede_lists(self, request, *, chat):
+        """Retire implicit selection only. Explicit references keep their original scope and checks."""
+        scope = self.scope(request)
+        for key, anchor in tuple(self.recent.items()):
+            if key[0] != scope:
+                continue
+            query = getattr(anchor.context, 'query_context', anchor.context)
+            if isinstance(query, QueryContext) and (chat or query.origin == 'model'):
+                self.recent.pop(key)
+
     def capture(self, work, pages):
         self.sweep()
         if work.anchor is not None and work.operation is not None and work.operation.kind == 'page':
@@ -152,8 +163,8 @@ class Conversations:
         # Dialogue text has a per-conversation budget. Captured business display
         # pages use the global snapshot byte budget, preserving complete lists.
         def dialogue_chars(items):
-            return sum(len(p.context.text) for _,s in items for p in s.pages
-                       if isinstance(p.context, ReadOnlyContext))
+            return sum(len(p.context.text) if isinstance(p.context, ReadOnlyContext) else len(p.text)
+                       for _,s in items for p in s.pages if s.chat or isinstance(p.context, ReadOnlyContext))
         while scoped and (len(scoped) > 20 or dialogue_chars(scoped) > 16000):
             key,_ = scoped.pop(0)
             self.snapshots.pop(key,None)
@@ -178,6 +189,12 @@ class Conversations:
             return False
         indices = snapshot.pages[page].visible_indices
         query = getattr(context, 'query_context', context)
+        if snapshot.chat and indices and not isinstance(query, QueryContext):
+            # The fallback delivered only the chat caption. Keep no image or row
+            # metadata in the quotable snapshot.
+            caption = replace(snapshot.pages[page], image=None, context=context, visible_indices=(), image_commands=())
+            self.snapshots[snapshot.snapshot_id] = replace(
+                snapshot, pages=(*snapshot.pages[:page], caption, *snapshot.pages[page + 1:]))
         if fallback_notice:
             # Only the short fallback notice was sent. /continue may deliver the
             # frozen text cursor; it grants neither row selection nor image paging.
@@ -197,6 +214,8 @@ class Conversations:
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.
             return False
+        if not snapshot.chat and indices and isinstance(query, QueryContext):
+            self.supersede_lists(work.request, chat=False)
         self.anchors[(snapshot.scope, message_id)] = anchor
         # Help stays quotable but must not compete with the list it explains.
         if len(snapshot.pages) != 1 or not snapshot.pages[0].is_help:

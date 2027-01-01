@@ -3,6 +3,7 @@
 # Output: PreparedReply; preserves expiry/evidence checks before and after source IO.
 # Effects: Bounded source reads/rendering, no model client, knowledge writer or QQ.
 import time
+from dataclasses import replace
 
 from ..data import DataError
 from ..domain.regions import CURRENT_REGION
@@ -48,8 +49,7 @@ class QueryRuntime:
     def evidence(self, work):
         if not work.anchor:
             return ()
-        confirmed_page(self.backend, work)
-        return tuple(getattr(work.anchor.context, 'evidence', ()))
+        return tuple(confirmed_page(self.backend, work).evidence)
 
     async def current_repository(self):
         try:
@@ -71,6 +71,7 @@ class QueryRuntime:
             validate(work, work.content_deadline, leases)
             repository = await self.current_repository()
             validate(work, work.content_deadline, leases)
-            return await self.backend.gate.prepare_followup(context, operation, repository)
+            reply = await self.backend.gate.prepare_followup(context, operation, repository)
+            return replace(reply, evidence=leases) if leases else reply
         except (ModelError, ProtocolError) as exc:
             return failure(exc.code if isinstance(exc, ProtocolError) else str(exc))

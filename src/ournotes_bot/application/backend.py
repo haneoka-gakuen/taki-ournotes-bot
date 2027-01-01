@@ -97,6 +97,7 @@ class Work:
     chat_context_cuts: set[str] = field(default_factory=set)
     chat_inline_quote_preview: bool = False
     chat_display_only: bool = False
+    chat_list_requested: bool = False
     memory_sources: tuple = ()
     image_sources: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     vision_capability: object = None
@@ -697,7 +698,9 @@ class Backend:
             elif work.operation or work.anchor is not None:
                 current = (self.contexts.get(work.key) if work.lineage is not None
                            and self.contexts.lineage(work.key) == work.lineage else None)
-                if (work.request.reference is not None and current is not None
+                # The confirmed anchor contains only the rows visible on the delivered page.
+                if (current is not None and (work.request.reference is not None or
+                        work.anchor is not None and getattr(work.anchor.context, 'origin', None) == 'model')
                         and not (work.operation and work.operation.kind == 'continue')):
                     current = work.anchor.context
                 work.lease = self.contexts.begin(work.key, clear=False) if current is not None else None
@@ -981,6 +984,11 @@ class Backend:
                 if context_revoked or changed and payload['result']!='success':
                     self.finish(work,'aborted',reason='hint_delivery_failed')
                 return {'recorded':True,'duplicate':not changed,**self.snapshot(self.ledger.by_delivery(delivery),payload['gateway_epoch'])}
+            # A new numbered list supersedes implicit selection only after a
+            # successful delivery. A text fallback must not select stale rows.
+            if (changed and work and work.chat and payload['result'] == 'success'
+                    and part_id == parts[-1]['id'] and work.chat_list_requested):
+                self.conversations.supersede_lists(work.request, chat=True)
             history_ready = projection is None or projection['state']=='done'
             if (changed and work and work.chat and payload['result']=='success' and part_id==parts[-1]['id']
                     and (not live or context_revoked or not history_ready)):
@@ -1002,6 +1010,9 @@ class Backend:
                     agent = self.model_runtime.agent
                     agent.sent_query_images.remember(agent.image_scope(work.request), reply.image,
                                                      reply.infographic_name, compact=not reply.original_size)
+                if work.chat and part['mode'] == 'fallback' and reply.visible_indices:
+                    caption = ReadOnlyContext(reply.text, reply.parse_origin, reply.evidence)
+                    reply = replace(reply, context=caption, image=None, visible_indices=(), image_commands=())
                 candidate = reply.context
                 text_limit = work.text_limit
                 long_fallback = part['mode'] == 'fallback' and len(reply.text) > text_limit

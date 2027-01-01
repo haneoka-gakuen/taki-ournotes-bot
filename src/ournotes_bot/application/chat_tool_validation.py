@@ -13,13 +13,15 @@ from ..commands import split_page, split_card_rarity
 from ..data import SongRepository, normalize
 from ..domain.model_calls import ModelError, require
 from ..domain.card_query import CardFilters
+from ..domain.attributes import attribute_id
 from ..query.card_catalog import LIVE, MEMBER_LIVE
 from ..query.song_query import parse_filter
+from ..query.skill_filters import mentions_skill_scope
 from ..query.entity_lexicon import AnchorResult, EntityRef, find_anchor, resolve_entity
 from ..query.song_conditions import extract_song_conditions
 from ..structured_query import QuerySpec
 from .chat_catalog_arguments import CARD_FIELDS, OPERATORS, card_conditions, card_filters, card_spec, song_filter
-from .chat_catalog_evidence import catalog_conditions
+from .chat_catalog_evidence import catalog_conditions, color_conditions, protected_text
 
 
 def obj(properties,required=()):
@@ -250,7 +252,7 @@ def _invalid(*fields):
     return ValidationResult(None, OutcomeCode.INVALID_ARGUMENTS, fields)
 
 
-def _card_read(args, intent, repository, subject, requested, question, page, exploratory):
+def _card_read(args, intent, repository, subject, requested, masked, page, exploratory):
     support = intent == "support_card"
     try:
         proposed = card_filters(args, repository, support=support, subject=subject)
@@ -262,19 +264,29 @@ def _card_read(args, intent, repository, subject, requested, question, page, exp
             expected = CardFilters(title_ids=(requested.card_id,))
     else:
         try:
-            rarity = split_card_rarity(question)[1]
+            rarity = split_card_rarity(masked)[1]
         except ValueError:
             return _invalid("rarity")
-        expected = CardFilters(rarity=(rarity,) if rarity else ())
+        colors = tuple(code for word in re.findall(r".色",color_conditions(masked))
+                       if (code := attribute_id(word)) is not None)
+        expected = CardFilters(rarity=(rarity,) if rarity else (),type=colors)
     required = card_conditions(expected)
     supplied = card_conditions(proposed)
-    if requested is None and subject:
+    if requested is None and subject and not exploratory:
         required.update(card_conditions(card_filters({}, repository, support=support, subject=subject)))
     if missing := tuple(k for k, v in required.items() if supplied.get(k) != v):
         return _invalid(*missing)
-    # An extra dimension narrows a probe. Never publish it as the requested list.
-    exploratory |= (not supplied or supplied != required
-                    or bool(args.get("skill_kind") or args.get("skill_query", "").strip()))
+    # Extra predicates can always be read. Only confirm a list for display
+    # when it preserves the user's constraints, including a skill predicate.
+    skill = normalize(args.get("skill_query", ""))
+    kind = args.get("skill_kind", "")
+    asks_skill = not support and requested is None and "技能" in masked
+    if skill or kind:
+        words = normalize(masked)
+        exploratory |= not asks_skill or skill not in words or bool(kind and not mentions_skill_scope(words, kind))
+    elif asks_skill and not (subject and subject.kind == "card"):
+        exploratory = True
+    exploratory |= supplied != required or not (supplied or skill or kind)
     try:
         spec = card_spec(args, repository, intent, proposed, subject=subject, page=page,
                          requested=requested if not exploratory else None)
@@ -286,7 +298,8 @@ def _card_read(args, intent, repository, subject, requested, question, page, exp
 def _song_read(args, repository, subject, requested, question, page, exploratory):
     typed = song_filter(args, subject)
     if requested is not None:
-        req = parse_filter(requested, repository, force=True)
+        req = requested.song_filter or parse_filter(requested.song_query, repository, force=True)
+        exploratory |= requested.song_filter is not None
         if req.bands or req.categories or len(req.levels) > 1 or any(len(d) > 1 for d, _ in req.levels):
             return _invalid("query")
         if req.term:
@@ -306,7 +319,7 @@ def _song_read(args, repository, subject, requested, question, page, exploratory
         exploratory |= (bool(subject) != bool(req.term) or bool(typed.colors) != bool(req.colors)
                          or bool(typed.mode) != bool(req.mode) or typed.levels != req.levels)
         if not exploratory:
-            return ValidationResult(QuerySpec("song", song_query=requested, page=page), OutcomeCode.SUCCESS)
+            return ValidationResult(requested, OutcomeCode.SUCCESS)
     else:
         evidence = extract_song_conditions(question)
         invalid = _song_condition_mismatches(args, question, evidence)
@@ -340,29 +353,36 @@ def validate_arguments(arguments: dict[str, Any], capability: Capability, questi
     invalid = tuple(dict.fromkeys(field for field, pattern in temporal if re.search(pattern, question, re.I)))
     if invalid:
         return _invalid(*invalid)
-    text, explicit_page = split_page(question)
+    prepared = protected_text(question, repository) if intent != "chart" else (question, {})
+    masked = prepared[0].rstrip(" ？?。！!")
+    text, explicit_page = split_page(masked)
     page = arguments.get("page", 1)
-    if text != question and page != explicit_page:
-        return _invalid("page")
-    parsed = catalog_conditions(question, repository) if intent != "chart" else None
+    parsed = catalog_conditions(question, repository, prepared=prepared) if intent != "chart" else None
     if isinstance(parsed, str) and intent == "song":
         return _invalid("conditions")
     requested = parsed if isinstance(parsed, QuerySpec) and parsed.intent == intent else None
-    exploratory = bool(parsed and not requested) or (page != 1 and text == question)
+    if requested and requested.page != 1:
+        explicit_page = requested.page
+    stated_page = text != masked or explicit_page != 1
+    if stated_page and page != explicit_page:
+        return _invalid("page")
+    exploratory = bool(parsed and not requested) or (page != 1 and not stated_page)
     term = arguments.get("query", "").strip()
     read = (_evidence_anchor(intent, term, repository, entity_evidence)
             if term and entity_evidence else AnchorResult(None))
     if read.ambiguous:
         return ValidationResult(None, OutcomeCode.AMBIGUOUS)
-    anchor = (AnchorResult(None) if requested else find_anchor(
-        intent, question, repository, explicit_card_ids=intent == "card" and bool(
-            arguments.get("skill_query") or arguments.get("skill_kind"))))
+    anchor = (AnchorResult(None) if requested and requested.song_filter is None else find_anchor(
+        intent, question, repository, explicit_card_ids=intent in ("card","support_card")
+        and not masked.isdecimal()))
     if anchor.ambiguous:
         return ValidationResult(None, OutcomeCode.AMBIGUOUS)
     subject = anchor.entity
     if term:
         if subject is None and read.entity:
             subject = read.entity
+            # A detail read supplies identity, not a request to illustrate that identity.
+            exploratory = True
             if intent == "chart":
                 song_anchor = find_anchor("song", question, repository)
                 if song_anchor.ambiguous:
@@ -379,7 +399,7 @@ def validate_arguments(arguments: dict[str, Any], capability: Capability, questi
                 return ValidationResult(None, OutcomeCode.UNKNOWN_ENTITY)
             if not subject and match.entity.kind in ("song", "card", "support_card"):
                 # A valid color or rarity does not establish an individual identity.
-                named = find_anchor(intent, question, repository) if requested else anchor
+                named = find_anchor(intent, question, repository, explicit_card_ids=not masked.isdecimal()) if requested else anchor
                 if named.ambiguous or named.entity != match.entity:
                     return ValidationResult(None, OutcomeCode.UNKNOWN_ENTITY)
             if not subject and not requested:
@@ -389,9 +409,9 @@ def validate_arguments(arguments: dict[str, Any], capability: Capability, questi
         if not subject:
             return ValidationResult(None, OutcomeCode.UNKNOWN_ENTITY)
         return ValidationResult(QuerySpec(intent, subject, arguments.get("difficulty", ""),
-                                          display_name=str(subject.value)), OutcomeCode.SUCCESS)
+                                          display_name=str(subject.value)), OutcomeCode.SUCCESS, exploratory=exploratory)
     if intent == "song":
-        return _song_read(arguments, repository, subject, requested.song_query if requested else None,
+        return _song_read(arguments, repository, subject, requested,
                           question, page, exploratory)
     return _card_read(arguments, intent, repository, subject, requested.card_request if requested else None,
-                      question, page, exploratory)
+                      masked, page, exploratory)

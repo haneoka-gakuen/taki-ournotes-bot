@@ -4,6 +4,7 @@
 """Recover explicit conditions for comparison with structured tool arguments."""
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 import unicodedata
 
@@ -132,9 +133,9 @@ def calendar_command(question, repository):
     return None
 
 
-def catalog_conditions(question, repository):
+def catalog_conditions(question, repository, *, prepared=None):
     """Compare typed card or song filters against the original text, preserving titles."""
-    text, saved = protected_text(question, repository)
+    text, saved = prepared if prepared is not None else protected_text(question, repository)
     text = color_conditions(text)
     if re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色=", text):
         text = re.sub(r"(?:角色|成员)(?=\s*(?:有哪些|都有谁|有什么|的|[?？]|$))", "成员卡", text)
@@ -231,5 +232,7 @@ def catalog_conditions(question, repository):
     if anchor and anchor.ambiguous:
         return QueryProblem("匹配多个歌曲，请使用完整名称或 ID。", "ambiguous")
     if req.term and resolve_entity("song", req.term, repository) is None:
-        return QueryProblem("当前数据中无法确认这个查询对象，请用完整名称或 ID。", "unknown_entity")
+        # Free conversation often leaves words outside the command grammar.
+        # Keep the parsed constraints, but never assert that those words matched a title.
+        return QuerySpec("song", page=page, song_filter=replace(req, term=""))
     return QuerySpec("song", page=page, song_query=req.query)

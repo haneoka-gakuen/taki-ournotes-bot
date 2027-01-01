@@ -77,6 +77,80 @@ class ChatToolValidationTests(unittest.TestCase):
                 execute(TOOLS['member_card_search'], dict(skill_query='得分提升', **filters),
                         '哪张卡适合拿高分？', self.repo)
 
+    def test_catalog_pages_use_the_typed_request_even_with_punctuation(self):
+        for name, noun in (('member_card_search','成员卡'),('support_card_search','留影卡'),('song_search','歌曲')):
+            for suffix in ('第2页？','第 2 页','第２頁！','第1页？'):
+                expected = 1 if '1' in suffix else 2
+                question = '蓝色'+noun+suffix
+                with self.subTest(question=question):
+                    cap = CAPABILITIES[TOOLS[name].kind]
+                    good = validate_arguments(dict(colors=[2],page=expected),cap,question,self.repo)
+                    self.assertEqual(good.code,OutcomeCode.SUCCESS)
+                    self.assertFalse(good.exploratory)
+                    self.assertEqual(good.spec.page,expected)
+                    bad = validate_arguments(dict(colors=[2],page=3-expected),cap,question,self.repo)
+                    self.assertEqual(bad.invalid_fields,('page',))
+
+    def test_card_counts_and_star_notation_do_not_supply_card_ids(self):
+        for key, name, noun in (('cards','member_card_search','成员卡'),
+                                ('support_cards','support_card_search','留影卡')):
+            rows = [replace(getattr(self.repo,key)[0],id=i,rarity=3 if i==3 else 4) for i in range(1,6)]
+            setattr(self.repo,key,rows)
+            tool = TOOLS[name]
+            for prefix in ('给我推荐3张','给我推荐三张','4星','四星'):
+                with self.subTest(noun=noun, prefix=prefix):
+                    result = execute(tool,dict(rarity=4),prefix+noun,self.repo)
+                    self.assertEqual([row.id for row in getattr(result.results[0],key)],[1,2,4,5])
+                    self.assertEqual(result.exploratory,prefix.startswith('给我'))
+            actual = execute(tool,dict(query='3'),noun+' ID 3',self.repo)
+            self.assertEqual(actual.results[0].spec.subject.value,3)
+            evidence = (EntityEvidence(CAPABILITIES[tool.kind].intent,4,'item1'),)
+            output = execute(tool,dict(query='4'),'你觉得 ON 最强的卡是哪一张',self.repo,entity_evidence=evidence)
+            self.assertEqual(output.evidence()['selection']['ids'],[4])
+            self.assertTrue(output.exploratory)
+
+    def test_missing_skill_or_color_cannot_expand_a_rendered_card_list(self):
+        self.repo.cards[1] = replace(self.repo.cards[1],rarity=4)
+        q = '哪些四星成员卡有回复技能？'
+        a = dict(rarity=4,skill_query='回复')
+        tool = TOOLS['member_card_search']
+        for question in (q, '你觉得 ON 哪张卡的技能最强？'):
+            probe = dict(rarity=4)
+            broad = execute(tool,probe,question,self.repo)
+            self.assertTrue(broad.exploratory)
+            self.assertFalse(can_illustrate(tool,probe,question,broad))
+        output = execute(tool,a,q,self.repo)
+        self.assertEqual([c.id for c in output.results[0].cards],[2])
+        self.assertTrue(can_illustrate(tool,a,q,output))
+        self.assertTrue(execute(tool,a,'推荐一张成员卡',self.repo).exploratory)
+        with self.assertRaisesRegex(ModelError,'invalid_argument'):
+            execute(TOOLS['support_card_search'],dict(rarity=3),'蓝色三星留影卡有多少张？',self.repo)
+
+    def test_open_song_questions_preserve_known_filters_and_page_the_actual_matches(self):
+        from ournotes_bot.sources.haneoka.song_traits import SongTraits
+        self.repo.songs = [replace(self.repo.songs[0],id=100001+i,title=f'练习曲{i}',titles=(f'练习曲{i}',),
+                                   traits=SongTraits(2,('JUST','JUST','COMBO'))) for i in range(20)]
+        tool = TOOLS['song_search']
+        for question,args in (('给我推荐几首蓝色的歌',dict(colors=[2])),
+                              ('国际服蓝色歌曲有哪些',dict(colors=[2])),
+                              ('推荐一首25级的歌',dict(level_operator='eq',level=25,integer_level=True)),
+                              ('给我推荐几首歌',dict(mission_mode='contains',missions=['JUST','LUCK']))):
+            with self.subTest(question=question):
+                for page in (1,2):
+                    out = execute(tool,{**args,'page':page},question,self.repo)
+                    data = out.evidence()
+                    self.assertEqual(data['selection']['total'],20)
+                    ids = list(range(100001,100021))[16*(page-1):16*page]
+                    self.assertEqual(data['selection']['ids'],ids)
+                    self.assertNotIn('/查曲',data['data'][0])
+                    for row in self.repo.songs:
+                        self.assertEqual('ID '+str(row.id)+' ' in data['data'][0],row.id in ids)
+        with self.assertRaisesRegex(ModelError,'invalid_argument'):
+            execute(tool,dict(colors=[1]),'给我推荐几首蓝色的歌',self.repo)
+        out = execute(tool,dict(query='练习曲0',difficulty='EXPERT',page=2),'练习曲0适合练哪档',self.repo).evidence()
+        self.assertEqual(out['selection']['shown'],0)
+        self.assertNotIn('ID 100001',out['data'][0])
+
     def test_missing_categories_do_not_turn_into_a_zero_match_count(self):
         out = execute(TOOLS['member_card_search'], dict(live_categories=['score']),
                       '哪张卡适合拿高分？', self.repo)

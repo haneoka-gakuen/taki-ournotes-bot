@@ -480,7 +480,9 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
         if args.get('skill_kind') or args.get('skill_query', '').strip():
             require(repository.member_skill_index_ready(), 'source_unavailable')
         result=resolve_query(validated.spec,repository)
-        return ToolOutput((answer_for(validated.spec,repository,result=result),),(result,),
+        text=(result.song_selection.text(tool_page=True) if exploratory and result.song_selection is not None
+              else answer_for(validated.spec,repository,result=result))
+        return ToolOutput((text,),(result,),
                           status=None if result.status=='success' else result.status,
                           exploratory=exploratory)
     if tool.kind=='meta':

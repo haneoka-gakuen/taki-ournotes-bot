@@ -554,12 +554,11 @@ class InformationQueryTests(unittest.TestCase):
         intl = activity(2, '国际一期', NOW-200, NOW-100)
         repo = Repository(catalog(activities=(jp,), activity_calendars={
             'intl': ActivityCalendar((intl,), 'r-intl', 'intl-source', 'fixture')}))
-        for alias in ('台服', '国际服', 'intl', 'tw', 'en', 'kr', '港服'):
+        for alias in ('台服', '国际服', 'intl', 'tw', '港服'):
             result = execute_activity(alias+' 日程', repo, now=NOW)
             self.assertIn('国际一期', result.text); self.assertNotIn('日服一期', result.text)
-            label, zone = {'en': ('英服', 'UTC'), 'kr': ('韩服', 'UTC+9')}.get(alias, ('港澳台服', 'UTC+8'))
-            self.assertIn(label, result.text)
-            self.assertIn(f'（{zone}）', result.text)
+            self.assertIn('港澳台服', result.text)
+            self.assertIn('（UTC+8）', result.text)
             self.assertNotIn('r-intl', result.text)
         repo.snapshot = catalog(activities=(jp,))
         self.assertEqual(execute_activity('国际服 日程', repo, now=NOW).status, 'data_unavailable')
@@ -568,6 +567,28 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('暂不能唯一确定', ambiguous.text)
         self.assertEqual(ambiguous.calendar_time_status, 'unavailable')
         self.assertTrue(ambiguous.calendar_time_withheld)
+
+    def test_operating_calendar_rejects_stale_wrong_region_and_incomplete_windows(self):
+        from dataclasses import replace
+        from ournotes_bot.sources.moenotes_events import ACTIVITY_STALE_NOTE
+
+        event = EventSnapshot('kr', '3', '韩服活动', 'nowOn', (NOW-100)*1000, (NOW+100)*1000, ())
+        source = CurrentSource(event)
+        repo = SimpleNamespace(event_cutoffs=source)
+        for mode, timestamp in (('日程', NOW+100), ('日程开始', NOW-100)):
+            answer = execute_activity('韩服 '+mode, repo, now=NOW)
+            self.assertEqual(answer.calendar_time.at, timestamp)
+            self.assertIn('UTC+9', answer.text)
+        self.assertIsNone(execute_activity('韩服 下期', repo, now=NOW).calendar_time)
+        for value in (replace(event, server='tw'), replace(event, notes=(ACTIVITY_STALE_NOTE,)),
+                      replace(event, end_ms=None), replace(event, start_ms=event.end_ms)):
+            source.value = value
+            answer = execute_activity('韓服 日程', repo, now=NOW)
+            self.assertEqual(answer.status, 'data_unavailable')
+            self.assertIsNone(answer.calendar_time)
+        source.value = replace(event, status='upcoming', start_ms=(NOW+30)*1000)
+        self.assertEqual(execute_activity('韩服 下期', repo, now=NOW).calendar_time.at, NOW+30)
+        self.assertEqual(set(source.calls), {'kr'})
 
     def test_activity_merges_roles_by_card_type_and_id_and_keeps_known_partial_rewards(self):
         ref=CardRef(2,7)

@@ -11,7 +11,7 @@ from ..data import normalize
 from ..domain.model_calls import ModelError, require
 from ..domain.meta_query import MetaError, MetaQuerySpec
 from ..domain.knowledge import KnowledgeScope
-from ..domain.regions import REGION_ALIASES
+from ..domain.regions import CURRENT_REGION, REGION_ALIASES
 from ..sources.json_validation import decode_json
 from ..structured_query import QuerySpec, QueryResult, answer_for, resolve_query
 from ..commands import resolve_command, handle_command
@@ -167,7 +167,7 @@ _NON_JP_CATALOG = re.compile('|'.join(
 ) + r'|美服|欧服|歐服', re.I)
 _JP_SERVER = r'(?:日服|(?a:\bjp\b))'
 _INTL_SERVER = r'(?:国际服|國際服|台服|臺服|(?a:\bintl\b))'
-_OTHER_SERVER = r'(?:港服|韩服|美服|欧服|(?a:\b(?:tw|hk|kr|en)\b))'
+_OTHER_SERVER = r'(?:港服|韩服|韓服|英服|美服|欧服|歐服|(?a:\b(?:tw|hk|kr|en)\b))'
 _SERVER_TERM = rf'(?:{_JP_SERVER}|{_INTL_SERVER}|{_OTHER_SERVER})'
 _ASK_TARGET = r'(?:(?:我|本人)?(?:(?:问|指|说)的是|(?:想|要)问)|(?:我|本人)问)'
 _QUERY_TARGET = re.compile(rf'{_ASK_TARGET}\s*(?P<region>{_SERVER_TERM})', re.I)
@@ -387,7 +387,7 @@ def can_illustrate(tool, args, question, output):
     return bool(spec.subject or spec.song_query or spec.rarity or spec.skill_kind or normalize(spec.skill_query))
 
 
-def execute(tool,args,question,repository,*,entity_evidence:tuple[EntityEvidence,...]=()):
+def execute(tool,args,question,repository,*,default_region=None,entity_evidence:tuple[EntityEvidence,...]=()):
     question=re.sub(r'^(?:请|帮我)?(?:解释|分析)(?:一下)?[\s，,：:]*','',question).strip()
     question=re.sub(r'[，,\s]*(?:并|再|然后)(?:解释|分析)(?:一下)?[。！!]*$','',question).strip()
     calendar=calendar_command(question,repository) if tool.kind=='info' and args['kind'] in ('event','gacha') else None
@@ -415,7 +415,7 @@ def execute(tool,args,question,repository,*,entity_evidence:tuple[EntityEvidence
         results=tuple(QueryResult(QuerySpec('song_meta',meta_request=s),meta=r) for s,r in zip(specs,execute_many(specs,repository)))
         return ToolOutput(tuple(answer_for(r.spec,repository,result=r) for r in results),results)
     if tool.kind in ('field','cutoff'):
-        spec=parse_field_question(question,repository) if tool.kind=='field' else parse_natural_cutoff(question)
+        spec=parse_field_question(question,repository) if tool.kind=='field' else parse_natural_cutoff(question, default_region=default_region)
         require(spec is not None and not isinstance(spec,str),'invalid_argument')
         if tool.kind=='cutoff': spec=QuerySpec('event_cutoff',cutoff_request=spec)
         result=resolve_query(spec,repository)
@@ -439,12 +439,14 @@ def execute(tool,args,question,repository,*,entity_evidence:tuple[EntityEvidence
         require(mode==expected_mode or expected_mode in ('当前','日程','日程开始') and mode in ('','当前','最近','这期','本期','这次','现在')
                 or expected_mode=='下期' and mode=='下一期',
                 'query_entity_mismatch')
+        if current_event and len(expected)==1 and default_region is not None:
+            expected.insert(0, default_region.code)
         if len(tokens)>1:
-            from ..query.activity_query import CALENDAR_SERVERS
-            aliases = CALENDAR_SERVERS if expected_mode in {'日程','日程开始','下期'} else REGION_ALIASES
-            require(len(tokens)==2 and tokens[0].casefold() in aliases,'query_entity_mismatch')
-            expected_server=aliases.get(expected[0].casefold(),'jp') if len(expected)>1 else 'jp'
-            require(aliases[tokens[0].casefold()]==expected_server,'query_entity_mismatch')
+            expected_server = CURRENT_REGION.get().code if current_event else 'jp'
+            if len(expected)>1:
+                expected_server = REGION_ALIASES.get(expected[0].casefold())
+            require(len(tokens)==2 and expected_server and REGION_ALIASES.get(tokens[0].casefold())==expected_server,
+                    'query_entity_mismatch')
         query=' '.join(expected)  # Preserve the user's region even if the model omitted it.
     else:
         require(not query or query in question,'query_entity_mismatch')

@@ -487,12 +487,15 @@ class Backend:
                 for c in commands[:self.settings.multi_command_limit])
             change = '' if argument == '重置' else REGION_ALIASES.get(argument)
             self.ledger.admit(admitted, self.runtime, delivery, self.clock(), region_change=change)
-            if regional or argument is not None:
+            # Capture the user's default once, but apply it only to operational
+            # tools. Chat's knowledge/catalog visibility is scoped independently.
+            regional_chat = chat and not mixed_modes and proactive is None
+            if regional or regional_chat or argument is not None:
                 personal_region = self.ledger.personal_region(request.context_id)
                 region, source = effective_region(personal_region, request.policy.group_region, request.kind == 'c2c')
-                if regional:
+                if regional or regional_chat:
                     work.query_region = region
-                    if personal_region or any(c.split(None, 1)[0] in RANKING_HEADS for c in commands):
+                    if regional and (personal_region or any(c.split(None, 1)[0] in RANKING_HEADS for c in commands)):
                         work.ranking_owner = request.context_id
                 else:
                     invalid = bool(argument and change is None)
@@ -571,7 +574,7 @@ class Backend:
         return version, id(catalog.source_snapshot), catalog.metadata.get('data_version'), catalog.metadata.get('text_version')
 
     async def prepare_command(self, work, content):
-        if work.query_region is None or not replies.regional_command(content):
+        if work.chat or work.query_region is None or not replies.regional_command(content):
             return await self._prepare_scoped_command(work, content)
         token = CURRENT_REGION.set(work.query_region)
         try:

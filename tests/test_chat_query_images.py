@@ -186,3 +186,132 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
             self.backend.image(plan['delivery_id'], '0', 'e1')
         with self.assertRaises(ProtocolError):
             self.event(plan, 'intent')
+
+    async def test_region_cutoff_reaches_the_selected_board_for_chat_and_slash(self):
+        # Observe the source, not just the requested tool name or final caption.
+        source = self.repo.event_cutoffs
+        cases = (
+            ('/查 活动榜线T37多少分', 'tw', 2),
+            ('/主服务器 韩服', None, 0),
+            ('/查 活动榜线T37多少分', 'kr', 2),
+            ('/查榜线 T37', 'kr', 0),
+            ('/问 韩服活动榜线T37多少分', 'kr', 2),
+            ('/ask 港服活动榜线T37多少分', 'tw', 2),
+            ('/查 TW 活动榜线T37多少分', 'tw', 2),
+            ('/查 JP活动榜线T37多少分', 'jp', 2),
+            ('/查 EN活动榜线T37多少分', 'en', 2),
+            ('/问 KR活動榜線T37多少分', 'kr', 2),
+            ('/问 港澳臺服活動榜線T37多少分', 'tw', 2),
+            ('/问 韓服活動榜線T37多少分', 'kr', 2),
+            ('/查 活动榜线T37多少分', 'kr', 2),
+            ('/主服务器 重置', None, 0),
+            ('/查 活动榜线T37多少分', 'tw', 2),
+        )
+        for seq, (question, server, count) in enumerate(cases, 1):
+            raw = self.request('region'+str(seq),seq)
+            raw['policy']['group_region'] = 'tw'
+            if count:
+                raw['trigger'] = 'ask'
+            self.client.request.side_effect = [self.result(calls=(self.call('event_cutoff', show_image=False),)),
+                                               self.result('已查到。')]
+            with self.subTest(question=question), patch.object(self, 'request', return_value=raw), \
+                    patch.object(source, 'event', wraps=source.event) as read:
+                plan, attempts = await self.prepare_native(question,seq=seq)
+                self.acknowledge(plan)
+                self.assertEqual(len(attempts), count, plan['parts'][0])
+                self.assertEqual([call.args[0] for call in read.call_args_list], [server] if server else [])
+                self.assertEqual(plan['parts'][0]['business_status'],'success')
+
+    async def test_region_calendar_uses_local_day_and_never_inherits_other_servers_dates(self):
+        from datetime import datetime, timezone
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+        from ournotes_bot.sources.moenotes_events import EventSnapshot, SourceError
+
+        # At 15:30 UTC it is already tomorrow in KR but still today in TW and EN.
+        self.now = datetime(2026, 12, 31, 15, 30, tzinfo=timezone.utc).timestamp()
+        start, end = int(self.now-3600), int(self.now+3600)
+        self.repo.activity_calendars = {
+            key: ActivityCalendar((ActivityInfo(1, title, {}, start_at=start, end_at=end),),
+                                  'version', 'fixture', 'fetched')
+            for key, title in (('jp', '合成日服'), ('intl', '合成港服'))}
+
+        def event(server, deadline):
+            return EventSnapshot(server, '2', '合成'+server, 'nowOn', start*1000, end*1000, ())
+
+        cases = (
+            ('/查 活动什么时候结束', '港澳台服《合成港服》2027-01-01 00:30:00（UTC+8）结束'),
+            ('/主服务器 韩服', '韩服'),
+            ('/查 活动什么时候结束', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束'),
+            ('/查 明天活动就要结束了吗', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束'),
+            ('/ask 明天港服活动就要结束了吗', '是，港澳台服《合成港服》2027-01-01 00:30:00（UTC+8）结束'),
+            ('/问 EN这期活动什么时候结束', '英服《合成en》2026-12-31 16:30:00（UTC）结束'),
+            ('/查 JP这期活动什么时候结束', '日服《合成日服》2027-01-01 01:30:00（UTC+9）结束'),
+            ('/问 这期活动还剩多久', '韩服《合成kr》还剩1小时，2027-01-01 01:30:00（UTC+9）结束'),
+        )
+        with patch.object(self.repo.event_cutoffs,'event',side_effect=event) as read, \
+                patch.object(self.backend.model_runtime.agent.store, 'clock', lambda:self.now):
+            for seq, (question, expected) in enumerate(cases,1):
+                raw = self.request('region'+str(seq),seq)
+                raw['policy']['group_region'] = 'tw'
+                with self.subTest(question=question), patch.object(self, 'request', return_value=raw):
+                    plan, attempts = await self.prepare_native(question,seq=seq)
+                    self.acknowledge(plan)
+                    self.assertEqual(attempts, [])
+                    self.assertEqual(plan['parts'][0]['business_status'], 'success')
+                    if question.startswith('/主服务器'):
+                        self.assertIn(expected, plan['parts'][0]['text'])
+                    else:
+                        self.assertEqual(plan['parts'][0]['text'], expected)
+            self.assertEqual([call.args[0] for call in read.call_args_list], ['kr', 'kr', 'en', 'kr'])
+            read.side_effect = SourceError('not_found')
+            plan, attempts = await self.prepare_native('/问 韩服活动什么时候结束', seq=seq+1)
+            self.acknowledge(plan)
+            self.assertEqual(attempts, [])
+            self.assertEqual(read.call_args.args[0], 'kr')
+            self.assertEqual(plan['parts'][0]['business_status'], 'source_unavailable')
+            self.assertNotIn('合成', plan['parts'][0]['text'])
+
+    async def test_region_calendar_missing_in_each_default_scope_never_borrows_another_region(self):
+        from unittest.mock import Mock
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+        from ournotes_bot.domain.regions import REGIONS
+        from ournotes_bot.sources.moenotes_events import SourceError
+
+        self.repo.activities = []
+        self.repo.activity_announcements = Mock()
+        self.repo.activity_announcements.next.return_value = (None, '', False)
+        other = ActivityInfo(1,'其他服活动',{},start_at=self.now-60,end_at=self.now+3600)
+        seq = 0
+        with patch.object(self.repo.event_cutoffs, 'event', side_effect=SourceError('not_found')) as read:
+            for scope, code in [('system','jp')]+[(scope,code) for scope in ('group','personal') for code in REGIONS]:
+                with self.subTest(scope=scope, code=code):
+                    if scope == 'personal':
+                        seq += 1
+                        plan, _ = await self.prepare_native('/主服务器 '+REGIONS[code].label,seq=seq)
+                        self.acknowledge(plan)
+                    self.repo.activity_calendars = {
+                        key: ActivityCalendar(() if code == area else (other,), 'release', 'fixture', 'observed')
+                        for key, area in (('jp','jp'),('intl','tw'))}
+                    seq += 1
+                    raw = self.request('regional'+str(seq),seq)
+                    if scope == 'group':
+                        raw['policy']['group_region'] = code
+                    elif scope == 'personal':
+                        raw['policy']['group_region'] = 'jp' if code != 'jp' else 'tw'
+                    read.reset_mock()
+                    self.repo.activity_announcements.reset_mock()
+                    with patch.object(self, 'request', return_value=raw):
+                        plan, attempts = await self.prepare_native('/查 活动什么时候结束',seq=seq)
+                    self.acknowledge(plan)
+                    part = plan['parts'][0]
+                    self.assertEqual(attempts, [])
+                    self.assertEqual(part['business_status'], 'source_unavailable')
+                    self.assertIn(REGIONS[code].label, part['text'])
+                    self.assertNotIn('其他服活动', part['text'])
+                    if code in ('kr','en'):
+                        self.assertEqual([call.args[0] for call in read.call_args_list], [code])
+                        self.repo.activity_announcements.next.assert_not_called()
+                    else:
+                        read.assert_not_called()
+                        expected = 'jp' if code == 'jp' else 'intl'
+                        self.assertEqual(self.repo.activity_announcements.next.call_args.args[0], expected)

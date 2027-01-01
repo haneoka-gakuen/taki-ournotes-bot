@@ -599,6 +599,10 @@ def _current(server, repository, now):
             if match and match.event_type_id == TRIAL_EVENT and (event.songs or total_command):
                 match = None
             if match:
+                # Shared artwork may match KR/EN, but a TW notice cannot
+                # correct another region's operating window.
+                if match.notice and match.notice.server != CALENDAR_SOURCES.get(server):
+                    match = replace(match, notice=None)
                 if match.notice:
                     start = display_time(round(match.notice.start_at * 1000), server)
                     end = display_time(round(match.notice.end_at * 1000), server)
@@ -645,14 +649,43 @@ def _current(server, repository, now):
     return _activity_answer(view, match, server)
 
 
-# Calendar resource identity is deliberately separate from the four ranking regions.
-CALENDAR_SERVERS = {'jp': 'jp', '日服': 'jp', 'intl': 'intl', 'tw': 'intl',
-                    '台服': 'intl', '臺服': 'intl', '国际服': 'intl', '國際服': 'intl',
-                    'en': 'intl', '英服': 'intl'}
+# The international static calendar and announcement feed cover TW only.
+# KR/EN share catalog assets with TW, never its operating dates.
+CALENDAR_SOURCES = {'jp': 'jp', 'tw': 'intl'}
+
+
+def _operating_calendar(region, mode, repository, now):
+    source = getattr(repository, 'event_cutoffs', None)
+    missing = unavailable(region.label + '活动日程')
+    if source is None:
+        return missing
+    try:
+        with source.foreground():
+            event = source.event(region.code, source.deadline())
+    except SourceError:
+        return missing
+    if (event.server != region.code or event.stale or event.start_ms is None or event.end_ms is None
+            or event.start_ms >= event.end_ms):
+        return missing
+    start, end = event.start_ms / 1000, event.end_ms / 1000
+    upcoming = mode == '下期' and event.status in ('feature', 'upcoming') and now < start
+    active = mode != '下期' and start <= now < end
+    ended = mode == '日程' and end <= now
+    if not (active or upcoming or ended):
+        return missing
+    opening = mode != '日程'
+    when = CalendarTime(event.title, start if opening else end, int(event.event_id))
+    stamp = datetime.fromtimestamp(when.at, region.tz).strftime('%Y-%m-%d %H:%M:%S')
+    action = '开始' if opening else '已结束' if ended else '结束'
+    text = f'{region.label}《{event.title}》{stamp}（{region.zone_label}）{action}。'
+    return InfoAnswer(text, calendar_time_status='related' if ended else 'exact',
+                      calendar_time=None if ended else when, recent_calendar_end=when if ended else None)
 
 
 def _calendar(region, mode, repository, now):
-    server = region.catalog
+    server = CALENDAR_SOURCES.get(region.code)
+    if server is None:
+        return _operating_calendar(region, mode, repository, now)
     catalog = repository.capture_catalog()
     calendar = getattr(catalog, 'activity_calendars', {}).get(server)
     if calendar is None:

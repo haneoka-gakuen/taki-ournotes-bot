@@ -1388,6 +1388,20 @@ class CombinedPointsTests(unittest.TestCase):
         self.assertIn('预计终榜约 20,599 PT', answer.text)
         self.assertEqual(list(forecasts(lines[0].samples, self.current.start_ms, self.current.end_ms)), [])
 
+    def test_pt_short_experiment_does_not_disable_public_hourly_forecasts(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.point_forecasting import HOUR
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        self.point_history({1: [(-i*HOUR + (i % 2)*900_000, 19999-300*i) for i in range(1, 25)]})
+        self.current = replace(self.current, start_ms=NOW-48*HOUR)
+        with tempfile.TemporaryDirectory() as root:
+            store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+            self.assertTrue(store.bind(self.current))
+            store.record(self.current, {1: (NOW-300_000, 19950)})
+            line, = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines
+            self.assertEqual((line.gain, line.forecast), (7200, 20599))
+
     def test_pt_two_recent_local_points_do_not_hide_hourly_history(self):
         self.point_history({1: [(-1800000, 19000), (-3600000, 18000)]})
         fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)

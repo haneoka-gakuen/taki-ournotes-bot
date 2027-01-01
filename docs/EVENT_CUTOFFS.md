@@ -155,7 +155,7 @@ python -B scripts/preview_event_cutoffs.py --snapshot-dir <脱敏取样目录> -
 
 ### 四服预测记录
 
-在 `PYTHONPATH=src` 的环境中运行 `python scripts/record_pt.py 目录 活动ID 开始毫秒 截止毫秒`，可单次读取四服公开 PT 时间线。单独设置定时运行，绑定同一期和同一版本。目录内的 `pt-forecasts.sqlite3` 只追加各档最新观测对应的四种完整预测、当时选用的模型和时间，不补发历史预测，不记录玩家。活动截止后不再采集。
+在 `PYTHONPATH=src` 的环境中运行 `python scripts/record_pt.py 目录 活动ID 开始毫秒 截止毫秒`，可单次读取四服公开 PT 时间线。单独设置定时运行，绑定同一期和同一版本。目录内的 `pt-forecasts.sqlite3` 只追加各档最新观测对应的四种完整预测、当时选用的模型和时间，不补发历史预测，不记录玩家。活动头延迟时仍须匹配官方服区、期号、起止时间和采集中状态。时间线本身不能标为过期，末次积分观测距写入必须在 15 分钟内。活动截止后不再采集。
 
 各服结算后分别核实终榜。每服准备一个 JSON 文件，包含 `kind`（`verified_final`）、`server`、`event_id`（字符串）、`start_ms`、`end_ms` 和 `final`（档位字符串到终榜整数积分的映射）。运行 `python scripts/pt_report.py --hourly 目录/pt-forecasts.sqlite3 终榜.json 对照.md`。对照只采用距截止 72、24、6、1 小时前已生成且观测在检查点前 15 分钟内的预测。没有核实终榜的档位留空。
 

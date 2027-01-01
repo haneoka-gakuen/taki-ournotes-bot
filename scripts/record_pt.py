@@ -53,8 +53,8 @@ def fetch(path, end):
         if len(body) > 1_048_576:
             raise ValueError('Oversized response')
         data = json.loads(body)
-        if not isinstance(data, dict) or data.get('stale', False) is not False:
-            raise ValueError('Invalid or stale response')
+        if not isinstance(data, dict):
+            raise ValueError('Invalid response')
         return data
 
 
@@ -62,8 +62,9 @@ def active(server, event_id, start, end):
     data = fetch(f'v1/game/records/{server}/events/current', end)
     event = data.get('event')
     stamp = data.get('serverTimeMs')
+    # A delayed header can identify a pinned event, never certify the age of its PT.
     return (data.get('region') == server and data.get('provider') == 'official'
-            and data.get('stale') is False and isinstance(event, dict)
+            and type(data.get('stale')) is bool and isinstance(event, dict)
             and type(stamp) is int and start <= stamp < end and abs(now_ms()-stamp) <= MAX_AGE
             and event.get('id') == event_id and event.get('startAtMs') == start
             and event.get('endAtMs') == end and event.get('status') == 'nowOn'
@@ -77,25 +78,29 @@ def timeline(server, event_id, position, start, end):
     for _ in range(4):
         data = fetch(path + (f'&before={before}' if before else ''), end)
         rows = data['samples']
-        if (data.get('region', server) != server or data.get('eventId', event_id) != event_id
+        if (data.get('stale', False) is not False or data.get('region', server) != server or data.get('eventId', event_id) != event_id
                 or data.get('provider', 'official') != 'official' or 'challengeId' in data
                 or type(data.get('rank', position)) is not int or data.get('rank', position) != position
                 or not isinstance(rows, list) or len(rows) > 256):
             raise ValueError('Wrong timeline')
         through = now_ms()
+        previous = before
         for row in rows:
             at, score = row['atMs'], row['score']
-            if type(at) is not int or not start <= at < end or at > through or (pairs and at >= pairs[-1][0]):
+            if type(at) is not int or at <= 0 or at >= end or at > through or (previous and at >= previous):
                 raise ValueError('Invalid observation time')
+            previous = at
+            if at < start:
+                continue
             if isinstance(score, str) and re.fullmatch(r'0|[1-9][0-9]{0,18}', score):
                 score = int(score)
             if score is not None and (type(score) is not int or not 0 <= score < 10**19):
                 raise ValueError('Invalid PT')
             pairs.append((at, score))
         before = data['nextBefore']
-        if before is None:
+        if before is None or (previous and previous <= start):
             return pairs[::-1]
-        if type(before) is not int or not rows or before != pairs[-1][0]:
+        if type(before) is not int or not rows or before != previous:
             raise ValueError('Invalid cursor')
     raise ValueError('Incomplete timeline')
 

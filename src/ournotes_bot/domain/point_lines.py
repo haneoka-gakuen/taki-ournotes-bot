@@ -63,12 +63,12 @@ def hourly_speed(samples):
     return None
 
 
-def summarize(position, score, observed, history, end, *, live, start=None, recorded=None):
+def summarize(position, score, observed, history, end, *, live, start=None, recorded=None,
+              hourly_archive=True):
     """Prefer the decision actually issued at each time. Never reselect past points using today's winner."""
     pairs = tuple((t, v) for t, v in sorted(history.items()) if observed is not None and t <= observed)
     stamps = [t for t, _ in pairs]
     event_start = start if start is not None else (stamps[0] if stamps else 0)
-    hourly_archive = recorded is None
     segment = 0
     gain = None
     speed = hourly_speed(pairs) if pairs and pairs[-1] == (observed, score) else None

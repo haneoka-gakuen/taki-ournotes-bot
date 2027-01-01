@@ -332,8 +332,8 @@ def _checked_scope(question, args, server, previous=None, reset_on_server_change
     return KnowledgeScope(server=server,version=args['version'],date=args['date'])
 
 
-def catalog_region(question, default_region, *, edition=None, shared=False):
-    """Bind an operating region first. A site edition can only narrow a comparison."""
+def catalog_selection(question, default_region, *, edition=None, shared=False) -> tuple[Region | None, frozenset[str]]:
+    """Select one view, retaining all editions required to cover a comparison."""
     text = _without_substitute(_DENIED_PAIR.sub(_affirmed_scope, unicodedata.normalize('NFKC', question)))
     selected, denied = set(), set()
     names = list(_CATALOG_REGION.finditer(text))
@@ -353,6 +353,7 @@ def catalog_region(question, default_region, *, edition=None, shared=False):
     elif not codes and both:
         codes = {'jp', 'tw'}
     regions = [REGIONS[code] for code in codes] or [default_region or CURRENT_REGION.get()]
+    editions = frozenset(region.catalog for region in regions)
     if edition is not None:
         regions = [region for region in regions if region.catalog == edition]
         require(regions, 'query_server_mismatch')
@@ -360,7 +361,7 @@ def catalog_region(question, default_region, *, edition=None, shared=False):
         _checked_scope(question, dict(server=edition, date=None, version=None), edition)
     require(len(regions) == 1, 'query_server_unsupported')
     # A shared-guide search without a selector does not assert a JP operating scope.
-    return None if shared and not codes else regions[0]
+    return (None if shared and not codes else regions[0]), editions
 
 
 def meta_questions(question):
@@ -455,7 +456,7 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
     current_event=bool(calendar and calendar.startswith('/查活动 ') and calendar.split()[-1] in {'当前','日程','日程开始','下期'})
     region = None
     if calendar_kind and not current_event:
-        region = catalog_region(question, default_region)
+        region, _ = catalog_selection(question, default_region)
     elif tool.servers==('jp',) and not current_event:
         servers = {REGION_ALIASES.get(name.casefold())
                    for name in _CATALOG_REGION.findall(unicodedata.normalize('NFKC', question))}

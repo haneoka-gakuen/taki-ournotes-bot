@@ -1,11 +1,13 @@
 """A supplemental Haneoka lookup must not replace or discard the requested pools."""
 import json
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import test_chat_query_images as images
 from ournotes_bot.application import replies
 from ournotes_bot.data import DataError
+from ournotes_bot.domain.info_catalog import CardRef
 from ournotes_bot.domain.model_calls import ToolCall
 from ournotes_bot.domain.regions import REGIONS
 
@@ -46,6 +48,10 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
         return ToolCall('knowledge', 'knowledge_search', json.dumps(
             dict(server='intl', query='卡池', date=None, version=None)))
 
+    def tool_outputs(self):
+        return {row['tool_call_id']: json.loads(row['content'])
+                for row in self.bodies[-1]['messages'] if row['role'] == 'tool'}
+
     async def turn(self, question, server, batches, *, draw=True, missing=False):
         """Each tuple is one model response. Keep the real tool host, render and ACK."""
         case = self.case
@@ -69,21 +75,39 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
         answer = '暂无资料' if missing else '查过了'
         case.repo.for_query_region.reset_mock()
         self.bodies.clear()
-        case.client.request.side_effect = [case.result(calls=tuple(calls[key] for key in batch))
-                                           for batch in batches] + [case.result(answer)]
+
+        def responses():
+            for batch in batches:
+                # Follow only handles exposed in the model's preceding tool results.
+                if 'pool_read' in batch:
+                    pool = self.tool_outputs()['site']['data']['items'][0]
+                    calls['pool_read'] = ToolCall('pool_read', 'site_read', json.dumps(dict(handle=pool['handle'])))
+                if 'pickup' in batch:
+                    links = self.tool_outputs()['pool_read']['data']['fields']['related']
+                    card = next(link for link in links if link['relation'] == 'pickup_cards')
+                    calls['pickup'] = ToolCall('pickup', 'site_read', json.dumps(dict(handle=card['handle'])))
+                yield case.result(calls=tuple(calls[key] for key in batch))
+            yield case.result(answer)
+
+        case.client.request.side_effect = responses()
         with patch.object(case, 'request', return_value=raw), \
                 patch('ournotes_bot.application.site_lookup.verify_catalog') as verify, \
                 patch('ournotes_bot.application.chat_agent.render_prepared', wraps=replies.render_prepared) as render:
             plan, attempts = await case.prepare_native(question, seq=self.seq)
-        case.acknowledge(plan)
         part, = plan['parts']
+        task = case.backend.works[plan['delivery_id']].chat_task
+        if part['kind'] == 'image':
+            self.assertTrue(case.backend.image(plan['delivery_id'], part['id'], 'e1'))
+        case.acknowledge(plan)
         self.assertEqual(part['business_status'], 'success')
         self.assertEqual(len(attempts), len(batches)+1)
         self.assertIn(answer, part['text'])
-        self.assertEqual(case.backend.ledger.projection_rows(plan['delivery_id'])[0]['state'], 'done')
-        outputs = {row['tool_call_id']: json.loads(row['content'])
-                   for row in self.bodies[-1]['messages'] if row['role'] == 'tool'}
+        projection, = case.backend.ledger.projection_rows(plan['delivery_id'])
+        self.assertEqual((projection['part'], projection['state']), (part['id'], 'done'))
+        outputs = self.tool_outputs()
         self.assertEqual(set(outputs), {key for batch in batches for key in batch})
+        if 'pickup' in outputs:
+            self.assertIn('summary', task.readings[outputs['pickup']['data']['entity_ref']])
         if draw and 'catalog' in outputs and not missing:
             self.assertEqual(part['kind'], 'image')
             render.assert_called_once()
@@ -165,6 +189,35 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(region=code):
                 await self.check_pools(f'/问 {prefix}这期卡池有哪些', code, REGIONS[code].catalog,
                                        (('site',), ('read',)), draw=False)
+
+    async def test_pool_image_survives_reading_the_linked_pickup_card(self):
+        # Both editions use the same card ID, with distinct titles to catch a wrong projection.
+        repo = self.case.repo
+        for view in (repo, repo.for_query_region.return_value):
+            card = replace(view.cards[0], id=73, title=view.metadata['catalog_server']+'合成UP', localized={})
+            view.cards = [card]
+            view.gachas = [replace(pool, pickup_cards=(CardRef(2, card.id),),
+                                   available_relations=pool.available_relations | {'pickup_cards'})
+                           for pool in view.gachas]
+        batches = (('catalog',), ('site',), ('pool_read',), ('pickup',))
+        for prefix, code in (('英服', 'en'), ('韩服', 'kr'), ('日服', 'jp'), ('台服', 'tw'), ('', 'tw'), ('', 'kr')):
+            with self.subTest(prefix=prefix, code=code):
+                if not prefix and code == 'kr':
+                    await self.set_personal_kr()
+                region = REGIONS[code]
+                outputs, sheet, _ = await self.turn(f'/查 {prefix}这期卡池详情', region.catalog, batches)
+                self.assertEqual(sheet.region, code)
+                for key in ('site', 'pool_read', 'pickup'):
+                    self.assertEqual(outputs[key]['status'], 'ok')
+                    data = outputs[key]['data']
+                    self.assertEqual((data['server'], data['region'], data['timezone']),
+                                     (region.catalog, code, region.zone_label))
+                pool = outputs['pool_read']['data']['fields']
+                self.assertIn(pool['id'], [row.id for row in sheet.records])
+                self.assertEqual(outputs['pool_read']['data']['handle'], outputs['site']['data']['items'][0]['handle'])
+                self.assertEqual(outputs['pickup']['data']['handle'], pool['related'][0]['handle'])
+                card = outputs['pickup']['data']['fields']
+                self.assertEqual((card['id'], card['title']), (73, region.catalog+'合成UP'))
 
     async def test_no_international_source_never_borrows_the_jp_catalog(self):
         self.case.repo.for_query_region.side_effect = DataError('missing')
@@ -276,3 +329,33 @@ class ChatSiteRegionTests(unittest.IsolatedAsyncioTestCase):
         case.repo.metadata['text_version'] = 'new-intl'
         with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
             case.event(plan, 'intent')
+
+    async def test_oversized_search_does_not_issue_handles_or_revoke_the_earlier_pool(self):
+        case = self.case
+        intl = case.repo.for_query_region.return_value
+        # The first detail fits on its own. Its candidate page exceeds the site budget.
+        card = replace(intl.cards[0], id=73, title='未发出的候选', localized={})
+        intl.cards = [card] + [replace(card, id=i, title='长'*2500) for i in range(74, 81)]
+        for server, pool_id in (('jp', 101), ('intl', 201)):
+            with self.subTest(server=server):
+                raw = dict(self.request(), trigger='ask')
+                self.bodies.clear()
+                calls = (
+                    ToolCall('pool', 'site_search', json.dumps(
+                        dict(resource='gachas', server=server, query=str(pool_id)))),
+                    ToolCall('page', 'site_search', json.dumps(dict(resource='cards', server='intl', query=''))),
+                    ToolCall('guess', 'site_read', json.dumps(dict(handle='item2'))),
+                    ToolCall('read', 'site_read', json.dumps(dict(handle='item1'))),
+                )
+                case.client.request.side_effect = [case.result(calls=(call,)) for call in calls] + [case.result('查过了')]
+                with patch.object(case, 'request', return_value=raw), patch('ournotes_bot.application.site_lookup.verify_catalog'):
+                    plan, _ = await case.prepare_native('/问 比较 JP 和 EN 这期卡池详情', seq=self.seq)
+                case.acknowledge(plan)
+                outputs = self.tool_outputs()
+                self.assertEqual(outputs['page']['status'], 'model_input_too_large')
+                self.assertEqual(outputs['guess']['status'], 'query_entity_mismatch')
+                self.assertNotIn(card.title, str(outputs))
+                pool = outputs['pool']['data']['items'][0]
+                detail = outputs['read']['data']
+                self.assertEqual((detail['handle'], detail['server'], detail['fields']['id']),
+                                 (pool['handle'], server, pool_id))

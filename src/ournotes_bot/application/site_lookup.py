@@ -551,6 +551,8 @@ class SiteLookup:
         self.catalog=None;self.catalogs={};self.notice_snapshots={};self.handles={};self.records={}
         self.handle_servers={}
         self.regions={}
+        # A turn's related handles inherit the originating catalog's comparison scope.
+        self.reading_editions: dict[str, frozenset[str]] = {}
         self.source_catalog=None
         self.operations=0;self.evidence=[];self.expires_at=None;self.source_notes=[]
         self.reader_links={}
@@ -566,6 +568,20 @@ class SiteLookup:
         if self.reader_links:
             text+='\n'+'\n'.join(f'[{label}]({url})' for label,url in self.reader_links.values())
         return text
+
+    def bind_readings(self, result, editions):
+        # Handles are allocated before size and deadline checks. Only a
+        # successful result can authorize the next read, including related rows.
+        if result['kind'] == 'candidates':
+            rows = result['items']
+        elif 'release' in result:
+            rows = result['fields']['related']
+        else:
+            rows = (result,)  # Automatically read notice, no catalog relations.
+        for row in rows:
+            handle = row.get('handle')
+            if handle and self.handle_servers.get(handle) == result['server']:
+                self.reading_editions[handle] = editions
 
     def event_calendar_matches(self, server, region=None):
         # KR and EN share the international catalog, but its event windows

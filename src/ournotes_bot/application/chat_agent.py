@@ -29,7 +29,7 @@ from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
 from .chat_catalog_evidence import calendar_command
-from .chat_native_tools import can_illustrate, catalog_region, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_native_tools import can_illustrate, catalog_selection, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
 from ..query.continuation import capture_context, catalog_version
@@ -836,22 +836,24 @@ def _visible_knowledge(messages, issued):
     return tuple(visible_leases)
 
 
-def projected_readings(task, name, data, question):
+def projected_readings(task, name, data, reading_editions):
     readings = dict(task.readings)
     if name == 'site_read':
         ref = data.get('entity_ref', '')
         if ref.startswith(('card:', 'support_card:')):
             server = data['server']
-            scope = requested_server(chat_query_question(question)) or 'jp'
+            # The issued handle is bound to a verified catalog. Knowledge and
+            # notice scopes do not govern card details or their related reads.
+            required = reading_editions[data['handle']]
             fields = data['fields']
             complete = {'summary'}
             if fields.get('skills_complete'):
                 complete.update(key for key in ('skills', 'skill_mechanics') if fields.get(key))
-            if scope == 'common':
+            if len(required) > 1:
                 covered = readings.get(ref, set()) | {f'{key}:{server}' for key in complete}
-                covered.update(key for key in complete if f'{key}:jp' in covered and f'{key}:intl' in covered)
+                covered.update(key for key in complete if all(f'{key}:{edition}' in covered for edition in required))
                 readings[ref] = covered
-            elif server == scope:
+            else:
                 readings[ref] = readings.get(ref, set()) | complete
     else:
         for item in data['items']:
@@ -4336,7 +4338,7 @@ class ChatAgent:
                     pending_cards = {}
                     readings = None
                     if call.name in ('site_read','read_entity_fields') and output['status'] in ('ok','partial'):
-                        readings = projected_readings(work.chat_task, call.name, output['data'], tool_question)
+                        readings = projected_readings(work.chat_task, call.name, output['data'], site.reading_editions)
                         pending_cards = project_card_evidence(call, output, visible_card_fields)
                     tool_message={'role':'tool','tool_call_id':call.id,'content':json.dumps(output,ensure_ascii=False,separators=(',',':'))}
                     projected=[*messages,tool_message,*([image_input] if image_input else [])]
@@ -5043,7 +5045,11 @@ class ChatAgent:
             elif tool.kind=='site':
                 region = None
                 catalog_search = call.name == 'site_search' and args['resource'] != 'notices'
-                if call.name == 'site_search':
+                if call.name == 'site_read':
+                    editions = site.reading_editions.get(args['handle'])
+                    if editions is None:
+                        return rejected({'status':'query_entity_mismatch','retryable':True})
+                else:
                     scoped = chat_query_question(question)
                     operational = args['resource'] in ('gachas', 'events')
                     default = work.query_region if operational else REGIONS['jp']
@@ -5052,15 +5058,18 @@ class ChatAgent:
                     elif chat_background_only(question, scoped):
                         args = {**args, 'server':(default or REGIONS['jp']).catalog}
                     if catalog_search:
-                        region = catalog_region(scoped, default, edition=args['server'], shared=not operational)
+                        region, editions = catalog_selection(
+                            scoped, default, edition=args['server'], shared=not operational)
                     else:
                         server = requested_server(scoped)
                         scope_for(scoped,dict(server='common' if server=='common' else args['server'],date=None,version=None))
+                        editions = frozenset((args['server'],))
                 evidence = await self.read_site_evidence(work, site, call.name, args, deadline, region=region)
                 if catalog_search:
                     version = catalog_version(site.source_catalog)
                     require(not work.entity_source_version or work.entity_source_version == version, 'query_source_changed')
                     work.entity_source_version = version
+                site.bind_readings(evidence, editions)
                 output={'status':'ok','data':evidence}
                 if call.name=='site_read' and output['data'].get('kind')=='detail':
                     resource,row=site.handles[args['handle']]
@@ -5374,9 +5383,6 @@ class ChatAgent:
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
-            if (call.name == 'site_read' and str(exc) == 'query_entity_mismatch'
-                    and args['handle'] not in site.handles):
-                return rejected({'status':str(exc),'retryable':True})
             if str(exc) == 'knowledge_server_unsupported' and (
                     tool.kind in ('site', 'research') or
                     tool.kind in ('knowledge', 'knowledge_read') and site is not None and

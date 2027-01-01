@@ -4,6 +4,8 @@ import { button, stamp } from './views.js';
 import { chatEventsView, money, proactiveBudgetObservation } from './costs.js';
 const names={primary:'主模型',fallback:'备用模型',web:'联网搜索',vision:'图片理解',proactive:'主动发言',summary:'摘要'};
 const reasons={dedicated_proactive_model:'主动发言使用独立模型',approved:'已有批准记录',agent_disabled:'Agent 尚未启用',group_required:'请在群详情核对批准范围',approval_absent_or_profile_changed:'未批准或批准绑定的模型版本已变化',model_not_configured:'模型尚未配置',chat_services_absent:'群服务未配置',chat_service_unapproved:'本群服务未批准',chat_service_profile_mismatch:'群服务绑定的模型版本已变化',service_disabled:'群服务配置为关闭',proactive_limits_unsupported:'主动发言限额超出当前支持范围',ready:'已有本群服务批准',chat_capability_configuration:'能力配置格式需要核对',chat_capability_unverified:'接口或币种不符合批准要求',capability_read_failed:'能力文件读取失败'};
+Object.assign(reasons,{reference_unit_mismatch:'两个模型的计费基准不一致',model_configuration:'模型配置需要核对',
+  chat_service_configuration:'群服务配置需要核对',not_selected:'本群未使用此模型接话'});
 const reason=v=>reasons[v]||v||'尚未采集';
 // Alias only at the display boundary. A label edit must never rewrite an older grant or pause.
 export const aiChoice=mode=>mode==='local'?'off':mode;
@@ -17,12 +19,21 @@ function groupAccess(effective){
 const accessLabels={...aiNames,paused:'查询暂停',unknown:'待确认'};
 const profileFor=(service,role)=>service?.profiles?.find(p=>p.role===role);
 const participation=profile=>profile?.capabilities?.find(c=>c.kind==='proactive');
+function admissionLabel(code,approved){
+ switch(code){
+   case 'approved':return approved;
+   case 'service_disabled':return '已关闭';
+   case 'chat_services_absent':case 'chat_service_unapproved':case 'approval_absent_or_profile_changed':return '待批准';
+   case 'reference_unit_mismatch':case 'proactive_limits_unsupported':return '条件不足';
+   default:return '待确认';
+ }
+}
 export function groupAiStatus(id,effective,chat,proactive,service){
  const access=groupAccess(effective);
  const follow=chat?.group_id===id?chat.settings?.followup_enabled:undefined;
- const primary=profileFor(service,'primary'),selected=profileFor(service,service?.proactive_role);
+ const primary=profileFor(service,'primary');
  const separate=service?.proactive_role==='proactive';
- const limits=separate?(proactive?.group_id===id?proactive.limits:undefined):selected?.services?.proactive;
+ const limits=separate&&proactive?.group_id===id?proactive.limits:undefined;
  function preference(enabled,active,off='已关闭'){
    if(access==='unknown')return '待确认';
    if(enabled===false)return off;
@@ -31,14 +42,12 @@ export function groupAiStatus(id,effective,chat,proactive,service){
    if(enabled!==true)return '待确认';
    return primary?.configured?active:'未配置';
  }
- // Follow-up needs platform approval but does not depend on the proactive switch.
- const platform=participation(primary)?.approved||participation(selected)?.approved;
- const approved=separate?proactive?.approved&&proactive.capability_approved:participation(selected)?.approved;
- const eligible=separate?proactive?.eligible:participation(selected)?.eligible;
- const eligibility=!approved?'待批准':eligible?'符合条件':'条件不足';
- const needsService=!separate&&selected?.services?.approved===false;
- return {policy:accessLabels[access],conversation:preference(follow,platform?'免 @ 开启':'待批准','免 @ 关闭'),
-   proactive:needsService&&access==='model'&&service.engine==='agent'?'待批准':preference(limits?.enabled,eligibility)};
+ // Only the backend can decide which platform grant applies to each lane.
+ const followup=admissionLabel(service?.followup_status,'免 @ 开启');
+ let next=admissionLabel(service?.proactive_status,'符合条件');
+ if(separate&&next==='符合条件'&&!(proactive?.approved&&proactive.capability_approved&&proactive.eligible))next='待确认';
+ return {policy:accessLabels[access],conversation:preference(follow,followup,'免 @ 关闭'),
+   proactive:preference(separate?limits?.enabled:true,next)};
 }
 export function capabilityView(value,effective=null){
  return h('section',[h('h2','能力与批准状态'),!value?h('p','尚未取得能力状态'):h('div',[h('p',`运行引擎：${value.engine} · 读取不会发起模型探测`),
@@ -133,14 +142,14 @@ export function proactiveSettings(s,openGroup){
    button('返回草稿所属群',()=>openGroup(edit.group_id),s.busy.value),
  ]);
  const service=s.chatGroup.value;
- if(!value&&service?.proactive_role==='primary'){
+ if(service?.proactive_role==='primary'&&!edit?.dirty){
    const primary=profileFor(service,'primary');
    return h('section',{class:'proactive-quota'},[
      h('h3','主动接话 · 沿用主模型'),
      h('p',service.engine==='legacy'?'聊天服务尚未启用。':!primary?.configured?'主模型尚未配置。':
        !primary.services?.approved?reason(primary.services?.reason):reason(participation(primary)?.reason)),
      h('p','此处的限额编辑仅用于独立的主动接话模型。沿用主模型时按原有群服务批准执行。'),
-     h('details',{class:'technical'},[h('summary','查看群服务配置'),capabilityView(service),error&&h('p',error)]),
+      h('details',{class:'technical'},[h('summary','查看群服务配置'),capabilityView(service)]),
      button('刷新主动接话状态',refresh,s.busy.value),
    ]);
  }
@@ -175,9 +184,10 @@ export function proactiveSettings(s,openGroup){
      h('div',{class:'approval-grid'},[
        ['群服务审批',value.approved?'已批准':'待批准',value.approved],
        ['能力审批',value.capability_approved?'已批准':'待批准',value.capability_approved],
-       ['配置状态',proactiveStatus(value),value.eligible],
+       ['配置状态',error?'待确认':proactiveStatus(value),!error&&value.eligible],
        ['轻量纯文本',lightweightStatus(value),value.lightweight?.status==='ready'],
      ].map(([label,status,ready])=>h('div',[h('small',label),h('span',{class:['state-pill',ready?'complete':null]},status)]))),
+     !error&&service?.proactive_status&&service.proactive_status!=='approved'&&h('p',reason(service.proactive_status)),
      value.lightweight?.status==='blocked'&&h('small','此群已列入轻量名单。主动模型、审批或限额条件尚未满足。'),
      value.lightweight?.status==='ready'&&value.lightweight.reserve_micro!=null&&
        h('small','轻量模式本轮预留上界 USD '+money(value.lightweight.reserve_micro)+'。每条消息仍须通过准入判断。'),

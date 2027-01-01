@@ -36,6 +36,11 @@ function controlProbe(directory){
   assert.equal(controls.start(first).id,accepted.id);assert.equal(m.groups.snapshot().revision,4)
   assert.throws(()=>controls.start({...first,group_ids:['a']}),/control_id_conflict/)
   controls.restore(restore('2',accepted.id));assert.equal(m.groups.get('a').natural_query,'inherit');assert.equal(m.groups.get('b').natural_query,'model')
+  m.groups.update('paused',{...inherited,queries:'pause'},m.groups.snapshot().revision)
+  const unchanged=m.groups.snapshot().revision
+  controls.start(payload('local','c',['paused']))
+  assert.equal(m.groups.snapshot().revision,unchanged)
+  assert.equal(m.groups.get('paused').natural_query,'inherit')
   const local=controls.start(payload('local','3',['a']))
   m=new Management(dir,identity);journal=new OperationJournal(dir,'fixture');journal.reconcile(m);controls=new Controls(m,journal)
   assert.equal(controls.snapshot().items.find(e=>e.id===local.id).restorable,true)

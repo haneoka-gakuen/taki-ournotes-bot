@@ -52,7 +52,7 @@ interface Observation {
 interface ObservationDiagnostic {
   at: number; correlation: string; event_type: 'GROUP_MESSAGE_CREATE'; trigger: 'observation'; stage: 'decoded' | 'backend_response' | 'backend_error'; observed: boolean | null
 }
-interface Job { unpublishedGrant?:()=>boolean; input: Inbound; promise: Promise<void>; delivery?: QQDelivery; plan?: Plan; session:Session; permissionAttempts:Set<string>; proactive?:Observation }
+interface Job { unpublishedGrant?:()=>boolean; modelGrant?:()=>boolean; input: Inbound; promise: Promise<void>; delivery?: QQDelivery; plan?: Plan; session:Session; permissionAttempts:Set<string>; proactive?:Observation }
 interface Flight { source: Raw; promise: Promise<boolean>; accepted: boolean }
 
 // QQ can paste an @ as plain text and leave invisible separators next to the
@@ -622,11 +622,13 @@ export class Receiver {
       if (this.flights.get(key) === flight) this.flights.delete(key)
     }
   }
+  private sendsAllowed(job:Job):boolean {
+    return this.active && (job.modelGrant?.()??true) && (this.config.management?.sendsAllowed(job.input)??true)
+  }
   private async currentDeliveryPermission(job:Job):Promise<boolean> {
-    if(!this.active||!(this.config.management?.sendsAllowed(job.input)??true))return false
+    if(!this.sendsAllowed(job))return false
     const current=this.ctx.reflect.trace(job.session.bot.session({...job.session.event}))
-    return this.ctx.filter(current)&&await this.permitted(current)&&this.active
-      &&(this.config.management?.sendsAllowed(job.input)??true)
+    return this.ctx.filter(current)&&await this.permitted(current)&&this.sendsAllowed(job)
   }
   private validate(plan: Plan, input: Inbound): void {
     if (plan.request_id !== input.requestId || !/^[a-f0-9]{32}$/.test(plan.delivery_id) || plan.plan_version !== 1
@@ -642,6 +644,7 @@ export class Receiver {
     let hint: Promise<boolean> | undefined
     const alive = () => this.active && Date.now() < job.input.timestampMs + 298000
       && (!job.unpublishedGrant || job.unpublishedGrant())
+      && (job.modelGrant?.()??true)
       && (!job.proactive || this.observationAlive(job.proactive))
     try {
       if (!job.plan) throw new BackendError('missing_admitted_plan')
@@ -680,14 +683,14 @@ export class Receiver {
           }
           return permission
         },
-        current:()=>platformAllowed && (this.config.management?.sendsAllowed(job.input)??true),
+        current:()=>platformAllowed && this.sendsAllowed(job),
         unpublishedGrant:job.unpublishedGrant,
         acknowledge:async(attempt:Parameters<BackendClient['acknowledge']>[0], result:Parameters<BackendClient['acknowledge']>[1])=> {
           let permitted=false
           try{permitted=await this.currentDeliveryPermission(job)}catch{ /* ACK facts must still be stored. */ }
           return this.client.acknowledge(attempt,result,job.input.kind==='group' && result.status==='success'
             ? this.groupArrivals.get(this.groupKey(job.input.conversationId))?.backendSeq : undefined,
-            ()=>permitted&&this.active&&(!job.unpublishedGrant || job.unpublishedGrant())&&(this.config.management?.sendsAllowed(job.input)??true))
+            ()=>permitted&&(!job.unpublishedGrant || job.unpublishedGrant())&&this.sendsAllowed(job))
         },
         observe:this.client.observe?.bind(this.client),
       }
@@ -771,7 +774,7 @@ export class Receiver {
         if(job.proactive?.cancelReason)stopReason=job.proactive.cancelReason
         else if(!this.active)stopReason='gateway_stopped'
         else if(Date.now()>=job.input.timestampMs+298000)stopReason='candidate_expired'
-        else if(job.unpublishedGrant && !job.unpublishedGrant())stopReason='policy_changed'
+        else if(job.unpublishedGrant && !job.unpublishedGrant() || job.modelGrant && !job.modelGrant())stopReason='policy_changed'
         try { await this.client.event(job.plan, 'aborted','batch','none',stopReason) }
         catch { this.log.warn('delivery close unconfirmed; backend expiry retains unresolved intent') }
       }
@@ -823,7 +826,9 @@ export class Receiver {
     const management=this.config.management
     const policy=this.policy(input)
     const allowed=permitted && this.active && (!job.unpublishedGrant || job.unpublishedGrant()) && (!job.proactive || this.observationCurrent(job.proactive))
-      && (management?.accepts(input) ?? true) && policy.natural_query==='model'
+      && (management?.accepts(input) ?? true) && policy.natural_query==='model' && (job.modelGrant?.()??true)
+    // Only a group model call binds its output. Normal commands drain independently.
+    if(allowed && !job.proactive && input.kind==='group')job.modelGrant??=management?.groups?.modelGrant(input.conversationId)
     await this.client.modelPermission(challenge,policy,allowed)
   }
   private closing?: Promise<void>

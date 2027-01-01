@@ -3125,6 +3125,55 @@ async function main() {
         assert.equal(submissions,1);assert.equal(acked,true);assert.equal(env.calls.filter(c=>c.data?.msg_type===2).length,1)
       }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
     })
+    await run('Group model revocation stops pending replies and late context without blocking normal commands',async()=>{
+      for (const boundary of ['kept','direct','prepared','grant','receipt','sibling','local','restored','label']) await materialFixture(async({directory})=>{
+        const env=createBot()
+        const {Management}=require('../lib/management')
+        const management=new Management(directory,identity)
+        let receiver,plan,ready=false,allowed=false,intents=0,context=null,observed=[]
+        const revoke=()=>management.groups.update(boundary==='sibling'?'other':'fixture-group',
+          {label:'',queries:'inherit',notifications:'inherit',natural_query:boundary==='local'?'local':boundary==='label'?'inherit':'off'},0)
+        const client={epoch:'e',readiness:{backend_epoch:'b'.repeat(32),execution_profile:'personal-v1',features:[]},
+          deactivate(){},async initialize(){},async recognizes(){return true},async retire(){},
+          async submit(input){
+            plan={request_id:input.requestId,delivery_id:'e'.repeat(32),plan_version:1,expires_at:Date.now()/1000+290}
+            if (boundary==='direct'){revoke();return prepared()}
+            return {...plan,status:'preparing',parts:[],send_allowed:false,pending_model_permission:{
+              request_id:input.requestId,attempt_id:'a'.repeat(32),nonce:'b'.repeat(32),gateway_epoch:receiver.epoch,backend_epoch:this.readiness.backend_epoch,
+              user_id:input.userId,remaining_ms:3000,scope:{instance_id:input.instanceId,app_id:input.appId,platform:'qq',kind:input.kind,conversation_id:input.conversationId}}}
+          },
+          async modelPermission(_challenge,_policy,value){allowed=value},
+          async lookup(){
+            if(!ready){
+              if(['prepared','sibling','local','restored','label'].includes(boundary))revoke()
+              if(boundary==='restored')management.groups.update('fixture-group',{label:'',queries:'inherit',notifications:'inherit',natural_query:'model'},1)
+              return prepared()
+            }
+            return {...plan,status:'finished',send_allowed:false,parts:[]}
+          },
+          async intent(){intents++;if(boundary==='grant')revoke();return 'granted'},
+          async acknowledge(_a,r,_seq,current){context=current();observed.push(r.status)},
+          async event(){return {}}
+        }
+        function prepared(){ready=true;return {...plan,status:'prepared',send_allowed:true,
+          parts:[{id:'0',position:0,mode:'primary',status:'pending',kind:'text',text:'fixture'}]}}
+        if(boundary==='receipt')env.setHandler(()=>{revoke();return {id:'delivered'}})
+        const fork=env.ctx.plugin(ctx=>{receiver=new Receiver(ctx,{...identity,backendUrl:'http://127.0.0.1:8765',tokenEnv:'unused',permissions:[],maxPending:8,management},client)})
+        receiver.permitted=async()=>true
+        try{
+          const raw=event({timestamp:new Date().toISOString(),content:boundary==='direct'?'/查曲 1':'/聊 早上好'})
+          await env.ctx.parallel('internal/session',env.bot.session({type:'internal',_type:'qq/group-at-message-create',_data:raw.d}))
+          await receiver.receive(env.ctx.reflect.trace(await adaptSession(env.bot,raw)))
+          assert.equal(ready,true,boundary)
+          assert.equal(allowed,boundary!=='direct',boundary)
+          const early=['prepared','local','restored'].includes(boundary)
+          assert.equal(intents,early?0:1,boundary)
+          assert.equal(env.calls.length,early||boundary==='grant'?0:1,boundary)
+          assert.deepEqual(observed,early?[]:[boundary==='grant'?'aborted':'success'],boundary)
+          assert.equal(context,early?null:!['grant','receipt'].includes(boundary),boundary)
+        }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+      })
+    })
     for(const boundary of ['excluded','before-intent','after-grant'])await run('Scope revocation '+boundary,async()=>{
       const env=createBot();let receiver,allowed=true,intents=0,acks=0,context,plan,recognitions=0
       const management={inScope:()=>boundary!=='excluded',accepts:()=>allowed,sendsAllowed:()=>allowed,policySnapshot:()=>({natural_query:'local',epoch:'policy',global_revision:0,group_revision:0})}

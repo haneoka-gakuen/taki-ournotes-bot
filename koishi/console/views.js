@@ -1,4 +1,4 @@
-import { aiChoice, aiNames, aiOptions, groupAiStatus, groupChatView, lightweightStatus, proactiveSettings, proactiveStatus } from './chat.js';
+import { aiChoice, aiNames, aiOptions, groupAiStatus, groupChatView, lightweightStatus, proactiveSettings } from './chat.js';
 import { chatOutcomeLabel, dailyCostSummary, executionView, proactiveBudgetObservation, requestConclusion } from './costs.js';
 import { h } from './runtime.js';
 import { groupQuota } from './model.js';
@@ -122,12 +122,16 @@ export function modelSnapshot(s,showApprovals=false){
 function groupSnapshot(s){
   const id=s.groupId.value,value=s.proactiveLimits.value?.group_id===id?s.proactiveLimits.value:null;
   const label=s.groups.value?.policy?.groups?.[id]?.label||'群 …'+id.slice(-6);
+  const primary=s.chatGroup.value?.proactive_role==='primary';
+  const current=s.groups.value?.sections?.groups?.data?.find(item=>item.group_id===id);
+  const status=groupAiStatus(id,s.groups.value?.policyStale?null:current?.effective,s.chatSettings.value,
+    s.proactiveReadError.value?null:value,s.chatGroup.value);
   return h('section',{class:'dashboard-card'},[
     h('div',{class:'card-heading'},[h('h2','群主动接话'),button(id?'群详情':'选择群',s.navigateGroup)]),
     id?h('div',[
       h('p',{class:'selected-group-name'},label),
-      h('p',{class:'field-note'},proactiveStatus(value)+' · 轻量纯文本 '+lightweightStatus(value)),
-      s.proactiveReadError.value&&h('p',{class:'field-note'},'限额读取失败，以上状态可能已陈旧。'),
+      h('p',{class:'field-note'},status.proactive+(primary?' · 沿用主模型':' · 轻量纯文本 '+lightweightStatus(value))),
+      !primary&&s.proactiveReadError.value&&h('p',{class:'field-note'},'限额读取失败，以上状态可能已陈旧。'),
       proactiveBudgetObservation(s,{compact:true}),
     ]):h('p','选择一个群后，可在这里核对该群的接话审批、轻量模式与最近风险观测。'),
   ]);
@@ -340,7 +344,8 @@ function groupPolicy(s,current,value,edit){
     technical('本群 AI 额度',[groupQuota(s)]),
     h('section',[h('h3','临时操作'),button('临时暂停本群 AI',()=>{
       if(window.confirm('暂停本群 AI 聊天、免 @ 续聊和主动接话？查询权限不变。请到「维护与恢复」手动恢复。'))void s.startControl('local',[s.groupId.value]);
-    },s.busy.value||s.dirty.value||s.groupDirty.value||!s.controls.value?.available||!s.controls.value?.persistent_matches_live||!/^[A-Za-z0-9_-]{1,128}$/.test(s.groupId.value))]),
+    },!current?.effective?.queries||current.effective.natural_query!=='model'||s.busy.value||s.dirty.value
+      ||s.groupDirty.value||!s.controls.value?.available||!s.controls.value?.persistent_matches_live||!/^[A-Za-z0-9_-]{1,128}$/.test(s.groupId.value))]),
   ]);
 }
 export function settingsView(s) {

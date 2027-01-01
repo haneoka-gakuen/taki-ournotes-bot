@@ -1,12 +1,21 @@
 # L3: Sanitized capability and group-service metadata for authenticated administration.
 # Effects: Reads existing approval files; no probes, approval writes or message content.
 from dataclasses import asdict
+from types import SimpleNamespace
 from ..domain.model_calls import ModelError
 
 
 def status(runtime, group_id=None):
     result={'engine':'agent' if runtime.agent else 'legacy','profiles':[],
             'proactive_role':runtime.proactive_role}
+    if group_id and runtime.agent:
+        manager = runtime.agent.proactive
+        try:
+            follow = manager.platform_allowed(SimpleNamespace(conversation_id=group_id),preview=True)
+            result['followup_status'] = 'approved' if follow else 'approval_absent_or_profile_changed'
+        except (ModelError,OSError) as exc:
+            result['followup_status'] = str(exc) if isinstance(exc,ModelError) else 'capability_read_failed'
+        _, result['proactive_status'] = manager.preview_admission(group_id)
     for role,config in (('primary',runtime.config),('fallback',runtime.fallback),('proactive',runtime.proactive_config)):
         item={'role':role,'configured':False,'capabilities':[]}
         try:
@@ -37,12 +46,15 @@ def status(runtime, group_id=None):
                 if policy:
                     item['services'].update(currency=policy.currency,summary=asdict(policy.summary),proactive=asdict(policy.proactive))
                 proactive=next(c for c in item['capabilities'] if c['kind']=='proactive')
-                if not policy or not policy.proactive.enabled:
+                if role==result['proactive_role']:
+                    reason=result['proactive_status']
+                    proactive.update(eligible=reason=='approved',reason=reason)
+                elif not policy or not policy.proactive.enabled:
                     proactive.update(eligible=False,reason=services.code if not policy else 'service_disabled')
                 elif role=='primary' and result['proactive_role']=='proactive':
                     proactive.update(eligible=False,reason='dedicated_proactive_model')
-                elif max(policy.proactive.max_calls_per_hour,policy.proactive.max_replies_per_hour)>120:
-                    proactive.update(eligible=False,reason='proactive_limits_unsupported')
+                else:
+                    proactive.update(eligible=False,reason='not_selected')
         except ModelError as exc:item['reason']=str(exc)
         result['profiles'].append(item)
     return result

@@ -167,14 +167,19 @@ class ModelRuntime:
         dedicated = self._dedicated_proactive or any(path.exists() or path.is_symlink() for path in paths)
         return 'proactive' if dedicated else 'primary'
 
-    def dedicated_proactive(self):
-        # Latch the selected route: removing/revoking its files must never select a dearer model.
-        self._dedicated_proactive = self.proactive_role == 'proactive'
-        return self._dedicated_proactive
+    def select_dedicated_proactive(self):
+        # Both a successful save and the first use commit this process to the independent route.
+        self._dedicated_proactive = True
 
-    def proactive_snapshot(self,group_id):
+    def dedicated_proactive(self, *, preview=False):
+        dedicated = self.proactive_role == 'proactive'
+        if dedicated and not preview:
+            self.select_dedicated_proactive()
+        return dedicated
+
+    def proactive_snapshot(self,group_id,*,preview=False):
         primary=self.config.snapshot().for_group(group_id)
-        if not self.dedicated_proactive():return primary
+        if not self.dedicated_proactive(preview=preview):return primary
         selected=self.proactive_config.snapshot().for_group(group_id)
         require(selected.profile.price.reference_unit==primary.profile.price.reference_unit,'reference_unit_mismatch')
         # Independent limits may tighten, but never bypass the shared group's existing ceiling.

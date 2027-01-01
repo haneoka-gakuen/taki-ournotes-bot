@@ -41,7 +41,8 @@ class Controls {
     }else{
       for(const id of [...value.group_ids].sort()){
         const p=this.management.groups.get(id)
-        if(this.management.effective(id).natural_query==='model')groups[id]={...p,natural_query:'off'}
+        const active=this.management.effective(id)
+        if(active.queries&&active.natural_query==='model')groups[id]={...p,natural_query:'off'}
       }
       before=Object.fromEntries(Object.keys(groups).map(id=>[id,{natural_query:this.management.groups.get(id).natural_query}]))
       after=Object.fromEntries(Object.entries(groups).map(([id,p])=>[id,{natural_query:p.natural_query}]))

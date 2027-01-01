@@ -1175,6 +1175,18 @@ class ModelAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(owner.web(config.snapshot()))
         self.assertEqual((owner.path.read_bytes(),services.path.read_bytes()),previous)
 
+    async def test_saved_proactive_route_survives_loss_before_first_call(self):
+        from ournotes_bot.domain.model_calls import ModelError
+        self.assertFalse(self.runtime.dedicated_proactive())
+        body = self.payload()
+        body.update(guard=self.admin.settings(proactive=True)['guard'])
+        self.admin.save(body, proactive=True)
+        self.runtime.proactive_config.path.unlink()
+        self.assertEqual(self.runtime.proactive_role, 'proactive')
+        with self.assertRaisesRegex(ModelError, '^model_configuration$'):
+            self.runtime.proactive_snapshot('g')
+        self.client.request.assert_not_called()
+
     def configured_proactive_limits(self):
         body=self.payload();body.update(guard=self.admin.settings(proactive=True)['guard'],api_key='PROACTIVE_PRIVATE_KEY')
         self.admin.save(body,proactive=True)

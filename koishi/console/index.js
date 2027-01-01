@@ -73,7 +73,6 @@ const Page={setup() {
       groupPane.value=s.groupDirty.value?'policy':s.chatEdit.value?.dirty?'conversation':s.proactiveEdit.value?.dirty?'proactive':'policy';
     }
     groupOpen.value=true;
-    void s.refreshProactiveLimits(id);
     focusGroup();
   };
   const selectTab=key=>{
@@ -129,7 +128,9 @@ const Page={setup() {
         if(tab.value==='operations')reads.push(s.load(s.trusted,'ops/trusted'));
         if(['overview','groups','costs'].includes(tab.value)&&s.groupId.value){
           reads.push(s.refreshChatSettings());
-          if(tab.value!=='costs'&&(!s.proactiveEdit.value?.dirty||s.proactiveEdit.value.group_id===s.groupId.value))reads.push(s.refreshProactiveLimits(s.groupId.value));
+          if(tab.value!=='costs'&&(!s.proactiveEdit.value?.dirty||s.proactiveEdit.value.group_id===s.groupId.value)){
+            reads.push(s.load(s.chatGroup,'chat/group/status',s.groupId.value),s.refreshProactiveLimits(s.groupId.value));
+          }
         }
         await Promise.all(reads);
       }

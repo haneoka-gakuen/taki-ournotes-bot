@@ -21,7 +21,7 @@ async function groupConversationViewProbe(state,costsModule){
   }
   const savedChat={group_id:'fixture',settings:{followup_enabled:true}}
   const proactive={group_id:'fixture',limits:{enabled:true},approved:true,capability_approved:true,eligible:true}
-  const live={engine:'agent',proactive_role:'proactive',profiles:[
+  const live={engine:'agent',proactive_role:'proactive',followup_status:'approved',proactive_status:'approved',profiles:[
     {role:'primary',configured:true,capabilities:[{kind:'proactive',approved:true}]},
     {role:'proactive',configured:true,capabilities:[{kind:'proactive',approved:true}]}]}
   const status=(effective,limits=proactive,group='fixture',service=live)=>groupAiStatus(group,effective,savedChat,limits,service)
@@ -30,14 +30,26 @@ async function groupConversationViewProbe(state,costsModule){
   assert.equal(status(allowed,proactive,'fixture',{...live,engine:'legacy'}).conversation,'已暂停')
   assert.equal(status(allowed,proactive,'fixture',{...live,engine:'legacy'}).proactive,'已暂停')
   assert.equal(status(allowed,proactive,'fixture',null).conversation,'待确认')
-  assert.equal(status(allowed,proactive,'fixture',{...live,profiles:[{role:'primary',configured:true,capabilities:[
+  assert.equal(status(allowed,proactive,'fixture',{...live,followup_status:'approval_absent_or_profile_changed',profiles:[{role:'primary',configured:true,capabilities:[
     {kind:'proactive',approved:false}]}]}).conversation,'待批准')
   assert.equal(status(allowed,{...proactive,capability_approved:false}).conversation,'免 @ 开启')
-  const shared={engine:'agent',proactive_role:'primary',profiles:[{...live.profiles[0],services:{approved:false}}]}
+  const shared={...live,proactive_role:'primary',proactive_status:'chat_service_unapproved',
+    profiles:[{...live.profiles[0],services:{approved:false}}]}
   assert.equal(status(allowed,null,'fixture',shared).proactive,'待批准')
   assert.equal(status(allowed,null,'fixture',shared).conversation,'免 @ 开启')
   assert.equal(status({...allowed,natural_query:'off'},null,'fixture',shared).proactive,'已暂停')
-  assert.equal(status(allowed,{...proactive,approved:false}).proactive,'待批准')
+  assert.equal(status(allowed,{...proactive,approved:false,eligible:false},'fixture',
+    {...live,proactive_status:'chat_service_unapproved'}).proactive,'待批准')
+  for(const [followup_status,proactive_status,conversation,next] of [
+    ['reference_unit_mismatch','reference_unit_mismatch','条件不足','条件不足'],
+    ['approved','reference_unit_mismatch','免 @ 开启','条件不足'],
+    ['chat_capability_configuration','approved','待确认','符合条件'],
+    ['approved','model_configuration','免 @ 开启','待确认'],
+    ['approved','chat_services_absent','免 @ 开启','待批准'],
+    [undefined,undefined,'待确认','待确认']
+  ])assert.deepEqual(status(allowed,proactive,'fixture',{...live,followup_status,proactive_status}),
+    {policy:'允许 AI',conversation,proactive:next})
+  assert.equal(status(allowed,null,'fixture',{...shared,proactive_status:'chat_service_configuration'}).proactive,'待确认')
   assert.equal(status(allowed,{...proactive,limits:{enabled:false}}).conversation,'免 @ 开启')
   assert.equal(status(allowed,{...proactive,limits:{enabled:false}}).proactive,'已关闭')
   assert.equal(status({...allowed,queries:false}).conversation,'已暂停')

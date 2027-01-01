@@ -19571,6 +19571,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
     def astra_staged_fixture(self, *, used_weighted=3_470_000, daily_limit=5_000_000):
         from fractions import Fraction
         from ournotes_bot.application.chat_jobs import service_request_id
+        from ournotes_bot.application.usage_ledger import day
         from ournotes_bot.domain.model_calls import Usage
         price = replace(self.snapshot.profile.price, currency='USD', input_rate=8_000_000,
                         cached_rate=800_000, output_rate=40_000_000, reference_rate=300_000)
@@ -19585,6 +19586,10 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         usage.primary_daily_micro = 10**9
         self.assertEqual(profile.reserve(profile.max_input_tokens, profile.max_output_tokens), Fraction(1_638_400))
         if used_weighted:
+            # These scenarios spend and reserve on one billing day. At local
+            # midnight the ten-minute seed would otherwise land on yesterday.
+            self.now = (int(self.now) + 8*3600) // 86400 * 86400 + 4*3600  # noon UTC+8
+            self.agent.service_budget.clock = usage.clock = lambda: self.now
             self.assertEqual(used_weighted * 3 % 80, 0)
             # Seed actual input usage across legal historical calls. The previous
             # allowance lets us start a fixture near today's current quota limit.
@@ -19604,6 +19609,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     usage.settle(attempt, Usage(tokens, 0, 0, None, tokens, 'known'))
             finally:
                 usage.clock = old_clock
+            self.assertEqual(usage.spent(day(self.now), user), used_weighted)
         return profile, usage
 
     def realistic_group_observations(self):

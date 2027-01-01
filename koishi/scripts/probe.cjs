@@ -426,7 +426,8 @@ async function main() {
       f.release('direct-inline-image')
       assert.equal(await f.receiver.receive(imageSession),true)
       const image = f.submitted.at(-1).input
-      assert.equal(image.reference.message_id,'quote-a')
+      assert.equal(image.reference,undefined)
+      assert.equal(image.quoteHint,'image')
       assert.equal(image.quotedAttachments,undefined)
     } finally { await f.close() }
   })
@@ -1506,10 +1507,58 @@ async function main() {
     assert.equal((await decodeIncoming(env.bot,event({type:'GROUP_MESSAGE_CREATE',content:'',attachments:[image]}),identity,()=>true)).status,'ignored')
     assert.equal((await decodeIncoming(env.bot,event({content:'https://multimedia.nt.qq.com.cn/download?fileid=text'}),identity,()=>false)).status,'ignored')
     for (const attachments of [[{...image,url:'https://127.0.0.1/image.png'}], [{...image,url:'https://example.com/image.png'}],
-      [{...image,size:true}],[{...image,width:8193}],Array(4).fill(image),[{...image,id:'a'},{...image,id:'a'}]]) {
+      [{...image,size:true}],[{...image,width:16385}],Array(4).fill(image),[{...image,id:'a'},{...image,id:'a'}]]) {
       assert.equal((await decodeIncoming(env.bot,event({content:'',attachments}),identity,()=>true)).status,'rejected')
     }
     assert.equal(env.calls.length,0)
+  })
+  await run('QQ image admission normalizes protocol-relative sources and reports limits only to capable personal chat',async()=>{
+    const ready=wire.decodeReady(httpV2.python_to_ts.ready)
+    const policy={natural_query:'model',epoch:'fixture-epoch',global_revision:0,group_revision:0}
+    const client=new BackendClient('http://127.0.0.1:8765','x'.repeat(32),identity.instanceId,'fixture-epoch',deny)
+    assert.ok(ready.features.includes('chat_image_issue_v1'))
+    client.readiness=ready
+    const f=receiverFixture({readiness:client.readiness, async directChat(body,addressed){return addressed && !body.startsWith('/查')}})
+    const image={content_type:'image/jpeg',url:'//multimedia.nt.qq.com.cn/download?fileid=fixture',size:12*1024*1024}
+    try {
+      const good=await decodeIncoming(f.bot,event({content:'',attachments:[
+        {...image,width:5000,height:5000},{...image,width:540,height:16384}]}),identity,()=>false)
+      assert.equal(good.status,'accepted')
+      assert.equal(good.inbound.attachments.length,2)
+      assert.equal(good.inbound.attachments[0].url,'https:'+image.url)
+      const mixed=[...Array(3).fill({content_type:'file',url:'https://unused.invalid'}),image]
+      const fourth=await decodeIncoming(f.bot,event({message_type:103,
+        msg_elements:[{content:'',attachments:mixed}]}),identity,()=>true)
+      assert.equal(fourth.inbound.quotedAttachments.length,1)
+      assert.equal(fourth.inbound.quoteHint,'image')
+      assert.equal((await decodeIncoming(f.bot,event({message_type:103,
+        msg_elements:[{content:'',attachments:Array(17).fill(image)}]}),identity,()=>true)).inbound.quoteHint,'image')
+      for(const [index,[attachments,issue]] of [
+        [[{...image,width:5000,height:5001}],'too_large'],[[{...image,height:16385}],'too_large'],
+        [[{...image,size:image.size+1}],'too_large'],[[image,image,{...image,size:1}],'too_large'],
+        [Array(4).fill({...image,size:1}),'too_many'],[[{...image,content_type:'image/bmp'}],'unsupported'],
+      ].entries()){
+        const id='limit-'+index
+        const session=await f.session(id,raw=>Object.assign(raw.d,{content:index?'/聊 这是什么':'',attachments}))
+        f.release(id)
+        assert.equal(await f.receiver.receive(session),true)
+        const {input,seq}=f.submitted.at(-1)
+        const request=client.encode(input,seq,policy)
+        assert.equal(request.image_issue,issue)
+        assert.ok(!JSON.stringify(request).includes('fileid='))
+        assert.equal(request.attachments,undefined)
+        assert.throws(()=>client.encode(input,seq,{...policy,natural_query:'local'}))
+      }
+      client.readiness={...ready,features:ready.features.filter(v=>v!=='chat_image_issue_v1')}
+      assert.throws(()=>client.encode(f.submitted.at(-1).input,1,policy))
+      const count=f.submitted.length
+      const big={...image,height:16385}
+      assert.equal(await f.receiver.receive(await f.ordinary('unnamed-too-large',{attachments:[big]})),false)
+      assert.equal(await f.receiver.receive(await f.session('query-too-large',raw=>{raw.d.attachments=[big]})),false)
+      f.client.readiness=client.readiness
+      assert.equal(await f.receiver.receive(await f.session('legacy-too-large',raw=>Object.assign(raw.d,{content:'',attachments:[big]}))),false)
+      assert.equal(f.submitted.length,count)
+    } finally {await f.close()}
   })
   await run('missing/conflicting IDs, invalid times and oversized input rejected', async () => {
     const env = createBot()
@@ -3107,6 +3156,90 @@ async function main() {
         assert.equal(await fixture.receiver.receive(session),false)
         assert.equal(fixture.submitted.length,0)
       } finally { await fixture.close() }
+    })
+    await run('QQ 103 quotes use the admitted source across group and C2C, never a substituted image',async()=>{
+      const ready={...wire.decodeReady(httpV2.python_to_ts.ready),reference_profiles:['qq-msg-idx-v1']}
+      const original={content_type:'image/png',url:'//multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old'}
+      const renewed={...original,url:original.url.replace('old','new')}
+      const quote=(attachments,msg_idx='index')=>({message_type:103,msg_elements:[{msg_idx,content:'',attachments}]})
+      for(const kind of ['group','c2c']) {
+        const f=receiverFixture({readiness:ready, async directChat(body,addressed){return addressed || body.startsWith('Taki')}})
+        try {
+          async function send(id,data,user='speaker') {
+            const raw=event({kind,id,author:{id:user},timestamp:new Date().toISOString(),content:'这是什么？',...data})
+            f.receiver.capture(f.bot.session({type:'internal',_type:kind==='group'?'qq/group-at-message-create':'qq/c2c-message-create',_data:raw.d}))
+            const session=await adaptSession(f.bot,raw)
+            if (data.msg_elements?.[0].attachments?.length) assert.equal(session.event.message.quote.elements[0].type,'img')
+            assert.equal(await f.receiver.receive(f.ctx.reflect.trace(session)),true)
+            return f.submitted.at(-1).input
+          }
+          await send('source',{content:'',message_scene:{ext:['msg_idx=index']},attachments:[original]},kind==='group'?'other':'speaker')
+          for(const [n,attachments] of [[original],[renewed],[]].entries()) {
+            const input=await send('reply-'+n,quote(attachments))
+            assert.equal(input.trigger,'quoted_reply')
+            assert.equal(input.reference.message_id,'source')
+            assert.equal(input.quoteHint,'image')
+            assert.equal(input.quotedAttachments,undefined)
+          }
+          for(const [n,attachments] of [[{...renewed,url:'https://not-qq.invalid/file'}],
+            [{...renewed,url:renewed.url.replace('fixture','other')}],[{...renewed,content_type:'image/jpeg'}],
+            [original,renewed],Array(4).fill(original),[{...original,width:20000}]].entries()) {
+            const input=await send('conflict-'+n,quote(attachments))
+            assert.equal(input.reference,undefined)
+            assert.equal(input.quotedAttachments,undefined)
+            assert.equal(input.quotedText,undefined)
+            assert.equal(input.quoteHint,'image')
+          }
+          const remote=await send('other-scope',kind==='group'?{...quote([renewed]),group_id:'elsewhere'}:quote([renewed]),'another')
+          assert.equal(remote.reference,undefined)
+          assert.equal(remote.quotedAttachments,undefined)
+          const stale=await send('stale',{message_type:103,msg_elements:[{msg_idx:'expired',content:'不存在的图片'}]})
+          assert.equal(stale.quotedText,undefined)
+          assert.equal(stale.quoteHint,'unknown')
+          assert.ok(!JSON.stringify([...f.receiver.quoteSources]).includes('fileid='))
+        }finally{await f.close()}
+      }
+    })
+    await run('QQ image fingerprints require an authorized original and reject ambiguous or temporary indices',async()=>{
+      const ready={...wire.decodeReady(httpV2.python_to_ts.ready),reference_profiles:['qq-msg-idx-v1']}
+      const f=receiverFixture({readiness:ready,async directChat(body){return body.startsWith('Taki')}})
+      const image={content_type:'image/png',url:'//multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old'}
+      const renewed={...image,url:image.url.replace('old','new')}
+      const origin=async(id,extra={})=>f.receiver.receive(await f.ordinary(id,{content:'',author:{id:'other'},attachments:[image],...extra}))
+      let serial=0
+      async function ask(item,msg_idx,extra={}) {
+        const id='reply-'+(++serial)
+        const session=await f.ordinary(id,{content:'Taki 这是什么',message_type:103,
+          msg_elements:[{msg_idx,content:'',attachments:[item]}],...extra})
+        f.release(id)
+        assert.equal(await f.receiver.receive(session),true)
+        return f.submitted.at(-1).input.quotedAttachments?.[0]?.url
+      }
+      try {
+        f.receiver.permitted=async()=>false
+        await origin('denied')
+        f.receiver.permitted=async()=>true
+        await origin('expired',{timestamp:new Date(Date.now()-380000).toISOString()})
+        assert.equal(await ask(image),undefined)
+        await origin('plain')
+        assert.equal(await ask(image),'https:'+image.url)
+        assert.equal(await ask(renewed),undefined)
+        assert.equal(await ask(image,'TMP_temp'),undefined)
+        assert.equal(await ask(image,'a',{message_scene:{ext:['ref_msg_idx=b']}}),undefined)
+        assert.equal(await ask(image,undefined,{message_scene:{ext:['msg_idx=a','msg_idx=b']}}),undefined)
+        assert.equal(await ask(image,undefined,{message_scene:{ext:'msg_idx=malformed'}}),undefined)
+        assert.equal(await ask(image,undefined,{msg_elements:[{content:'',attachments:[image]},{msg_idx:'TMP_other'}]}),undefined)
+        assert.equal(await ask(image,undefined,{group_id:'other'}),undefined)
+        await origin('duplicate')
+        assert.equal(await ask(image),undefined)
+        await origin('indexed',{message_scene:{ext:['msg_idx=index']}})
+        assert.equal(await ask(renewed,'index'),'https:'+renewed.url)
+        for (const url of [renewed.url.replace('fixture','other'),renewed.url+'&fileid=x',renewed.url+'&rkey=x',renewed.url+'&extra=x'])
+          assert.equal(await ask({...image,url},'index'),undefined)
+        assert.equal(await ask({...renewed,content_type:'image/jpeg'},'index'),undefined)
+        f.client.readiness={...ready,reference_profiles:[]}
+        assert.equal(await ask(renewed,'index'),undefined)
+      } finally { await f.close() }
     })
     await run('Explicit QQ quote images cross the negotiated wire as separate attachments',async()=>{
       const ready=wire.decodeReady(httpV2.python_to_ts.ready)

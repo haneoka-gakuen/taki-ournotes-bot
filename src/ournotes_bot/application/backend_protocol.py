@@ -65,16 +65,20 @@ class Request:
     proactive_id: str = ''
     quote_hint: str | None = None
     quoted_attachments: tuple = field(default=(), repr=False)
+    image_issue: str | None = None
 
     @classmethod
     def parse(cls, value, instance_id, app_id, now, *, reference_profiles=()):
         fields = set(cls.__dataclass_fields__)
-        optional={'sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments'}
+        optional={'sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments','image_issue'}
         require(isinstance(value,dict) and fields-optional | {'protocol'}<=set(value)<=fields | {'protocol'},'request_shape')
         if 'quote_hint' in value:
             require(value['quote_hint'] in ('image','unknown'),'quote_hint')
+        if 'image_issue' in value:
+            require(value['image_issue'] in ('too_many','too_large','unsupported'),'image_issue')
         value={**value,'quoted_text':value.get('quoted_text',''),'sender_name':value.get('sender_name',''),
-               'proactive_id':value.get('proactive_id',''),'quote_hint':value.get('quote_hint')}
+               'proactive_id':value.get('proactive_id',''),'quote_hint':value.get('quote_hint'),
+               'image_issue':value.get('image_issue')}
         try:
             value['attachments']=parse_attachments(value.get('attachments'))
             value['quoted_attachments']=parse_attachments(value.get('quoted_attachments'))
@@ -84,14 +88,15 @@ class Request:
         require(value['sender_name']=='' or identity(value['sender_name']),'sender_name')
         require_protocol(value['protocol'])
         require(value['instance_id'] == instance_id and value['app_id'] == app_id, 'instance_mismatch', 403)
-        for key in fields - {'timestamp_ms', 'body', 'ingress_seq', 'policy', 'reference', 'interaction','sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments'}:
+        for key in fields - optional - {'timestamp_ms', 'body', 'ingress_seq', 'policy', 'reference', 'interaction'}:
             require(identity(value[key]), 'invalid_identity')
         require(value['platform'] == 'qq' and value['kind'] in ('group', 'c2c'), 'conversation_kind')
         require(value['kind'] != 'c2c' or value['conversation_id'] == value['user_id'], 'c2c_identity')
         require(value['capability'] == CAPABILITY, 'capability_profile', 409)
         require(type(value['timestamp_ms']) is int and 0 <= value['timestamp_ms'] < 10**14, 'message_time')
         require(type(value['ingress_seq']) is int and 0 < value['ingress_seq'] < 2**53, 'ingress_seq')
-        require(isinstance(value['body'],str) and len(value['body'].encode())<=16384 and (value['body'] or value['attachments']),'body_size')
+        require(isinstance(value['body'],str) and len(value['body'].encode())<=16384
+                and (value['body'] or value['attachments'] or value['image_issue']),'body_size')
         require(value['trigger'] in ('command','ask','quoted_reply','button','observation','proactive'), 'trigger')
         if value['trigger']=='proactive':
             import re
@@ -121,6 +126,9 @@ class Request:
         if value['quoted_attachments']:
             require(value['quote_hint']=='image' and ref is None and value['trigger']=='command'
                     and policy['natural_query']=='model','quoted_image_admission')
+        if value['image_issue']:
+            require(not (value['attachments'] or value['quoted_attachments'] or ref)
+                    and value['trigger']=='command' and policy['natural_query']=='model','image_issue_admission')
         require(all(type(policy[k]) is int and 0 <= policy[k] < 2**53 for k in ('global_revision','group_revision')), 'policy_revision')
         expected = digest([instance_id, app_id, 'qq', value['kind'], value['conversation_id'], value['user_id'], value['message_id']]
                           +([value['proactive_id']] if value['trigger']=='proactive' else []))
@@ -143,7 +151,7 @@ class Request:
             payload['policy'].pop('haneoka_unpublished')
         return digest({key: value for key, value in payload.items()
                        if key not in ('gateway_epoch', 'ingress_seq')
-                       and (key != 'quote_hint' or value is not None)
+                       and (key not in ('quote_hint','image_issue') or value is not None)
                        and (key != 'quoted_attachments' or value)})
 
     @property

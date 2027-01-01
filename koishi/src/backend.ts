@@ -142,6 +142,9 @@ export class BackendClient implements DeliveryEvents {
         || input.trigger==='proactive' && input.proactiveId===undefined) throw new BackendError('proactive_identity')
     const trigger = input.trigger ?? (/^[/／]?(?:问|ask)(?:\s|$)/i.test(input.body)?'ask':'command')
     const canIncludeCommands = trigger==='command' || trigger==='ask'
+    if (input.imageIssue && (trigger!=='command' || input.attachments?.length || input.reference
+        || policy.natural_query!=='model' || this.readiness?.execution_profile!=='personal-v1'
+        || !this.readiness.features.includes('chat_image_issue_v1'))) throw new BackendError('image_admission')
     const request = { protocol, request_id: input.requestId, instance_id: input.instanceId,
       app_id: input.appId, platform: input.platform, kind: input.kind, conversation_id: input.conversationId,
       user_id: input.userId, message_id: input.messageId, timestamp_ms: input.timestampMs, body: input.body,
@@ -150,6 +153,7 @@ export class BackendClient implements DeliveryEvents {
         && this.readiness.features.includes('chat_quote_hint_v1') ? {quote_hint:input.quoteHint} : {}),
       ...(input.senderName===undefined ? {} : {sender_name:input.senderName}),
       ...(input.attachments===undefined ? {} : {attachments:input.attachments}),
+      ...(input.imageIssue ? {image_issue:input.imageIssue} : {}),
       ...(input.proactiveId===undefined ? {} : {proactive_id:input.proactiveId}),
       capability, gateway_epoch: this.epoch, ingress_seq: seq, policy:{
         epoch:policy.epoch,global_revision:policy.global_revision,group_revision:policy.group_revision,

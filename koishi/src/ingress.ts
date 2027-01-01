@@ -28,12 +28,14 @@ export interface Inbound {
   body: string
   ownQuoteIndex?: string
   quotedIndex?: string
+  invalidQuoteIndex?: boolean
   verifiedQuoteSourceId?: string
   quotedText?: string
   quoteHint?: 'image' | 'unknown'
   quotedAttachments?: ImageAttachment[]
   senderName?: string
   attachments?: ImageAttachment[]
+  imageIssue?: 'too_large' | 'too_many' | 'unsupported'
   trigger?: 'command' | 'ask' | 'quoted_reply' | 'observation' | 'proactive'
   proactiveId?: string
   reference?: { message_id:string; adapter_profile_version:string } | null
@@ -61,24 +63,29 @@ function digest(value: unknown): string {
 }
 
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+// Mixed QQ messages can put other files before an image. Bound both the scan and the image count.
+const maxAttachmentRecords = 16
 /** Normalize only raw QQ attachments. A text URL is never promoted to an image. */
-function imageAttachments(value: unknown, messageId: string, quoted = false): ImageAttachment[] | undefined {
+function imageAttachments(value: unknown, messageId: string): ImageAttachment[] | Inbound['imageIssue'] {
   if (value === undefined) return []
-  if (!Array.isArray(value) || value.length > 3) return
+  if (!Array.isArray(value)) return
+  if (value.length > maxAttachmentRecords) return 'too_many'
   const result: ImageAttachment[] = []
   for (let index = 0; index < value.length; index++) {
     const attachment = record(value[index])
     if (!attachment || typeof attachment.content_type !== 'string') return
     // Non-image files are not model image input.
     if (!attachment.content_type.startsWith('image/')) continue
-    if (!imageTypes.has(attachment.content_type) || typeof attachment.url !== 'string') return
-    const source = quoted && attachment.url.startsWith('//') ? 'https:' + attachment.url : attachment.url
+    if (typeof attachment.url !== 'string') return
+    const source = attachment.url.startsWith('//') ? 'https:' + attachment.url : attachment.url
     if (source.length > 8192 || /[\s\u0000-\u001f\u007f]/u.test(source)) return
     let url: URL
     try { url = new URL(source) } catch { return }
     if (url.protocol !== 'https:' || url.hostname !== 'multimedia.nt.qq.com.cn' || url.port
         || url.username || url.password || url.hash || url.pathname !== '/download' || !url.search) return
     if (attachment.id !== undefined && !id(attachment.id)) return
+    if (!imageTypes.has(attachment.content_type)) return 'unsupported'
+    if (result.length === 3) return 'too_many'
     // Actual QQ payloads can omit id. This is a message-local transport id, not a new source fact.
     const normalized: ImageAttachment = {
       id: attachment.id as string | undefined ?? 'attachment-' + digest([messageId, index]).slice(0, 32),
@@ -87,21 +94,24 @@ function imageAttachments(value: unknown, messageId: string, quoted = false): Im
     for (const key of ['size', 'width', 'height'] as const) {
       const number = attachment[key]
       if (number === undefined) continue
-      if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0
-          || number > (key === 'size' ? 6 * 1024 * 1024 : 8192)) return
+      if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0) return
+      if (number > (key === 'size' ? 12 * 1024 * 1024 : 16384)) return 'too_large'
       normalized[key] = number
     }
-    if (normalized.width && normalized.height && normalized.width * normalized.height > 16_000_000) return
+    if (normalized.width && normalized.height && normalized.width * normalized.height > 25_000_000) return 'too_large'
     result.push(normalized)
   }
-  if (new Set(result.map(item => item.id)).size !== result.length
-      || result.reduce((total, item) => total + (item.size || 0), 0) > 12 * 1024 * 1024) return
+  if (new Set(result.map(item => item.id)).size !== result.length) return
+  if (result.reduce((total, item) => total + (item.size || 0), 0) > 24 * 1024 * 1024) return 'too_large'
   return result
 }
 
-function quoteIndices(data: Record<string,unknown>): Pick<Inbound,'ownQuoteIndex'|'quotedIndex'> {
+function quoteIndices(data: Record<string,unknown>): Pick<Inbound,'ownQuoteIndex'|'quotedIndex'|'invalidQuoteIndex'> {
   const scene = record(data.message_scene)
+  if (data.message_scene !== undefined && !scene || scene?.ext !== undefined && !Array.isArray(scene.ext))
+    return {invalidQuoteIndex:true}
   const extensions = Array.isArray(scene?.ext) ? scene.ext : []
+  if (extensions.some(item=>typeof item!=='string')) return {invalidQuoteIndex:true}
   const indices = (prefix: string) => extensions
     .filter((entry): entry is string => typeof entry === 'string' && entry.startsWith(prefix))
     .map(entry => entry.slice(prefix.length))
@@ -109,12 +119,16 @@ function quoteIndices(data: Record<string,unknown>): Pick<Inbound,'ownQuoteIndex
     const [first] = values
     if (id(first) && !/^TMP_/iu.test(first) && values.every(value => value === first)) return first
   }
-  const ownQuoteIndex = unique(indices('msg_idx='))
+  const own = indices('msg_idx=')
+  const ownQuoteIndex = unique(own)
+  if (own.length && !ownQuoteIndex) return {invalidQuoteIndex:true}
   if (data.message_type !== 103) return { ownQuoteIndex }
+  if (Array.isArray(data.msg_elements) && data.msg_elements.length>1) return {invalidQuoteIndex:true}
   const first = Array.isArray(data.msg_elements) ? record(data.msg_elements[0]) : undefined
   const references: unknown[] = indices('ref_msg_idx=')
   if (first?.msg_idx !== undefined) references.push(first.msg_idx)
   const quotedIndex = unique(references)
+  if (references.length && !quotedIndex) return {invalidQuoteIndex:true}
   return { ownQuoteIndex, quotedIndex }
 }
 
@@ -125,20 +139,17 @@ function quotePreview(data: Record<string,unknown>, messageId: string): Pick<Inb
   const text = first?.content
   const quotedText = typeof text === 'string' && text.trim() && Buffer.byteLength(text)<=4096
     && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) ? text.trim() : undefined
-  const hasImage = Array.isArray(first?.attachments) && first.attachments.slice(0,3).some(attachment => {
-    const kind = record(attachment)?.content_type
-    return typeof kind === 'string' && kind.startsWith('image/')
-  })
-  const images = hasImage ? imageAttachments(first?.attachments, 'quote:' + messageId, true) : undefined
+  const images = imageAttachments(first?.attachments, 'quote:' + messageId)
+  const hasImage = !Array.isArray(images) || images.length>0
   return { ...(quotedText ? { quotedText } : {}),
-    ...(images?.length ? { quotedAttachments:images } : {}),
+    ...(Array.isArray(images) && images.length ? { quotedAttachments:images } : {}),
     ...(hasImage ? { quoteHint:'image' as const } : !quotedText ? { quoteHint:'unknown' as const } : {}) }
 }
 
 /** Recognizer comes from the business entry manifest; do not duplicate query parsing. */
 export async function decodeIncoming(
   bot: QQBot, raw: unknown, identity: Identity, recognizes: (body: string) => boolean,
-  observe = false, preservePeerMentions = true,
+  observe = false, preservePeerMentions = true, reportImageIssue = false,
 ): Promise<IngressResult> {
   if (![identity.instanceId, identity.appId, identity.selfId].every(id)) {
     throw new Error('invalid configured identity')
@@ -188,13 +199,16 @@ export async function decodeIncoming(
     body = body.replace(/<@!?\w+>/gu, '')
   }
   body = body.trim()
-  const attachments = imageAttachments(data.attachments, data.id)
-  if (!attachments) return { status: 'rejected', reason: 'invalid_attachments' }
-  if ((!attachments.length || /^[/／]/u.test(body)) && (!body || addressed && !recognizes(body))) return { status: 'ignored', reason: 'not_taki' }
+  const media = imageAttachments(data.attachments, data.id)
+  if (!media || typeof media === 'string' && !reportImageIssue) return { status: 'rejected', reason: 'invalid_attachments' }
+  const attachments = Array.isArray(media) ? media : []
+  const imageIssue = typeof media === 'string' ? media : undefined
+  if ((!attachments.length && !imageIssue || /^[/／]/u.test(body)) && (!body || addressed && !recognizes(body))) return { status: 'ignored', reason: 'not_taki' }
   const quote=quotePreview(data, data.id)
   const canonical = {
     ...envelope,
     d: { ...data, author: { ...author, id: userId }, ...(kind === 'group' ? { group_id: conversationId } : {}),
+      ...(imageIssue ? {attachments:[]} : {}),
       // The installed adapter decodes nested quote attachments without validation.
       // Its Session gets only the validated text preview; raw input is untouched.
       ...(data.message_type===103 ? {msg_elements:[{content:quote.quotedText ?? '',attachments:[]}]} : {}) },
@@ -214,6 +228,7 @@ export async function decodeIncoming(
       ...(!addressed ? {trigger:'observation' as const} : {}),
       ...quote,
       ...quoteIndices(data),
+      ...(imageIssue ? {imageIssue} : {}),
       ...(id(author.username) ? {senderName:author.username} : {}),
       ...(attachments.length ? {attachments} : {}) },
   }

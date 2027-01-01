@@ -13,17 +13,20 @@ from io import BytesIO
 from urllib.parse import urlsplit
 
 import aiohttp
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from ..domain import query_images
 from ..domain.chat_images import (
     Attachment, ImageError, ImageReference, LoadedImage, LoadedQueryImage, IMAGE_MIMES, IMAGE_TTL_SECONDS,
-    MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_TOTAL_BYTES, parse_attachments,
+    ImageDownloadBudget, MAX_ATTACHMENTS, MAX_IMAGE_SIDE, MAX_TOTAL_BYTES, MAX_SOURCE_BYTES,
+    MAX_SOURCE_SIDE, MAX_SOURCE_PIXELS, parse_attachments,
 )
 
 
 QQ_IMAGE_HOSTS = frozenset(('multimedia.nt.qq.com.cn',))
 _FORMATS = {'PNG': 'image/png', 'JPEG': 'image/jpeg', 'WEBP': 'image/webp', 'GIF': 'image/gif'}
+_PREVIEW_BYTES = MAX_TOTAL_BYTES // MAX_ATTACHMENTS
+_PREVIEW_PIXELS = 4_000_000
 
 
 def validate_image_url(url: str) -> str:
@@ -71,24 +74,63 @@ class PublicQQResolver(aiohttp.abc.AbstractResolver):
         await self._resolver.close()
 
 
+def _preview(image: Image.Image, attachment: Attachment, data: bytes) -> LoadedImage:
+    width, height = image.size
+    scale = min(1.0, MAX_IMAGE_SIDE / max(width, height), math.sqrt(_PREVIEW_PIXELS / (width * height)))
+    if scale < 1:
+        # Preserve the whole image, including the ends of tall screenshots.
+        target = max(1, int(width * scale)), max(1, int(height * scale))
+        if image.format == 'JPEG':
+            image.draft('RGB', target)
+        image.thumbnail(target, Image.Resampling.LANCZOS)
+    image.load()
+    rotated = image.getexif().get(274, 1) in range(2, 9)
+    transparent = 'A' in image.getbands() or 'transparency' in image.info
+    if (scale == 1 and len(data) <= _PREVIEW_BYTES and image.format != 'GIF'
+            and not rotated and not transparent and image.mode in ('RGB', 'L')):
+        return LoadedImage(attachment.id, attachment.content_type, width, height, data)
+
+    if rotated:
+        ImageOps.exif_transpose(image, in_place=True)
+    if transparent:
+        rgba = image.convert('RGBA')
+        rgb = Image.new('RGB', image.size, '#c0c0c0')
+        rgb.paste(rgba, mask=rgba.getchannel('A'))
+    else:
+        rgb = image.convert('RGB')
+    rgb.info.clear()
+    # GIFs are always encoded from frame zero. Never send animation data to the model.
+    if attachment.content_type in ('image/gif', 'image/png'):
+        output = BytesIO()
+        rgb.save(output, 'PNG', compress_level=2)
+        if output.tell() <= _PREVIEW_BYTES:
+            return LoadedImage(attachment.id, 'image/png', *rgb.size, output.getvalue())
+    for quality in (90, 75):
+        output = BytesIO()
+        rgb.save(output, 'JPEG', quality=quality)
+        if output.tell() <= _PREVIEW_BYTES:
+            return LoadedImage(attachment.id, 'image/jpeg', *rgb.size, output.getvalue())
+    raise ImageError('image_too_large')
+
+
 def decode_image(attachment: Attachment, data: bytes, response_type: str) -> LoadedImage:
-    """Check the decoded format, dimensions, MIME and full stream before model use."""
-    if not data or len(data) > MAX_IMAGE_BYTES:
+    """Verify the source metadata and pixel stream before returning a bounded static image."""
+    if not data or len(data) > MAX_SOURCE_BYTES:
         raise ImageError('image_too_large' if data else 'image_invalid_content')
     if response_type.partition(';')[0].strip().lower() != attachment.content_type:
         raise ImageError('image_type_mismatch')
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error', Image.DecompressionBombWarning)
-            with Image.open(BytesIO(data)) as image:
+            with Image.open(BytesIO(data), formats=tuple(_FORMATS)) as image:
                 mime = _FORMATS.get(image.format)
                 width, height = image.size
                 if mime not in IMAGE_MIMES or mime != attachment.content_type:
                     raise ImageError('image_type_mismatch')
-                if (width <= 0 or height <= 0 or max(width, height) > MAX_IMAGE_SIDE
-                        or width * height > MAX_IMAGE_PIXELS):
+                if (width <= 0 or height <= 0 or max(width, height) > MAX_SOURCE_SIDE
+                        or width * height > MAX_SOURCE_PIXELS):
                     raise ImageError('image_too_large')
-                if getattr(image, 'is_animated', False):
+                if image.format != 'GIF' and getattr(image, 'is_animated', False):
                     raise ImageError('image_unsupported_animation')
                 if ((attachment.width is not None and attachment.width != width)
                         or (attachment.height is not None and attachment.height != height)
@@ -96,15 +138,14 @@ def decode_image(attachment: Attachment, data: bytes, response_type: str) -> Loa
                     raise ImageError('image_metadata_mismatch')
                 image.verify()
             # verify() checks structure; load() also detects truncated pixel streams.
-            with Image.open(BytesIO(data)) as image:
-                image.load()
+            with Image.open(BytesIO(data), formats=tuple(_FORMATS)) as image:
+                return _preview(image, attachment, data)
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ImageError('image_too_large') from None
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
         if isinstance(exc, ImageError):
             raise
         raise ImageError('image_invalid_content') from None
-    return LoadedImage(attachment.id, mime, width, height, data)
 
 
 def _live_timestamp(timestamp_ms: int, now: float):
@@ -117,14 +158,38 @@ class ImageLoader:
     def __init__(self, *, wall_clock=time.time, monotonic=time.monotonic):
         self._wall_clock = wall_clock
         self._monotonic = monotonic
+        self._decoder = asyncio.Lock()
 
-    async def load_many(self, attachments, *, timestamp_ms: int, deadline: float) -> tuple[LoadedImage, ...]:
+    async def _decode(self, attachment, data, content_type, deadline):
+        # A cancelled waiter cannot stop Pillow. Hold the slot until the worker actually exits.
+        await asyncio.wait_for(self._decoder.acquire(), deadline - self._monotonic())
+        try:
+            if self._monotonic() >= deadline:
+                raise ImageError('image_not_available')
+            worker = asyncio.get_running_loop().run_in_executor(None, decode_image, attachment, data, content_type)
+        except BaseException:
+            self._decoder.release()
+            raise
+
+        def drained(future):
+            self._decoder.release()
+            if not future.cancelled():
+                future.exception()
+
+        worker.add_done_callback(drained)
+        return await asyncio.wait_for(asyncio.shield(worker), deadline - self._monotonic())
+
+    async def load_many(self, attachments, *, timestamp_ms: int, deadline: float,
+                        budget: ImageDownloadBudget | None = None) -> tuple[LoadedImage, ...]:
         attachments = parse_attachments(attachments)
         _live_timestamp(timestamp_ms, self._wall_clock())
         for attachment in attachments:
             validate_image_url(attachment.url)
         if not attachments:
             return ()
+        budget = budget or ImageDownloadBudget()
+        if sum(item.size or 0 for item in attachments) > budget.remaining:
+            raise ImageError('image_too_large')
         remaining = min(10.0, deadline - self._monotonic(),
                         timestamp_ms / 1000 + IMAGE_TTL_SECONDS - self._wall_clock())
         if not math.isfinite(remaining) or remaining <= 0:
@@ -136,7 +201,7 @@ class ImageLoader:
             async with aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
                                              timeout=aiohttp.ClientTimeout(total=remaining),
                                              headers={'Accept': ', '.join(sorted(IMAGE_MIMES))}) as session:
-                images, total = [], 0
+                images = []
                 for attachment in attachments:
                     # Each request also inherits the total turn deadline, not a new ten seconds.
                     _live_timestamp(timestamp_ms, self._wall_clock())
@@ -144,24 +209,28 @@ class ImageLoader:
                                   timestamp_ms / 1000 + IMAGE_TTL_SECONDS - self._wall_clock())
                     if timeout <= 0:
                         raise ImageError('image_not_available')
+                    if not budget.remaining or (attachment.size or 0) > budget.remaining:
+                        raise ImageError('image_too_large')
                     async with session.get(attachment.url, allow_redirects=False,
                                            timeout=aiohttp.ClientTimeout(total=timeout)) as response:
                         if response.status != 200:
                             raise ImageError('image_not_available')
                         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
                             raise ImageError('image_invalid_content')
-                        if response.content_length is not None and response.content_length > MAX_IMAGE_BYTES:
+                        if response.content_length is not None and response.content_length > min(MAX_SOURCE_BYTES, budget.remaining):
                             raise ImageError('image_too_large')
                         data = bytearray()
                         async for chunk in response.content.iter_chunked(64 * 1024):
-                            total += len(chunk)
-                            if len(data) + len(chunk) > MAX_IMAGE_BYTES or total > MAX_TOTAL_BYTES:
+                            budget.consume(len(chunk))
+                            if len(data) + len(chunk) > MAX_SOURCE_BYTES:
                                 raise ImageError('image_too_large')
                             data.extend(chunk)
-                        images.append(decode_image(attachment, bytes(data), response.headers.get('Content-Type', '')))
-                        _live_timestamp(timestamp_ms, self._wall_clock())
-                        if self._monotonic() >= image_deadline:
-                            raise ImageError('image_not_available')
+                        content_type = response.headers.get('Content-Type', '')
+                    data = bytes(data)
+                    images.append(await self._decode(attachment, data, content_type, image_deadline))
+                    _live_timestamp(timestamp_ms, self._wall_clock())
+                    if self._monotonic() >= image_deadline:
+                        raise ImageError('image_not_available')
                 return tuple(images)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             # Transport exceptions may include the signed URL. Do not propagate their text/cause.

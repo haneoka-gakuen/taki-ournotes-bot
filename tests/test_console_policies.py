@@ -6526,7 +6526,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         raw=self.request('quote-digest',1)
         legacy=Request.parse(raw,'fixture','app',self.now)
         old_shape={k:v for k,v in asdict(legacy).items()
-                   if k not in ('gateway_epoch','ingress_seq','quote_hint','quoted_attachments')}
+                   if k not in ('gateway_epoch','ingress_seq','quote_hint','quoted_attachments','image_issue')}
         old_shape['policy'] = raw['policy']
         self.assertEqual(legacy.content_digest,digest(old_shape))
         image=Request.parse({**raw,'quote_hint':'image'},'fixture','app',self.now)
@@ -6654,6 +6654,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def test_unreadable_quoted_image_translation_cannot_use_the_caption_as_pixels(self):
         self.client.request.return_value=self.result('把这句日文译出来了。')
         questions=(('taki 帮我翻译一下图里的日文','image'),('/聊 图上写的啥？','image'),
+                   ('taki 帮我描述下这张图片','image'),('/聊 看看这张图','unknown'),
                    ('/聊 这张截图帮我翻译一下','image'),('/聊 帮我翻译一下引用里的截图','unknown'))
         for seq,(question,hint) in enumerate(questions,1):
             with self.subTest(question=question,hint=hint):
@@ -14230,6 +14231,67 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(runtime.input_bound(work, messages, tools, body=body), bound)
                 self.assertEqual(json.dumps(body), original)
 
+    async def test_image_issue_has_local_idempotent_reply_without_download_or_model(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+
+        original, self.attachments = self.attachments, []
+        for seq, (issue, expected) in enumerate((('too_many','3 张'), ('too_large','12 MiB'),
+                                                  ('unsupported','PNG')), 1):
+            body = '' if seq == 1 else '/聊 这是什么'
+            raw = {**self.request('native'+str(seq), seq), 'body':body, 'image_issue':issue}
+            with patch.object(self,'request',return_value=raw):
+                plan, attempts = await self.prepare_native(body, seq=seq)
+            self.assertFalse(attempts)
+            self.assertIn(expected, plan['parts'][0]['text'])
+            self.event(plan,'intent'); self.event(plan,'ack')
+            self.assertEqual((await self.backend.submit(raw))['delivery_id'], plan['delivery_id'])
+        with self.assertRaisesRegex(ProtocolError,'request_conflict'):
+            await self.backend.submit({**raw, 'image_issue':'too_many'})
+        for change in ({'image_issue':'other'}, {'image_issue':None}, {'attachments':original},
+                       {'trigger':'observation'}, {'policy':{**raw['policy'],'natural_query':'off'}}):
+            with self.subTest(change=change), self.assertRaises(ProtocolError):
+                await self.backend.submit({**raw,**change})
+        self.client.request.assert_not_awaited()
+        self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+
+    async def test_direct_images_keep_pixels_when_optional_tools_exceed_budget(self):
+        from ournotes_bot.application.chat_capabilities import VisionCapability
+        runtime = self.backend.model_runtime
+        runtime.capabilities.vision.return_value = VisionCapability(4096, 'high', 'fixture')
+        self.snapshot = replace(self.snapshot, profile=replace(self.snapshot.profile, max_input_tokens=32768))
+        self.attachments = [dict(self.attachments[0], id=key) for key in 'abc']
+        runtime.agent.image_loader.load_many.return_value = tuple(replace(self.image,attachment_id=key) for key in 'abc')
+        bodies = self.capture_native_bodies()
+        self.client.request.return_value = self.result('收到三张。')
+        plan, attempts = await self.prepare_native('taki你觉得画面好看吗')
+        self.assertEqual(len(attempts), 1)
+        body, = bodies
+        images = [part for row in body['input'] if isinstance(row.get('content'), list)
+                  for part in row['content'] if part['type']=='input_image']
+        self.assertEqual(len(images), 3)
+        self.assertTrue(all(part['detail']=='high' for part in images))
+        self.assertIn('input_limit', self.backend.works[plan['delivery_id']].chat_context_cuts)
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_current_image_cannot_substitute_for_a_missing_quoted_image(self):
+        raw = {**self.request('native1', 1), 'quote_hint':'image'}
+        with patch.object(self,'request',return_value=raw):
+            plan, attempts = await self.prepare_native('taki 帮我翻译引用的图片')
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'quote_unavailable')
+        self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+        self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_quoted_and_current_images_share_count_limit_before_download(self):
+        raw = {**self.request('native1', 1), 'quote_hint':'image',
+               'quoted_attachments':[dict(self.attachments[0], id=key) for key in 'bcd']}
+        with patch.object(self,'request',return_value=raw):
+            plan, attempts = await self.prepare_native('/聊 对比一下')
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'image_count_exceeded')
+        self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+        self.event(plan,'intent'); self.event(plan,'ack')
+
     async def test_quoted_and_current_images_fit_before_optional_tools(self):
         from ournotes_bot.application.chat_capabilities import VisionCapability
 
@@ -14252,6 +14314,8 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                   for part in row['content'] if part['type'] == 'input_image']
         self.assertEqual(len(images), 2)
         self.assertTrue(all(part['image_url'].startswith('data:image/png;base64,') for part in images))
+        first, second = runtime.agent.image_loader.load_many.await_args_list
+        self.assertIs(first.kwargs['budget'], second.kwargs['budget'])
         self.assertIn('input_limit', self.backend.works[plan['delivery_id']].chat_context_cuts)
         self.assertNotIn('research_task', {tool['name'] for tool in body.get('tools', [])})
         self.event(plan, 'intent')
@@ -14492,6 +14556,24 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(NAMED_REPLY_STYLE,closing['input'][-1]['content'])
         self.assertNotIn(SITUATIONAL_REPLY_STYLE,closing['input'][-1]['content'])
 
+    async def test_trusted_quote_image_read_fails_after_matching_before_ocr(self):
+        from ournotes_bot.domain.chat_images import ImageError, parse_attachments
+        agent = self.backend.model_runtime.agent
+        self.backend.reference_profiles = frozenset({'fixture'})
+        scope = json.dumps(Request_scope(), sort_keys=True, separators=(',',':'))
+        agent.images.remember(scope,'original','u2',int(self.now*1000)-1000,parse_attachments(self.attachments))
+        agent.image_loader.load_many.side_effect = ImageError('image_not_available')
+        self.attachments = []
+        self.reference = dict(message_id='original',adapter_profile_version='fixture')
+        raw = {**self.request('native1',1),'quote_hint':'image','quoted_text':'文字说明'}
+        with patch.object(self,'request',return_value=raw):
+            plan, attempts = await self.prepare_native('taki这张图上写了什么？')
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'quote_unavailable')
+        self.assertIn('原图',plan['parts'][0]['text'])
+        self.client.request.assert_not_awaited()
+        self.event(plan,'intent'); self.event(plan,'ack')
+
     async def test_failed_trusted_quote_image_answers_preview_with_revocable_source(self):
         from ournotes_bot.domain.chat_images import ImageError,parse_attachments
         agent=self.backend.model_runtime.agent;bodies=self.capture_native_bodies()
@@ -14511,6 +14593,7 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(attempts),1)
             self.assertEqual(plan['parts'][0]['business_status'],'success')
             self.assertIn('image_unavailable',str(bodies[-1]['input']))
+            self.assertIn('只看到了引用文字', plan['parts'][0]['text'])
             self.assertIn(raw['quoted_text'],str(bodies[-1]['input']))
             self.assertNotIn('data:image/',json.dumps(bodies[-1]))
             work=self.backend.works[plan['delivery_id']]
@@ -15289,7 +15372,8 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         single = replace(loader.return_value[0], data=b"x" * (4 * 1024 * 1024))
         loader.return_value = (single,)
         deadline = time.monotonic() + 30
-        work = SimpleNamespace(image_deadline=deadline, image_bytes=0)
+        from ournotes_bot.domain.chat_images import ImageDownloadBudget
+        work = SimpleNamespace(image_deadline=deadline, image_bytes=0, image_download_budget=ImageDownloadBudget())
         for i in range(3):
             loaded = await self.agent.load_images(work, attachments, int(self.now * 1000), deadline,
                                                   cached=(single,) if i == 1 else ())

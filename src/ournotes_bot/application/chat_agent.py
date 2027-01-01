@@ -213,7 +213,7 @@ def quote_followup(question):
     text=re.sub(r'^(?:taki(?![a-z0-9_])|立希)[\s，,、：:]*','',question.strip(),flags=re.I)
     return re.fullmatch(
         r'(?:\[引用消息\]|(?:那|所以|这图|这张图|这条引用)?(?:你)?(?:怎么看|怎么想|觉得呢|怎么评价|如何评价|有何看法)'
-        r'(?:这张图|这条引用|这句话)?|(?:这|它|这段|这句话|图里|这张图)?(?:是)?(?:什么意思|说了什么|是什么)'
+        r'(?:这张图|这条引用|这句话)?|(?:这|这个|它|这段|这句话|图里|这张图)?(?:是)?(?:什么意思|说了什么|是什么|是啥)'
         r'|(?:那|所以|这)?(?:为什么|为啥|怎么回事)|(?:那|这个|这图|这张图|这条引用)呢|那咋了|所以呢)?'
         r'[呢啊呀嘛]?[？?！!。\s]*',text) is not None
 
@@ -225,7 +225,7 @@ _QUOTE_IMAGE_TARGET = re.compile(
     r'(?:多少|多高|几[个项分张级抽]|哪[天日集]|是什么|怎么看|如何|算不算|算高|吗'
     r'|写(?:了|着|的)(?:什么|啥)|(?:翻译|转写|读)(?:一下|下)?)'
     r'|(?:请|麻烦|能不能|可以)?\s*(?:帮我|给我)?\s*'
-    rf'(?:翻译|转写|读|念|识别|辨认|看清)(?:一下|下)?\s*{_QUOTE_IMAGE_REF}[^。！？?；;\n]{{0,64}})'
+    rf'(?:翻译|转写|读|念|识别|辨认|看清|描述|看看|看一下)(?:一下|下)?\s*{_QUOTE_IMAGE_REF}[^。！？?；;\n]{{0,64}})'
     r'[呢啊呀嘛]?[？?！!。\s]*$', re.I)
 _QUOTE_ADDITION = re.compile(r'[。！？?；;\n]+\s*(?:另外|另问|还有个问题)[\s，,：:]*')
 _ON_MECHANICS = re.compile(r'保底|掉率|出货率|概率|倍率|公式|判定规则|计分规则|抽卡规则')
@@ -1277,7 +1277,8 @@ class ChatAgent:
 
     async def load_images(self,work,attachments,timestamp_ms,deadline,*,cached=()):
         work.image_deadline=min(work.image_deadline,time.monotonic()+10,deadline)
-        loaded=cached or await self.image_loader.load_many(attachments,timestamp_ms=timestamp_ms,deadline=work.image_deadline)
+        loaded=cached or await self.image_loader.load_many(attachments,timestamp_ms=timestamp_ms,
+            deadline=work.image_deadline,budget=work.image_download_budget)
         require(time.monotonic()<work.image_deadline,'image_not_available')
         work.image_bytes+=sum(len(image.data) for image in loaded)
         require(work.image_bytes<=MAX_TOTAL_BYTES,'image_too_large')
@@ -1399,8 +1400,8 @@ class ChatAgent:
                             for mid in work.chat_addition_images)
         except ImageError:
             return None
-        if len(cached or request.quoted_attachments)+len(request.attachments)+added_count>3:
-            return None
+        require(len(cached or request.quoted_attachments)+len(request.attachments)+added_count<=3,
+                'image_count_exceeded')
         try:
             loaded=await self.load_images(work,request.quoted_attachments,request.timestamp_ms,
                                           deadline-self.turn_timing(work)[1],cached=cached)
@@ -2360,14 +2361,17 @@ class ChatAgent:
         quote_images=await self.read_unlinked_quote_images(work,deadline) if work.proactive is None else None
         user_question=question
         quote_prefix = ''
-        image_focus = image_missing = False
+        image_focus = image_missing = needs_quoted_image = False
         if work.proactive is None and request.quote_hint in ('image','unknown'):
             clauses = _QUOTE_ADDITION.split(question, maxsplit=1)
             image_focus = _QUOTE_IMAGE_TARGET.fullmatch(clauses[0].strip()) is not None
+            # A new attachment cannot replace a specifically requested quoted image.
+            needs_quoted_image = image_focus and ('引用' in clauses[0] or not (
+                request.attachments or work.chat_addition_images or work.chat_additions))
             added_question = clauses[1].strip() if image_focus and len(clauses)==2 else ''
             if added_question:
                 meta_question = added_question
-            if image_focus and not (quote_images or request.attachments or work.chat_additions or work.chat_addition_images):
+            if needs_quoted_image and not quote_images:
                 reference = context_request.reference
                 image_missing = not (reference and self.image_contains(request, reference['message_id']))
                 if image_missing and added_question:
@@ -2484,7 +2488,8 @@ class ChatAgent:
             if image_missing or request.quote_hint=='image':
                 trace_evidence('quote_image','paired' if context_request.reference else 'unpaired')
                 trace_evidence('quote_image','unavailable')
-                text='我读不到这条引用里的图片，请把原图再发一次'
+                text=('我只看到了引用文字，没读到图片，请把原图再发一次' if preview else
+                      '我读不到这条引用里的图片，请把原图再发一次')
             else:
                 text='我读不到这条引用，请把原文或图片再发一次'
             return PreparedReply(text,business_status='quote_unavailable')
@@ -2905,6 +2910,13 @@ class ChatAgent:
             loaded=bool(quote_images or reference and
                         (self.image_scope(request),reference['message_id']) in work.image_sources)
             trace_evidence('quote_image','loaded' if loaded else 'unavailable')
+            # A verified reference can still fail during download. Don't answer
+            # image-only questions from an unrelated turn or a text caption.
+            if work.proactive is None and not loaded and not quote_prefix:
+                if needs_quoted_image:
+                    return PreparedReply('我没读到引用里的图片，请把原图再发一次',business_status='quote_unavailable')
+                if preview and quote_focus:
+                    quote_prefix = '我只看到了引用文字，没读到图片。\n'
         if quote_status or separate_preview:
             for index,message in enumerate(visible):
                 data=json.loads(message['content'])
@@ -3178,7 +3190,7 @@ class ChatAgent:
                 '公开导航不能证明个人数据、使用效果或游戏机制。')
         initial_tools = [] if force_final or local_answer or standalone or story_fact or just_evidence or draw_guarantee else (
             [registry[lookup].wire()] if lookup else [tool.wire() for tool in registry.values()])
-        if (self.named_group_turn(work) and quote_images and initial_tools
+        if (work.proactive is None and any(row.get('images') for row in messages) and initial_tools
                 and not (lookup or route or work.chat_task.goal or chat_needs_evidence(user_question))):
             compact_tools=[tool.wire() for tool in registry.values() if tool.kind!='research']
             messages=self.initial_context(work,messages,initial_tools,compact_tools=compact_tools)

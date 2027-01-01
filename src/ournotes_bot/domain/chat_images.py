@@ -6,6 +6,11 @@ from . import query_images
 
 
 MAX_ATTACHMENTS = 3
+# Source bytes are checked before decoding. Only normalized images reach the cache and model.
+MAX_SOURCE_BYTES = 12 * 1024 * 1024
+MAX_SOURCE_TOTAL_BYTES = 24 * 1024 * 1024
+MAX_SOURCE_PIXELS = 25_000_000
+MAX_SOURCE_SIDE = 16384
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_TOTAL_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
@@ -20,6 +25,19 @@ class ImageError(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+@dataclass
+class ImageDownloadBudget:
+    """Shared by all current, quoted and follow-up downloads in one turn."""
+
+    remaining: int = field(default=MAX_SOURCE_TOTAL_BYTES, init=False)
+
+    def consume(self, size: int) -> None:
+        if not 0 <= size <= self.remaining:
+            self.remaining = 0
+            raise ImageError('image_too_large')
+        self.remaining -= size
 
 
 def _identifier(value: object) -> bool:
@@ -53,11 +71,11 @@ class Attachment:
             raise ImageError('image_unsupported_type')
         for value in (self.size, self.width, self.height):
             _optional_positive(value)
-        if self.size is not None and self.size > MAX_IMAGE_BYTES:
+        if self.size is not None and self.size > MAX_SOURCE_BYTES:
             raise ImageError('image_too_large')
-        if any(value is not None and value > MAX_IMAGE_SIDE for value in (self.width, self.height)):
+        if any(value is not None and value > MAX_SOURCE_SIDE for value in (self.width, self.height)):
             raise ImageError('image_too_large')
-        if self.width is not None and self.height is not None and self.width * self.height > MAX_IMAGE_PIXELS:
+        if self.width is not None and self.height is not None and self.width * self.height > MAX_SOURCE_PIXELS:
             raise ImageError('image_too_large')
 
     @classmethod
@@ -79,7 +97,7 @@ def parse_attachments(value: object) -> tuple[Attachment, ...]:
     result = tuple(item if isinstance(item, Attachment) else Attachment.from_wire(item) for item in value)
     if len({item.id for item in result}) != len(result):
         raise ImageError('image_invalid_metadata')
-    if sum(item.size or 0 for item in result) > MAX_TOTAL_BYTES:
+    if sum(item.size or 0 for item in result) > MAX_SOURCE_TOTAL_BYTES:
         raise ImageError('image_too_large')
     return result
 

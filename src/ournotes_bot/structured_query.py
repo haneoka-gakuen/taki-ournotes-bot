@@ -65,6 +65,8 @@ class QuerySpec:
     def query_label(self) -> str:
         if self.card_request is not None:
             return self.card_request.query
+        if self.song_filter is not None:
+            return self.song_filter.query
         if self.song_query is not None:
             return self.song_query
         parts = [self.display_name] if self.display_name else []
@@ -195,8 +197,9 @@ def resolve_query(spec: QuerySpec, repository: SongRepository) -> QueryResult:
         return answer_field(spec, repository)
     if spec.cutoff_request is not None:
         return QueryResult(spec, cutoff=execute_cutoff(spec.cutoff_request, repository))
-    if spec.song_query is not None:
-        answer = execute_song_filter(parse_filter(spec.song_query, repository, force=True), repository, spec.page)
+    if spec.song_filter is not None or spec.song_query is not None:
+        request = spec.song_filter or parse_filter(spec.song_query, repository, force=True)
+        answer = execute_song_filter(request, repository, spec.page)
         return QueryResult(spec, songs=answer.songs, song_selection=answer)
     if spec.card_request is not None or spec.card_query is not None or (
             spec.intent in {"card", "support_card"} and not (spec.skill_query or spec.skill_kind)):

@@ -301,11 +301,20 @@ class QuerySpecificationTests(unittest.TestCase):
                 grounded.spec.card_request,query='展示标签不能作为过滤条件')),self.repo)
         self.assertEqual(model.cards,direct.cards)
         self.assertEqual(label_only.cards,direct.cards)
-        for changes in ({'colors':[]},{'rarities':[4]},{'characters':['skk']},{'bands':['MyGO']},
-                        {'page':2},{'query':'角色=高松灯'},{'tags':['invented']},{'live_categories':['life']}):
-            arguments={'query':'','colors':[2],'rarities':[3,4],'characters':['tmr'],'page':1,**changes}
+        original = {'query':'','colors':[2],'rarities':[3,4],'characters':['tmr'],'page':1}
+        for changes in ({'colors':[]},{'rarities':[4]},{'characters':['skk']},
+                        {'query':'角色=高松灯'},{'tags':['invented']}):
+            arguments={**original, **changes}
             rejected=validate_arguments(arguments,CAPABILITIES['member_card.search'],question,self.repo)
             self.assertIsNone(rejected.spec,changes)
+        from ournotes_bot.application.chat_native_tools import TOOLS, can_illustrate, execute
+        for extra in ({'bands':['MyGO']}, {'page':2}, {'live_categories':['life']}):
+            args = {**original, **extra}
+            tool = TOOLS['member_card_search']
+            probe = execute(tool, args, question, self.repo)
+            self.assertEqual(probe.evidence()['scope'], 'exploration')
+            self.assertFalse(can_illustrate(tool, args, question, probe))
+            self.assertLessEqual({c.id for c in probe.results[0].cards}, {c.id for c in direct.cards})
 
     def test_typed_count_and_followup_never_parse_display_text(self):
         from ournotes_bot.query.card_catalog import parse_card_request

@@ -70,6 +70,78 @@ class ChatToolValidationTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaisesRegex(ModelError, 'tool_arguments_invalid'):
                 validate_call(ToolCall('a', 'chart_get', json.dumps(args)))
 
+    def test_incomplete_skill_index_does_not_report_a_partial_list_as_complete(self):
+        self.repo.cards[1] = replace(self.repo.cards[1], skills=())
+        for filters in ({}, {'colors': [1]}):
+            with self.subTest(filters=filters), self.assertRaisesRegex(ModelError, 'source_unavailable'):
+                execute(TOOLS['member_card_search'], dict(skill_query='得分提升', **filters),
+                        '哪张卡适合拿高分？', self.repo)
+
+    def test_missing_categories_do_not_turn_into_a_zero_match_count(self):
+        out = execute(TOOLS['member_card_search'], dict(live_categories=['score']),
+                      '哪张卡适合拿高分？', self.repo)
+        self.assertEqual(out.status, 'data_unavailable')
+        self.assertNotIn('selection', out.evidence())
+        # The missing card is three-star. It cannot invalidate a four-star subset.
+        out = execute(TOOLS['member_card_search'], dict(live_categories=['score'], rarity=4),
+                      '哪张卡适合拿高分？', self.repo)
+        self.assertEqual(out.evidence()['selection']['ids'], [1])
+
+    def test_offering_a_catalog_dimension_is_not_an_instruction_to_publish_it(self):
+        for question in ('迷星叫25级以上的歌', '25级以上的歌曲'):
+            args = dict(difficulty='EXPERT', level_operator='gte', level=25)
+            tool = TOOLS['song_search']
+            result = execute(tool, args, question, self.repo)
+            self.assertEqual(result.evidence()['selection']['ids'], [100001])
+            self.assertFalse(can_illustrate(tool, args, question, result))
+        for tag in ('1', 'MyGO!!!!!'):
+            result = execute(TOOLS['member_card_search'], dict(tags=[tag], rarity=4), '你会选哪张？', self.repo)
+            self.assertEqual(result.evidence()['selection']['ids'], [1])
+        with self.assertRaisesRegex(ModelError, 'invalid_argument'):
+            execute(TOOLS['member_card_search'], dict(tags=['invented']), '你会选哪张？', self.repo)
+
+    def test_site_card_probes_use_typed_filters_and_pinned_handles(self):
+        from ournotes_bot.application.site_lookup import SiteLookup
+        self.repo.metadata.update(data_source='haneoka', data_version='r-fixture', text_version='r-text')
+        for resource, filters, wanted in (
+                ('cards', dict(rarity=4, characters=['高松灯'], live_categories=['score']), 1),
+                ('support_cards', dict(rarity=3, colors=[1]), 7)):
+            with self.subTest(resource=resource):
+                site = SiteLookup(self.repo, '你会怎么组队？', verify=Mock(), allow_rewrite=True, max_operations=8)
+                deadline = time.monotonic() + 5
+                args = dict(resource=resource, server='jp', query='', card_filters=filters)
+                _, checked = validate_call(ToolCall('read', 'site_search', json.dumps(args)))
+                result = json.loads(site.execute('site_search', checked, deadline))
+                self.assertEqual(result['card_filters'], filters)
+                self.assertEqual(result['total_in_snapshot'], 1)
+                item, = result['items']
+                self.assertEqual(item['id'], wanted)
+                detail = json.loads(site.execute('site_read', dict(handle=item['handle']), deadline))
+                self.assertEqual(detail['fields']['id'], wanted)
+
+    def test_category_codes_use_the_catalog_spelling_without_guessing_new_labels(self):
+        for name, args in (
+                ('member_card_search', dict(live_categories=['SCORE'], gekisou_categories=['just'])),
+                ('site_search', dict(resource='cards', server='jp', query='',
+                                     card_filters=dict(live_categories=['Score'], gekisou_categories=['just'])))):
+            _, checked = validate_call(ToolCall('a', name, json.dumps(args)))
+            filters = checked.get('card_filters', checked)
+            self.assertEqual(filters['live_categories'], ['score'])
+            self.assertEqual(filters['gekisou_categories'], ['JUST'])
+        for category in ('SCORES', ' score ', 'unknown', True):
+            with self.subTest(category=category), self.assertRaisesRegex(ModelError, 'tool_arguments_invalid'):
+                validate_call(ToolCall('a', 'member_card_search', json.dumps(dict(live_categories=[category]))))
+
+    def test_invalid_card_filters_are_rejected_before_requesting_a_snapshot(self):
+        from ournotes_bot.application.site_lookup import SiteLookup
+        for resource, filters in (('songs', {'rarity': 4}), ('cards', {'rarities': [10]}),
+                                  ('support_cards', {'tags': ['test']}), ('cards', {'page': 3})):
+            site = SiteLookup(self.repo, '哪张卡？', verify=Mock(), allow_rewrite=True, max_operations=8)
+            site.catalog_view = Mock(side_effect=AssertionError('unexpected catalog read'))
+            with self.subTest(resource=resource, filters=filters), self.assertRaisesRegex(ModelError, 'tool_arguments_invalid'):
+                site.search(dict(resource=resource, server='jp', query='', card_filters=filters), time.monotonic()+5)
+            site.catalog_view.assert_not_called()
+
     def test_agent_d06_reads_event_then_song_before_cross_tool_chart_query(self):
         from ournotes_bot.application.site_lookup import SiteLookup
         from ournotes_bot.domain.info_catalog import ActivityInfo
@@ -144,7 +216,10 @@ class ChatToolValidationTests(unittest.TestCase):
         evidence=(EntityEvidence('card',self.repo.cards[0].id,'item2',self.repo.cards[0].title),)
         output=execute(TOOLS['member_card_search'],dict(query=self.repo.cards[0].title,skill_query='回复'),
                        '活动X关联这张卡资料',self.repo,entity_evidence=evidence)
-        self.assertEqual(output.status,'unknown_entity')
+        self.assertEqual(output.status, 'empty')
+        self.assertEqual(output.results[0].spec.subject.value, self.repo.cards[0].id)
+        self.assertEqual(output.results[0].cards, ())
+        self.assertTrue(output.exploratory)
 
     def test_agent_read_entity_does_not_replace_explicit_subject_or_resolve_original_ambiguity(self):
         self.repo.songs.append(replace(self.repo.songs[0],id=100002,title='另一首歌',titles=('另一首歌',)))
@@ -175,18 +250,42 @@ class ChatToolValidationTests(unittest.TestCase):
             CAPABILITIES['song.search'],'活动X关联这首歌25级以上 第2页',self.repo,entity_evidence=evidence)
         self.assertEqual(result.code,OutcomeCode.INVALID_ARGUMENTS)
 
-    def test_jp_tools_keep_catalog_region_aliases_next_to_cjk_text(self):
+    def test_shared_chart_values_never_publish_a_foreign_edition_picture(self):
         tool = TOOLS['chart_get']
         args = {'query': '迷星叫', 'difficulty': 'EXPERT'}
-        for alias, code in {**REGION_ALIASES, 'ＫＲ': 'kr', '美服': 'en', 'Encore': 'jp'}.items():
+        for alias, code in {**REGION_ALIASES, 'ＫＲ': 'kr', '美服': None, 'Encore': 'jp'}.items():
             question = f'{alias}迷星叫 EXPERT 谱面'
             with self.subTest(alias=alias):
-                if code == 'jp':
+                if code is not None:
                     output = execute(tool, args, question, self.repo)
-                    self.assertTrue(can_illustrate(tool, args, question, output))
+                    self.assertEqual(output.results[0].chart[1][0].notes, 768)
+                    self.assertEqual(can_illustrate(tool, args, question, output), code == 'jp')
+                    self.assertEqual(output.exploratory, code != 'jp')
                 else:
                     with self.assertRaisesRegex(ModelError, 'query_server_unsupported'):
                         execute(tool, args, question, self.repo)
+
+    def test_chart_comparisons_can_inspect_each_requested_difficulty(self):
+        tool = TOOLS['chart_get']
+        for question, difficulty in (('迷星叫 HARD 和 EXPERT 差多少？', 'HARD'),
+                                     ('迷星叫 HARD 和 EXPERT 差多少？', 'EXPERT'),
+                                     ('迷星叫适合练习吗', 'EXPERT')):
+            args = dict(query='迷星叫', difficulty=difficulty)
+            with self.subTest(question=question, difficulty=difficulty):
+                output = execute(tool, args, question, self.repo)
+                self.assertEqual(output.evidence()['scope'], 'exploration')
+                self.assertEqual(output.results[0].spec.difficulty, difficulty)
+                self.assertFalse(can_illustrate(tool, args, question, output))
+        with self.assertRaisesRegex(ModelError, 'query_difficulty_mismatch'):
+            execute(tool, dict(query='迷星叫', difficulty='EASY'), '迷星叫 HARD 和 EXPERT 差多少？', self.repo)
+
+    def test_private_metric_probes_cannot_substitute_a_different_catalog_or_version(self):
+        self.repo.song_metrics.current = Mock(side_effect=AssertionError('unapproved snapshot read'))
+        for question in ('国际服，给我找一些练习曲', '截至2026年4月1日，给我推荐几首练习曲', '只比较 HARD 的练习曲'):
+            with self.subTest(question=question), self.assertRaises(ModelError):
+                execute(TOOLS['song_metrics'], dict(queries=[dict(resource_server='jp', difficulty='expert')]),
+                        question, self.repo)
+        self.repo.song_metrics.current.assert_not_called()
 
     def test_illustrations_require_a_grounded_subject_or_filter(self):
         for name, args, question, expected in (
@@ -271,7 +370,7 @@ class ChatToolValidationTests(unittest.TestCase):
                 "迷星叫25级以上的歌",
                 {"query": "迷星叫", "difficulty": "EXPERT",
                  "level_operator": "gte", "level": 25, "page": 1},
-                OutcomeCode.INVALID_ARGUMENTS, ("difficulty",),
+                OutcomeCode.SUCCESS, (),
             ),
             (
                 "MyGO expert songs with level at most 25",

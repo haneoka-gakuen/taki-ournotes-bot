@@ -2165,7 +2165,14 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('200',result.texts[0])
         for difficulty in ('HARD',''):
             with self.assertRaises(ModelError): execute(tool,{**args,'difficulty':difficulty},question,self.repo)
-        with self.assertRaises(ModelError): execute(tool,args,'请展示合成曲100001 完整谱面资料',self.repo)
+        from ournotes_bot.application.chat_native_tools import can_illustrate
+        full = '请展示合成曲100001 完整谱面资料'
+        partial = execute(tool, args, full, self.repo)
+        self.assertTrue(partial.exploratory)
+        self.assertFalse(can_illustrate(tool, args, full, partial))
+        complete = execute(tool, dict(query=args['query']), full, self.repo)
+        self.assertEqual(complete.results[0].chart[1], self.repo.songs[0].charts)
+        self.assertTrue(can_illustrate(tool, dict(query=args['query']), full, complete))
 
     async def test_deny_releases_reservation_before_any_http(self):
         plan,attempts=await self.prepare_native('/问 你好',allow=lambda _:False)
@@ -2685,7 +2692,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.client.request.side_effect = [
             self.result(calls=(ToolCall('filter', 'song_search', json.dumps(args)),)),
             self.result('你说的是哪支乐队？')]
-        plan, attempts = await self.prepare_native('taki 那个乐队哪首28最简单')
+        plan, attempts = await self.prepare_native('taki 那个乐队哪首28级以上最简单')
         self.assertEqual(len(attempts), 2)
         output = json.loads(next(row['content'] for row in bodies[-1]['messages'] if row['role']=='tool'))
         self.assertEqual(output['status'], 'invalid_argument')
@@ -5230,6 +5237,26 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_plan['parts'][0]['business_status'],'success')
         self.event(next_plan,'intent');self.event(next_plan,'ack')
 
+    async def test_metric_probe_can_inform_a_recommendation_without_claiming_a_ranking(self):
+        from ournotes_bot.domain.meta_query import MetaSnapshot, MetaSource
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        question = '主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。'
+        queries = [dict(resource_server='jp', difficulty='expert',
+                        filters=[dict(field='level', op='gte', value=24), dict(field='level', op='lte', value=29)])]
+        self.repo.song_metrics.current = Mock(return_value=MetaSnapshot(MetaSource('jp', 'fixture', 'fixture', 1), ()))
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [self.result(calls=(ToolCall('m', 'song_metrics', json.dumps(
+            dict(queries=queries))),)), self.result('这个范围里还没有找到合适的曲子。')]
+        plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 2)
+        self.repo.song_metrics.current.assert_called_once_with('jp')
+        evidence = json.loads(next(m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool'))
+        self.assertEqual(evidence['scope'], 'exploration')
+        self.assertEqual(evidence['status'], 'empty')
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+
     async def test_batch_records_dispatch_menu_before_trimming_and_pre_budget_results(self):
         from ournotes_bot.domain.model_calls import ToolCall
 
@@ -5238,7 +5265,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         calls = (ToolCall('a', 'knowledge_search', '{}'),
                  ToolCall('b', 'song_metrics', json.dumps(dict(queries=[dict(
-                     resource_server='jp', difficulty='expert', limit=10,
+                     resource_server='jp', difficulty='hard', limit=10,
                      filters=[dict(field='level', op='gte', value=24),
                               dict(field='level', op='lte', value=29)])]))),
                  ToolCall('c', 'site_search', json.dumps(dict(resource='songs', query='SECRET_QUERY'))))
@@ -5275,7 +5302,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e['name'] for e in events], [c.name for c in calls])
         self.assertEqual([e['ordinal'] for e in events], [1, 2, 3])
         self.assertTrue(all(e['offered'] for e in events))
-        self.assertEqual(events[1]['execution_reason'], 'no_metric_intent')
+        self.assertEqual(events[1]['execution_reason'], 'condition_mismatch')
         self.assertEqual(events[2]['execution_status'], 'ok')
         self.assertEqual(events[2]['transcript'], 'tool_result_input_budget')
         self.assertEqual(events[2]['page'], dict(total_in_snapshot=27, more=True, page=1, shown=1,
@@ -6568,8 +6595,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         output = json.loads(next(m['content'] for m in messages if m['role'] == 'tool'))
         self.assertIn(rule, output['data'])
         self.assertNotIn('日服专属', output['data'])
-        self.assertIn('单服细则不外推', output['server_note'])
+        self.assertIn('运营信息按服核对', output['server_note'])
         system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        self.assertIn('日服和国际服的玩法机制和数值相同', system)
+        self.assertNotIn('单服依据不推广', system)
+        self.assertNotIn('机制默认日服', system)
         self.assertIn('已确认共通的规则直接回答', system)
         self.assertIn('按需解释译文差异', system)
         self.event(plan, 'intent'); self.event(plan, 'ack')

@@ -9,14 +9,18 @@ from datetime import datetime
 
 from ..data import CHARACTER_ALIASES, CHARACTER_GROUPS, DataError, normalize, regional_catalog
 from ..domain.attributes import ATTRIBUTE_NAMES
+from ..domain.card_query import CardRequest
 from ..domain.info_catalog import CardRef, character_options
 from ..domain.model_calls import ModelError, require
 from ..domain.regions import REGIONS
+from ..query.card_catalog import filter_card_rows
 from ..query.activity_query import CALENDAR_SOURCES
 from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_id, band_name_variants, mentions_alias,
                                     character_name_variants, information_character_aliases)
 from ..sources.errors import ChartDataError
 from ..sources.haneoka.notices import Notices, verify_catalog
+from .chat_catalog_arguments import CARD_FILTER_KEYS, card_filters
+from .chat_tool_validation import CAPABILITIES
 
 RESOURCES={'songs':'songs','cards':'cards','support_cards':'support_cards',
            'characters':'characters','events':'activities','gachas':'gachas'}
@@ -825,6 +829,12 @@ class SiteLookup:
 
     def search(self,args,deadline,*,region=None):
         resource,server,query=args['resource'],args['server'],args['query']
+        filters = args.get('card_filters')
+        if filters is not None:
+            require(resource in ('cards', 'support_cards') and isinstance(filters, dict), 'tool_arguments_invalid')
+            capability = CAPABILITIES['member_card.search' if resource == 'cards' else 'support_card.search']
+            require(filters.keys() <= set(CARD_FILTER_KEYS) and not capability.invalid_fields(filters),
+                    'tool_arguments_invalid')
         require(query==query.strip() and (self.allow_rewrite or not query or normalize(query) in normalize(self.question)),
                 'query_entity_mismatch')
         # The host checks operating scope or notice permissions before entry.
@@ -915,6 +925,16 @@ class SiteLookup:
                             scored.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
                             found = [row for _, _, row in scored]
                             match_mode = 'token_ranked'
+        if filters:
+            support = resource == 'support_cards'
+            try:
+                request = CardRequest(support, filters=card_filters(filters, view, support=support))
+            except ValueError:
+                raise ModelError('tool_arguments_invalid') from None
+            answer = filter_card_rows(request, found, cache_state=view.cache_state,
+                                      data_source=view.metadata.get('data_source'))
+            require(not answer.error, 'source_unavailable')
+            found = answer.cards
         if latest:
             candidate_count = len(found)
             found = _latest_songs(found, server, now)
@@ -925,6 +945,9 @@ class SiteLookup:
                       limited_listing=resource.startswith('notices:'), page=args.get('page', 1),
                       more=offset + page_size < len(found), items=items, match_mode=match_mode,
                       note='匹配只覆盖本次关键词，不代表相似搜索。候选标题不是正文。多个候选须按用户条件选择或澄清；公告保留源顺序，含置顶，第一条未必发布时间最新。')
+        if filters:
+            result['card_filters'] = filters
+            result['scope'] = 'exploration'
         if latest:
             for row, item in zip(found[offset:offset + page_size], items):
                 item.pop('start_at', None)

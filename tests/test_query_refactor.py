@@ -82,9 +82,9 @@ class QueryRefactorTests(unittest.TestCase):
     def test_model_must_preserve_page_and_rarity_from_question(self) -> None:
         capability = CAPABILITIES["support_card.search"]
         cases = (
-            ("高松灯的支援卡有哪些", 4, 1, "rarity"),
             ("高松灯的支援卡有哪些 4星", None, 1, "rarity"),
-            ("高松灯的支援卡有哪些", None, 3, "page"),
+            ("高松灯的支援卡有哪些 4星", 3, 1, "rarity"),
+            ("高松灯的支援卡有哪些 页1", None, 3, "page"),
             ("高松灯的支援卡有哪些 页2", None, 1, "page"),
         )
         for question, rarity, page, field in cases:
@@ -95,6 +95,12 @@ class QueryRefactorTests(unittest.TestCase):
                 self.assertEqual(validated.code, OutcomeCode.INVALID_ARGUMENTS)
                 self.assertEqual(validated.invalid_fields, (field,))
 
+        for rarity, page in ((4, 1), (None, 3)):
+            args = {"query": "高松灯", "rarity": rarity, "page": page}
+            private = validate_arguments(args, capability, "高松灯的支援卡有哪些", self.repo)
+            self.assertTrue(private.exploratory)
+            self.assertEqual((private.spec.rarity, private.spec.page), (rarity, page))
+
         args = {"query": "高松灯", "rarity": 4, "page": 2}
         validated = validate_arguments(args, capability, "高松灯的支援卡有哪些 4星 页2", self.repo)
         self.assertEqual(validated.code, OutcomeCode.SUCCESS)
@@ -104,8 +110,8 @@ class QueryRefactorTests(unittest.TestCase):
         question = "哪些成员卡的技能效果带有得分提升"
         args = {"query": "", "skill_query": "", "skill_kind": "", "rarity": None, "page": 1}
         checked = validate_arguments(args, CAPABILITIES["member_card.search"], question, self.repo)
-        self.assertEqual(checked.code, OutcomeCode.INVALID_ARGUMENTS)
-        self.assertIsNone(checked.spec)
+        self.assertTrue(checked.exploratory)
+        self.assertFalse(checked.spec.skill_query)
 
     def test_meta_rechecks_source_and_reports_outage(self):
         from ournotes_bot.domain.meta_query import MetaSource, MetaSnapshot, MetaSong, MetaError
@@ -200,7 +206,9 @@ class QueryRefactorTests(unittest.TestCase):
         from ournotes_bot.application.chat_native_tools import grounded_meta
 
         args = {'queries': [{'resource_server': 'jp', 'band_ids': [2]}]}
-        self.assertEqual(grounded_meta('鸡团时长', args, self.repo)[0].band_ids, (2,))
+        (spec,), exploratory = grounded_meta('鸡团时长', args, self.repo)
+        self.assertEqual(spec.band_ids, (2,))
+        self.assertFalse(exploratory)
         for question in ('夏露露时长', '茉团时长'):
             with self.assertRaises(ModelError):
                 grounded_meta(question, args, self.repo)
@@ -323,7 +331,7 @@ class QueryRefactorTests(unittest.TestCase):
         for form in ('24~29级', '24～29', '24-29级', '24至29', '24 到 29 级', '24级以上且29级以下',
                      '高于23级且低于30级', '24级〜29级', '高于23且低于30', 'Lv.24–29'):
             with self.subTest(levels=form):
-                self.assertEqual(grounded_meta(question(form), args, self.repo), (expected,))
+                self.assertEqual(grounded_meta(question(form), args, self.repo), ((expected,), False))
                 self.assertEqual(parse_chat_ranking_question(question(form)), expected)
         for text in ('GBP EX 24~29 NPS最高的前10首', '日服 EX 24~29 NPS最高的前20首',
                      '日服 EX 24~29 NPS最高的前10首，适合练纵连吗？'):

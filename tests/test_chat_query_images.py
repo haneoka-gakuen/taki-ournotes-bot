@@ -143,6 +143,41 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(p['kind'], p['text']) for p in plan['parts']], [('text', '这首是迷星叫')])
         self.acknowledge(plan)
 
+    async def test_agent_can_explore_both_card_catalogs_without_publishing_an_inferred_list(self):
+        bodies = self.capture_native_bodies()
+        calls = tuple(ToolCall(str(i), name, json.dumps(dict(show_image=True, **filters)))
+                      for i, (name, filters) in enumerate((
+                          ('member_card_search', dict(rarity=4)),
+                          ('support_card_search', dict(rarity=4)),
+                          ('member_card_search', dict(rarity=4, page=2)))))
+        self.client.request.side_effect = [self.result(calls=calls), self.result('你更在意哪种技能？')]
+        with patch('ournotes_bot.application.chat_agent.render_prepared') as draw:
+            plan, attempts = await self.prepare_native('/聊 你觉得on最强的卡是哪一张')
+            self.acknowledge(plan)
+            draw.assert_not_called()
+        self.assertEqual(len(attempts), 2)
+        observed = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertEqual([r['scope'] for r in observed], ['exploration'] * 3)
+        self.assertEqual([r['selection']['page'] for r in observed], [1, 1, 2])
+        self.assertEqual(observed[0]['selection']['ids'], [c.id for c in self.repo.cards if c.rarity == 4])
+        self.assertEqual(observed[2]['selection']['shown'], 0)
+        self.assertEqual([p['kind'] for p in plan['parts']], ['text'])
+
+    async def test_unspecified_band_stays_unspecified_after_a_level_probe(self):
+        bodies = self.capture_native_bodies()
+        self.repo.song_metrics.current = Mock(side_effect=AssertionError('not a standalone ranking'))
+        self.client.request.side_effect = [self.result(calls=(self.call(
+            'song_search', level_operator='eq', level=28, integer_level=True, show_image=True),)),
+            self.result('你说的是哪支乐队？')]
+        with patch('ournotes_bot.application.chat_agent.render_prepared') as draw:
+            plan, attempts = await self.prepare_native('taki 那个乐队哪首28最简单')
+            self.acknowledge(plan)
+            draw.assert_not_called()
+        self.assertEqual(len(attempts), 2)
+        evidence = json.loads(next(m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool'))
+        self.assertEqual(evidence['scope'], 'exploration')
+        self.assertEqual(plan['parts'][0]['text'], '你说的是哪支乐队？')
+
     async def test_upload_fallback_projects_the_same_text_once(self):
         self.client.request.side_effect = [self.result(calls=(self.call(),)), self.result('曲名是迷星叫。')]
         plan, _ = await self.prepare_native('迷星叫的资料')

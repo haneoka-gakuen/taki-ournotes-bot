@@ -49,6 +49,7 @@ class SongConditionEvidence:
     difficulty_span: tuple[int, int] | None = None
     level_conflict: bool = False
     difficulty_conflict: bool = False
+    difficulties: tuple[str, ...] = ()
 
     @property
     def has_level(self) -> bool:
@@ -98,6 +99,7 @@ def extract_song_conditions(text: str, *, include_explicit_lv: bool = False) -> 
         difficulty_span=(difficulty[0], difficulty[1]) if difficulty else None,
         level_conflict=len(levels) > 1,
         difficulty_conflict=len(difficulties) > 1,
+        difficulties=tuple(dict.fromkeys(name for _, _, name in difficulties)),
     )
 
 

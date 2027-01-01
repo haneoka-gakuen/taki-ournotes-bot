@@ -20,7 +20,6 @@ class Anchor:
     page: int
     expires: float
     delivery: str = ''
-    chat_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +36,7 @@ class DisplaySnapshot:
     catalog_grant: tuple | None = None
     catalog_version: tuple | None = None
     ranking_owner: str | None = None
+    chat_source: str | None = None
 
     @property
     def retained_bytes(self):
@@ -120,10 +120,10 @@ class Conversations:
 
     def revoke_messages(self, scope, removed):
         """Retire dependent selections even after the original chat anchor was evicted."""
-        for mapping in (self.anchors, self.recent):
-            for (group, _), anchor in tuple(mapping.items()):
-                if group == scope and anchor.chat_source in removed:
-                    self.invalidate(anchor.key, anchor.lineage)
+        topics = {(s.key, s.lineage) for s in self.snapshots.values()
+                  if s.scope == scope and s.chat_source in removed}
+        for key, lineage in topics:
+            self.invalidate(key, lineage)
 
     def revoke_delivery(self, delivery):
         """A later denial can arrive after the delivery worker was removed."""
@@ -156,11 +156,12 @@ class Conversations:
                         *(p.evidence_deadline for p in pages if p.evidence_deadline is not None)])
         if deadline <= self.clock():
             return None
+        parent = self.snapshots.get(work.anchor.snapshot_id) if work.anchor else None
         snapshot = DisplaySnapshot(work.delivery, self.scope(work.request), work.key,
                                    work.lease.generation if work.lineage is None else work.lineage,
                                    tuple(pages), self.clock(), deadline, chat=bool(getattr(work,'chat',False)),
                                    catalog_grant=work.request.catalog_grant, catalog_version=work.catalog_version,
-                                   ranking_owner=work.ranking_owner)
+                                   ranking_owner=work.ranking_owner, chat_source=parent.chat_source if parent else None)
         versions = {p.layout_version for p in pages if p.business_status!='processing_hint'}
         if len(versions) == 1:
             snapshot = replace(snapshot, layout_version=next(iter(versions)))
@@ -217,15 +218,18 @@ class Conversations:
             else:
                 context = (replace(context, query_context=None) if hasattr(context, 'query_context')
                            else ReadOnlyContext(snapshot.pages[page].text, query.origin))
-        source = message_id if snapshot.chat else getattr(work.anchor, 'chat_source', None)
-        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires,
-                        work.delivery, source)
+        anchor = Anchor(work.key, snapshot.lineage, context, snapshot.snapshot_id, page, snapshot.expires, work.delivery)
         existing = self.anchors.get((snapshot.scope, message_id))
         if existing is not None and existing != anchor:
             # A conflicting receipt cannot silently redirect an already visible message.
             return False
-        if not snapshot.chat and indices and isinstance(query, QueryContext):
-            self.supersede_lists(work.request, chat=False)
+        if indices and isinstance(query, QueryContext):
+            if snapshot.chat:
+                # A queued detail can outlive either anchor index. Keep its
+                # source on the display it actually used, through page turns.
+                self.snapshots[snapshot.snapshot_id] = replace(snapshot, chat_source=message_id)
+            else:
+                self.supersede_lists(work.request, chat=False)
         self.anchors[(snapshot.scope, message_id)] = anchor
         # Help stays quotable but must not compete with the list it explains.
         if len(snapshot.pages) != 1 or not snapshot.pages[0].is_help:

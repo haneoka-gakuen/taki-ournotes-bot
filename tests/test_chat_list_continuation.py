@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import test_chat_query_images as images
 from test_continuation import Fixture
-from ournotes_bot.application.backend_protocol import PROTOCOL, digest
+from ournotes_bot.application.backend_protocol import PROTOCOL, ProtocolError, digest
 from ournotes_bot.application.replies import PreparedReply
 from ournotes_bot.domain.model_calls import ToolCall
 from ournotes_bot.query.continuation import CHANGED, QueryContext
@@ -173,6 +173,37 @@ class ChatListContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.select(5))
         self.assertIsNone(await self.select(6, quote=child))
         await self.direct(7)
+
+    async def test_recovered_revocation_stops_chat_quoting_a_derived_detail_at_intent(self):
+        delivery, denial, child = await self.dependent_list()
+
+        async def quoted(parent, seq, text):
+            request = self.request('native' + str(seq), seq)
+            request.update(trigger='quoted_reply', reference={
+                'message_id': 'accepted-' + parent['request_id'][:8], 'adapter_profile_version': 'fixture',
+            })
+            with patch.object(self, 'request', return_value=request):
+                plan, _ = await self.prepare_native(text, seq=seq)
+            return plan
+
+        detail = await quoted(child, 3, '/查 第二个')
+        self.acknowledge(detail)
+        self.client.request.side_effect = [self.result('这里是引用中的第二首。')]
+        chat = await quoted(detail, 4, '/聊 所以呢')
+        work = self.backend.works[chat['delivery_id']]
+        self.assertTrue(work.quote_turn_only and chat['send_allowed'])
+        self.assertFalse(work.memory_sources)
+        self.assertTrue(any('delivered_display' in row['content'] for row in work.participating_history))
+        # The queued reference can outlive both indices while the snapshot remains.
+        self.backend.conversations.anchors.clear()
+        self.backend.conversations.recent.clear()
+        with patch.object(self.backend.model_runtime.agent.store, 'revoke_projection',
+                          side_effect=sqlite3.OperationalError):
+            self.backend.apply_event(delivery, denial)
+        # No lookup or maintenance pass between the failed purge and the intent.
+        with self.assertRaisesRegex(ProtocolError, 'inactive_delivery'):
+            self.event(chat, 'intent')
+        self.assertIsNone(self.backend.ledger.parts(chat['delivery_id'])[0]['attempt'])
 
     async def test_model_permission_and_catalog_version_rechecked_for_chat_choices(self):
         await self.direct()

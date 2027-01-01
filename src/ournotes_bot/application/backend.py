@@ -630,8 +630,11 @@ class Backend:
                 (time.perf_counter()-started)*1000,self.clock(),outcome=outcome)
 
     def query_anchor_current(self, work):
-        if not work.anchor or not work.anchor.chat_source:
+        if getattr(work, 'anchor', None) is None:
             return True
+        snapshot = self.conversations.snapshots.get(work.anchor.snapshot_id)
+        if not snapshot or not snapshot.chat_source:
+            return snapshot is not None
         # A denial can purge this list's parent while the detail is queued.
         # Reconcile before checking the lease, including after a failed purge.
         agent = self.model_runtime and self.model_runtime.agent
@@ -858,8 +861,13 @@ class Backend:
             return False
         if work and work.story_versions and not self.model_runtime.agent.story_valid(work.story_versions):
             return False
-        if work and work.chat and not self.model_runtime.agent.memory_valid(work):
-            return False
+        if work and work.chat:
+            if not self.model_runtime.agent.memory_valid(work):
+                return False
+            # Reconciliation may just have removed the displayed detail of a
+            # turn-only quote, which has no durable memory sources of its own.
+            if work.anchor and work.anchor.snapshot_id not in self.conversations.snapshots:
+                return False
         if work and work.chat and not self.model_runtime.agent.images_valid(work):
             return False
         if work and work.chat and not self.model_runtime.agent.entity_valid(work):

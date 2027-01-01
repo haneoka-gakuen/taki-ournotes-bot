@@ -27,6 +27,7 @@ from ..config import QQ_PASSIVE_REPLY_LIMIT
 from ..sources.haneoka.authorized_assets import cached_resource
 from ..sources.arena_store import ArenaHistory, expire_arena_players
 from ..domain.query_images import GROUP_IMAGE_BOX, MAX_IMAGE_BYTES, PRIVATE_IMAGE_BYTES
+from ..domain.chat_images import ImageDownloadBudget
 from ..i18n import tr
 from ..query.continuation import ContextKey, ContextStore, MISSING, parse_operation
 from . import replies
@@ -144,6 +145,7 @@ class Work:
     knowledge_topic_id: str | None = None
     image_deadline: float = float('inf')
     image_bytes: int = 0
+    image_download_budget: ImageDownloadBudget = field(default_factory=ImageDownloadBudget)
     query_region: Region | None = None
     ranking_owner: str | None = None
     preference_reply: replies.PreparedReply | None = None
@@ -456,8 +458,10 @@ class Backend:
             chat = False
             if getattr(self.settings, 'chat_engine', 'legacy') == 'agent' and self.model_runtime:
                 chat = is_proactive or bool(
-                    (self.model_runtime.is_chat(request.body) or not request.body.strip() and request.attachments)
+                    (self.model_runtime.is_chat(request.body) or not request.body.strip() and (request.attachments or request.image_issue))
                     and parse_operation(command_body) is None)
+            require(not request.image_issue or (personal and chat),'image_issue_admission')
+            require(not request.refresh_attachments or (personal and chat),'refresh_image_admission')
             lines=request.body.strip().splitlines()
             explicit_lines=[replies.explicit_chat(line,allow_leading_mentions=personal) for line in lines]
             mixed_modes=any(explicit_lines) and any(not explicit and
@@ -1255,6 +1259,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                      'features': ['classify', 'gateway_retire', 'ack_context_guard', 'notice_gateway_v1',
                                   'quoted_context_v1', 'fixed_snapshot_v1', 'current_model_permit_v1', 'independent_delivery_v1',
                                    'chat_observation_v1','chat_images_v1','chat_quote_hint_v1','chat_quote_images_v1',
+                                   'chat_image_issue_v1','chat_quote_refresh_v1','chat_image_supplement_issue_v1',
                                    'chat_quote_region_v1','abort_reason_v1'] if backend.query_runtime is None else
                                  ['classify','gateway_retire','ack_context_guard','quoted_context_v1',
                                   'fixed_snapshot_v1','independent_delivery_v1'],

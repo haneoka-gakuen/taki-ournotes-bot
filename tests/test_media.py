@@ -11,7 +11,9 @@ from PIL import Image
 
 from botpy.message import GroupMessage
 from ournotes_bot.platforms.qq.qq import _upload_image, install_group_parser, register_group_message_parser
-from ournotes_bot.domain.chat_images import Attachment, ImageError, MAX_IMAGE_BYTES, parse_attachments
+from ournotes_bot.domain.chat_images import (
+    Attachment, ImageDownloadBudget, ImageError, MAX_SOURCE_BYTES, parse_attachments,
+)
 from ournotes_bot.sources.chat_images import ImageCache, ImageLoader, PublicQQResolver, decode_image, validate_image_url
 
 
@@ -138,7 +140,7 @@ class ChatImageTests(unittest.TestCase):
             (Attachment('a', attachment.url, 'image/jpeg'), data, 'image/jpeg', 'image_type_mismatch'),
             (Attachment('a', attachment.url, 'image/png', width=5), data, 'image/png', 'image_metadata_mismatch'),
             (Attachment('a', attachment.url, 'image/png', size=1), data, 'image/png', 'image_metadata_mismatch'),
-            (attachment, b'x' * (MAX_IMAGE_BYTES + 1), 'image/png', 'image_too_large'),
+            (attachment, b'x' * (MAX_SOURCE_BYTES + 1), 'image/png', 'image_too_large'),
         ):
             with self.subTest(code=code), self.assertRaises(ImageError) as raised:
                 decode_image(source, payload, mime)
@@ -151,8 +153,8 @@ class ChatImageTests(unittest.TestCase):
         for value in ([attachment] * 4, [attachment, attachment], [{'id': 'a', 'url': attachment.url,
                   'content_type': 'image/png', 'width': True}], [{'id': 'a', 'url': attachment.url,
                   'content_type': ['image/png']}], [{'id': 'a', 'url': attachment.url,
-                  'content_type': 'image/png', 'width': 8193}], [{'id': 'a', 'url': attachment.url,
-                  'content_type': 'image/png', 'height': 5000, 'width': 5000}]):
+                  'content_type': 'image/png', 'width': 16385}], [{'id': 'a', 'url': attachment.url,
+                  'content_type': 'image/png', 'height': 5000, 'width': 5001}]):
             with self.subTest(value=repr(value)[:60]), self.assertRaises(ImageError):
                 parse_attachments(value)
 
@@ -187,7 +189,7 @@ class ChatImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ImageError, 'image_not_available'):
             cache.get('instance/app/group/a', 'message')
 
-    def test_cache_bounds_and_animated_image_rejection(self):
+    def test_cache_bounds_and_animated_png_rejection(self):
         attachment, data = chat_image_fixture()
         cache = ImageCache(wall_clock=lambda: 1000, max_entries=1)
         cache.remember('scope', 'old', 'speaker', 1000000, [attachment])
@@ -195,9 +197,9 @@ class ChatImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ImageError, 'image_not_available'):
             cache.get('scope', 'old')
         first, second, output = Image.new('RGB', (4, 3), 'red'), Image.new('RGB', (4, 3), 'blue'), BytesIO()
-        first.save(output, format='GIF', save_all=True, append_images=[second], duration=100, loop=0)
+        first.save(output, format='PNG', save_all=True, append_images=[second], duration=100, loop=0)
         with self.assertRaisesRegex(ImageError, 'image_unsupported_animation'):
-            decode_image(Attachment('a', attachment.url, 'image/gif'), output.getvalue(), 'image/gif')
+            decode_image(Attachment('a', attachment.url, 'image/png'), output.getvalue(), 'image/png')
 
     def test_reference_expiration_survives_clock_rollback(self):
         attachment, _ = chat_image_fixture()
@@ -259,14 +261,25 @@ class ChatImageAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(calls[0][1]['trust_env'])
             self.assertNotIn('Authorization', calls[0][1]['headers'])
             self.assertFalse(calls[1][1]['allow_redirects'])
+            budget = ImageDownloadBudget()
+            budget.consume(budget.remaining - 2 * len(data))
+            await loader.load_many([attachment], timestamp_ms=1000000, deadline=20, budget=budget)
+            self.assertEqual(budget.remaining, len(data))
+            state['content'] = b'x' * len(data)
+            with self.assertRaisesRegex(ImageError, 'image_invalid_content'):
+                await loader.load_many([attachment], timestamp_ms=1000000, deadline=20, budget=budget)
+            self.assertEqual(budget.remaining, 0)
+            state['content'] = data
+            with self.assertRaisesRegex(ImageError, 'image_too_large'):
+                await loader.load_many([attachment], timestamp_ms=1000000, deadline=20, budget=budget)
             for status in (302, 401, 403, 404, 410, 500):
                 state['status'] = status
                 with self.subTest(status=status), self.assertRaisesRegex(ImageError, 'image_not_available'):
                     await loader.load_many([attachment], timestamp_ms=1000000, deadline=20)
-            state['status'], state['length'] = 200, MAX_IMAGE_BYTES + 1
+            state['status'], state['length'] = 200, MAX_SOURCE_BYTES + 1
             with self.assertRaisesRegex(ImageError, 'image_too_large'):
                 await loader.load_many([attachment], timestamp_ms=1000000, deadline=20)
-            state['length'], state['content'] = None, b'x' * (MAX_IMAGE_BYTES + 1)
+            state['length'], state['content'] = None, b'x' * (MAX_SOURCE_BYTES + 1)
             with self.assertRaisesRegex(ImageError, 'image_too_large'):
                 await loader.load_many([attachment], timestamp_ms=1000000, deadline=20)
         for timestamp, deadline in ((700000, 20), (1000000, 10), (1031000, 20)):

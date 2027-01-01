@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { Context, Session, Channel, User } from 'koishi'
 import type { QQBot } from '@satorijs/adapter-qq'
 import { BackendClient, BackendError, Plan, ModelPermission, AbortReason } from './backend'
-import { decodeIncoming, Identity, Inbound, pairId, quoteReferenceProfile } from './ingress'
+import { decodeIncoming, hasImageIssue, Identity, ImageAttachment, Inbound, pairId, quoteReferenceProfile } from './ingress'
 import { QQDelivery, QQInternal, type Outcome } from './delivery'
 import { Notices } from './notices'
 import { MaterialStore, materialRequest } from './materials'
@@ -15,10 +15,31 @@ export interface ReceiverConfig extends Identity {
   materialStateDir?: string
   notifications?: boolean; backendUrl: string; tokenEnv: string; permissions: string[]; maxPending: number
 }
-interface QuoteSource { messageId:string|null; at:number; seq:number; text?:string; images?:string }
+interface QuoteSource {
+  messageId:string|null; at:number; seq:number; text?:string
+  images?:string; signedImages?:string; preferReference?:boolean
+  imageMetadata?: Pick<ImageAttachment,'size'|'width'|'height'>[]
+}
 function quoteFingerprint(text:string):string { return createHash('sha256').update(text).digest('hex') }
 function imageFingerprint(attachments:Inbound['attachments']):string|undefined {
   if(attachments?.length)return quoteFingerprint(JSON.stringify(attachments.map(a=>[a.content_type,a.url])))
+}
+/** Only QQ's signature may rotate. Keep fileid and every other byte in the digest. */
+function signedImageFingerprint(attachments: Inbound['attachments']): string | undefined {
+  if (!attachments?.length) return
+  const images = []
+  for (const {content_type,url} of attachments) {
+    const params = new URL(url).searchParams
+    if (params.getAll('fileid').length!==1 || !params.get('fileid')?.trim()
+        || params.getAll('rkey').length!==1 || !params.get('rkey')?.trim()) return
+    const start = url.indexOf('?')+1
+    const query = url.slice(start).split('&').map(field => field.startsWith('rkey=') ? 'rkey=' : field)
+    images.push([content_type,url.slice(0,start)+query.join('&')])
+  }
+  return quoteFingerprint(JSON.stringify(images))
+}
+function quoteKey(input: Inbound, index?: string, images?: string): string {
+  return JSON.stringify([input.kind,input.conversationId,index,images])
 }
 interface Raw { unpublishedGrant?:()=>boolean; raw: unknown; seq: number; backendSeq:number; at: number; fingerprint: string; bytes:number; conflict?: boolean }
 interface Observation {
@@ -147,27 +168,66 @@ export class Receiver {
     return JSON.stringify([this.config.instanceId,this.config.appId,'qq','group',group])
   }
   private speakerKey(group:string,user:string):string { return JSON.stringify([this.groupKey(group),user]) }
-  private quoteReference(input: Inbound, source: Raw): Inbound['reference'] | undefined {
-    const key = (index: string) => JSON.stringify([input.kind,input.conversationId,index])
-    const quoted = input.quotedIndex ? this.quoteSources.get(key(input.quotedIndex)) : undefined
-    if (input.ownQuoteIndex) {
-      const ownKey = key(input.ownQuoteIndex)
-      const previous = this.quoteSources.get(ownKey)
-      if (!previous || source.at-previous.at>=298000) {
-        this.quoteSources.set(ownKey, { messageId:input.messageId, at:source.at, seq:source.seq,
-          text:quoteFingerprint(input.body),images:imageFingerprint(input.attachments) })
-      } else if (previous.messageId!==input.messageId) {
-        this.quoteSources.set(ownKey, { messageId:null, at:source.at, seq:source.seq })
-      }
-      while (this.quoteSources.size>2048) this.quoteSources.delete(this.quoteSources.keys().next().value!)
+  private rememberQuoteSource(input: Inbound, source: Raw, preferReference: boolean): void {
+    const at = Math.min(source.at,input.timestampMs)
+    if (source.conflict || input.imageIssue || input.invalidQuoteIndex || source.at-at>=298000) return
+    const images = imageFingerprint(input.attachments)
+    if (!input.ownQuoteIndex && !images) return
+    const ownKey = quoteKey(input,input.ownQuoteIndex,input.ownQuoteIndex ? undefined : images)
+    const previous = this.quoteSources.get(ownKey)
+    if (!previous || source.at-previous.at>=298000) {
+      this.quoteSources.set(ownKey, { messageId:input.messageId, at, seq:source.seq,
+        text:quoteFingerprint(input.body),images,preferReference,
+        imageMetadata:input.attachments?.map(({size,width,height})=>({size,width,height})),
+        signedImages:signedImageFingerprint(input.attachments) })
+    } else if (previous.messageId!==input.messageId || previous.images!==images) {
+      this.quoteSources.set(ownKey, { messageId:null, at:source.at, seq:source.seq })
     }
-    const matched=quoted?.messageId && quoted.messageId!==input.messageId && input.ownQuoteIndex!==input.quotedIndex
+    // Neither an indexed original nor duplicate copies can authorize a guess by digest.
+    if (images && input.ownQuoteIndex)
+      this.quoteSources.set(quoteKey(input,undefined,images), {messageId:null, at:source.at, seq:source.seq})
+    while (this.quoteSources.size>2048) this.quoteSources.delete(this.quoteSources.keys().next().value!)
+  }
+  private quoteReference(input: Inbound, source: Raw): Inbound['reference'] | undefined {
+    const images = imageFingerprint(input.quotedAttachments)
+    // With no platform index at either end, match only an identical image bundle.
+    // This cannot establish a reference, speaker, text or a new download URL.
+    const quoted = input.quotedIndex ? this.quoteSources.get(quoteKey(input,input.quotedIndex))
+      : images && !input.invalidQuoteIndex ? this.quoteSources.get(quoteKey(input,undefined,images)) : undefined
+    const matched=quoted?.messageId && quoted.messageId!==input.messageId && (!input.quotedIndex || input.ownQuoteIndex!==input.quotedIndex)
       && quoted.seq<source.seq && source.at-quoted.at<298000 ? quoted : undefined
-    if(input.quotedText && matched?.text!==quoteFingerprint(input.quotedText))delete input.quotedText
-    if(input.quotedAttachments && matched?.images!==imageFingerprint(input.quotedAttachments))delete input.quotedAttachments
+    const profile = input.quotedIndex && this.client.readiness?.reference_profiles?.includes(quoteReferenceProfile)
+    if (input.quotedText && (!input.quotedIndex || matched?.text!==quoteFingerprint(input.quotedText))) {
+      delete input.quotedText
+      input.quoteHint ??= 'unknown'
+    }
+    if (matched?.images && input.quotedNonImage) input.quoteHint='image'
+    if (input.quoteHint==='image') {
+      // A conflicting or unreadable attachment must not resolve to an unrelated cached image.
+      const renewed = profile && matched?.images!==images && matched?.signedImages
+        && matched.signedImages===signedImageFingerprint(input.quotedAttachments)
+      const conflict = input.quotedAttachments?.some((image,index)=>{
+        const original = matched?.imageMetadata?.[index]
+        return !original || (['size','width','height'] as const).some(key=>
+          image[key]!==undefined && original[key]!==undefined && image[key]!==original[key])
+      })
+      if (!images || conflict || matched?.images!==images && !renewed) {
+        delete input.quotedAttachments
+        delete input.quotedText
+        return
+      }
+      if (profile && matched?.preferReference) {
+        if (renewed && input.trigger!=='observation' && this.client.readiness?.execution_profile==='personal-v1'
+            && this.client.readiness.features.includes('chat_quote_refresh_v1'))
+          input.refreshAttachments=input.quotedAttachments
+        delete input.quotedAttachments
+      }
+    }
     if(!matched?.messageId)return
-    if(input.quotedText || input.quotedAttachments)input.verifiedQuoteSourceId=matched.messageId
-    if(input.kind==='group' && this.client.readiness?.reference_profiles?.includes(quoteReferenceProfile))
+    if(input.quotedText || input.quotedAttachments || input.refreshAttachments)input.verifiedQuoteSourceId=matched.messageId
+    if (!profile) return
+    if (matched.images) input.quoteHint='image'
+    if(input.kind==='group' || matched.images)
       return {message_id:matched.messageId, adapter_profile_version:quoteReferenceProfile}
   }
   private latestObservation(input:Inbound,seq:number,continuation:boolean):boolean {
@@ -302,6 +362,10 @@ export class Receiver {
       else if(this.observations.get(task.key)===task)this.cancelObservation(task.key)
     }
   }
+  private markObserved(messageId:string,at:number):void {
+    this.observedIds.set(messageId,at)
+    while(this.observedIds.size>2048)this.observedIds.delete(this.observedIds.keys().next().value!)
+  }
   capture(session: Session): void {
     if (!this.active || session.platform !== 'qq' || session.bot.config.id !== this.config.appId || session.type !== 'internal') return
     const types: Record<string, string> = { 'qq/group-at-message-create': 'GROUP_AT_MESSAGE_CREATE',
@@ -327,7 +391,14 @@ export class Receiver {
     const group=data.group_id??data.group_openid
     const seq=this.sequence+1
     let backendSeq=seq
-    if(type!=='C2C_MESSAGE_CREATE' && typeof group==='string' && group.length>0 && group.length<=256) {
+    // A failed supplement is not a new conversational turn. A genuine name trigger
+    // still goes through the normal addressed path after authenticated classification.
+    const supplement = type==='GROUP_MESSAGE_CREATE' && this.client.readiness?.execution_profile==='personal-v1'
+      && this.client.readiness.features.includes('chat_image_supplement_issue_v1') && hasImageIssue(data.attachments,data.id)
+    if (supplement && typeof group==='string') {
+      const previous=this.groupArrivals.get(this.groupKey(group))
+      if (previous) backendSeq=previous.backendSeq+1
+    } else if(type!=='C2C_MESSAGE_CREATE' && typeof group==='string' && group.length>0 && group.length<=256) {
       const groupKey=this.groupKey(group)
       const previous=this.groupArrivals.get(groupKey)
       backendSeq=previous ? previous.backendSeq+1 : seq
@@ -413,11 +484,11 @@ export class Receiver {
       if (source.conflict) { this.observed('conflict'); return true }
       const queryLocal = this.client.readiness?.execution_profile === 'query-local-v1'
       const decoded = await decodeIncoming(session.bot as unknown as QQBot, source.raw, this.config, () => true,true,
-        !queryLocal)
+        !queryLocal, !queryLocal)
       if (decoded.status !== 'accepted') { this.observed(decoded.status === 'ignored' ? 'decode_ignored' : 'decode_rejected'); return false }
       input=decoded.inbound
       if(this.config.management?.inScope && !this.config.management.inScope(input)){this.observed('management_denied');return false}
-      if(input.trigger==='observation')this.diagnoseObservation(input,'decoded')
+      if(input.trigger==='observation' && !input.imageIssue)this.diagnoseObservation(input,'decoded')
       const canonical = this.ctx.reflect.trace(decoded.session)
       if (!this.ctx.filter(canonical)) { this.observed('scope_denied'); return false }
       await this.ready
@@ -431,12 +502,12 @@ export class Receiver {
       const pasted = pastedSlashCommand(input.body, addressed)
       // An ordinary group message still needs the backend's name trigger. Check
       // the name separately so a second command line cannot mask that trigger.
-      const named = !addressed && await this.client.directChat(pasted?.name ?? input.body)
+      const named = !addressed && (!input.imageIssue || !!input.body) && await this.client.directChat(pasted?.name ?? input.body)
       if (pasted && (addressed || named)) {
         input = { ...input, body: pasted.command, trigger: undefined }
       }
       let query=false
-      if (input.trigger!=='observation' && (!input.attachments?.length || /^[/／]/u.test(input.body))) {
+      if (input.trigger!=='observation' && (!input.attachments?.length && !input.imageIssue || /^[/／]/u.test(input.body))) {
         const result=source.unpublishedGrant ? await this.client.classify(input.body)
           : {recognized:await this.client.recognizes(input.body),query:false}
         if(!result.recognized){this.observed('unrecognized');return false}
@@ -449,11 +520,42 @@ export class Receiver {
       if (!this.active) { this.observed('disposed'); return true }
       if (this.config.management && !this.config.management.accepts(input)) { this.observed('management_denied'); return input.trigger!=='observation' }
       if (source.conflict) { this.observed('conflict'); return true }
-      const reference = this.quoteReference(input,source)
+      if (input.imageIssue && input.trigger==='observation') {
+        const policy=this.policy(input)
+        const {requestId,instanceId,appId,platform,kind,conversationId,userId,messageId,timestampMs,imageIssue}=input
+        if (kind==='group' && policy.natural_query==='model' && this.client.readiness?.execution_profile==='personal-v1'
+            && this.client.readiness.features.includes('chat_image_supplement_issue_v1')
+            && [...this.jobs.values()].some(job=>!job.proactive && job.plan?.status==='preparing'
+              && job.input.kind==='group' && job.input.conversationId===conversationId && job.input.userId===userId
+              && job.input.timestampMs<=timestampMs && job.input.messageId!==messageId)) {
+          // Only the backend knows whether the addressed work is still coalescing.
+          // Never queue a candidate, register a quote source or forward the caption.
+          await this.client.chatObservation({requestId,instanceId,appId,platform,kind,conversationId,userId,messageId,
+            timestampMs,trigger:'observation',body:'',imageIssue},source.backendSeq,policy)
+          this.markObserved(messageId,source.at)
+        }
+        return false
+      }
+      if (input.imageIssue) {
+        if (this.client.readiness?.execution_profile!=='personal-v1'
+            || !this.client.readiness.features.includes('chat_image_issue_v1') || this.policy(input).natural_query!=='model'
+            || input.body && !directChat && !await this.client.directChat(input.body,true)) return false
+        // Only a confirmed name trigger consumes this position; a supplement never does.
+        if (input.kind==='group') {
+          const arrival=this.groupArrivals.get(this.groupKey(input.conversationId))
+          if (arrival && arrival.seq<source.seq)
+            Object.assign(arrival,{seq:source.seq,backendSeq:source.backendSeq,at:source.at,addressedSeq:source.seq})
+        }
+        // A local format/size error has no readable media or quote to send to a model.
+        delete input.quotedText
+        delete input.quotedAttachments
+        delete input.quoteHint
+      }
+      const reference = input.imageIssue ? undefined : this.quoteReference(input,source)
       if (reference && !input.quotedAttachments?.length && (input.trigger==='observation' || directChat
           || await this.client.directChat(input.body,true))) {
         input={...input,reference,trigger:input.trigger==='observation'?'observation':'quoted_reply'}
-      }
+      } else delete input.refreshAttachments
       if (!this.active) { this.observed('disposed'); return true }
       if (source.conflict) { this.observed('conflict'); return true }
       if(input.trigger==='observation') {
@@ -469,10 +571,8 @@ export class Receiver {
           throw error
         }
         this.diagnoseObservation(input,'backend_response',observed.observed)
-        if(observed.preserve!==undefined && !source.conflict) {
-          this.observedIds.set(input.messageId,source.at)
-          while(this.observedIds.size>2048)this.observedIds.delete(this.observedIds.keys().next().value!)
-        }
+        this.rememberQuoteSource(input,source,observed.observed)
+        if(observed.preserve!==undefined && !source.conflict)this.markObserved(input.messageId,source.at)
         const current=this.observations.get(this.groupKey(input.conversationId))
         if(observed.preserve && current && !current.continuation && current.reviewedSeq!==undefined
             && source.backendSeq===current.reviewedSeq+1 && !source.conflict
@@ -502,6 +602,8 @@ export class Receiver {
         ? source.unpublishedGrant : undefined
       const policy=Object.freeze({...current,haneoka_unpublished:!!unpublishedGrant})
       const plan = await this.client.submit(input, source.backendSeq, policy, unpublishedGrant)
+      if (policy.natural_query==='model' && (plan.status==='preparing' || plan.status==='prepared'))
+        this.rememberQuoteSource(input,source,true)
       const job: Job = { input, plan, unpublishedGrant, promise: Promise.resolve(), session:canonical, permissionAttempts:new Set() }
       this.jobs.set(input.requestId, job)
       flight.accepted = true

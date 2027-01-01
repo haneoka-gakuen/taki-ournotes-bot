@@ -11,6 +11,8 @@ from .backend_sources import TRANSPORT_PROTOCOL
 PROTOCOL = TRANSPORT_PROTOCOL
 CAPABILITY = 'qq-query-chat-v6'
 WINDOW = 298.0
+IMAGE_ISSUES = {'too_large':'image_too_large', 'too_many':'image_count_exceeded',
+                'unsupported':'image_unsupported_type'}
 
 
 class ProtocolError(Exception):
@@ -65,33 +67,42 @@ class Request:
     proactive_id: str = ''
     quote_hint: str | None = None
     quoted_attachments: tuple = field(default=(), repr=False)
+    image_issue: str | None = None
+    refresh_attachments: tuple = field(default=(), repr=False)
 
     @classmethod
     def parse(cls, value, instance_id, app_id, now, *, reference_profiles=()):
         fields = set(cls.__dataclass_fields__)
-        optional={'sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments'}
+        optional={'sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments',
+                  'image_issue','refresh_attachments'}
         require(isinstance(value,dict) and fields-optional | {'protocol'}<=set(value)<=fields | {'protocol'},'request_shape')
         if 'quote_hint' in value:
             require(value['quote_hint'] in ('image','unknown'),'quote_hint')
+        if 'image_issue' in value:
+            require(isinstance(value['image_issue'],str) and value['image_issue'] in IMAGE_ISSUES,'image_issue')
         value={**value,'quoted_text':value.get('quoted_text',''),'sender_name':value.get('sender_name',''),
-               'proactive_id':value.get('proactive_id',''),'quote_hint':value.get('quote_hint')}
+               'proactive_id':value.get('proactive_id',''),'quote_hint':value.get('quote_hint'),
+               'image_issue':value.get('image_issue')}
         try:
             value['attachments']=parse_attachments(value.get('attachments'))
             value['quoted_attachments']=parse_attachments(value.get('quoted_attachments'))
+            if 'refresh_attachments' in value:require(value['refresh_attachments'],'refresh_image_admission')
+            value['refresh_attachments']=parse_attachments(value.get('refresh_attachments'))
         except ImageError as exc:raise ProtocolError(exc.code) from None
         require(isinstance(value['quoted_text'],str) and len(value['quoted_text'].encode())<=4096
                 and not any(ord(c)<32 and c not in '\n\r\t' or ord(c)==127 for c in value['quoted_text']),'quoted_text')
         require(value['sender_name']=='' or identity(value['sender_name']),'sender_name')
         require_protocol(value['protocol'])
         require(value['instance_id'] == instance_id and value['app_id'] == app_id, 'instance_mismatch', 403)
-        for key in fields - {'timestamp_ms', 'body', 'ingress_seq', 'policy', 'reference', 'interaction','sender_name','attachments','proactive_id','quoted_text','quote_hint','quoted_attachments'}:
+        for key in fields - optional - {'timestamp_ms', 'body', 'ingress_seq', 'policy', 'reference', 'interaction'}:
             require(identity(value[key]), 'invalid_identity')
         require(value['platform'] == 'qq' and value['kind'] in ('group', 'c2c'), 'conversation_kind')
         require(value['kind'] != 'c2c' or value['conversation_id'] == value['user_id'], 'c2c_identity')
         require(value['capability'] == CAPABILITY, 'capability_profile', 409)
         require(type(value['timestamp_ms']) is int and 0 <= value['timestamp_ms'] < 10**14, 'message_time')
         require(type(value['ingress_seq']) is int and 0 < value['ingress_seq'] < 2**53, 'ingress_seq')
-        require(isinstance(value['body'],str) and len(value['body'].encode())<=16384 and (value['body'] or value['attachments']),'body_size')
+        require(isinstance(value['body'],str) and len(value['body'].encode())<=16384
+                and (value['body'] or value['attachments'] or value['image_issue']),'body_size')
         require(value['trigger'] in ('command','ask','quoted_reply','button','observation','proactive'), 'trigger')
         if value['trigger']=='proactive':
             import re
@@ -121,12 +132,25 @@ class Request:
         if value['quoted_attachments']:
             require(value['quote_hint']=='image' and ref is None and value['trigger']=='command'
                     and policy['natural_query']=='model','quoted_image_admission')
+        if value['refresh_attachments']:
+            require(value['quote_hint']=='image' and value['trigger']=='quoted_reply'
+                    and ref['adapter_profile_version']=='qq-msg-idx-v1' and policy['natural_query']=='model'
+                    and not value['quoted_attachments'] and not value['image_issue'],'refresh_image_admission')
+        if value['image_issue']:
+            require(not (value['attachments'] or value['quoted_attachments'] or ref)
+                    and policy['natural_query']=='model' and (value['trigger']=='command'
+                        or value['trigger']=='observation' and not (value['body'] or value['quoted_text']
+                            or value['quote_hint'] or value['sender_name'])),'image_issue_admission')
         require(all(type(policy[k]) is int and 0 <= policy[k] < 2**53 for k in ('global_revision','group_revision')), 'policy_revision')
         expected = digest([instance_id, app_id, 'qq', value['kind'], value['conversation_id'], value['user_id'], value['message_id']]
                           +([value['proactive_id']] if value['trigger']=='proactive' else []))
         require(value['request_id'] == expected, 'request_identity')
         # Age is checked after dedupe by the coordinator, so retries can read expired facts.
         return cls(**{key: value[key] for key in fields - {'policy'}}, policy=ExecutionPolicy(**policy))
+
+    @property
+    def image_error(self):
+        return IMAGE_ISSUES.get(self.image_issue)
 
     @property
     def catalog_grant(self):
@@ -143,8 +167,8 @@ class Request:
             payload['policy'].pop('haneoka_unpublished')
         return digest({key: value for key, value in payload.items()
                        if key not in ('gateway_epoch', 'ingress_seq')
-                       and (key != 'quote_hint' or value is not None)
-                       and (key != 'quoted_attachments' or value)})
+                       and (key not in ('quote_hint','image_issue') or value is not None)
+                       and (key not in ('quoted_attachments','refresh_attachments') or value)})
 
     @property
     def context_id(self):

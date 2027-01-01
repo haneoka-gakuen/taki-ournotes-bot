@@ -1367,6 +1367,41 @@ class CombinedPointsTests(unittest.TestCase):
             self.assertEqual(board.lines[0].observed, NOW-300000)
             self.assertNotIn(NOW, dict(board.lines[0].samples))
 
+    def test_pt_hourly_archive_allows_jitter_but_requires_a_full_continuous_day(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.point_forecasting import HOUR, forecasts
+
+        # One observation in each clock hour, alternating 45 and 75 minute gaps.
+        samples = [(-i*HOUR + (i % 2)*900_000, 19999-300*i) for i in range(1, 25)]
+        self.point_history({
+            1: samples,
+            2: samples[:11] + samples[12:],
+            3: samples[:11] + [(-12*HOUR, None)] + samples[12:],
+            10: samples[:11] + [(-12*HOUR, 1)] + samples[12:],
+            100: samples[:-1] + [(-24*HOUR+1, 12799)],
+            1000: [(t, 19000) for t, _ in samples],
+        })
+        self.current = replace(self.current, start_ms=NOW-48*HOUR)
+        answer = resolve_command('/查榜线 PT 多档 T1 T2 T3 T10 T100 T1000', self.repo).cutoff
+        lines = answer.point_board.lines
+        self.assertEqual([line.forecast for line in lines], [20599, None, None, None, None, None])
+        self.assertIn('预计终榜约 20,599 PT', answer.text)
+        self.assertEqual(list(forecasts(lines[0].samples, self.current.start_ms, self.current.end_ms)), [])
+
+    def test_pt_short_experiment_does_not_disable_public_hourly_forecasts(self):
+        from dataclasses import replace
+        from ournotes_bot.domain.point_forecasting import HOUR
+        from ournotes_bot.sources.point_experiment import PointExperiment
+
+        self.point_history({1: [(-i*HOUR + (i % 2)*900_000, 19999-300*i) for i in range(1, 25)]})
+        self.current = replace(self.current, start_ms=NOW-48*HOUR)
+        with tempfile.TemporaryDirectory() as root:
+            store = self.repo.point_experiment = PointExperiment(Path(root)/'pt.db', clock=self.clock)
+            self.assertTrue(store.bind(self.current))
+            store.record(self.current, {1: (NOW-300_000, 19950)})
+            line, = resolve_command('/查榜线 PT 单档 T1', self.repo).cutoff.point_board.lines
+            self.assertEqual((line.gain, line.forecast), (7200, 20599))
+
     def test_pt_two_recent_local_points_do_not_hide_hourly_history(self):
         self.point_history({1: [(-1800000, 19000), (-3600000, 18000)]})
         fetch = self.repo.public_queries.fetch = Mock(wraps=self.repo.public_queries.fetch)

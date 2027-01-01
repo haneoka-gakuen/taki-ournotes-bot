@@ -1,5 +1,5 @@
 // L3: bounded authenticated loopback wire client; no business parsing or QQ credentials.
-import type { Inbound } from './ingress'
+import { quoteReferenceProfile, type Inbound } from './ingress'
 import type { Attempt, DeliveryEvents, Outcome } from './delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Telemetry, Span } from './telemetry'
@@ -144,6 +144,12 @@ export class BackendClient implements DeliveryEvents {
     const command = trigger==='command' || trigger==='ask'
     const quotedRegion = trigger==='quoted_reply' && input.reference
       && this.readiness?.execution_profile==='personal-v1' && this.readiness.features.includes('chat_quote_region_v1')
+    const supplement = trigger==='observation' && input.kind==='group' && !input.body && !input.senderName
+      && !input.quoteHint && !input.quotedText && !input.quotedAttachments && !input.refreshAttachments
+    if (input.imageIssue && (trigger!=='command' && !supplement || input.attachments?.length || input.reference
+        || policy.natural_query!=='model' || this.readiness?.execution_profile!=='personal-v1'
+        || !this.readiness.features.includes(supplement?'chat_image_supplement_issue_v1':'chat_image_issue_v1')))
+      throw new BackendError('image_admission')
     const request = { protocol, request_id: input.requestId, instance_id: input.instanceId,
       app_id: input.appId, platform: input.platform, kind: input.kind, conversation_id: input.conversationId,
       user_id: input.userId, message_id: input.messageId, timestamp_ms: input.timestampMs, body: input.body,
@@ -152,6 +158,7 @@ export class BackendClient implements DeliveryEvents {
         && this.readiness.features.includes('chat_quote_hint_v1') ? {quote_hint:input.quoteHint} : {}),
       ...(input.senderName===undefined ? {} : {sender_name:input.senderName}),
       ...(input.attachments===undefined ? {} : {attachments:input.attachments}),
+      ...(input.imageIssue ? {image_issue:input.imageIssue} : {}),
       ...(input.proactiveId===undefined ? {} : {proactive_id:input.proactiveId}),
       capability, gateway_epoch: this.epoch, ingress_seq: seq, policy:{
         epoch:policy.epoch,global_revision:policy.global_revision,group_revision:policy.group_revision,
@@ -165,6 +172,15 @@ export class BackendClient implements DeliveryEvents {
         && this.readiness.features.includes('chat_quote_images_v1') && request.quote_hint==='image') {
       const withQuote={...request,quoted_attachments:input.quotedAttachments}
       if (Buffer.byteLength(JSON.stringify(withQuote))<=32768) return withQuote
+    }
+    if (input.refreshAttachments?.length && input.quotedIndex && request.trigger==='quoted_reply'
+        && request.reference?.adapter_profile_version===quoteReferenceProfile
+        && request.reference.message_id===input.verifiedQuoteSourceId && request.quote_hint==='image'
+        && policy.natural_query==='model' && this.readiness?.execution_profile==='personal-v1'
+        && this.readiness.reference_profiles.includes(quoteReferenceProfile)
+        && this.readiness.features.includes('chat_quote_refresh_v1')) {
+      const refreshed={...request,refresh_attachments:input.refreshAttachments}
+      if (Buffer.byteLength(JSON.stringify(refreshed))<=32768) return refreshed
     }
     return request
   }

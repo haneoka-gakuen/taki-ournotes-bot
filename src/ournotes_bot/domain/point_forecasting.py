@@ -123,7 +123,14 @@ class _Validation:
         return Forecast(now, values, self.selected, errors, len(rows))
 
 
-def forecasts(pairs, start, end):
+def observation_gap(previous, at, *, hourly_archive):
+    """Public archives retain one real observation per clock hour. Raw polls do not."""
+    if hourly_archive:
+        return at // HOUR - previous // HOUR > 1
+    return at - previous > HOUR
+
+
+def forecasts(pairs, start, end, *, hourly_archive=False):
     """Yield hourly snapshots and the latest one, with no future data in the fit."""
     series = _Series(start, end)
     validation = _Validation()
@@ -132,7 +139,8 @@ def forecasts(pairs, start, end):
         if at < start or at >= end:
             continue
         if score is None or (series.times and
-                             (at-series.times[-1] > HOUR or score < series.points[-1])):
+                             (observation_gap(series.times[-1], at, hourly_archive=hourly_archive)
+                              or score < series.points[-1])):
             series = _Series(start, end)
             validation = _Validation()
             next_anchor = at

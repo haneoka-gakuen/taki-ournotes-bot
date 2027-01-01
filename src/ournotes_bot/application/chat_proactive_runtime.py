@@ -387,6 +387,18 @@ class ProactiveChat:
             scope=self.scope(request);settings=self.settings(request.conversation_id)
             reply_to = request.reference['message_id'] if request.reference else None
             if not self.agent.store.source_valid(request.scope,request.message_id,request.timestamp_ms):return False
+            active=next((work for work in reversed(tuple(self.agent.runtime.backend.works.values()))
+                if work.active and work.chat and work.proactive is None and work.request.scope==request.scope
+                and work.request.user_id==request.user_id and work.request.gateway_epoch==request.gateway_epoch
+                and work.request.ingress_seq<request.ingress_seq),None)
+            if request.image_issue:
+                # A rejected supplement can only fail an already addressed turn. Never start a follow-up.
+                if (active and settings['followup_enabled'] and self.platform_allowed(request)
+                        and active.request.message_id!=request.message_id
+                        and active.request.timestamp_ms<=request.timestamp_ms
+                        and time.monotonic()<min(active.chat_coalesce_until,active.chat_coalesce_deadline)):
+                    active.chat_addition_image_error=request.image_error
+                return False
             owner=self.continuation_owner(scope)
             self.followups.observe(scope,request.user_id,request.message_id,request.timestamp_ms,request.ingress_seq,request.gateway_epoch)
             if owner is not None and owner!=request.user_id:
@@ -399,10 +411,6 @@ class ProactiveChat:
                         self.agent.runtime.backend.finish(work,'aborted',reason='continuation_replaced')
             if replies.recognizes_message(request.body):
                 self.followups.clear(scope,request.user_id);self.controller.cancel(scope);return False
-            active=next((work for work in reversed(tuple(self.agent.runtime.backend.works.values()))
-                if work.active and work.chat and work.proactive is None and work.request.scope==request.scope
-                and work.request.user_id==request.user_id and work.request.gateway_epoch==request.gateway_epoch
-                and work.request.ingress_seq<request.ingress_seq),None)
             if active and self.platform_allowed(request):
                 if re.fullmatch(r'(?:不用了|先这样|先不查了|停止|结束|算了)[。！!~～\s]*',request.body.strip()):
                     self.agent.runtime.backend.finish(active,'aborted',reason='conversation_ended')
@@ -483,6 +491,9 @@ class ProactiveChat:
 
     def gateway_observation(self, request):
         """Replay the last response when an HTTP retry repeats the same ingress."""
+        if request.image_issue:
+            self.observe(request)
+            return False, 0, False
         scope = self.scope(request)
         identity = request.content_digest
         previous = self.observation_responses.get(scope)

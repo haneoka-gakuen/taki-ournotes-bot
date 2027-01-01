@@ -296,7 +296,8 @@ def read_points(event, request, client, deadline, *, experiment=None, chart=Fals
     def line_for(row):
         p = row.position
         line = summarize(p, row.ap, row.observed_ms, history[p], event.end_ms,
-                         live=live, start=event.start_ms, recorded=recorded.get(p))
+                         live=live, start=event.start_ms, recorded=recorded.get(p),
+                         hourly_archive=bool(public[p]))
         if observed[p] == history[p]:
             return line
         measured = summarize(p, row.ap, row.observed_ms, observed[p], event.end_ms,

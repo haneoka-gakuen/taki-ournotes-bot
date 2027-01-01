@@ -193,9 +193,12 @@ class SupportDataTests(unittest.TestCase):
         output = execute(TOOLS["member_card_search"], {"skill_query": "得分提升", "skill_kind": "live"},
                          "哪些成员卡的技能效果包含得分提升并且是Live技能", self.repo)
         self.assertIn("我们现在就在这里", output.texts[0])
-        unsupported = execute(TOOLS["member_card_search"], {"skill_query": "得分提升"},
-                              "哪些成员卡有加分效果", self.repo)
-        self.assertIsNone(unsupported.results[0])
+        from ournotes_bot.application.chat_native_tools import can_illustrate
+        tool, args, question = TOOLS["member_card_search"], {"skill_query": "得分提升"}, "哪些成员卡有加分效果"
+        inferred = execute(tool, args, question, self.repo)
+        self.assertEqual([row.id for row in inferred.results[0].cards], [1])
+        self.assertEqual(inferred.evidence()["scope"], "exploration")
+        self.assertFalse(can_illustrate(tool, args, question, inferred))
         output = execute(TOOLS["support_card_search"], {"query": "高松灯"}, "帮我找高松灯相关的支援内容", self.repo)
         self.assertIn("并肩前行", output.texts[0])
 

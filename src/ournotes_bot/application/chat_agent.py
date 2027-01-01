@@ -17,7 +17,7 @@ from functools import partial
 from urllib.parse import urlsplit, unquote, parse_qsl
 
 from ..config import runtime_data_dir
-from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
+from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, REGION_RULE, TurnBudget, turn_defaults, COMMUNITY_TERMS
 from ..domain.chat_memory import SCOPE_FIELDS, message_id, search_terms
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError, KnowledgeScope
@@ -2798,7 +2798,7 @@ class ChatAgent:
                     '仅assistant历史代表已送达原话，不证明事实。普通交流不要求检索；'
                     '具体游戏事实依据工具和审核资料，不编来源或把群友说法当事实。'
                     '工具只读；不代操作账号、配队、预测或给未经审核的逐段打法。'
-                    '未提供的能力不假装使用。\n'+COMMUNITY_TERMS+band_alias_reference())
+                    '未提供的能力不假装使用。'+REGION_RULE+'\n'+COMMUNITY_TERMS+band_alias_reference())
             if not light:prompt+='\n'+SOURCE_SEMANTICS
             if persona:prompt+='\n人工批准人格档案：\n'+voice_prompt
             if scope_note:prompt+='\n'+scope_note

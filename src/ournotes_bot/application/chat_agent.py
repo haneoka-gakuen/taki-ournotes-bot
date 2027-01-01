@@ -1367,7 +1367,7 @@ class ChatAgent:
         except ImageError:return False
 
     async def image_messages(self,work,history,deadline,*,quote_preview='',defer_on_missing_quote=False,
-                             selection='',independent=False):
+                             selection=''):
         request=work.request;scope=self.image_scope(request);references=[]
         image_deadline=deadline-self.turn_timing(work)[1]
         quoted_id=(request.reference['message_id'] if request.reference and not work.missing_anchor
@@ -1429,7 +1429,7 @@ class ChatAgent:
                 except ImageError as exc:
                     self.proactive.trace(work,'image',automatic=automatic,loaded_images=0,status=exc.code)
                     if (exc.code in ('image_not_available','image_invalid_content') and
-                            (independent or quote_preview or len(references)>1) and ref.message_id==quoted_id
+                            (selection=='quoted' or quote_preview or len(references)>1) and ref.message_id==quoted_id
                             and ref.message_id!=request.message_id
                             and ref.message_id not in work.chat_addition_images):
                         require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
@@ -2486,7 +2486,7 @@ class ChatAgent:
             # Resolve a verified quote before routing an independent second question.
             # Missing metadata and a failed download must take the same path.
             if added_question and not image_missing:
-                staged_images, _ = await self.image_messages(work, [], deadline, selection='quoted', independent=True)
+                staged_images, _ = await self.image_messages(work, [], deadline, selection='quoted')
                 quote_images = next((m for m in staged_images if m.get('images')), None)
                 image_missing = not quote_images
             if image_missing and added_question:

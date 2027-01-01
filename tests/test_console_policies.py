@@ -13855,6 +13855,27 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.event(plan,'intent')
         self.event(plan,'ack')
 
+    async def test_failed_selected_quote_requests_original_and_never_reads_current(self):
+        from ournotes_bot.domain.chat_images import ImageError, parse_attachments
+        agent=self.backend.model_runtime.agent
+        self.backend.reference_profiles=frozenset({'qq-msg-idx-v1'})
+        self.reference=dict(message_id='original',adapter_profile_version='qq-msg-idx-v1')
+        scope=json.dumps(Request_scope(),sort_keys=True,separators=(',',':'))
+        old=parse_attachments([dict(self.attachments[0],id='quoted')])
+        agent.images.remember(scope,'original','u2',int(self.now*1000)-500,old)
+        loader=agent.image_loader.load_many
+        loader.side_effect=ImageError('image_not_available')
+        raw=dict(self.request('native1',1),quote_hint='image')
+        with patch.object(self,'request',return_value=raw):
+            plan,attempts=await self.prepare_native('taki 翻译引用的图片')
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'quote_unavailable')
+        self.assertIn('原图',plan['parts'][0]['text'])
+        loader.assert_awaited_once()
+        self.assertEqual(loader.await_args.args[0],old)
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
     async def test_failed_download_keeps_only_the_independent_question(self):
         from ournotes_bot.domain.chat_images import ImageError, parse_attachments
         agent=self.backend.model_runtime.agent

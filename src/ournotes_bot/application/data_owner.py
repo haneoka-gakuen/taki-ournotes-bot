@@ -7,7 +7,7 @@ from ..config import runtime_data_dir
 class DataOwner:
     def __init__(self, settings):
         paths = {settings.cache_file.parent.resolve(), runtime_data_dir().resolve()}
-        for field in ('ai_quota_file', 'ai_metrics_file', 'cutoff_history_file', 'moenotes_open_history_file'):
+        for field in ('cutoff_history_file', 'moenotes_open_history_file'):
             value = getattr(settings, field)
             if value:
                 paths.add(Path(value).resolve().parent)

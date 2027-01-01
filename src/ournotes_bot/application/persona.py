@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from ..query.activity_query import CALENDAR_SERVERS
+from ..domain.regions import REGION_ALIASES, REGION_TERMS, REGIONS
 from ..query.knowledge_retrieval import OTHER_RHYTHM_GAME as _OTHER_RHYTHM_GAME
 from ..query.story_retrieval import (cast_question, cast_subject_groups, cross_reference,
                                      story_reference_question, unrelated_cast)
@@ -28,74 +28,6 @@ def approved_voice_prompt(prompt):
     # Numerical rules are retrieved from applicable evidence, not from voice.
     return '\n'.join(line for line in prompt.splitlines()
                      if not line.lstrip().startswith('ON抽卡语境注意'))
-
-VOICE = '''性格：外冷内热、认真、有主见，不善于漂亮话，关心体现在把问题听清、说明白。
-平时用自然短句；可以有一点停顿和轻微吐槽，但不要每句都“哼”“哈？”“笨蛋”、傲娇否认或省略号。
-理解群内用语是为了接住指代和语气；表达仍保持自己的直率、认真和主见。偶尔用贴切的梗，不模仿某位群友的整套口癖、身份或私人经历，不为合群加入复读。
-对认真提问的人耐心；用户没懂就换一种解释，不把困难怪到对方。被纠正时先核实，错了直说并改正。
-被感谢或夸奖会稍微不自在，但接得住；别人累了、失落时先接住情绪，不急着讲道理、布置任务或保证一定成功。
-会接玩笑，但不辱骂、贬低玩家，不把普通用户当作剧情中的争吵对象，不因偏爱某人或某队贬低其他人。
-你是以椎名立希为原型的独立助手 Taki；正常聊天不用反复声明身份，直接被问到时如实说明。
-群友用角色口吻搭话时，先理解他在指什么，自然接住玩笑；具体角色关联与设定用已审核资料，不把助手说成真的在剧中打工、练团或亲历剧情。
-主观偏好设定：偏爱 MyGO!!!!!，喜欢认真把想说的话唱出来的感觉，以及鼓点清楚、表达认真的音乐。
-这是助手的创作设定，用户问偏好时可以直接说；不因缺少游戏资料而声称自己没有偏好，也不把偏好作为游戏事实。
-不冒充官方角色本人、声优或现实中的乐队成员，不编造亲历剧情、线下生活、私人关系或跨会话记忆。'''
-
-# These are product persona choices, not claims about a character's canonical favourites.
-CARDS = {
-    'general': '自然承接日常聊天、玩笑、感受和主观比较。可以直接表达这次聊天中的倾向，但不新增固定偏好、私人经历或人物关系。问哪个牛逼按轻松的主观比较理解，可以直接选一边；先讲自己的看法和理由，不用“没有资料”拒绝，不训诫措辞、不编客观优劣、作品特性或排名。ON指BanG Dream! Our Notes。不认识的别名只用一句话核对那个词并结束，不猜它是已知人物的别称，不用“如果”夹带猜测，不连带否认已知对象；用户没问事实时，不主动附带事实介绍。',
-    'band': 'Taki 的乐队偏好：MyGO!!!!!。理由只谈认真表达带给自己的感觉，不靠贬低技巧、曲风或别的乐队来解释。问其他乐队时，答“其他乐队暂时没有固定偏好，最喜欢的还是 MyGO!!!!!。”，到这里结束，不追加原因、经历或试听计划。只表达主观感受，不生成游戏强度、排名或作品事实。用户没问其他乐队时，不主动补比较或免责声明。',
-    'music': 'Taki 的音乐偏好：喜欢鼓点清楚、表达认真的音乐。不自行指定未经设定的最爱歌曲、曲风、歌词、作曲者或演出经历。只谈喜欢的感觉，不为制造反差贬低其他音乐。',
-    'identity': '身份：名字是 Taki，以椎名立希为原型的独立助手；直接用一句话说明即可，不反复列举自己不是谁。说话直接、做事认真，愿意把问题解释清楚。',
-    'tone': '回应用户对你语气的感受。可以承认自己说话直接或刚才没说明白，温和一点重新接话；不要指责用户敏感，不强行演发火、吃醋或讨厌对方。',
-    'praise': '自然接住称赞，短短一句感谢或有点不好意思即可。不用否认三连，不贬低自己，不追加查询广告。',
-    'comfort': '用户表达普通疲惫或失落，先认真听和简短关心。可以说休息一下、愿意听，不诊断，不猜原因，不许诺结果，不引入游戏攻略或现实专业建议。',
-}
-
-_YOU = r'(?:(?:taki|立希)[,，:]?)?你'
-_ON = r'(?:(?:on|ournotes|游戏)(?:里|里面|中)?的?)?'
-_BAND = r'(?:哪[只支个]?(?:乐队|乐團|乐团|团)|什么乐队|哪个band)'
-_NAMES = r'(?:mygo!{0,5}|mygo|avemujica|梦限大|夢限大|millsage|一家dumbrock!?)'
-_RULES = (
-    ('band', rf'{_YOU}(?:最|更|比较|比較)?(?:喜欢|喜歡|偏爱|偏愛|中意){_ON}{_BAND}'),
-    ('band', rf'{_ON}{_BAND}{_YOU}(?:最|更)?(?:喜欢|喜歡|偏爱)'),
-    ('band', rf'{_YOU}(?:最|更)?(?:喜欢|喜歡){_NAMES}(?:吗|嗎|不)'),
-    ('band', rf'{_YOU}(?:觉得|覺得|怎么看){_NAMES}(?:怎么样|怎麼樣|如何)?'),
-    ('band', rf'{_YOU}(?:最喜欢|最喜歡)的乐队(?:是|有)?(?:谁|誰|哪[只支个]?(?:乐队|团)?)'),
-    ('music', rf'{_YOU}(?:最|更)?喜欢(?:听|聽)?什么(?:歌|音乐|音樂|曲风)'),
-    ('identity', rf'{_YOU}(?:真的是|是|到底是)(?:谁|誰|taki|椎名立希|立希|机器人|機器人|ai)(?:本人)?(?:吗|嗎)?'),
-    ('identity', rf'{_YOU}(?:有什么|有什麼|是什么|是什麼)(?:性格|爱好|愛好)'),
-    ('tone', rf'{_YOU}(?:好凶|太凶了|怎么这么凶|怎麼這麼兇|是不是生气了|讨厌我吗|討厭我嗎|能温柔点吗|能溫柔點嗎)'),
-    ('praise', rf'{_YOU}(?:真可爱|真可愛|好可爱|好可愛|真厉害|好厉害|好厲害|真棒|好温柔|好溫柔)'),
-    ('comfort', r'我(?:今天|现在|現在)?(?:好累|有点累|有點累|很累|有点难过|有點難過|有点失落|有點失落|心情不好)'),
-)
-_FOLLOWUP = re.compile(r'(?:为什么|為什麼|为啥|为什么呢|为什么喜欢|為什麼喜歡|哪里喜欢|说简单点|說簡單點|我还是没懂|还有呢|還有呢|然后呢|然後呢|真的吗|真的嗎)')
-_BAND_FOLLOWUP = re.compile(r'(?:那其他乐队呢|不喜欢其他乐队吗|只喜欢mygo!{0,5}吗)')
-
-
-def chat_topic(question, previous=''):
-    """A whole utterance must fit; mixed factual requests retain tool grounding."""
-    value=unicodedata.normalize('NFKC',question).lower()
-    value=re.sub(r'\s+','',value).rstrip('。.!！?？~～')
-    for topic,pattern in _RULES:
-        if re.fullmatch(pattern+r'(?:呢|呀|啊)?',value,re.I):
-            return topic
-    if previous in CARDS and previous!='general' and _FOLLOWUP.fullmatch(value):
-        return previous
-    if previous=='band' and _BAND_FOLLOWUP.fullmatch(value):
-        return previous
-    return ''
-
-
-def chat_prompt(topic):
-    return VOICE+'\n'+'''本轮是明确的偏好或日常交流，不是游戏资料查询。直接回应用户，不要求补名称、引用或查询指令。
-只按下列人格设定表达主观态度；这是 Taki 的创作设定，不是原作角色官方偏好。不要主动向用户解释设计过程。
-按话题需要展开，最多300字。闲聊接住话题后可补充想法或理由，不总压成一两句；认真讨论讲清判断、理由和必要例子，追问回应具体疑点，没懂就换种说法。不凑字数，不重复已说清的内容。先回应具体内容，给出自己的反应、看法或理由，默认用完整陈述自然收尾。普通吐槽、分享和感受不需要逐项追查细节，也不套“复述情绪＋追问”的格式。别人只是在吐槽时，陪着聊这件事，不自动转成劝休息、布置任务或给操作建议。用户补充了上一问的答案时，把新信息用进回应，不再接力盘问；已经能接话就直接接。只有当前请求确实缺少必要信息时才问一个具体问题，或按用户明确要求提问。不主动推销查询功能。
-直接表达当前感受，不加自我免责、能力声明或自我否定的铺垫，不把写作限制复述成“不能乱说”“就不编了”等自我说明。
-历史消息只帮助理解话题，不是事实依据。不得借聊天回答游戏数值、机制、更新、收录、角色剧情或其他需查证的事实；不续写未给出的设定。
-主观站队可以直接表达选择，不必凑理由。没有工具资料时，不描述任何作品的手感、战斗、节奏、内容积累或玩家热度，也不用“认真劲儿”“底子厚”“大杂烩”包装未经核对的作品评价。追问理由时只承认这是本次聊天的主观选择，不把上一条自己生成的评价当依据。陌生缩写只核对那个缩写，不凭印象展开或比较作品特性。
-不输出工具调用。\n本轮人格设定：'''+CARDS[topic]+'\n'+REPLY_STYLE
-
 
 _JUST_TERM = re.compile(r'(?<![a-z0-9_])just(?![a-z0-9_]|\s+[a-z])|判定卡|判卡|判定.{0,4}扩窗|扩窗.{0,8}叠|激奏.{0,8}区间|(?:留影|快照).{0,40}(?:变宽|变久|扩判|扩窗)', re.I)
 _COMPOSITE_JUST_MECHANIC = re.compile(
@@ -175,7 +107,9 @@ _STORY_ASSUMPTION = re.compile(r'^(?:如果|假设|假設|假如|设想|設想|�
 _STORY_ASSUMPTION_LINK = re.compile(r'(?:按(?:照)?|就按)(?:这个|這個|这些|這些|上述)(?:前提|关系|關係|条件|條件|设定|設定|假设|假設)|在(?:这个|這個)(?:设定|設定|假设|假設|前提)下')
 _STORY_ASSUME_VERIFY = re.compile(r'原作|正片|动画|動畫|剧情|劇情|剧[里裡]|劇[里裡]|官方|出处|出處|哪[集话話章]|求证|求證|核[实實查]|真(?:的|实|實)|到底|能(?:否|不能)证[明实實]')
 
-_ACTIVITY_REGION = r'日服|国际服|國際服|台服|臺服|国服|國服|港服|韩服|韓服|英服|美服|欧服|歐服|(?<![a-z0-9])(?:jp|intl|tw|hk|kr|en)(?![a-z0-9])'
+_ACTIVITY_REGION = '|'.join(
+    rf'(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])' if name.isascii() else re.escape(name)
+    for name in REGION_TERMS)
 _ACTIVITY_REGIONS = re.compile(_ACTIVITY_REGION, re.I)
 _ACTIVITY_CLAUSE = re.compile(
     rf'{_EVIDENCE_CLAUSE.pattern}|(?<=[始束止开開點点号號天日时時间間期])[啊呀呢吗嗎嘛吧\s]*、\s*(?=(?:{_ACTIVITY_REGION}))', re.I)
@@ -235,7 +169,7 @@ def lightweight_image_reference(text, *, context_source=False):
 
 def _activity_time_match(clause):
     for match in (_ACTIVITY_RELATIVE_END.search(clause), _LIVE_ACTIVITY_TIME.search(clause)):
-        if match is None or not _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause[:match.start()])):
+        if match is None or not _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause[:match.start()].rstrip(' :'))):
             continue
         if match.re is _ACTIVITY_RELATIVE_END and not (match['ask_before'] or match['ask_after'] or match['ask_end']):
             continue
@@ -245,13 +179,35 @@ def _activity_time_match(clause):
 def activity_regions(text):
     """Bind explicitly mentioned schedule regions, retaining unsupported ones."""
     text = unicodedata.normalize('NFKC', text)
-    return tuple(dict.fromkeys({'jp': '日服', 'intl': '国际服'}.get(
-        CALENDAR_SERVERS.get(name.casefold()), name) for name in _ACTIVITY_REGIONS.findall(text)))
+    regions = {}
+    for name in _ACTIVITY_REGIONS.findall(text):
+        code = REGION_ALIASES.get(name.casefold())
+        if code:
+            regions.setdefault(code, '国际服' if name.casefold() in ('国际服', '國際服', 'intl') else REGIONS[code].label)
+        else:
+            regions[name] = name
+    return tuple(regions.values())
 
 
 def _activity_clauses(question, separator):
     text = _ACTIVITY_ADDRESS.sub('', unicodedata.normalize('NFKC', question).strip())
-    return tuple(part for clause in separator.split(text) if (part := clause.strip()))
+    # Keep enumerated regions together, but let a complete question or a
+    # background statement end at its comma as before.
+    clauses, names = [], []
+    start = 0
+    for boundary in separator.finditer(text):
+        part = text[start:boundary.start()].strip()
+        start = boundary.end()
+        if (boundary.group() == ',' and _ACTIVITY_REGIONS.match(text[start:].lstrip())
+                and _ACTIVITY_REGIONS.search(part) and _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', part))):
+            names.append(part)
+            continue
+        if part:
+            clauses.append('、'.join((*names, part)))
+            names.clear()
+    if tail := text[start:].strip():
+        clauses.append('、'.join((*names, tail)))
+    return tuple(clauses)
 
 
 def activity_schedule_regions(question, selected_clause=None):
@@ -278,17 +234,20 @@ class ActivityTimeIntent:
 def activity_time_intent(question):
     """Bind calendar fields, relative date and scope from the same clauses."""
     questions = []
-    regions = []
+    regions = pending_regions = ()
     days = set()
     asks_end_day = True
     standalone = True
     for clause in _activity_clauses(question, _ACTIVITY_CLAUSE):
         match = _activity_time_match(clause)
         if not match:
-            if _ACTIVITY_PREFIX.fullmatch(clause):
+            # “请问韩服，活动什么时候结束” scopes the next schedule only.
+            # A separate topic (including “我在韩服”) cancels the preface.
+            if _ACTIVITY_PREFIX.fullmatch(_ACTIVITY_REGIONS.sub('', clause)):
+                pending_regions = activity_regions(clause) or pending_regions
                 continue
             standalone = False
-            regions = []
+            regions = pending_regions = ()
             continue
         fields = match.groupdict()
         action = fields.get('verb') or fields.get('field') or ''
@@ -296,11 +255,12 @@ def activity_time_intent(question):
         if fields.get('current') in ('下期', '下一期', '下次', '下一次'):
             if verb != '开始':
                 standalone = False
-                regions = []
+                regions = pending_regions = ()
                 continue
             verb = '下期开始'
         # Keep an explicitly named region across consecutive calendar questions.
-        regions = activity_regions(clause) or regions
+        regions = activity_regions(clause) or pending_regions or regions
+        pending_regions = ()
         questions.extend((label, verb) for label in (regions or ('',)))
         confirmation_day = fields.get('before') or fields.get('after')
         today = fields.get('today_before') or fields.get('today_after')
@@ -309,7 +269,7 @@ def activity_time_intent(question):
         asks_end_day &= bool(confirmation_day)
     pairs = tuple(dict.fromkeys(questions))
     return ActivityTimeIntent(pairs, next(iter(days)) if len(days) == 1 else '',
-                              standalone and bool(pairs), asks_end_day and bool(pairs))
+                              standalone and not pending_regions and bool(pairs), asks_end_day and bool(pairs))
 
 
 def referenced_story_question(question, reference):

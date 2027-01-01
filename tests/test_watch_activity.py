@@ -339,7 +339,7 @@ class RankingOptionsTests(TestCase):
     def test_no_target_is_a_short_text_example_without_a_source_read(self):
         for key in ('查岗', '稼动', '查睡眠', '查睡觉'):
             with self.subTest(key):
-                reply = prepare_reply('/查激奏榜线 ' + key, object(), None, log_content=False)
+                reply = prepare_reply('/查激奏榜线 ' + key, object(), log_content=False)
                 self.assertFalse(reply.image or reply.pages)
                 for part in ('必填', '名次或玩家 ID', '可选', '赛季', '示例', '/查激奏榜线'):
                     self.assertIn(part, reply.text)
@@ -993,11 +993,11 @@ class WatchActivityTests(TestCase):
             for key, value in sheet.model['sections'][0]['metrics']:
                 self.assertIn(f'{key} {value}', result.text)
             with patch.dict(os.environ, OURNOTES_HTML_SOCKET=''):
-                reply = prepare_reply(command, repo, None)
+                reply = prepare_reply(command, repo)
                 with Image.open(BytesIO(reply.image)) as image:
                     self.assertEqual(image.width, 1680)
                 with patch('ournotes_bot.rendering.watch_pillow.render', side_effect=ValueError):
-                    fallback = prepare_reply(command, repo, None)
+                    fallback = prepare_reply(command, repo)
                 self.assertEqual((fallback.text, fallback.image), (result.text, None))
 
     def test_recent_twenty_signed_pairs_and_separate_complete_log(self):
@@ -1138,8 +1138,8 @@ class WatchActivityTests(TestCase):
             self.assertEqual(sheet.template, 'cutoff-ap-detail')
             self.assertEqual(len(sheet.model['sections'][0]['plot']['paths']), 1)
             with patch.dict(os.environ, {'OURNOTES_HTML_SOCKET': ''}):
-                result = prepare_reply(cmd, repo, None)
+                result = prepare_reply(cmd, repo)
                 with Image.open(BytesIO(result.image)) as image:
                     image.verify()
                 with patch('ournotes_bot.rendering.watch_pillow.render', side_effect=ValueError):
-                    self.assertEqual(prepare_reply(cmd, repo, None).text, answer.text)
+                    self.assertEqual(prepare_reply(cmd, repo).text, answer.text)

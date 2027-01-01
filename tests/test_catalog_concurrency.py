@@ -123,7 +123,7 @@ class CatalogConcurrencyTests(unittest.TestCase):
             self.assertEqual(song.catalog["available_at"], f"2026/01/01 {hour:02}:00")
             for command in (f"/查曲 {code} 100014", f"/查卡 {code} 1", f"/查留影卡 {code} 1"):
                 with patch.object(replies, "render_prepared", side_effect=lambda text, *_: replies.PreparedReply(text)):
-                    answer = replies.prepare_reply(command, self.repo, None, log_content=False)
+                    answer = replies.prepare_reply(command, self.repo, log_content=False)
                 self.assertEqual(answer.business_status, "success")
                 self.assertNotIn("1970-01-01 08:18 UTC+08:00", answer.text)
         self.assertEqual(len(self.catalog_calls), calls)
@@ -143,7 +143,7 @@ class CatalogConcurrencyTests(unittest.TestCase):
             for rendered in (first, paged):
                 with self.subTest(command=command, pages=len(rendered.pages)), \
                         patch.object(replies, "render_prepared", return_value=rendered):
-                    answer = replies.prepare_reply(command, self.repo, None, log_content=False)
+                    answer = replies.prepare_reply(command, self.repo, log_content=False)
                     self.assertEqual(answer.business_status, "success")
                     self.assertEqual(answer.text, rendered.text)
                     self.assertEqual(answer.image_caption, rendered.image_caption)
@@ -449,7 +449,7 @@ class CatalogConcurrencyTests(unittest.TestCase):
             self.repo.refresh(scheduled=True)
         self.assertFalse(self.repo.capture_catalog().cards)
         for command in ("/查曲 jp 100014", "/查卡 jp 1", "/查曲 tw 100014", "/查卡 en 1"):
-            answer = replies.prepare_reply(command, self.repo, None, log_content=False)
+            answer = replies.prepare_reply(command, self.repo, log_content=False)
             self.assertEqual(answer.business_status, "data_unavailable")
         self.assertFalse(self.source.path.exists())
         self.assertEqual(self.source.path.with_suffix(".json.withdrawn").read_bytes(), disk)
@@ -983,7 +983,7 @@ class CatalogConcurrencyTests(unittest.TestCase):
                 with patch.object(card_catalog, 'execute_card_request', side_effect=execute_after_refresh), \
                      patch.object(replies, 'handle_command', side_effect=text_after_refresh), \
                      patch.object(replies, 'render_prepared', side_effect=render_after_refresh):
-                    prepared = replies.prepare_reply('/查卡 NeedleTitle', self.repo, None)
+                    prepared = replies.prepare_reply('/查卡 NeedleTitle', self.repo)
                 self.assertEqual(rendered, [((1, 'NeedleTitle'),)])
                 self.assertIn('NeedleTitle', prepared.text)
                 self.assertNotIn('DifferentTitle', prepared.text)
@@ -1028,8 +1028,8 @@ class CatalogConcurrencyTests(unittest.TestCase):
         with patch.dict(os.environ, {'OURNOTES_ALIAS_FILE': str(aliases)}), \
              patch.object(replies, 'render_prepared', side_effect=render):
             with patch.object(replies, 'handle_command', side_effect=change_alias):
-                first = replies.prepare_reply('/查卡 probe-alias', self.repo, None)
-            second = replies.prepare_reply('/查卡 probe-alias', self.repo, None)
+                first = replies.prepare_reply('/查卡 probe-alias', self.repo)
+            second = replies.prepare_reply('/查卡 probe-alias', self.repo)
         self.assertEqual((first.text, second.text), ('1', '26'))
         self.assertNotEqual(first.context.version, second.context.version)
 
@@ -1069,7 +1069,7 @@ class CatalogConcurrencyTests(unittest.TestCase):
             return handle_command(content, view)
 
         with patch.object(main, 'SongRepository', return_value=self.repo) as factory, \
-             patch.object(main, 'AIQueryParser'), patch.object(self.repo, 'load'), \
+             patch.object(self.repo, 'load'), \
              patch('ournotes_bot.sources.cutoff_history.configure_sources'), \
              patch.object(main, 'handle_command', side_effect=answer), patch('builtins.print') as output:
             main.run_local(args, settings)

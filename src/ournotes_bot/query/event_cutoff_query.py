@@ -140,7 +140,7 @@ class CutoffRequest:
         return ' '.join(parts)
 
 
-def parse_cutoff(text: str) -> CutoffRequest:
+def parse_cutoff(text: str, *, default_region=None) -> CutoffRequest:
     text = unicodedata.normalize("NFKC", text).strip().lstrip("/")
     text = re.sub(r"^(?:查)?榜[线線]\s*", "", text).strip()
     if len(text) > 1024:
@@ -185,7 +185,7 @@ def parse_cutoff(text: str) -> CutoffRequest:
         return CutoffRequest(error='同时指定了不同服务器，请保留一个服务器。')
     if len(set(event_names)) > 1:
         return CutoffRequest(error='同时指定了不同活动，请保留一个活动名称。')
-    server = servers[0] if servers else CURRENT_REGION.get().code
+    server = servers[0] if servers else (default_region or CURRENT_REGION.get()).code
     try:
         args, selection_range = period_scope(' '.join(words), False)
         relative = selection_range if selection_range != PeriodScope() else None
@@ -223,17 +223,17 @@ def parse_cutoff(text: str) -> CutoffRequest:
                          range_bounds=(values[0], values[-1]) if selection.mode == 'range' else ())
 
 
-def parse_natural_cutoff(question: str) -> CutoffRequest | None:
+def parse_natural_cutoff(question: str, *, default_region=None) -> CutoffRequest | None:
     text = unicodedata.normalize("NFKC", question).strip().lstrip("/")
     if not MARKER.search(text):
         return None
     if FORBIDDEN.search(text):
         return CutoffRequest(error="只查询已采集的活动歌曲分数；不支持预测、配队、攻略或账号操作。", code="unsupported")
     if re.match(r"^(?:查)?榜[线線](?:\s|$)", text):
-        return parse_cutoff(text)
-    server = CURRENT_REGION.get().code
+        return parse_cutoff(text, default_region=default_region)
+    server = (default_region or CURRENT_REGION.get()).code
     for alias in sorted(RANK_SERVERS, key=len, reverse=True):
-        if text.casefold().startswith(alias) and (not alias.isascii() or len(text) == len(alias) or text[len(alias)].isspace()):
+        if text.casefold().startswith(alias) and (not alias.isascii() or not re.match(r'[a-z]', text[len(alias):], re.I)):
             server, text = RANK_SERVERS[alias], text[len(alias):].strip()
             break
     # Keep unfamiliar explicit regions visible as an error; never fall back to JP.

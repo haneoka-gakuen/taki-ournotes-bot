@@ -24,9 +24,9 @@ const names={meta:'歌曲 Meta',knowledge:'百科批准与索引',error_counts:'
   runtime:'运行身份',controller:'更新控制器',services:'系统单元',processes:'进程观察',disk:'空间门槛',sizes:'目录占用',backup_coverage:'备份覆盖',gateway_sha:'网关版本',current_sha:'控制器记录版本',previous_sha:'前一版本',observed_target:'最近观察目标',paused:'已暂停',paused_reason:'暂停原因',preparation_step:'准备阶段',retry_after:'最早重试时间',blocked_reason:'阻止原因',download:'下载进度',idle:'无活动事务',
   deployment_revision:'通知目标版本',report_status:'通知内容状态',targets:'已观察目标',claims_collected:'已采集领取状态',candidate_count:'候选群总量',time_semantics:'时间口径',ledger_status:'发送账本状态',claim:'领取状态',observation_times:'新增旁路观测',first_observed_at:'首次观测',last_observed_at:'最近观测',claimed:'已领取',sent:'已确认发送',sending:'结果待确认',pending:'待处理',lease_expired:'领取已过期',deployment_target_unknown:'当前通知目标未知',permission_denied:'平台不允许',permission_unknown:'平台许可未知',group_removed:'已离群',aborted:'已撤销',
   fresh:'刚同步',cached:'已验证缓存',stale:'旧缓存',unsaved:'已取得但未保存',c2c:'私聊',group:'群聊',
-  queries:'新查询',notifications:'主动通知',natural_query:'/问 模式',haneoka_unpublished:'允许查询未公开资料',reasons:'查询限制原因',notification_reasons:'通知限制原因',
+  queries:'新查询',notifications:'主动通知',natural_query:'聊天模型权限',haneoka_unpublished:'允许查询未公开资料',reasons:'查询限制原因',notification_reasons:'通知限制原因',
   model_ceiling:'模型上限',backend_configuration_and_quota:'后端配置及额度',policy:'已保存策略',label:'群备注',
-  inherit:'继承',allow:'允许',pause:'暂停',off:'关闭',local:'仅本地解析',model:'允许模型（受后端限制）',
+  inherit:'继承',allow:'允许',pause:'暂停',off:'关闭',local:'仅直接指令',model:'允许模型（受后端限制）',
   global_queries_disabled:'全局已暂停查询',global_group_excluded:'全局群范围不允许此群',group_queries_paused:'此群已暂停查询',
   global_notifications_disabled:'全局已暂停通知',group_notifications_paused:'此群已暂停通知',
   queriesEnabled:'接收新查询',privateEnabled:'允许私聊',groupsEnabled:'允许群查询与通知',groupAllowlist:'全局群范围',notificationsEnabled:'主动通知',
@@ -36,8 +36,7 @@ const names={meta:'歌曲 Meta',knowledge:'百科批准与索引',error_counts:'
   cache_state:'缓存状态',song_count:'歌曲数量',last_successful_sync_at:'最近成功同步',
   reason_code:'缺失原因',dropped_events:'丢弃观测',retention_seconds:'保留秒数',request_capacity:'请求容量',spans_per_request:'每请求跨度上限',
   queued:'待提交观测',last_success_at:'最近提交成功',last_failure_at:'最近提交失败',availability:'可用性',
-  metrics_not_collected:'尚未采集匿名指标',notifications_disabled:'后端通知已关闭',source_snapshot_not_instrumented:'该来源尚未采集快照',
-  metrics_snapshot_busy:'指标正在写入，本次读取暂不可用',
+  notifications_disabled:'后端通知已关闭',source_snapshot_not_instrumented:'该来源尚未采集快照',
   observed_groups_not_platform_roster:'仅包含已观察群，不是平台群名单',historical_metadata_not_collected:'历史元数据尚未采集',
   request_id:'请求标识',delivery_id:'交付标识',created_at:'受理时间',lifecycle:'生命周期',delivery_state:'交付状态',
   uncertain_parts:'未确认片段数',confirmed_parts:'平台确认片段数',part_count:'片段数',scope:'范围',group_id:'群标识',
@@ -46,8 +45,6 @@ const names={meta:'歌曲 Meta',knowledge:'百科批准与索引',error_counts:'
   command_index:'命令序号',business_status:'业务状态',fallback_available:'文字回退可用',primary_kind:'原始类型',
   parse_origin:'解析来源',processing_route:'处理路径',cache:'缓存',direct:'直接指令',continuation:'续查',
   platform_confirmed:'平台已确认',status:'状态',mode:'模式',attempt:'尝试标识',duration_ms:'耗时（毫秒）',observed_at:'观测时间',
-  today:'今日',last_seven_days:'近七日已采集计数',observed_days:'已采集天数',missing_days:'缺失天数',timezone:'统计时区',write_available:'计数写入可用',
-  denominator:'统计口径',ask_total:'问请求总数',route_local:'本地处理',route_cache:'缓存处理',route_model:'模型处理',
   prepare:'准备',reply_order_wait:'等待回复顺序',upload:'上传',send:'平台发送',receipt_submit:'回执提交',
   transport_coverage_not_guaranteed:'运输观测可能缺失，不能推定覆盖完整',items:'通知记录',groups:'群许可',present:'仍在群中',allowed:'平台通知许可',revision:'版本'};
 function facts(value) {
@@ -70,7 +67,7 @@ function row(item,open,groups) {
 }
 export function overviewView(s,open,attentionSearch) {
   const value=s.overview.value,stats=value?.backend?.sections?.requests?.data,health=value?.health,settings=value?.settings;
-  const source=s.sources.value?.sections?.catalog,ask=s.metrics.value?.sections?.metrics?.data?.today;
+  const source=s.sources.value?.sections?.catalog;
   const number=v=>typeof v==='number'&&Number.isFinite(v)?String(v):'—';
   const state=(v,yes,no)=>v===true?yes:v===false?no:'尚未采集';
   const sourceText=source?.stale?'陈旧':({fresh:'可用',cached:'缓存',stale:'陈旧',unsaved:'未保存'})[source?.data?.cache_state]||'尚未采集';
@@ -94,13 +91,11 @@ export function overviewView(s,open,attentionSearch) {
       h('div',{class:'overview-side'},[h('section',{class:'source-card'},[h('div',{class:'card-heading'},[h('h2','数据来源'),button('查看',()=>s.navigate('sources'))]),
         h('div',{class:'source-mini'},[h('img',{src:new URL('./brand/haneoka.svg',import.meta.url).href,alt:''}),h('span',[h('strong','Haneoka'),h('small','主目录')]),h('span',{class:'state-pill'},sourceText)]),
         h('div',{class:'source-mini'},[h('img',{src:new URL('./brand/moenotes.png',import.meta.url).href,alt:''}),h('span',[h('strong','Moenotes'),h('small','活动榜线')]),h('span',{class:'state-pill'},'尚未采集')])]),
-        h('section',{class:'ask-card'},[h('div',{class:'card-heading'},[h('h2','/问'),h('span',{class:'state-pill'},'今日')]),h('strong',{class:'ask-total'},number(ask?.ask_total)),h('small','次已采集请求'),
-          h('p',`本地 ${number(ask?.route_local)} · 缓存 ${number(ask?.route_cache)} · 模型 ${number(ask?.route_model)}`)])])]),
+      ])]),
     technical('数据来源与采集状态 · 排查缺图、旧数据时查看',[
     value?.gateway_observation && section({ availability:value.gateway_observation.availability, data:value.gateway_observation },'网关采集健康'),
     ...Object.entries(value?.backend?.sections||{}).filter(([key]) => !['requests','service'].includes(key)).map(([key,item]) => section(item,key)),
-    ...Object.entries(s.sources.value?.sections||{}).map(([key,item]) => section(item,`来源：${names[key]||key}`))]),
-    technical('/问 使用统计 · 仅统计已采集的数据',Object.values(s.metrics.value?.sections||{}).map(item => section(item,'/问 匿名指标')))]);
+    ...Object.entries(s.sources.value?.sections||{}).map(([key,item]) => section(item,`来源：${names[key]||key}`))])]);
 }
 function modelSnapshot(s){
   const costs=s.overview.value?.backend?.sections?.service;
@@ -314,9 +309,9 @@ function groupPolicy(s,current,value,edit){
       h('div',{class:'form-grid'},[
         choice('queries','新查询',[['inherit','继承全局'],['allow','允许（受全局限制）'],['pause','暂停']]),
         choice('notifications','主动通知',[['inherit','继承全局'],['allow','允许（受全局和平台限制）'],['pause','暂停']]),
-        choice('natural_query','/问 模式',[['inherit','继承后端能力'],['off','关闭'],['local','仅本地解析'],['model','允许模型（受配置与额度限制）']]),
+        choice('natural_query','聊天模型权限',[['inherit','继承后端能力'],['off','关闭'],['local','仅直接指令'],['model','允许模型（受配置与额度限制）']]),
       ]),
-      h('p',{class:'field-note'},'新查询决定是否接收新指令。主动通知在发送前再次检查当前规则。/问 的“仅本地解析”及 /查卡、/查曲等直接指令均在本地执行。'),
+      h('p',{class:'field-note'},'新查询决定是否接收新指令。主动通知在发送前再次检查当前规则。选择“仅直接指令”或“关闭”后，本群不启用聊天。允许新查询时仍可使用 /查卡、/查曲等直接指令。'),
       (s.groupConflict.value||s.groupRecoveryBlocked.value)&&h('p',{role:'alert'},s.groupRecoveryBlocked.value?'网关状态尚未确认或已变化，群草稿仍保留；请核对后再继续。':'群策略版本冲突或保存未确认；草稿仍保留。'),
       s.groupConflict.value&&section({availability:'available',observed_at:s.groups.value?.generated_at,data:value?.groups?.[s.groupId.value]},'服务器当前值'),
       h('div',{class:'form-actions'},[
@@ -329,8 +324,8 @@ function groupPolicy(s,current,value,edit){
     current&&technical('当前已生效规则',[section({availability:'available',observed_at:s.groups.value.generated_at,data:current.effective},'当前已生效规则')]),
     s.noticeTarget.value?.sections?.notice_target&&section(s.noticeTarget.value.sections.notice_target,'通知状态'),
     groupQuota(s),
-    h('section',[h('h3','临时收紧查询方式'),button('临时仅本地解析',()=>{
-      if(window.confirm('将此群的模型解析收紧为本地解析？关闭模式保持关闭；之后需手动恢复。'))void s.startControl('local',[s.groupId.value]);
+    h('section',[h('h3','临时收紧查询方式'),button('临时仅直接指令',()=>{
+      if(window.confirm('暂时关闭本群聊天并保留直接指令？原已关闭的群保持关闭。之后需手动恢复。'))void s.startControl('local',[s.groupId.value]);
     },s.busy.value||s.dirty.value||s.groupDirty.value||!s.controls.value?.available||!s.controls.value?.persistent_matches_live||!/^[A-Za-z0-9_-]{1,128}$/.test(s.groupId.value))]),
   ]);
 }

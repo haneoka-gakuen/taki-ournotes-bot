@@ -2,7 +2,7 @@ import { ref, send, toRaw } from './runtime.js';
 export function sessionState() {
   const modelFailure=error=>({turn_limits_invalid:'请检查单轮限制和收尾时间。',model_approval_rebind_unconfirmed:'模型设置已保存，但部分能力或群服务批准未确认；请核对能力状态和管理记录。',chat_capability_unverified:'当前模型尚无匹配的联网搜索验收记录。',chat_capability_configuration:'联网搜索批准文件需要核对。',model_config_permissions:'配置目录不可安全写入，请修复后端目录权限和可写路径。',model_config_conflict:'服务器配置已变化，请核对最新值后再保存。',primary_budget_configuration:'请输入非负美元金额，最多六位小数。',model_admin_busy:'另一个模型管理操作正在执行，请稍后重试。',model_not_configured:'请先保存模型配置。',chat_service_profile_mismatch:'主动参与模型版本已变化，请先重新核对本群批准。',chat_service_currency_mismatch:'服务预算币种与当前模型不一致，请核对批准。',chat_service_configuration:'限额配置需要核对；启用时请求、回复和费用上限都须为正数。',proactive_limits_unsupported:'每小时请求和回复上限均不能超过120。'})[String(error?.message||error)]||String(error?.message||error);
   const logged=ref(false), busy=ref(false), message=ref(''), pageMessages=ref({}), readMessage=ref(''), stale=ref(false), dirty=ref(false), conflict=ref(false);
-  const overview=ref(null), requests=ref(null), detail=ref(null), sources=ref(null), metrics=ref(null), groups=ref(null), notices=ref(null), draft=ref(null), guard=ref(null);
+  const overview=ref(null), requests=ref(null), detail=ref(null), sources=ref(null), groups=ref(null), notices=ref(null), draft=ref(null), guard=ref(null);
   const groupId=ref(''),groupDraft=ref(null),groupRevision=ref(null),groupDirty=ref(false),groupConflict=ref(false);
   const jobs=ref(null),jobDetail=ref(null),audit=ref(null),host=ref(null),noticeTarget=ref(null),controls=ref(null),pendingJobs=new Map(),pendingControls=new Map();
   const model=ref(null),modelDraft=ref(null),modelGuard=ref(null),modelKey=ref(''),modelDirty=ref(false),modelConflict=ref(false),groupUsage=ref(null),trusted=ref(null);
@@ -21,7 +21,7 @@ export function sessionState() {
     const hadDraft=dirty.value||groupDirty.value||modelDirty.value||budgetEdit.value?.dirty||proactiveEdit.value?.dirty||webEdit.value?.dirty||chatEdit.value?.dirty,hadModelKey=!!modelKey.value;
     if(keepEdits&&groupDirty.value&&groupEpochBeforeDisconnect===undefined)groupEpochBeforeDisconnect=guard.value?.gateway_epoch||null;
     generation++;logged.value=false;failed.clear();sequences.clear();stale.value=false;readMessage.value='';pageMessages.value={};
-    for(const value of [overview,requests,detail,sources,metrics,groups,notices,jobs,jobDetail,audit,host,noticeTarget,controls,model,budgetModel,groupUsage,trusted,chat,chatGroup,memory,library,libraryPreview,proactiveLimits,chatSettings])value.value=null;
+    for(const value of [overview,requests,detail,sources,groups,notices,jobs,jobDetail,audit,host,noticeTarget,controls,model,budgetModel,groupUsage,trusted,chat,chatGroup,memory,library,libraryPreview,proactiveLimits,chatSettings])value.value=null;
     if(!keepEdits||!dirty.value){draft.value=null;guard.value=null;dirty.value=false;conflict.value=false;}
     if(!keepEdits||!groupDirty.value){groupId.value='';groupDraft.value=null;groupRevision.value=null;groupDirty.value=false;groupConflict.value=false;groupRecoveryBlocked.value=false;groupEpochBeforeDisconnect=undefined;}
     if(!keepEdits||!budgetEdit.value?.dirty)budgetEdit.value=null;
@@ -486,6 +486,6 @@ export function sessionState() {
     finally{busy.value=false;}
   }
   return {proactiveReadError,proactiveMessage,chatSettings,chatEdit,chatUserId,chatUserLabel,chatReadError,refreshChatSettings,saveChatSettings,addExcludedUser,removeExcludedUser,webEdit,saveWeb,proactiveLimits,proactiveEdit,refreshProactiveLimits,saveProactiveLimits,library,libraryKind,libraryText,libraryPreview,libraryConfirmed,refreshLibrary,selectLibrary,libraryAction,budgetModel,budgetEdit,refreshBudget,saveBudget,modelRole,refreshModel,selectModelRole,chat,chatGroup,memory,memoryIds,updateMemory,model,modelDraft,modelGuard,modelKey,modelDirty,modelConflict,groupUsage,trusted,saveModel,probeModel,trustedRequest,
-    jobs,jobDetail,audit,host,noticeTarget,controls,startControl:(action,ids)=>controlRequest(action,ids),restoreControl:id=>controlRequest('restore',[],id),startJob,exportDiagnostic,logged,busy,message,pageMessages,showMessage,readMessage,stale,dirty,conflict,overview,requests,detail,sources,metrics,groups,notices,draft,guard,rpc,load,login,logout,save,
+    jobs,jobDetail,audit,host,noticeTarget,controls,startControl:(action,ids)=>controlRequest(action,ids),restoreControl:id=>controlRequest('restore',[],id),startJob,exportDiagnostic,logged,busy,message,pageMessages,showMessage,readMessage,stale,dirty,conflict,overview,requests,detail,sources,groups,notices,draft,guard,rpc,load,login,logout,save,
     groupId,groupDraft,groupRevision,groupDirty,groupConflict,groupRecoveryBlocked,selectGroup,saveGroup,saveRegion,suspend,captureEdits,restoreEdits,invalidate(){generation++;}};
 }

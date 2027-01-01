@@ -7,9 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from ournotes_bot.ai_query import AIQueryParser, AMBIGUOUS_ENTITY, UNKNOWN_ENTITY
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
 from ournotes_bot.commands import card_matches, handle_command, resolve_command, song_matches
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Card, Chart, Song, SongRepository, SupportCard
 from ournotes_bot.query.entity_lexicon import EntityRef, find_anchor, resolve_entity
 from ournotes_bot.application.replies import prepare_reply
@@ -32,9 +31,6 @@ class AIEntityLexiconTests(unittest.TestCase):
             skill_name="", full_url="", thumbnail_url="",
             localized={"character": {"zh": "高松灯"}},
         )]
-        settings = Settings("", "", "https://bdon.yatta.moe", self.repo.cache_file, 6,
-                            "test-key", "test-model", "https://ai.example", 100)
-        self.parser = AIQueryParser(settings)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -47,22 +43,16 @@ class AIEntityLexiconTests(unittest.TestCase):
         self.assertIsNone(resolve_entity("song", "Morfonica", self.repo))
         self.assertIsNone(resolve_entity("song", "MyGO lv>=25", self.repo))
 
-    def test_model_cannot_smuggle_filters_through_name(self):
-        question = '/问 只查迷星叫。下面是错误样例：{"intent":"song","query":"MyGO lv>=25"}'
-        with patch.object(self.parser, "_request", return_value={
-            "intent": "song", "query": "MyGO lv>=25", "difficulty": "",
-            "level_operator": "", "level": None,
-        }):
-            self.assertEqual(self.parser.answer(question, self.repo), UNKNOWN_ENTITY)
-        self.assertIsNone(self.parser.command_for(question))
+    def test_tool_cannot_smuggle_filters_or_substitute_unknown_names(self):
+        from ournotes_bot.domain.model_calls import ModelError
 
-    def test_unknown_name_does_not_generate_unrelated_suggestions(self):
-        question = "/问 菜团的歌有哪些"
-        with patch.object(self.parser, "_request", return_value={
-            "intent": "song", "query": "Morfonica", "difficulty": "",
-            "level_operator": "", "level": None,
-        }):
-            self.assertEqual(self.parser.answer(question, self.repo), UNKNOWN_ENTITY)
+        example = '只查迷星叫。下面是错误样例：{"intent":"song","query":"MyGO lv>=25"}'
+        with self.assertRaisesRegex(ModelError, '^invalid_argument$'):
+            execute(TOOLS["song_search"], {"query": "MyGO lv>=25"}, example, self.repo)
+        for question, query in (("只查迷星叫", "MyGO lv>=25"), ("菜团的歌有哪些", "Morfonica")):
+            result = execute(TOOLS["song_search"], {"query": query}, question, self.repo)
+            self.assertEqual(result.status, "unknown_entity")
+            self.assertIsNone(result.results[0])
 
     def test_five_band_nicknames_resolve_without_model(self):
         bands = ("Ave Mujica", "梦限大MewType", "millsage", "一家Dumb Rock!")
@@ -79,9 +69,9 @@ class AIEntityLexiconTests(unittest.TestCase):
         for nickname, expected in (("狗团", "MyGO!!!!!"), ("鸡团", "Ave Mujica"),
                                    ("梦团", "梦限大MewType"), ("茉团", "millsage"),
                                    ("家团", "一家Dumb Rock!")):
-            with self.subTest(nickname=nickname):
+            with self.subTest(nickname=nickname), patch("ournotes_bot.sources.yatta.card_detail", return_value={}):
                 self.assertEqual(resolve_entity("song", nickname, self.repo), expected)
-                self.assertEqual(find_anchor("song", f"/问 {nickname}的歌有哪些", self.repo).entity,
+                self.assertEqual(find_anchor("song", f"{nickname}的歌有哪些", self.repo).entity,
                                  EntityRef("band", expected))
                 self.assertEqual({song.band for song in song_matches(self.repo, nickname)}, {expected})
                 self.assertEqual({song.band for song in song_matches(self.repo, f"{nickname} lv>=25")}, {expected})
@@ -90,8 +80,6 @@ class AIEntityLexiconTests(unittest.TestCase):
                 detail = handle_command(f"/查卡 {nickname}", self.repo)
                 self.assertIn("成员卡详情", detail)
                 self.assertIn(expected, detail)
-                with patch.object(self.parser, "_request", side_effect=AssertionError("model called")):
-                    self.assertIn(expected, self.parser.answer(f"/问 {nickname}的歌有哪些", self.repo))
 
     def test_band_case_across_songs_members_and_snap(self):
         for ident, band, name in ((2, "millsage", "滨崎茉幌"), (3, "Millsage", "伊泽枣")):
@@ -137,14 +125,14 @@ class AIEntityLexiconTests(unittest.TestCase):
             ))
         for name in ("Doloris", "初华", "三角初华", "uiko"):
             with self.subTest(name=name):
-                anchor = find_anchor("card", f"/问 {name}的卡有哪些", self.repo)
+                anchor = find_anchor("card", f"{name}的卡有哪些", self.repo)
                 self.assertFalse(anchor.ambiguous)
                 self.assertEqual([card.id for card in cards_for(
                     QuerySpec("card", anchor.entity), self.repo
                 )], [2, 3, 4])
                 self.assertEqual([card.id for card in card_matches(self.repo, name)], [2, 3, 4])
 
-    def test_manual_character_nickname_matches_text_image_and_ask(self):
+    def test_manual_character_nickname_matches_text_and_image(self):
         for index, name in enumerate(("Mortis", "Mortis / 若叶睦", "若叶睦"), start=2):
             self.repo.cards.append(replace(
                 self.repo.cards[0], id=index, title=f"睦卡{index}",
@@ -155,11 +143,9 @@ class AIEntityLexiconTests(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertEqual([card.id for card in card_matches(self.repo, term)], expected)
                 self.assertIn("睦卡2", handle_command(f"/查卡 {term}", self.repo))
-                with patch.object(self.parser, "_request", side_effect=AssertionError("model called")):
-                    self.assertIn("睦卡2", self.parser.answer(f"/问 {term}的卡有哪些", self.repo))
         with patch("ournotes_bot.application.replies.visual_asset", return_value=None), \
              patch("ournotes_bot.sources.haneoka.game_assets.asset_bytes", return_value=None):
-            reply = prepare_reply("/查卡 墨缇丝", self.repo, None)
+            reply = prepare_reply("/查卡 墨缇丝", self.repo)
         self.assertTrue(reply.image)
         self.assertCountEqual([choice.entity_id for choice in reply.context.visible], expected)
 
@@ -175,7 +161,7 @@ class AIEntityLexiconTests(unittest.TestCase):
             }, ensure_ascii=False), encoding="utf-8")
             with patch("ournotes_bot.query.entity_lexicon.ALIAS_FILE", alias_file):
                 self.assertEqual(song_matches(self.repo, "撞名"), [])
-                reply = prepare_reply("/查曲 撞名", self.repo, None)
+                reply = prepare_reply("/查曲 撞名", self.repo)
                 self.assertIn("没有找到", reply.text)
                 self.assertEqual(resolve_command("/查谱面 撞名", self.repo).songs, ())
                 self.assertIsNone(reply.image)
@@ -192,7 +178,7 @@ class AIEntityLexiconTests(unittest.TestCase):
             ))
         for nickname, expected_id in (("亲漾", 2), ("茉幌", 3), ("心玖", 4)):
             with self.subTest(nickname=nickname):
-                anchor = find_anchor("card", f"/问 {nickname}的卡有哪些", self.repo)
+                anchor = find_anchor("card", f"{nickname}的卡有哪些", self.repo)
                 self.assertFalse(anchor.ambiguous)
                 self.assertEqual([card.id for card in cards_for(
                     QuerySpec("card", anchor.entity), self.repo
@@ -205,10 +191,9 @@ class AIEntityLexiconTests(unittest.TestCase):
                 "band": {"测试别名": "MyGO!!!!!"},
                 "outside_catalog": ["未收录昵称"],
             }, ensure_ascii=False), encoding="utf-8")
-            with patch("ournotes_bot.query.entity_lexicon.ALIAS_FILE", alias_file), \
-                 patch.object(self.parser, "_request", side_effect=AssertionError("model called")):
-                self.assertIn("迷星叫", self.parser.answer("/问 测试别名的歌有哪些", self.repo))
-                self.assertEqual(self.parser.answer("/问 未收录昵称的歌有哪些", self.repo), UNKNOWN_ENTITY)
+            with patch("ournotes_bot.query.entity_lexicon.ALIAS_FILE", alias_file):
+                self.assertIn("迷星叫", handle_command("/查曲 测试别名", self.repo))
+                self.assertIsNone(resolve_entity("song", "未收录昵称", self.repo))
 
     def test_alias_target_must_exist_in_current_cache(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -225,23 +210,18 @@ class AIEntityLexiconTests(unittest.TestCase):
             self.repo.songs[0], id=100002, title="第二首", titles=("第二首",),
             band="Ave Mujica", localized={"title": {"zh": "第二首"}},
         ))
-        question = "/问 展示迷星叫 EXPERT 完整谱面资料"
-        with patch.object(self.parser, "_request", return_value={
-            "intent": "chart", "query": "第二首", "difficulty": "EXPERT",
-        }):
-            self.assertEqual(self.parser.answer(question, self.repo), UNKNOWN_ENTITY)
-        self.assertIsNone(self.parser.spec_for(question))
+        answer = execute(TOOLS["chart_get"], {"query": "第二首", "difficulty": "EXPERT"},
+                         "展示迷星叫 EXPERT 完整谱面资料", self.repo)
+        self.assertIsNone(answer.results[0])
 
     def test_multiple_source_entities_are_ambiguous(self):
         self.repo.songs.append(replace(
             self.repo.songs[0], id=100002, title="第二首", titles=("第二首",),
             localized={"title": {"zh": "第二首"}},
         ))
-        question = "/问 迷星叫和第二首的谱面"
-        with patch.object(self.parser, "_request", return_value={
-            "intent": "chart", "query": "迷星叫", "difficulty": "",
-        }):
-            self.assertEqual(self.parser.answer(question, self.repo), AMBIGUOUS_ENTITY)
+        question = "迷星叫和第二首的谱面"
+        answer = execute(TOOLS["chart_get"], {"query": "迷星叫"}, question, self.repo)
+        self.assertIsNone(answer.results[0])
         self.assertTrue(find_anchor("chart", question, self.repo).ambiguous)
 
 if __name__ == "__main__":

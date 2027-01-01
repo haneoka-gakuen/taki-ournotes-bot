@@ -45,7 +45,7 @@
 | 共享查询 | 保持原入口并验证新LocalQueryParser/QueryRuntime委托 | 保留parser、QueryAgent本地分支、query_context/continuation、协议/账本/ACK、所选来源/渲染；domain/chat_images是共享输入校验，不能整删 |
 | 聊天叶子 | personal_runtime及聊天/剧情/主动任务保持 | 08清单20个personal_leaf是排除候选；先消除共享引用，再精确排除，当前不能直接删文件装包 |
 | 混合文件 | 兼容回归 | backend未注册个人函数/惰性导入、query_agent/query_capabilities模型路由、replies兼容分支、RuntimeTasks知识分支、admin/operations投影、backend_sources个人表仍待08拆分 |
-| 可选能力 | 原配置保持 | ai_query/model/knowledge/notice/site_lookup按独立用途决定，不按名称归为聊天；范围、采样/留存、947/品牌/资源仍待选 |
+| 可选能力 | 原配置保持 | model/knowledge/notice/site_lookup按独立用途决定，不按名称归为聊天；范围、采样/留存、947/品牌/资源仍待选 |
 | 网关/Console/包层 | 当前npm与补丁保留 | console.cjs、RPC/页面/轮询/旧草稿、main/qq入口、pyproject脚本/extras/data-files及全量发布脚本继续待选和拆分；开发查询根零模型不等于无聊天字节 |
 | 历史/控制器 | 保留07格式边界及原事务语义 | 每库physical/logical+partition与07恢复权威照常验证；10工具必须单独登记实际控制器源/hash、版本、rollback及安装树，不因200已组合就认定包含199 |
 

@@ -475,7 +475,7 @@ class CutoffQueryV2Tests(unittest.TestCase):
         self.assertTrue(model.get('hasInsights'))
         with patch('ournotes_bot.application.replies.html_sheet.enabled', return_value=False), \
              patch('ournotes_bot.rendering.event_cutoff_visuals.load_artwork', return_value={}):
-            reply = prepare_reply('/查榜线 ' + query, self.repo, None)
+            reply = prepare_reply('/查榜线 ' + query, self.repo)
         self.assertIn('历史观测', reply.text)
         self.assertNotIn('T1：暂无数据', reply.text)
         with Image.open(io.BytesIO(reply.image)) as image:
@@ -944,32 +944,21 @@ class CutoffQueryV2Tests(unittest.TestCase):
         for text in ('歌曲一二','歌曲十十','歌名="未闭合'):
             self.assertEqual(self.ask(text).status,'invalid_arguments',text)
 
-    def test_local_natural_entry_shares_new_semantics_without_model(self):  # A26/A28
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.config import Settings
+    def test_agent_cutoff_tool_matches_direct_queries(self):  # A26/A28
+        from ournotes_bot.application.chat_native_tools import TOOLS, execute
         from ournotes_bot.data import SongRepository
         repo = SongRepository('https://offline.invalid',Path(self.tmp.name)/'main.json')
         repo.event_cutoffs = self.source
-        parser = AIQueryParser(Settings('', '', 'https://offline.invalid',repo.cache_file,6,'','','https://offline.invalid',0))
-        expected = self.ask('hk 100')
-        with patch.object(parser,'_request',side_effect=AssertionError('model called')) as model:
-            text,result = parser.answer_with_plan('/问 查榜線 100 hk',repo)
-            self.assertEqual(result.cutoff.request,expected.request)
-            self.assertEqual(text,expected.text)
-            self.assertIn('不同服务器',parser.answer('/问 查榜线 hk jp 100',repo))
-            from ournotes_bot.natural_query.native_tools import TOOLS, execute
-            for question, direct in (('这期活动总榜多少', 'jp 总榜'), ('日服活动总榜现在多少', 'jp 总榜'),
-                                     ('活動的綜合榜多少分', 'jp 总榜'), ('hk 活动榜线T100多少', 'hk T100')):
-                expected = self.ask(direct)
-                self.assertEqual(parser.answer_with_plan('/问 ' + question, repo)[1].cutoff.request, expected.request)
-                receipt = execute(TOOLS['event_cutoff'], {}, question, repo)
-                self.assertEqual(receipt.results[0].cutoff.request, expected.request)
-                self.assertEqual(receipt.status, 'ok' if expected.status == 'success' else expected.status)
-            for invalid in ('这期活动歌曲ID=101榜线多少', '活动夢我夢中榜线多少'):
-                receipt = execute(TOOLS['event_cutoff'], {}, invalid, repo)
-                self.assertEqual(receipt.status, 'invalid_arguments')
-                self.assertIn('去掉歌名', receipt.texts[0])
-            model.assert_not_called()
+        for question, direct in (('这期活动总榜多少', 'jp 总榜'), ('日服活动总榜现在多少', 'jp 总榜'),
+                                 ('活動的綜合榜多少分', 'jp 总榜'), ('hk 活动榜线T100多少', 'hk T100')):
+            expected = self.ask(direct)
+            receipt = execute(TOOLS['event_cutoff'], {}, question, repo)
+            self.assertEqual(receipt.results[0].cutoff.request, expected.request)
+            self.assertEqual(receipt.status, 'ok' if expected.status == 'success' else expected.status)
+        for invalid in ('这期活动歌曲ID=101榜线多少', '活动夢我夢中榜线多少'):
+            receipt = execute(TOOLS['event_cutoff'], {}, invalid, repo)
+            self.assertEqual(receipt.status, 'invalid_arguments')
+            self.assertIn('去掉歌名', receipt.texts[0])
 
     def test_closed_song_and_holes_do_not_move_ordinal_or_rank(self):  # A15/A23
         import json
@@ -1919,8 +1908,6 @@ class TotalRankingOfflineTests(unittest.TestCase):
     def test_total_uses_real_command_and_reply_renderer_with_captured_fallback(self, _game_art):
         from ournotes_bot.commands import resolve_command
         from ournotes_bot.application.replies import render_prepared
-        from ournotes_bot.natural_query.query_agent import QueryAgent
-        from ournotes_bot.structured_query import QueryResult
         with patch.object(self.case.source,'event',return_value=self.event):
             result=resolve_command('/查榜线 总榜 100',self.case.repo)
         with patch('ournotes_bot.rendering.event_cutoff_visuals.load_artwork',return_value={}):
@@ -1929,8 +1916,6 @@ class TotalRankingOfflineTests(unittest.TestCase):
         self.assertIn('58777845',prepared.text)
         self.assertIn('综合分数榜',prepared.text)
         self.assertEqual(self.calls,1)
-        query_result=QueryResult(QuerySpec(intent='event_cutoff'),cutoff=result.cutoff)
-        self.assertTrue(QueryAgent._has_useful_result(query_result))
         with patch('ournotes_bot.rendering.ranking_layout.render',side_effect=ValueError('synthetic render failure')):
             failed=render_prepared(result.cutoff.text,result,self.case.repo,'zh')
         self.assertFalse(failed.image)

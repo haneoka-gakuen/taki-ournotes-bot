@@ -6,7 +6,7 @@ async function groupConversationViewProbe(state,costsModule){
   const fixture="const {h}=globalThis.consoleStateFixture;const button=(label)=>h('button',label);"
   const imports=`import {chatEventsView,money,proactiveBudgetObservation} from '${costsModule}';`
   const url='data:text/javascript;base64,'+Buffer.from(imports+fixture+source).toString('base64')
-  const {conversationSettings}=await import(url)
+  const {capabilityView,conversationSettings}=await import(url)
   const recent_events=Array.from({length:50},(_,i)=>({
     request_id:'synthetic-'+i,kind:'decision',observed_at:i+1,
     data:{decision:'skip',reason:'excluded_user',continuation:true,research_fallback:true,
@@ -18,6 +18,10 @@ async function groupConversationViewProbe(state,costsModule){
   function nodes(node){
     if(!node||typeof node!=='object')return []
     return [node,...(Array.isArray(node.children)?node.children.flatMap(nodes):[])]
+  }
+  for(const [natural_query,expected] of [['model','允许模型'],['local','仅直接指令，聊天关闭'],['off','聊天关闭']]){
+    const policy=nodes(capabilityView({engine:'agent'},{queries:true,natural_query}))
+    assert.ok(policy.some(node=>typeof node.children==='string'&&node.children.includes('聊天模型权限：'+expected)))
   }
   const rendered=nodes(conversationSettings(state))
   const tasks=rendered.find(node=>node.props?.class==='conversation-tasks')

@@ -105,7 +105,7 @@ class LiveKnowledgeTests(unittest.TestCase):
                 self.assertIn(fact, first.text)
 
     def test_versions_follow_server_corrections_and_never_cross(self):
-        from ournotes_bot.natural_query.native_tools import scope_for
+        from ournotes_bot.application.chat_native_tools import scope_for
 
         previous = None
         for server, version, question in (

@@ -38,6 +38,6 @@ python -X utf8 -B scripts/performance/r7-r9b/audit-chain.py <全新目录>/r7-r9
 systemd-run --user --scope -p CPUQuota=400% -p MemoryMax=4G -p MemorySwapMax=0 env QQ_APP_ID= QQ_APP_SECRET= AI_API_KEY= OURNOTES_QUERY_AI_API_KEY= MOENOTES_OPEN_SECRET= BDON_OPENPLATFORM= OURNOTES_AI_PROFILE_FILE= <locked-python> -B <script> <arguments>
 ```
 
-整链路使用 `--rounds 5 --requests 8 --scenarios light,hot,cold,chart,mixed,ask-mixed,knowledge,knowledge-mixed,card-typed`；c4 定点复核使用 `--scenarios card-typed`。运行结束先检查 audit，再解释汇总。初轮/修正后的数据全部保留，不用反复测量筛选较好结果。
+整链路使用 `--rounds 5 --requests 8 --scenarios light,hot,cold,chart,mixed,knowledge,knowledge-mixed,card-typed`；c4 定点复核使用 `--scenarios card-typed`。运行结束先检查 audit，再解释汇总。初轮/修正后的数据全部保留，不用反复测量筛选较好结果。
 
 归档里的脚本保持原实验版本；本目录要求 R7 显式指定 repo、把临时库放在输出目录下、拒绝复用整链路输出目录，并让回退报告记录本次版本和编译摘要。局部汇总 `r7-r9b/summarize.py` 复制到解包后的 `r7-r9b` 目录运行，读取相邻的两份 runs 文件。对新代码再测须记录新的代码和脚本指纹，不能沿用历史结果标签。

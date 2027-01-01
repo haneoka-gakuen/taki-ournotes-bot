@@ -257,7 +257,11 @@ class InformationQueryTests(unittest.TestCase):
             token = CURRENT_REGION.set(REGIONS['en'])
             try:
                 repo.snapshot.metadata['catalog_server'] = 'intl'
-                self.assertEqual(execute('11月29日', repo, now=NOW).status, 'no_results')
+                dated = execute('11月29日', repo, now=NOW)
+                self.assertEqual(dated.status, 'no_results')
+                if key == 'activities':
+                    self.assertIn('英服日历资料不可用', dated.text)
+                    self.assertNotIn('过零点', dated.text)
             finally:
                 CURRENT_REGION.reset(token)
 
@@ -422,13 +426,14 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('暂不能唯一确定最近一期', execute_activity('日程', repo, now=NOW).text)
 
     def test_activity_pool_links_require_jp_identity_and_local_pool(self):
+        from dataclasses import replace
         from ournotes_bot.domain.info_catalog import ActivityCalendar
         from ournotes_bot.sources.haneoka.activity_details import project_details
 
         details = project_details({'recruitments': [{'id': '18', 'title': '已确认卡池'},
                                                      {'id': '19', 'title': '本地缺少详情'}]})
         record = activity(1, '静态活动', details=details)
-        repo, _ = self._current_repository(record)
+        repo, source = self._current_repository(record)
         repo.capture_catalog = lambda: catalog(activities=(record,), gachas=(gacha(18, '已确认卡池'),),
                                                activity_calendars={'intl': ActivityCalendar((record,), '', '', '')})
         for query in ('jp', '1'):
@@ -437,13 +442,14 @@ class InformationQueryTests(unittest.TestCase):
                 self.assertIn('/查卡池 18', captured_commands(result))
                 self.assertNotIn('/查卡池 18', result.text)
                 self.assertNotIn('/查卡池 19', captured_commands(result))
+        self.assertEqual(execute_activity('en', repo, now=NOW).status, 'data_unavailable')
+        source.value = replace(source.value, server='en')
         result = execute_activity('en', repo, now=NOW)
         self.assertIn('Haneoka intl', result.text)
         self.assertNotIn('/查卡池 18', captured_commands(result))
 
     def test_activity_keeps_disabled_song_without_link_and_stale_time_without_reminder(self):
         from dataclasses import replace
-        from ournotes_bot.application.replies import activity_time_reply
         from ournotes_bot.sources.moenotes_events import ACTIVITY_STALE_NOTE
 
         repo, source = self._current_repository(activity(1, '活动'))
@@ -453,7 +459,7 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('歌曲 ID 101', result.text)
         self.assertIn('单曲榜未开放或尚未采集', result.text)
         self.assertFalse(any(cmd.startswith('/查榜线 jp') for cmd in captured_commands(result)))
-        self.assertNotIn('清 CP', activity_time_reply(result, 'end'))
+        self.assertNotIn('清 CP', execute_activity('日程', repo, now=NOW).text)
 
     def test_activity_image_caption_omits_related_commands_and_keeps_continuation_progress(self):
         from dataclasses import replace
@@ -478,14 +484,12 @@ class InformationQueryTests(unittest.TestCase):
         self.assertEqual(len(batch[-1].context.remaining), 2)
 
     def test_trial_aliases_and_cp_reminders_follow_type_not_ranking(self):
-        from ournotes_bot.application.replies import activity_time_reply
 
         for kind in (1, 2, 99, None):
             record = activity(1, '活动', event_type_id=kind)
             repo, source = self._current_repository(record)
             with self.subTest(kind=kind):
                 self.assertEqual('清 CP' in execute_activity('日程', repo, now=NOW).text, kind == 1)
-                self.assertEqual('清 CP' in activity_time_reply(execute_activity('当前', repo), 'end'), kind == 1)
                 if kind == 2:
                     for term in ('试炼演出', '演出试炼', '演出試煉', '类型 试炼演出', '类型2'):
                         reply = execute_activity(term, repo, now=NOW)
@@ -557,12 +561,11 @@ class InformationQueryTests(unittest.TestCase):
         intl = activity(2, '国际一期', NOW-200, NOW-100)
         repo = Repository(catalog(activities=(jp,), activity_calendars={
             'intl': ActivityCalendar((intl,), 'r-intl', 'intl-source', 'fixture')}))
-        for alias in ('台服', '国际服', 'intl', 'tw', 'en', 'kr', '港服'):
+        for alias in ('台服', '国际服', 'intl', 'tw', '港服'):
             result = execute_activity(alias+' 日程', repo, now=NOW)
             self.assertIn('国际一期', result.text); self.assertNotIn('日服一期', result.text)
-            label, zone = {'en': ('英服', 'UTC'), 'kr': ('韩服', 'UTC+9')}.get(alias, ('港澳台服', 'UTC+8'))
-            self.assertIn(label, result.text)
-            self.assertIn(f'（{zone}）', result.text)
+            self.assertIn('港澳台服', result.text)
+            self.assertIn('（UTC+8）', result.text)
             self.assertNotIn('r-intl', result.text)
         repo.snapshot = catalog(activities=(jp,))
         self.assertEqual(execute_activity('国际服 日程', repo, now=NOW).status, 'data_unavailable')
@@ -571,6 +574,28 @@ class InformationQueryTests(unittest.TestCase):
         self.assertIn('暂不能唯一确定', ambiguous.text)
         self.assertEqual(ambiguous.calendar_time_status, 'unavailable')
         self.assertTrue(ambiguous.calendar_time_withheld)
+
+    def test_operating_calendar_rejects_stale_wrong_region_and_incomplete_windows(self):
+        from dataclasses import replace
+        from ournotes_bot.sources.moenotes_events import ACTIVITY_STALE_NOTE
+
+        event = EventSnapshot('kr', '3', '韩服活动', 'nowOn', (NOW-100)*1000, (NOW+100)*1000, ())
+        source = CurrentSource(event)
+        repo = SimpleNamespace(event_cutoffs=source)
+        for mode, timestamp in (('日程', NOW+100), ('日程开始', NOW-100)):
+            answer = execute_activity('韩服 '+mode, repo, now=NOW)
+            self.assertEqual(answer.calendar_time.at, timestamp)
+            self.assertIn('UTC+9', answer.text)
+        self.assertIsNone(execute_activity('韩服 下期', repo, now=NOW).calendar_time)
+        for value in (replace(event, server='tw'), replace(event, notes=(ACTIVITY_STALE_NOTE,)),
+                      replace(event, end_ms=None), replace(event, start_ms=event.end_ms)):
+            source.value = value
+            answer = execute_activity('韓服 日程', repo, now=NOW)
+            self.assertEqual(answer.status, 'data_unavailable')
+            self.assertIsNone(answer.calendar_time)
+        source.value = replace(event, status='upcoming', start_ms=(NOW+30)*1000)
+        self.assertEqual(execute_activity('韩服 下期', repo, now=NOW).calendar_time.at, NOW+30)
+        self.assertEqual(set(source.calls), {'kr'})
 
     def test_activity_merges_roles_by_card_type_and_id_and_keeps_known_partial_rewards(self):
         ref=CardRef(2,7)
@@ -813,11 +838,11 @@ class InformationQueryTests(unittest.TestCase):
 
         repo = Repository(catalog(characters=(person(1, '高松灯'),)))
         with patch('ournotes_bot.application.replies.visual_asset', return_value=None):
-            reply = prepare_reply('/查角色 高松灯', repo, None)
+            reply = prepare_reply('/查角色 高松灯', repo)
         self.assertTrue(reply.image)
         fallback = '\n'.join(part.text for part in fallback_cursor(reply).remaining)
         with patch('ournotes_bot.rendering.info_layout.render_info', side_effect=ValueError('fixture')):
-            failed = prepare_reply('/查角色 高松灯', repo, None)
+            failed = prepare_reply('/查角色 高松灯', repo)
         self.assertIsNone(failed.image)
         for text in (fallback, failed.text):
             self.assertIn('角色 ID 1', text)
@@ -2801,18 +2826,12 @@ class PublicQueryContractTests(unittest.TestCase):
         arena_document(document)
         self.assertIn('原曲任务/JUST/原曲任务', rule_text(rule))
 
-    def test_local_grammar_requires_whole_question(self):
-        from ournotes_bot.natural_query.on_query import public_information_command
-        self.assertEqual(public_information_command('MyGO竞技场人数'), '/查竞技场 MyGO 人数')
-        self.assertEqual(public_information_command('MyGO激奏榜线 T100多少'), '/查激奏榜线 MyGO T100')
-        self.assertEqual(public_information_command('MyGO激奏榜线多少分'), '/查激奏榜线 MyGO')
-        self.assertEqual(public_information_command('韩服 MyGO 的激奏榜线人数明细'), '/查激奏榜线 韩服 MyGO 人数明细')
-        self.assertEqual(public_information_command('MyGO激奏榜线 T100再猜一下'), '/查激奏榜线 用法')
-        self.assertEqual(public_information_command('本期活动奖励'), '/查活动 当前')
-        self.assertEqual(public_information_command('港服MyGO激奏榜线 T100多少'), '/查激奏榜线 港服 MyGO T100')
-        self.assertEqual(public_information_command('港澳臺服MyGO竞技场人数'), '/查竞技场 港澳臺服 MyGO 人数')
-        self.assertEqual(public_information_command('港澳台服这期活动奖励'), '/查活动 港澳台服 当前')
-        self.assertIsNone(public_information_command('玩家 99 jp 顺便猜一下密码'))
+    def test_calendar_tool_requires_whole_activity_question(self):
+        from ournotes_bot.application.chat_catalog_evidence import calendar_command
+        repo = catalog()
+        self.assertEqual(calendar_command('本期活动奖励', repo), '/查活动 当前')
+        self.assertEqual(calendar_command('港澳台服这期活动奖励', repo), '/查活动 港澳台服 当前')
+        self.assertIsNone(calendar_command('本期活动奖励和去年的区别', repo))
 
     def test_activity_sections_keep_conditions_unknown_and_explicit_links(self):
         from ournotes_bot.sources.haneoka.activity_details import project_details

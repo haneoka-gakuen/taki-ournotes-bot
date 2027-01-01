@@ -8,7 +8,7 @@ const reason=v=>reasons[v]||v||'尚未采集';
 export function capabilityView(value,effective=null){
  return h('section',[h('h2','能力与批准状态'),!value?h('p','尚未取得能力状态'):h('div',[h('p',`运行引擎：${value.engine} · 读取不会发起模型探测`),
  h('p','下列批准来自管理员登记的证据；当前面板未进行联网、图片或平台收发测试。模型版本变化后需重新核对批准。'),
- effective&&h('p',`本群查询：${effective.queries===true?'允许':effective.queries===false?'暂停':'未知'} · 模型模式：${({model:'允许模型',local:'仅本地',off:'关闭',inherit:'继承'})[effective.natural_query]||'未知'}；本群策略与额度仍会限制实际执行。`),
+ effective&&h('p',`本群查询：${effective.queries===true?'允许':effective.queries===false?'暂停':'未知'} · 聊天模型权限：${({model:'允许模型',local:'仅直接指令，聊天关闭',off:'聊天关闭',inherit:'继承后端能力'})[effective.natural_query]||'未知'}。实际执行还受本群策略与额度限制。`),
  ...(value.profiles||[]).map(p=>h('details',[h('summary',`${p.role==='proactive'?'主动接话模型':names[p.role]} · ${p.model||'未配置'} · ${p.config_version||'无版本'}`),!p.configured&&h('p',reason(p.reason)),
  h('ul',(p.capabilities||[]).map(c=>h('li',[h('strong',names[c.kind]),h('p',`实现：${c.implemented?'已有':'未知'} · 批准：${c.approved?'已有记录':'无有效记录'} · 批准前置条件：${c.eligible?'条件满足，仍需权限与额度':'条件未满足'} · ${reason(c.reason)}`),c.evidence_ref&&h('small','证据编号：'+c.evidence_ref)]))),
  p.services&&h('div',[h('h3','群服务预算'),h('p',reason(p.services.reason)),...['summary','proactive'].filter(k=>p.services[k]).map(k=>{const v=p.services[k];return h('p',`${names[k]}：${v.enabled?'已配置开启':'关闭'} · 每小时费用上限 ${p.services.currency} ${v.max_cost_micro_per_hour/1e6} · ${k==='summary'?'最多任务 '+v.max_jobs_per_hour:'最多调用 '+v.max_calls_per_hour+' / 回复 '+v.max_replies_per_hour+' · 主动发起间隔 '+v.cooldown_seconds+' 秒 · 每日费用 '+(v.max_cost_micro_per_day?p.services.currency+' '+v.max_cost_micro_per_day/1e6:'未单设')+' · 判断上限 '+(v.max_evaluations_per_hour||v.max_calls_per_hour)}`);})])]))])]);

@@ -751,9 +751,7 @@ class LinuxBackend:
             "PYTHONPATH=" + release.code_dir + "/src", "PYTHONDONTWRITEBYTECODE=1",
             "QQ_APP_ID=", "QQ_APP_SECRET=", "AI_API_KEY=", "OURNOTES_UPDATE_NOTICES=0",
             "XDG_DATA_HOME=" + str(root / "test-data"), "PIP_NO_INDEX=1", "PIP_NO_INPUT=1", "PIP_DISABLE_PIP_VERSION_CHECK=1",
-            "PIP_NO_CACHE_DIR=1", "OURNOTES_CACHE_FILE=" + str(root / "test-data/cache.json"),
-            "OURNOTES_AI_QUOTA_FILE=" + str(root / "test-data/quota.json"),
-            "OURNOTES_AI_METRICS_FILE=" + str(root / "test-data/metrics.json")]
+            "PIP_NO_CACHE_DIR=1", "OURNOTES_CACHE_FILE=" + str(root / "test-data/cache.json")]
         log = self.logs / (release.commit + "-" + step + ".log")
         previous_query_log = self._query_log_identity(log) if step == "query-assets" else None
         try:

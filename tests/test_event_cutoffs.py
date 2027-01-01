@@ -22,9 +22,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from ournotes_bot.ai_query import AIQueryParser
 from ournotes_bot.commands import handle_command, resolve_command
-from ournotes_bot.config import Settings
 from ournotes_bot.data import SongRepository
 from ournotes_bot.query.event_cutoff_query import (CutoffRequest, execute_cutoff, parse_cutoff,
                                                   parse_natural_cutoff, event_status)
@@ -529,11 +527,11 @@ class CutoffTests(unittest.TestCase):
         self.assertIsNotNone(load_artwork(self.source, revised, (event.banner,))[event.banner])
         self.assertEqual(transport.call_count, 2)
 
-    def test_untrusted_model_cannot_route_to_local_only_cutoff_capability(self):
-        from ournotes_bot.natural_query.query_validation import validate_route, OutcomeCode
-        result = validate_route({"action": "route", "capability": "event.cutoff", "score": 123})
-        self.assertIsNone(result.capability_id)
-        self.assertNotEqual(result.code, OutcomeCode.SUCCESS)
+    def test_model_cannot_supply_cutoff_scores(self):
+        from ournotes_bot.application.chat_native_tools import validate_call
+        from ournotes_bot.domain.model_calls import ModelError, ToolCall
+        with self.assertRaises(ModelError):
+            validate_call(ToolCall("bad", "event_cutoff", '{"score":123}'))
 
     def test_page_upload_failure_uses_its_captured_text_and_sequence(self):
         from ournotes_bot.platforms.qq.qq import PreparedReply, _deliver_reply
@@ -545,32 +543,30 @@ class CutoffTests(unittest.TestCase):
         self.assertEqual(send.call_args.kwargs["msg_seq"], 3)
         self.assertEqual(send.call_args.kwargs["content"], "complete captured page")
 
-    def test_local_natural_no_model_quota_and_old_terminal_cache(self):  # A19/A20
-        settings = Settings("", "", "https://offline.invalid", self.repo.cache_file, 6,
-                            "", "", "https://offline.invalid", 0)
-        parser = AIQueryParser(settings)
-        from ournotes_bot.natural_query.query_agent import CachedOutcome
-        from ournotes_bot.natural_query.query_validation import OutcomeCode
-        parser._agent._sync_cache(self.repo)
-        parser._agent._cache_put("现在榜线多少", CachedOutcome("terminal", OutcomeCode.UNSUPPORTED,
-                                message="old unsupported cache", expires_at=float("inf")))
-        with patch.object(parser, "_request", side_effect=AssertionError("model called")) as model:
-            for question in ("现在榜线多少", "这期全部歌曲榜线", "國服榜線多少", "国服前50现在多少分", "hk 前50现在多少分", "英服100线多少", "档线是多少", "查榜线 jp T37", "查榜线 100", "查榜线 t100"):
-                text = parser.answer("/问 " + question, self.repo)
-                self.assertIn("源采集", text, question)
-            self.assertIn("去掉歌名", parser.answer("/问 夢我夢中100线多少", self.repo))
-            for question in ("预测夢我夢中100线多少", "推荐配队打榜线", "账号榜线"):
-                self.assertIn("不支持", parser.answer("/问 " + question, self.repo))
-            self.http.current_id = "2"
-            self.advance(301)
-            self.assertIn("活动 2", parser.answer("/问 现在榜线多少", self.repo))
-            model.assert_not_called()
+    def test_cutoff_tool_reads_current_snapshot_and_rejects_predictions(self):
+        from ournotes_bot.application.chat_native_tools import TOOLS, execute
+
+        def answer(question):
+            return execute(TOOLS["event_cutoff"], {}, question, self.repo).texts[0]
+
+        for question in ("现在榜线多少", "这期全部歌曲榜线", "國服榜線多少", "国服前50现在多少分",
+                         "hk 前50现在多少分", "英服100线多少", "档线是多少"):
+            self.assertIn("源采集", answer(question), question)
+        for question in ("预测夢我夢中100线多少", "推荐配队打榜线", "账号榜线"):
+            with self.subTest(question=question):
+                output = execute(TOOLS["event_cutoff"], {}, question, self.repo)
+                self.assertEqual(output.status, "unsupported")
+                self.assertIn("不支持预测", output.texts[0])
+                self.assertNotIn("源采集", output.texts[0])
+        self.http.current_id = "2"
+        self.advance(301)
+        self.assertIn("活动 2", answer("现在榜线多少"))
 
     def test_capture_and_render_failure_never_refetches(self):  # A18
         from ournotes_bot.platforms.qq.qq import _prepare_reply
         for command in ("/查榜线", "/查榜线 t100"):
             with patch("ournotes_bot.rendering.ranking_layout.render", side_effect=ValueError("render failure")):
-                reply = _prepare_reply(command, self.repo, None)
+                reply = _prepare_reply(command, self.repo)
             self.assertEqual(reply.text.count("T100："), 3 if command == '/查榜线' else 1)
             self.assertIsNone(reply.image)
         self.assertEqual(sum(u.endswith("/ranking") for u in self.http.calls), 3)

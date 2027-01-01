@@ -11,10 +11,8 @@ from unittest.mock import patch
 from PIL import Image
 
 from ournotes_bot.sources import yatta
-from ournotes_bot.ai_query import AIQueryParser
 from ournotes_bot.query.card_catalog import query_cards, labels
 from ournotes_bot.commands import resolve_command, handle_command
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Card, SupportCard, SongRepository
 from ournotes_bot.domain.skill_facts import SkillFact
 from ournotes_bot.visuals import render_catalog, render_card, render_support_card
@@ -655,8 +653,6 @@ class CardCatalogTests(unittest.TestCase):
             result = resolve_command(cmd + " 1", self.repo)
             self.assertEqual(result.catalog.request.mode, "art")
             self.assertTrue(resolve_command(cmd + " tmr", self.repo).catalog.error)
-        from ournotes_bot.natural_query.local_query import parse_local_query
-        self.assertIn("同时存在", parse_local_query("ID1", self.repo))
 
     def test_unknown_values_and_unverified_rarity_are_errors(self):
         for q in ("颜色=黑色", "LIVE=超强", "击奏=FEVER", "EX", "未知=1", "乐队=不存在", "角色=不存在", "得意=不存在", "页0"):
@@ -831,21 +827,16 @@ class CardCatalogTests(unittest.TestCase):
         raw["statsMax"] = [float("inf"), 1, 1]
         self.assertIsNone(yatta.detail_catalog(raw)["stats_level1"])
 
-    def test_direct_and_natural_share_selection_no_model_or_quota(self):
-        parser = AIQueryParser(Settings("", "", yatta.BASE, self.repo.cache_file, 6))
-        with patch.object(parser, "_request", side_effect=AssertionError("AI forbidden")) as model, \
-             patch.object(parser._quota, "reserve", side_effect=AssertionError("quota forbidden")):
-            for command, question in (("/查卡 SSR 颜色=红色 LIVE=分数提升 击奏=JUST", "SSR 颜色=红色 LIVE=分数提升 击奏=JUST的角色卡有哪些"),
-                                      ("/查支援卡 角色=tmr LIVE=技能延长", "角色=tmr LIVE=技能延长的SNAP有哪些"),
-                                      ("/查卡 MyGO SSR 红色", "MyGO的红色SSR角色卡有哪些"),
-                                      ("/查卡 SSR SR", "SSR SR卡有哪些")):
+    def test_direct_card_selection_matches_catalog_filters(self):
+        for command in ("/查卡 SSR 颜色=红色 LIVE=分数提升 击奏=JUST",
+                        "/查支援卡 角色=tmr LIVE=技能延长", "/查卡 MyGO SSR 红色", "/查卡 SSR SR"):
+            with self.subTest(command=command):
+                head, filters = command.split(" ", 1)
                 direct = resolve_command(command, self.repo)
-                text, natural = parser.answer_with_plan("/问 " + question, self.repo)
-                self.assertIsNotNone(natural, text)
-                self.assertEqual(natural.catalog.request.mode, "list")
-                self.assertEqual(direct.catalog.request.mode, "detail" if len(natural.catalog.cards) == 1 else "list")
-                self.assertEqual(direct.catalog.cards, natural.catalog.cards)
-            model.assert_not_called()
+                selected = query_cards(filters, self.repo, support=head == "/查支援卡")
+                self.assertEqual(selected.request.mode, "list")
+                self.assertEqual(direct.catalog.request.mode, "detail" if len(selected.cards) == 1 else "list")
+                self.assertEqual(direct.catalog.cards, selected.cards)
 
     def test_visual_single_list_detail_missing_and_long_text(self):
         from ournotes_bot.rendering.card_visuals import _lines

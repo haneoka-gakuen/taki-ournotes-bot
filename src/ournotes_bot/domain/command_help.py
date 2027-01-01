@@ -190,7 +190,7 @@ def _build(locale: str) -> tuple[str, dict[str, Guide | str]]:
         t("单独发送，设置当前群或私聊的默认服。", "Send alone to set this chat’s default.", "このトークの既定を変更。単独で送信。"),
         "/主服务器 日服", "/主服务器 重置")
     add("查", ask,
-        t("复杂问题可能转给 AI，请勿发送隐私信息。", "AI may process questions. Omit private data.", "AIに送る場合があります。個人情報は書かないで。"),
+        t("启用聊天后由 AI 回答，请勿发送隐私信息。", "When chat is enabled, AI answers. Omit private data.", "チャット有効時はAIが回答。個人情報は書かないで。"),
         f"{ask} 迷星叫 EX 多少 Note")
     add("聊", "/聊",
         t("群里开启聊天后，也能叫立希或 Taki。", "When enabled, call 立希 or Taki.", "チャット有効時は立希やTakiでも反応。"),
@@ -203,7 +203,7 @@ def _build(locale: str) -> tuple[str, dict[str, Guide | str]]:
     add("数据状态", status,
         t("看资料数量、同步时间和缓存状态。", "Check totals, last sync and cache.", "件数・最終同期・キャッシュを確認。"))
     add("调试数据", "/调试数据",
-        t("查看本次启动以来的 AI 调用和有效查询次数。", "AI calls and useful queries since startup.", "起動後のAI呼び出しと有効な検索の回数。"))
+        t("查看资料同步和缓存状态，同 /数据状态。", "Check sync and cache status, as with /status.", "同期とキャッシュを確認。/状態 と同じです。"))
     add("介绍", about,
         t("看 Taki 的功能和资料来源。", "See Taki’s features and sources.", "Takiの機能とデータ元を確認。"))
     add("语言", language,

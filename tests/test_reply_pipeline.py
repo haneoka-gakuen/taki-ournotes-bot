@@ -9,11 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from ournotes_bot.ai_query import AIQueryParser
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
 from ournotes_bot.commands import card_matches, support_card_matches
 from ournotes_bot.config import Settings
 from ournotes_bot.data import Card, Chart, Song, SongRepository, SupportCard
 from ournotes_bot.platforms.qq.qq import PreparedReply, _deliver_reply, _prepare_reply, run_bot
+from ournotes_bot.application.replies import render_prepared
 from ournotes_bot.structured_query import songs_for
 from ournotes_bot.sources.yatta import BASE
 from ournotes_bot.rendering.readable_pages import ImagePart
@@ -32,17 +33,18 @@ class ReplyPipelineTests(unittest.TestCase):
         for notes in (None,0,768):
             song = self.repo.songs[0]
             self.repo.songs = [replace(song,charts=(replace(song.charts[0],notes=notes),))]
-            # Natural-language model boundary is replaced with an already
-            # validated QueryResult. No model call, refresh or second selection.
             result = resolve_query(QuerySpec('chart',subject=EntityRef('song',100001),difficulty='EXPERT'),self.repo)
-            for command in ('/查谱面 100001 EXPERT','/问 展示迷星叫 EXPERT 完整谱面资料'):
+            for command in ('/查谱面 100001 EXPERT', None):
                 for failure in ('upload','draw'):
                     with self.subTest(notes=notes,command=command,failure=failure), \
-                         patch.object(self.parser,'answer_with_outcome',return_value=SimpleNamespace(text=answer_for(result.spec,self.repo,result=result),result=result,state=SimpleNamespace(parse_origin='model',processing_route='model'))), \
                          patch('ournotes_bot.application.replies.load_chart_score',return_value={'notes':[]}) as score, \
                          patch('ournotes_bot.rendering.chart_layout.render',return_value=(b'chart',),
                                side_effect=ValueError('fixture render failure') if failure=='draw' else None):
-                        reply = _prepare_reply(command,self.repo,self.parser)
+                        if command:
+                            reply = _prepare_reply(command, self.repo)
+                        else:
+                            text = answer_for(result.spec, self.repo, result=result)
+                            reply = render_prepared(text, result, self.repo, "zh")
                         self.assertEqual(score.call_count,1)
                         message = self.message(upload_error=TimeoutError('fixture'))
                         message._api.post_group_message.return_value={'id':'ack'}
@@ -69,7 +71,7 @@ class ReplyPipelineTests(unittest.TestCase):
                  patch("ournotes_bot.application.replies.load_chart_score",
                        return_value=chart_score(), side_effect=source_error) as read, \
                  patch("ournotes_bot.rendering.chart_layout.render", side_effect=draw_error) as draw:
-                reply = _prepare_reply(command, self.repo, self.parser)
+                reply = _prepare_reply(command, self.repo)
                 read.assert_called_once_with(self.repo.songs[0], expert)
                 self.assertEqual(draw.call_count, int(source_error is None))
                 if source_error:
@@ -91,7 +93,7 @@ class ReplyPipelineTests(unittest.TestCase):
 
         with patch("ournotes_bot.application.replies.load_chart_score") as read, \
              patch("ournotes_bot.rendering.chart_layout.render") as draw:
-            reply = _prepare_reply(command.replace("EX", "NM"), self.repo, self.parser)
+            reply = _prepare_reply(command.replace("EX", "NM"), self.repo)
         read.assert_not_called()
         draw.assert_not_called()
         self.assertIsNone(reply.image)
@@ -103,7 +105,7 @@ class ReplyPipelineTests(unittest.TestCase):
         with patch("ournotes_bot.application.replies.load_chart_score",
                    return_value=chart_score()) as read, \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)):
-            reply = _prepare_reply(command, self.repo, self.parser)
+            reply = _prepare_reply(command, self.repo)
             message = self.message(upload_error=TimeoutError("fixture"))
             message._api.post_group_message.return_value = {"id": "ack"}
             asyncio.run(_deliver_reply(message, "fixture", True, reply))
@@ -119,7 +121,7 @@ class ReplyPipelineTests(unittest.TestCase):
         with patch("ournotes_bot.application.replies.load_chart_score",
                    return_value={"events": {"skill": []}}) as read, \
              patch("ournotes_bot.rendering.chart_layout.render", side_effect=ImageBudgetError("fixture")):
-            reply = _prepare_reply("/查谱面 100001", self.repo, self.parser)
+            reply = _prepare_reply("/查谱面 100001", self.repo)
         read.assert_called_once_with(self.repo.songs[0], expert)
         self.assertNotIn("HARD Lv.20 · 0 Notes", reply.text)
         self.assertIn("EXPERT Lv.25 · 768 Notes", reply.text)
@@ -148,7 +150,7 @@ class ReplyPipelineTests(unittest.TestCase):
                        return_value=chart_score()) as read, \
                  patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as draw:
                 self.repo.songs = [replace(song, charts=entries)]
-                reply = _prepare_reply("/查谱面 " + suffix, self.repo, self.parser)
+                reply = _prepare_reply("/查谱面 " + suffix, self.repo)
                 selected = next(chart for chart in entries if chart.difficulty == difficulty)
                 read.assert_called_once_with(self.repo.songs[0], selected)
                 self.assertEqual(draw.call_args.args[1], (selected,))
@@ -161,7 +163,7 @@ class ReplyPipelineTests(unittest.TestCase):
                     self.assertNotIn("HARD Lv.20 · 0 Notes", reply.text)
         self.repo.songs = [replace(song, charts=charts[:-1])]
         with patch("ournotes_bot.application.replies.load_chart_score") as read:
-            reply = _prepare_reply("/查谱面 100001", self.repo, self.parser)
+            reply = _prepare_reply("/查谱面 100001", self.repo)
         self.assertIsNone(reply.image)
         self.assertIn("本曲资料中没有 EXPERT 难度", reply.text)
         read.assert_not_called()
@@ -191,7 +193,7 @@ class ReplyPipelineTests(unittest.TestCase):
                     self.assertEqual(result.parsed[2], "EXPERT")
                     self.assertTrue(result.chart_mirror)
                     self.assertEqual(result.chart_coverage, durations)
-                    reply = _prepare_reply(command, self.repo, self.parser)
+                    reply = _prepare_reply(command, self.repo)
                     read.assert_called_once_with(song, expert)
                     self.assertEqual(draw.call_args.args[:2], (song, (expert,)))
                     self.assertEqual(draw.call_args.args[3], "EXPERT")
@@ -216,7 +218,7 @@ class ReplyPipelineTests(unittest.TestCase):
                  patch("ournotes_bot.application.replies.load_chart_score",
                        return_value=chart_score()) as read, \
                  patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as draw:
-                reply = _prepare_reply("/查谱面 " + suffix, self.repo, self.parser)
+                reply = _prepare_reply("/查谱面 " + suffix, self.repo)
                 self.assertEqual(reply.business_status, "ambiguous")
                 self.assertIsNone(reply.image)
                 self.assertIn(f"{song.title} · {song.band} · ID {song.id}", reply.text)
@@ -232,7 +234,7 @@ class ReplyPipelineTests(unittest.TestCase):
                     self.assertEqual(result.parsed[2], "EXPERT")
                     self.assertTrue(result.chart_mirror)
                     self.assertEqual(result.chart_coverage, durations)
-                    confirmed = _prepare_reply(retry, self.repo, self.parser)
+                    confirmed = _prepare_reply(retry, self.repo)
                     self.assertEqual(confirmed.business_status, "success")
                     self.assertEqual(confirmed.image, b"chart")
                     read.assert_called_once_with(candidate, candidate.charts[0])
@@ -261,26 +263,23 @@ class ReplyPipelineTests(unittest.TestCase):
             full_url="", thumbnail_url="", localized={},
         )]
         self.repo.metadata = {"cached_at": "test"}
-        settings = Settings("", "", BASE, self.repo.cache_file, 6,
-                            "test-key", "test-model", "https://ai.example", 100)
-        self.parser = AIQueryParser(settings)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_direct_and_natural_text_images_share_one_selection(self):
+    def test_direct_and_tool_text_images_share_one_selection(self):
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=None), \
              patch("ournotes_bot.rendering.song_detail_layout.render", return_value=b"image") as render:
-            result = _prepare_reply("/查曲 迷星叫", self.repo, self.parser)
+            result = _prepare_reply("/查曲 迷星叫", self.repo)
         self.assertEqual(result.image, b"image")
         self.assertIn("100001", result.text)
         render.assert_called_once()
         self.assertEqual(render.call_args.args[0].id, 100001)
 
         with patch("ournotes_bot.structured_query.songs_for", wraps=songs_for) as select, \
-             patch.object(self.parser, "_request", side_effect=AssertionError("AI should not be called")), \
              patch("ournotes_bot.rendering.song_layout.render_list", return_value=((ImagePart(b"natural image",0,1),),((0,1),))) as render:
-            result = _prepare_reply("/问 MyGO的歌有哪些", self.repo, self.parser)
+            output = execute(TOOLS["song_search"], {"query": "MyGO"}, "MyGO的歌有哪些", self.repo)
+            result = render_prepared(output.texts[0], output.results[0], self.repo, "zh")
         self.assertEqual(result.image, b"natural image")
         self.assertIn("100001", result.text)
         self.assertEqual(select.call_count, 1)
@@ -292,7 +291,7 @@ class ReplyPipelineTests(unittest.TestCase):
         self.repo.songs = [replace(song, traits=SongTraits(2, ("JUST",))), replace(song, id=100002)]
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=None), \
              patch("ournotes_bot.rendering.song_detail_layout.render", return_value=b"detail") as render:
-            reply = _prepare_reply("/查曲 蓝 EX25", self.repo, self.parser)
+            reply = _prepare_reply("/查曲 蓝 EX25", self.repo)
         self.assertEqual(reply.image, b"detail")
         self.assertNotIn("notice", render.call_args.kwargs)
         self.assertFalse(reply.image_caption.strip())
@@ -307,7 +306,7 @@ class ReplyPipelineTests(unittest.TestCase):
                 result = resolve_command(command, self.repo)
                 self.assertTrue(result.chart_mirror)
                 self.assertEqual(result.songs[0].id, 100001)
-                reply = _prepare_reply(command, self.repo, self.parser)
+                reply = _prepare_reply(command, self.repo)
                 self.assertTrue(render.call_args.kwargs["mirror"])
                 self.assertIn("镜像谱面", reply.text)
 
@@ -323,7 +322,7 @@ class ReplyPipelineTests(unittest.TestCase):
             with patch("ournotes_bot.application.replies.load_chart_score",
                        return_value=chart_score(count)), \
                  patch("ournotes_bot.rendering.chart_layout.render",return_value=(b"chart",)) as render:
-                reply = _prepare_reply(command,self.repo,self.parser)
+                reply = _prepare_reply(command,self.repo)
                 if count == 5:
                     self.assertEqual(render.call_args.kwargs["skill_durations"],expected)
                     self.assertIn("5/6.5/8/5/5",reply.text)
@@ -348,7 +347,7 @@ class ReplyPipelineTests(unittest.TestCase):
         with patch("ournotes_bot.application.replies.load_chart_score",
                    return_value=chart_score()), \
              patch("ournotes_bot.rendering.chart_layout.render",return_value=(b"chart",)) as render:
-            reply=_prepare_reply("/查谱面 100001 ex 镜像 5/5/5/5/5",self.repo,self.parser)
+            reply=_prepare_reply("/查谱面 100001 ex 镜像 5/5/5/5/5",self.repo)
             self.assertEqual(reply.image,b"chart")
             self.assertTrue(render.call_args.kwargs["mirror"])
             self.assertEqual(render.call_args.kwargs["skill_durations"],(5,5,5,5,5))
@@ -365,7 +364,7 @@ class ReplyPipelineTests(unittest.TestCase):
         with patch("ournotes_bot.commands.direct_song_names", wraps=direct_song_names) as select, \
              patch("ournotes_bot.application.replies.load_chart_score", return_value={"notes": []}), \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as render:
-            result = _prepare_reply("/查谱面 100001 EXPERT", self.repo, self.parser)
+            result = _prepare_reply("/查谱面 100001 EXPERT", self.repo)
         self.assertIn("768 Notes", result.text)
         self.assertEqual(result.image, b"chart")
         self.assertEqual(select.call_count, 1)
@@ -378,7 +377,7 @@ class ReplyPipelineTests(unittest.TestCase):
             with self.subTest(command=command), \
                  patch.object(self.repo, load, side_effect=lambda card: card), \
                  patch("ournotes_bot.rendering.card_detail_layout.render", return_value=(ImagePart(b"card", 0, 1),)) as render:
-                result = _prepare_reply(command, self.repo, self.parser)
+                result = _prepare_reply(command, self.repo)
                 self.assertIn(title, result.text)
                 self.assertEqual(result.image, b"card")
                 render.assert_called_once()
@@ -388,12 +387,12 @@ class ReplyPipelineTests(unittest.TestCase):
         self.repo.cards.append(replace(self.repo.cards[0], id=2, title="我们现在的约定"))
         result_pages = ((ImagePart(b"cards", 0, 2),), tuple(self.repo.cards), ((0, 2),))
         with patch("ournotes_bot.rendering.catalog_layout.render_list", return_value=result_pages):
-            reply = _prepare_reply("/查卡 我们现在", self.repo, self.parser)
+            reply = _prepare_reply("/查卡 我们现在", self.repo)
         self.assertEqual(reply.image, b"cards")
         self.assertFalse(reply.pages)
         self.assertEqual(reply.visible_indices, (1, 2))
         with patch("ournotes_bot.rendering.catalog_layout.render_list", side_effect=ValueError("test render failure")):
-            reply = _prepare_reply("/查卡 我们现在", self.repo, self.parser)
+            reply = _prepare_reply("/查卡 我们现在", self.repo)
         self.assertIsNone(reply.image)
         self.assertIn("ID 1 我们现在就在这里", reply.text)
         self.assertIn("ID 2 我们现在的约定", reply.text)
@@ -424,7 +423,7 @@ class ReplyPipelineTests(unittest.TestCase):
 
         with patch("ournotes_bot.application.replies.visual_asset", return_value=None), \
              patch("ournotes_bot.sources.haneoka.game_assets.asset_bytes", return_value=None):
-            rendered = _prepare_reply("/查卡 压力样本", self.repo, self.parser)
+            rendered = _prepare_reply("/查卡 压力样本", self.repo)
             for limit in (1500, 1800):
                 with self.subTest(text_limit=limit):
                     parts = list(drain(expand_replies([rendered], text_limit=limit), limit=limit))
@@ -433,7 +432,7 @@ class ReplyPipelineTests(unittest.TestCase):
                     self.assertEqual([v.entity_id for v in parts[0].context.visible], expected)
 
             with patch("ournotes_bot.rendering.catalog_layout.render_list", side_effect=ValueError("synthetic failure")):
-                text_only = _prepare_reply("/查卡 压力样本", self.repo, self.parser)
+                text_only = _prepare_reply("/查卡 压力样本", self.repo)
             self.assertEqual(candidate_ids(drain(expand_replies([text_only]))), expected)
 
         image = expand_replies([rendered])[0]
@@ -474,7 +473,7 @@ class ReplyPipelineTests(unittest.TestCase):
             for command in ("/查卡 高松灯", "/查卡 基础145%", "/查卡 155%", "/查卡 PERFECT加分"):
                 with self.subTest(command=command):
                     painted.clear()
-                    reply = _prepare_reply(command, self.repo, self.parser)
+                    reply = _prepare_reply(command, self.repo)
                     pages = reply.pages or (reply,)
                     self.assertTrue(pages[0].image)
                     drawn = "".join(painted)
@@ -520,24 +519,18 @@ class ReplyPipelineTests(unittest.TestCase):
             pictures = expand_replies([PreparedReply("", pages=(image, image, image))])
             self.assertEqual(caption(pictures[-1]), "图片 2/3；/继续 发送其余图片。")
 
-    def test_ai_timeout_returns_safe_text_without_image(self):
-        with patch.object(self.parser, "_request", side_effect=TimeoutError("Bearer secret-value")):
-            result = _prepare_reply("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo, self.parser)
-        self.assertIn("自然语言解析暂不可用", result.text)
-        self.assertIsNone(result.image)
-        self.assertNotIn("secret-value", result.text)
-
     def test_answer_and_render_failures_do_not_leak_raw_errors(self):
         with patch("ournotes_bot.application.replies.handle_command", side_effect=RuntimeError("Bearer secret-value")), \
              self.assertLogs("ournotes_bot.replies", level="ERROR") as log:
-            result = _prepare_reply("/查曲 迷星叫", self.repo, self.parser)
+            result = _prepare_reply("/查曲 迷星叫", self.repo)
         self.assertEqual(result.text, "查询暂时失败，请稍后重试。")
         self.assertIsNone(result.image)
         self.assertNotIn("secret-value", " ".join(log.output))
 
-        with patch("ournotes_bot.rendering.song_detail_layout.render", side_effect=RuntimeError("Bearer secret-value")), \
+        with patch("ournotes_bot.application.replies.load_chart_score", return_value=chart_score()), \
+             patch("ournotes_bot.rendering.song_detail_layout.render", side_effect=RuntimeError("Bearer secret-value")), \
              self.assertLogs("ournotes_bot.replies", level="WARNING") as log:
-            result = _prepare_reply("/查曲 迷星叫", self.repo, self.parser)
+            result = _prepare_reply("/查曲 迷星叫", self.repo)
         self.assertIn("迷星叫", result.text)
         self.assertIsNone(result.image)
         self.assertNotIn("secret-value", " ".join(log.output))
@@ -555,7 +548,7 @@ class ReplyPipelineTests(unittest.TestCase):
         return SimpleNamespace(id="fake-message", _api=api)
 
     def test_help_delivers_one_chart_or_its_matching_text(self):
-        reply = _prepare_reply("/帮助 查激奏榜线", None, None)
+        reply = _prepare_reply("/帮助 查激奏榜线", None)
         for group, failure in ((False, None), (True, None), (True, TimeoutError("offline"))):
             with self.subTest(group=group):
                 message = self.message(upload_error=failure)
@@ -632,7 +625,6 @@ class CatalogRefreshScheduleTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             settings=Settings('fixture','',BASE,Path(folder)/'cache.json',6,qq_gateway_host='',update_notices=False)
             with patch('botpy.Client',FakeClient), patch('ournotes_bot.platforms.qq.qq.ContextStore') as contexts, \
-                 patch('ournotes_bot.platforms.qq.qq.AIQueryParser') as parser, \
                  patch('ournotes_bot.platforms.qq.qq.asyncio.sleep',side_effect=[None,asyncio.CancelledError]) as sleep:
                 run_bot('fixture','',repository,settings)
                 client=instances[-1]
@@ -640,7 +632,6 @@ class CatalogRefreshScheduleTests(unittest.IsolatedAsyncioTestCase):
                 await client.on_ready();self.assertIs(client._context_expiry_task,task)
                 with self.assertRaises(asyncio.CancelledError):await task
                 contexts.return_value.sweep.assert_called_once()
-                parser.return_value.sweep.assert_called_once()
                 self.assertEqual([c.args for c in sleep.await_args_list],[(1,),(1,)])
 
     async def check_schedule(self, start, durations, expected, *, fail_first=False):
@@ -851,7 +842,7 @@ class EasterEggTests(unittest.TestCase):
             with self.subTest(content=content):
                 with patch("ournotes_bot.application.replies.files", side_effect=AssertionError("early file read")):
                     self.assertTrue(recognizes_message(content))
-                reply = _prepare_reply(content, repo, None)
+                reply = _prepare_reply(content, repo)
                 self.assertEqual(reply.image, image)
                 self.assertTrue(reply.original_size)
                 self.assertEqual(reply.image_caption, " ")
@@ -871,11 +862,11 @@ class EasterEggTests(unittest.TestCase):
     def test_no_car_text_fallback(self):
         with patch("ournotes_bot.application.replies.files") as resources:
             resources.return_value.joinpath.return_value.read_bytes.side_effect = FileNotFoundError()
-            reply = _prepare_reply("有车吗", None, None)
+            reply = _prepare_reply("有车吗", None)
         self.assertIsNone(reply.image)
         self.assertEqual(reply.text, "没有车")
         message = ReplyPipelineTests.message(upload_error=TimeoutError())
-        asyncio.run(_deliver_reply(message, "target", True, _prepare_reply("ycm", None, None)))
+        asyncio.run(_deliver_reply(message, "target", True, _prepare_reply("ycm", None)))
         self.assertEqual(message._api.post_group_message.await_args.kwargs["content"], "没有车")
 
     def test_original_image_without_repository_or_ai(self):
@@ -885,7 +876,7 @@ class EasterEggTests(unittest.TestCase):
             with self.subTest(content=content), patch(
                 "ournotes_bot.application.replies.resolve_command", side_effect=AssertionError("normal query called")
             ), patch("ournotes_bot.application.replies.catalog_version", side_effect=AssertionError("catalog called")):
-                reply = _prepare_reply(content, None, None)
+                reply = _prepare_reply(content, None)
                 self.assertEqual(hashlib.sha256(reply.image).hexdigest(),
                                  "4f0d407c54f31f9ed3c590b221ab7aabd91ea9aee6f739cb8416c7603be8b9bd")
                 self.assertIsNone(reply.context)
@@ -898,7 +889,7 @@ class EasterEggTests(unittest.TestCase):
             with self.subTest(content=content):
                 self.assertIsNone(_easter_egg_reply(content))
         with patch("ournotes_bot.application.replies.resolve_command", side_effect=RuntimeError("normal route")) as resolve:
-            reply = _prepare_reply("/查卡 947 SSR", None, None)
+            reply = _prepare_reply("/查卡 947 SSR", None)
         resolve.assert_called_once()
         self.assertIsNone(reply.image)
 
@@ -907,12 +898,12 @@ class EasterEggTests(unittest.TestCase):
             "ournotes_bot.application.replies.resolve_command", side_effect=AssertionError("normal query called")
         ):
             resources.return_value.joinpath.return_value.read_bytes.side_effect = FileNotFoundError()
-            reply = _prepare_reply("/查卡 947", None, None)
+            reply = _prepare_reply("/查卡 947", None)
         self.assertIn("彩蛋图片暂时不可用", reply.text)
         self.assertIsNone(reply.image)
 
     def test_media_delivery_and_upload_fallback(self):
-        reply = _prepare_reply("/查卡 947", None, None)
+        reply = _prepare_reply("/查卡 947", None)
         for group in (True, False):
             with self.subTest(group=group):
                 message = ReplyPipelineTests.message()

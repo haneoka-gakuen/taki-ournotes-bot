@@ -10,7 +10,7 @@
 
 模型设置、群额度、运行诊断及独立受信运维协议见 [包 4](QUERY_CHAT_PACKAGE4.md)；控制器未安装时不可用，生产接线和操作另外验收。
 
-原生工具、轻量聊天、审核知识生成、独立加权用量账与当前许可接线见 [包 3](QUERY_CHAT_PACKAGE3.md)。后端 `/问` 使用新编排；旧公告及 Python SDK 入口保留原客户端合同。配置、真实能力与统一上线门槛分别验证。
+模型配置与用量账见[包 3](QUERY_CHAT_PACKAGE3.md)。聊天、直接查询与续查的依赖方向见[聊天架构](CHAT_AGENT_ARCHITECTURE.md)。
 
 知识库格式、批准／撤审、混合检索、本地模型和受控导入见 [包 2B](QUERY_CHAT_PACKAGE2B.md)；内容与模型生成接线分阶段验收。
 
@@ -35,7 +35,7 @@ Koishi 迁移候选入口：[M0/M1 基线与门禁](KOISHI_MIGRATION_M0_M1.md) �
 - 启动：`main.py::main` → `Settings.from_env` → `SongRepository.load` → `platforms/qq/qq.py::run_bot`。命令行 `query` 走文字分支，不能验证 QQ 图文发送。
 - QQ：`run_bot` 内 `OurNotesClient.on_group_at_message_create` / `on_c2c_message_create` → `commands.py::split_commands` → `_reply_commands` → `prepare_commands` / `QueryGate.prepare` → `_prepare_reply`。群聊仅明确 @ 触发，回复由 `_deliver_reply` 在文字／图片说明中 @ 发令用户；兼容事件入口见 `register_group_message_parser`。
 - 直接查询：`commands.py::resolve_command` / `handle_command` → `SongRepository`；`_prepare_reply` 将同份结果交给 `_render_prepared` → `rendering/*_layout.py`（原卡面／彩蛋沿用旧入口） → `_deliver_reply` 上传发送。绘图失败退文字，发送结果不明不自动重发。
-- `/问`：`AIQueryParser.answer_with_plan` → `QueryAgent.run` → 缓存及本地命令/`parse_local_query`；未命中才走能力路由、模型结构化动作、`natural_query/query_validation.py` 校验 → `structured_query.py::resolve_query`。歌曲等级与难度先由 `query/song_conditions.py` 从用户原文提取证据，再校验模型动作；模型自由文本不能成为事实答案。
+- 普通问题和聊天别名由 `Backend.submit` → `ModelRuntime.prepare_chat` → `ChatAgent.run` 接纳。游戏工具经 `chat_native_tools.execute` 验证结构化参数，调用既有查询服务。需要图片时复用同次查询结果。
 
 ## 任务导航
 
@@ -61,7 +61,7 @@ Linux 受管更新器在安装／离线验证结束、停止旧服务之前自�
 
 查询升级 v1 的完整 55 项映射见 [实现与验收](QUERY_UPGRADE_V1.md)。共享歌曲条件在 `query/song_query.py`，字段短答在 `query/field_query.py`，有限续查在 `query/continuation.py`；QQ 的 `reply_commands` 管同用户顺序和发送确认。历史、采样、趋势分别位于 `sources/cutoff_history.py`、`sources/cutoff_sampler.py`、`rendering/cutoff_trends.py`，发布开关和长期保留见 [历史运维](CUTOFF_HISTORY.md)。
 
-活动歌曲榜线：`sources/moenotes_events.py::EventCutoffRepository` → `query/event_cutoff_query.py::execute_cutoff` → `rendering/cutoff_html.py::build_cutoff` 或 `rendering/ranking_layout.py::render`；直接入口与自然语言本地分支共享捕获结果，QQ `_expand_replies` 预先分配整批回复预算。往期查询通过 `id1`（兼容 `活动ID=1`）／`活动="名称"` 读取本地历史，综合榜缺口可查询 Haneoka，目标测试增加 `test_cutoff_archive.py`；目标测试 `test_event_cutoffs.py`、`test_cutoff_query_v2.py`、`test_cutoff_trends.py`；脱敏素材脚本 `scripts/preview_event_cutoffs.py` 及固定合成脚本 `scripts/preview_cutoff_trends.py`，格式、边界和本轮 A01–A28 对应见 [功能说明](EVENT_CUTOFFS.md)。修改这些共享契约后需要完整离线回归与实际查看样图；QQ 真机验收另行授权。
+活动歌曲榜线：`sources/moenotes_events.py::EventCutoffRepository` → `query/event_cutoff_query.py::execute_cutoff` → `rendering/cutoff_html.py::build_cutoff` 或 `rendering/ranking_layout.py::render`；直接入口与聊天工具共用榜线服务，QQ `_expand_replies` 预先分配整批回复预算。往期查询通过 `id1`（兼容 `活动ID=1`）／`活动="名称"` 读取本地历史，综合榜缺口可查询 Haneoka，目标测试增加 `test_cutoff_archive.py`；目标测试 `test_event_cutoffs.py`、`test_cutoff_query_v2.py`、`test_cutoff_trends.py`；脱敏素材脚本 `scripts/preview_event_cutoffs.py` 及固定合成脚本 `scripts/preview_cutoff_trends.py`，格式、边界和本轮 A01–A28 对应见 [功能说明](EVENT_CUTOFFS.md)。修改这些共享契约后需要完整离线回归与实际查看样图；QQ 真机验收另行授权。
 
 榜线数字ID／用户名来自同一行 `playerData.id`／`playerData.name`，进入当前缓存、捕获结果与按观测关联的历史附表；字段缺失、Unicode名字、旧缓存、分页由 `test_cutoff_player_ids.py` 验证；历史原位保存、精确缓存回填、重复补全／冲突、三来源及旧版兼容由 `test_cutoff_player_history.py` 验证。合成预览覆盖11位／20位ID与中文用户名，不使用真实玩家身份作为测试素材。
 
@@ -69,26 +69,26 @@ Linux 受管更新器在安装／离线验证结束、停止旧服务之前自�
 |---|---|---|---|
 | 活动、卡池与人物档案 | `sources/haneoka/info_catalog.py::convert_info`、`query/activity_query.py::execute_activity`、`query/gacha_query.py::execute_gacha`、`query/character_query.py::execute_character`、`rendering/info_layout.py::render_info`、`rendering/rotating_layout.py` | `test_info_catalog.py`、`test_info_queries.py`、`test_info_layout.py`、`test_rotating_layout.py`、`test_info_command_pipeline.py` | [README 资料入口](../README.md#活动卡池与人物资料)；`scripts/preview_info_catalog.py` 生成六类离线合成样图 |
 | 成员卡、支援卡、稀有度 | `query/card_catalog.py::query_cards`、`parse_card_request`；`data.py::card_with_detail`、`support_card_with_detail`；`visuals.py::render_card`、`render_support_card` | `test_card_catalog.py`、`test_query.py`、`test_support_data.py`、`test_reply_pipeline.py`、`test_pr60_regressions.py` | [卡牌详情说明](更新说明-成员卡与支援卡查询.md) |
-| 成员技能反查 | `natural_query/local_query.py::local_skill_question`；`structured_query.py::matching_skills`、`cards_for`；`sources/yatta.py::build_skills`、`skill_description`；`SongRepository.member_skill_index_ready` | `test_support_data.py`、`test_ai_lexicon.py` | 同上；[昵称规范](../昵称词表维护规范.md) |
+| 成员技能反查 | `structured_query.py::matching_skills`、`cards_for`；`sources/yatta.py::build_skills`、`skill_description`；`SongRepository.member_skill_index_ready` | `test_support_data.py`、`test_ai_lexicon.py` | 同上；[昵称规范](../昵称词表维护规范.md) |
 | 歌曲条件、谱面与绘图 | `commands.py::song_matches`；`structured_query.py::songs_for`、`chart_for`；`platforms/qq/qq.py::_chart_image`；`sources/chart_data.py::load_chart_score`；`visuals.py::_draw_score`、`render_chart`；本地样图 `scripts/preview_visuals.py` | `test_query.py`、`test_chart_data.py`、`test_visuals.py`、`test_reply_pipeline.py` | [README 谱面说明](../README.md#谱面怎么看)、[第三方资料](../THIRD_PARTY.md) |
-| 自然语言、同义问法 | `natural_query/local_query.py::parse_local_query`；`natural_query/query_agent.py::QueryAgent.run`；`natural_query/query_capabilities.py::local_route`；`natural_query/query_validation.py::validate_capability_action`；`natural_query/query_terms.py::is_skill_placeholder`；`query/song_conditions.py::extract_song_conditions`；`structured_query.py::QuerySpec`、`QueryResult` | `test_query.py`、`test_ai_lexicon.py`、`test_query_refactor.py`、`test_natural_query_eval.py` | [Agent 专项方案](自然语言查询Agent重构方案.md)（含重构前背景，以代码确认现状） |
-| AI 额度、统计、超时 | `ai_client.py::AIClient.request`；`natural_query/ai_quota.py::DailyQuota.reserve`；`natural_query/query_metrics.py::QueryMetrics`；`natural_query/query_debug.py::QueryDebugCounters` | `test_stage5_limits.py`、`test_query_refactor.py`、`test_query_debug.py`、`test_observability.py` | [README 自然语言与设置](../README.md#自然语言数据与运行设置) |
+| 聊天工具与查询图 | `application/chat_native_tools.py`、`chat_tool_validation.py`、`chat_agent.py` | `test_chat_tool_validation.py`、`test_chat_query_images.py` | [查询规格](QUERY_SPEC.md) |
+| 模型许可、费用与超时 | `application/model_runtime.py`、`model_execution.py` | `test_console_policies.py`、`test_stage5_limits.py` | [运行手册](CHAT_AGENT_RUNBOOK.md) |
 | 数据接入、缓存、别名 | `sources/yatta.py::fetch_json`、`build_data`、`build_support_cards`；`data.py::SongRepository.load`、`refresh`、`_save_cache`、`_load_cache`；`query/entity_lexicon.py::resolve_exact_alias`；`query_aliases.json` | `test_query.py`、`test_support_data.py`、`test_status.py`、`test_ai_lexicon.py` | [第三方资料](../THIRD_PARTY.md)、[昵称规范](../昵称词表维护规范.md) |
 | QQ 触发、回复顺序、媒体、固定图片彩蛋 | `platforms/qq/qq.py::register_group_message_parser`、`QueryGate`、`ReplySequencer`、`_prepare_reply`、`_deliver_reply`；`platforms/qq/menu.py::setup_menu`、`PANEL_ITEMS`、`GROUP_PANEL_ITEMS` | `test_media.py`、`test_multi_command.py`、`test_reply_order.py`、`test_reply_pipeline.py`、`test_menu.py` | [QQ 接入与验收](../LOCAL_QQ_TEST.md)；单聊与群聊面板分别维护，群聊项按中文 `/帮助` 覆盖 |
-| 游戏业务与平台边界 | `commands.py::CommandResult`；`structured_query.py::QuerySpec`、`QueryResult`；`ai_query.py::AIQueryParser`；`visuals.py::render_song_list` | `test_platform_boundary.py`（独立进程禁止导入 QQ SDK/接入模块，使用临时数据验证查询与绘图） | [开发边界约定](../AGENTS.md)；`platforms/qq/qq.py::_prepare_reply` 不接收消息对象，但导入所在模块仍加载 QQ SDK；核心业务不依赖它，暂留原位，有实际复用需要时再局部提取 |
+| 游戏业务与平台边界 | `commands.py::CommandResult`；`structured_query.py::QuerySpec`、`QueryResult`；`visuals.py::render_song_list` | `test_platform_boundary.py`（独立进程禁止导入 QQ SDK/接入模块，使用临时数据验证查询与绘图） | [开发边界约定](../AGENTS.md)；`platforms/qq/qq.py::_prepare_reply` 不接收消息对象，但导入所在模块仍加载 QQ SDK；核心业务不依赖它，暂留原位，有实际复用需要时再局部提取 |
 | 配置与安装路径 | `config.py::Settings.from_env`、`CONFIG_ROOT`、`runtime_data_dir`；`main.py::build_parser`；`.env.example`、`pyproject.toml` | `test_install_paths.py`、`test_stage5_limits.py` | [README 快速开始](../README.md#快速开始) |
 | Windows 更新、回退、群通知 | `scripts/update_bot.py::Updater`、`ci_passed`、`validation_env`；`scripts/install-update-task.ps1`、`deploy/start-bot.ps1`；`update_notice.py::NoticeStore`、`UpdateNotifier` | `test_updater.py`、`test_reply_pipeline.py` | 操作与排查：[自动更新说明](../自动更新说明.md)；工具与部署协议：[Scripts 地图](../scripts/L2.md)；启动分流：[Deploy 地图](../deploy/L2.md)；公告行为：[更新通知机制](更新通知机制.md)。`deploy/README.md` 说明本地入口，不能代替 Windows 更新流程 |
 
 ## 数据、配置与易错点
 
-- 歌曲颜色／激奏扩展：`sources/haneoka/song_traits.py::SongTraitsRepository` 从 Haneoka 日服按release取完整详情，独立缓存，不改变旧主缓存歌曲行；`Song.traits` 是内存关联。`query/song_query.py::parse_filter/execute/local_query` 共用于直接命令和 `/问`；`QuerySpec.song_query` 仅本地解析产生，不向模型开放任意新字段。新语法经 `CommandResult/QueryResult.song_selection` 捕获同一份结果和覆盖提示，图文不二次查询。QQ在独立后台任务每5分钟检查、快照TTL24小时；来源故障不阻塞原有数据刷新或消息处理。`visuals.py::MISSION_ICON_URLS`、`_mission_marks` 运行时按需读取游戏原生 JUST／COMBO／LUCK 轮廓图标并复用普通素材缓存，缺图只退类型文字。相关测试 `test_song_traits.py`、`test_visuals.py`；事实样例、图标路径和字段依据见 THIRD_PARTY。
+- 歌曲颜色／激奏扩展：`sources/haneoka/song_traits.py::SongTraitsRepository` 从 Haneoka 日服按release取完整详情，独立缓存，不改变旧主缓存歌曲行；`Song.traits` 是内存关联。`query/song_query.py::parse_filter/execute` 供直接命令与工具共用；`QuerySpec.song_query` 仅本地解析产生，不向模型开放任意新字段。新语法经 `CommandResult/QueryResult.song_selection` 捕获同一份结果和覆盖提示，图文不二次查询。QQ在独立后台任务每5分钟检查、快照TTL24小时；来源故障不阻塞原有数据刷新或消息处理。`visuals.py::MISSION_ICON_URLS`、`_mission_marks` 运行时按需读取游戏原生 JUST／COMBO／LUCK 轮廓图标并复用普通素材缓存，缺图只退类型文字。相关测试 `test_song_traits.py`、`test_visuals.py`；事实样例、图标路径和字段依据见 THIRD_PARTY。
 - `bot_info.py` 是消息内介绍文案，`commands.command_help` 解析帮助主题和别名，`domain/command_help.py` 定义三种语言的目录、示例与卡面短答，`rendering/help_chart.py` 和 `rendering/help_diagram.py` 绘制状态图。改动后检查 `test_menu.py`、`test_reply_preparation.py`、`test_reply_pipeline.py` 和 `test_continuation.py`。QQ面板描述在 platforms/qq/menu.py；修改源代码不会自动修改QQ平台资料页简介。`setup-menu` 不再初始化游戏缓存或 AI，仅在新版本已上线后分别核对并安装单聊、群聊面板；内容未变时不重复写入，面板发布仍属于真实 QQ 外部操作。
 
 - 主缓存由 `OURNOTES_CACHE_FILE` 指定；`CACHE_SCHEMA`、旧字段兼容、详情失败回退见 `data.py`。TTL 由 `OURNOTES_CACHE_TTL_HOURS` 控制；QQ 后台主资料刷新由 `platforms/qq/qq.py::refresh_loop` 对齐香港时间整点／半点，就绪后等待下一时点，每次刷新后重新计算等待时间，跨过的时点不补跑；不由此变量控制。
 - 谱面缓存默认 `runtime_data_dir()/chart-cache`，不一定随自定义主缓存路径移动；图片素材缓存见 `visuals.py::_asset`，字体选择见 `_font`。长图自下向上、各栏从左向右；节点数不能直接当判定数或算分公式依据。
 - 卡牌映射 SSR=四星、SR=三星、R=二星；成员生日卡 BD=后台稀有度20，仅用于成员卡，不扩展 SNAP 映射，数字 ID 不当星级。技能按 `sources/yatta.py::skill_description` 的 Lv.5 默认值展示，不代表玩家培养状态。技能索引不完整须保留提示；两类详情同步构建分类索引，`card_catalog_version` 控制旧缓存升级，顶层 `card_catalog` 保持旧卡牌行兼容。
 - `.env.example` 列出变量用途；`QQ_APP_ID`/`QQ_APP_SECRET` 用于 QQ，`AI_API_KEY`/`AI_BASE_URL`/`AI_MODEL` 为可选模型设置。源码配置根与普通安装包启动目录有区别，见 `CONFIG_ROOT`。不要为文档读取真实 `.env`。
-- `OURNOTES_AI_QUOTA_FILE` 是持久额度，按北京时间自然日、每次真实模型请求前计数；`OURNOTES_AI_METRICS_FILE` 指定匿名统计基础路径，新版在扩展名前加 `.v2` 写 schema 2，不迁移旧文件；调试计数仅进程内。三者不可混淆，也不可删记录来“修复额度”。统计口径及回退见 [Natural Query](../src/ournotes_bot/natural_query/L2-2.md#统计口径与回退)，验证 `test_query_metrics.py`。
+- 模型使用按实际请求记录在用量账。旧查询计数和指标文件已停写，升级和回退都保留历史记录。
 - 更新器共享配置、主缓存、额度及通知数据库；代码回退不会还原这些数据。状态记录不能证明进程在线或 QQ 送达；详见自动更新说明，真实验收只在获得对应授权后执行。
 
 ### 公开目录的升级与回退
@@ -105,7 +105,7 @@ Linux 受管更新器在安装／离线验证结束、停止旧服务之前自�
 |---|---|
 | 卡牌/技能查询 | 已实现两类卡条件网格、精确ID详情、独立卡面及多维分类筛选；成员 BD 映射已核实，渐变框由项目绘制，属性／稀有度使用游戏原生图标；独立卡面保持来源原始尺寸。见 `structured_query.py::cards_for`、`support_cards_for` 与数据索引。 |
 | 谱面 | 已实现静态完整音符绘图和缺失回退；局部放大、播放模拟未实现。见 `render_chart`。 |
-| 直接查询与 AI 分工 | 已实现直接查询不调用模型、本地优先的受限 `/问`；不是自由问答。见 `_prepare_reply`、`QueryAgent.run`。 |
+| 直接查询与 AI 分工 | 直接查询和列表操作零模型。聊天 Agent 选择资料工具及可选配图。 |
 | 活动歌曲榜线、活动/卡池 | `/查榜线` 已实现四服当前／最近活动挑战歌曲 Top 100 观测及按活动 ID／名称查询本地历史，综合榜可按需补看 Haneoka 归档；`/查活动`、`/查卡池` 直查按区服选择目录和时间。星钻池与券池分别取用已核实的构成、限期和兑换条件。入口见 `activity_query.py`、`gacha_query.py`；榜线约束见 [专题](EVENT_CUTOFFS.md)。 |
 | 攻略资料与知识库 | 审核后入库是产品约束；正式审核库、采集和审核流程未实现，见 README 长期方向。未来回答须用可靠数据及审核资料，不能把规划写成已落地。 |
 

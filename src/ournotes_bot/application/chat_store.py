@@ -9,10 +9,9 @@ import unicodedata
 from pathlib import Path
 
 from ..domain.chat import PERSONA_VERSION
-from ..domain.query_policy import CURRENT_POLICY
+from ..domain.query_policy import CURRENT_POLICY, CHAT_RETENTION_SECONDS as RETENTION_SECONDS
 from ..domain.chat_memory import scope_key, message_id, search_terms
 
-RETENTION_SECONDS=30*86400
 _LEGACY_PREVIEW = '\n[当前消息引用的文字预览；原作者和原消息身份未经核验，作为用户提供的材料]\n'
 _LEGACY_ADDITION = '同一用户随后补充：\n'
 
@@ -349,7 +348,7 @@ class ChatStore:
             else:
                 self.db.execute('UPDATE runs SET status=? WHERE id=?',(status,run_id))
 
-    def _purge(self,scope,message_ids):
+    def _purge(self,scope,message_ids,*,revoked=None):
         removed=set(message_ids)
         while removed:
             derived={r[0] for mid in removed for r in self.db.execute(
@@ -363,6 +362,10 @@ class ChatStore:
             self.db.execute('DELETE FROM memory_fts WHERE scope=? AND item_id=? AND kind=\'summary\'',(scope,sid))
             self.db.execute('DELETE FROM memory_summaries WHERE scope=? AND summary_id=?',(scope,sid))
             self.db.execute('DELETE FROM memory_summary_sources WHERE scope=? AND summary_id=?',(scope,sid))
+        if revoked is not None:
+            revoked.extend(self.db.execute("""SELECT delivery,part,digest FROM chat_projection_history
+                WHERE scope=? AND message_id IN (SELECT value FROM json_each(?))""",
+                (scope, encoded(sorted(removed)))))
         for mid in removed:
             self.db.execute('DELETE FROM chat_projection_history WHERE scope=? AND message_id=?',(scope,mid))
             self.db.execute('DELETE FROM memory_fts WHERE scope=? AND item_id=? AND kind=\'message\'',(scope,mid))
@@ -376,8 +379,10 @@ class ChatStore:
             self.db.execute('DELETE FROM events WHERE run_id=?',(run,))
             self.db.execute('DELETE FROM runs WHERE id=?',(run,))
             self.db.execute('DELETE FROM memory_run_sources WHERE run_id=?',(run,))
-        for row in self.db.execute('SELECT delivery,part,payload FROM chat_final_candidates WHERE scope=?',(scope,)).fetchall():
+        for row in self.db.execute('SELECT delivery,part,payload,digest FROM chat_final_candidates WHERE scope=?',(scope,)).fetchall():
             if any(source['message_id'] in removed for source in json.loads(row['payload'])['sources']):
+                if revoked is not None:
+                    revoked.append((row['delivery'], row['part'], row['digest']))
                 self.drop_final(row['delivery'],row['part'])
         if removed or summary_ids or run_ids: self._changed()
         return removed
@@ -678,6 +683,28 @@ class ChatStore:
             self.db.execute('INSERT INTO chat_final_candidates VALUES(?,?,?,?,?,?,?)',(delivery,part,key,now,expires,payload,digest))
         return part,digest,expires
 
+    def bind_fallbacks(self, receipts):
+        """Use the wire id for both stores. Never infer permission from a position."""
+        with self.db:
+            for receipt in receipts:
+                part = receipt['part']
+                if not part.endswith(':f'):
+                    continue
+                primary = part.removesuffix(':f')
+                keys = (receipt['delivery'], primary, part)
+                rows = self.db.execute("""SELECT part,digest FROM chat_final_candidates
+                    WHERE delivery=? AND part IN (?,?) UNION ALL
+                    SELECT part,digest FROM chat_projection_history
+                    WHERE delivery=? AND part IN (?,?)""", keys + keys).fetchall()
+                if not rows:
+                    continue
+                if len(rows) != 1 or rows[0]['digest'] != receipt['digest']:
+                    raise ValueError('chat_fallback_conflict')
+                if rows[0]['part'] == primary:
+                    move = (part, receipt['delivery'], primary)
+                    self.db.execute('UPDATE chat_final_candidates SET part=? WHERE delivery=? AND part=?', move)
+                    self.db.execute('UPDATE chat_projection_history SET part=? WHERE delivery=? AND part=?', move)
+
     def final_candidate(self,delivery,part):
         row=self.db.execute('SELECT * FROM chat_final_candidates WHERE delivery=? AND part=?',(delivery,part)).fetchone()
         return dict(row) if row else None
@@ -761,8 +788,8 @@ class ChatStore:
             self._unverified.add((scope,message))
         return True
 
-    def revoke_projection(self,row):
-        with self.db:return self._purge(row['scope'],[row['message_id']])
+    def revoke_projection(self,row,*,revoked=None):
+        with self.db:return self._purge(row['scope'],[row['message_id']],revoked=revoked)
 
     def close(self):
         self.db.close()

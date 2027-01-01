@@ -7,11 +7,11 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import PropertyMock, patch
-from ournotes_bot.data import Chart, Song, SongNameIndex, SongRepository, normalize
+
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
+from ournotes_bot.data import Chart, Song, SongNameIndex, SongRepository
 from ournotes_bot.query.entity_lexicon import resolve_entity, known_alias_names, _validate_aliases, _resolve_alias_target
 from ournotes_bot.commands import resolve_command
-from ournotes_bot.ai_query import AIQueryParser
-from ournotes_bot.config import Settings
 from ournotes_bot.sources.haneoka.catalog import validate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,8 +39,6 @@ class AliasEvidenceTests(unittest.TestCase):
         self.repo.songs = [Song(r['id'],r['title'],(r['title'],),r['band'],'','','','','',()) for r in songs]
         self.entries = json.loads((ROOT / 'docs/research/alias-evidence.json').read_bytes())['entries']
         self.words = json.loads((ROOT / 'query_aliases.json').read_bytes())
-        self.parser = AIQueryParser(Settings('', '', '', self.repo.cache_file, 6, 'fixture',
-            ai_quota_file=Path(temp.name)/'quota.json', ai_metrics_file=Path(temp.name)/'metrics.json'))
 
     def test_evidence_runtime_bijection_and_grounding(self):
         _validate_aliases(self.words)
@@ -57,45 +55,33 @@ class AliasEvidenceTests(unittest.TestCase):
                 if e['status']=='automatic':
                     self.assertIsNotNone(resolve_entity('card',e['alias'],self.repo))
 
-    def test_each_added_alias_direct_and_local(self):
-        with patch.object(self.parser,'_request',side_effect=AssertionError('model called')), patch.object(self.parser._quota,'reserve',side_effect=AssertionError('quota used')):
-            known = known_alias_names(self.repo)
-            for e in self.entries:
-                if e['status'] not in ('accepted','maintainer_import','maintainer_requested'): continue
-                a=e['alias']; song=e['kind'] in ('song','band')
-                with self.subTest(alias=a):
-                    self.assertIn(a,known)
-                    direct=resolve_command(('/查曲 ' if song else '/查卡 ')+a,self.repo)
-                    answer=self.parser.answer_with_outcome('/问 '+a+('的歌曲有哪些' if song else '的成员卡有哪些'),self.repo)
-                    self.assertEqual(answer.code.value,'success',answer.text)
-                    self.assertEqual({x.id for x in (direct.songs if song else direct.cards)}, {x.id for x in (answer.result.songs if song else answer.result.cards)})
+    def test_each_added_alias_resolves_to_the_same_ids_in_commands_and_chat_tools(self):
+        known = known_alias_names(self.repo)
+        for e in self.entries:
+            if e['status'] not in ('accepted','maintainer_import','maintainer_requested'): continue
+            a=e['alias']; song=e['kind'] in ('song','band')
+            with self.subTest(alias=a), patch.object(self.repo, 'card_with_detail', side_effect=lambda card: card):
+                self.assertIn(a,known)
+                direct=resolve_command(('/查曲 ' if song else '/查卡 ')+a,self.repo)
+                self.assertEqual(direct.status, 'success')
+                self.assertTrue(direct.songs if song else direct.cards)
+                tool = TOOLS['song_search' if song else 'member_card_search']
+                question = a + ('的歌曲有哪些' if song else '的成员卡有哪些')
+                output = execute(tool, {'query': a}, question, self.repo)
+                result, = output.results
+                self.assertIsNotNone(result, output.status)
+                self.assertEqual({x.id for x in (direct.songs if song else direct.cards)},
+                                 {x.id for x in (result.songs if song else result.cards)})
 
-    def test_song_identity_across_commands_and_questions(self):
+    def test_song_identity_across_commands(self):
         chart = Chart('EXPERT', 25, 25, 500, 'fixture')
         self.repo.songs = [replace(s, charts=(chart,)) for s in self.repo.songs]
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')):
-            for term, ids in [('夏露露', [100019]), ('白噪音', [100105]),
-                              ('春日影', [100007, 100091]), ('シャルル', [100019]),
-                              ('春日影 (MyGO!!!!! ver.)', [100007]), ('100091', [100091])]:
-                for prefix in ('/查曲 ', '/查谱面 '):
-                    with self.subTest(prefix=prefix, term=term):
-                        self.assertEqual([s.id for s in resolve_command(prefix + term, self.repo).songs], ids)
-                bare = self.parser.prepare_native_local('/问 ' + term, self.repo)
-                self.assertEqual([song.id for song in bare.result.songs], ids)
-                for suffix in ('的歌曲有哪些', '的谱面', '的EX谱面'):
-                    with self.subTest(term=term, suffix=suffix):
-                        answer = self.parser.answer_with_outcome('/问 ' + term + suffix, self.repo)
-                        if len(ids) > 1:
-                            self.assertEqual(answer.code.value, 'ambiguous', answer.text)
-                            for ident in ids:
-                                command = '/查谱面' if suffix.endswith('谱面') else '/查曲'
-                                self.assertIn(f'{command} {ident}', answer.text)
-                        elif suffix.endswith('谱面'):
-                            song, charts = answer.result.chart
-                            self.assertEqual([song.id], ids)
-                            self.assertEqual(charts, (chart,))
-                        else:
-                            self.assertEqual([s.id for s in answer.result.songs], ids)
+        for term, ids in [('夏露露', [100019]), ('白噪音', [100105]),
+                          ('春日影', [100007, 100091]), ('シャルル', [100019]),
+                          ('春日影 (MyGO!!!!! ver.)', [100007]), ('100091', [100091])]:
+            for prefix in ('/查曲 ', '/查谱面 '):
+                with self.subTest(prefix=prefix, term=term):
+                    self.assertEqual([s.id for s in resolve_command(prefix + term, self.repo).songs], ids)
 
     def test_qualified_title_in_sentence_and_band_chart_choices(self):
         from ournotes_bot.query.entity_lexicon import find_anchor
@@ -108,11 +94,10 @@ class AliasEvidenceTests(unittest.TestCase):
                 self.assertEqual([s.id for s in self.repo.search('春日影')], [100007, 100091])
                 self.assertEqual([s.id for s in self.repo.search('0100019')], [100019])
         for name in ('茉', '茉团', 'millsage'):
-            answer = self.parser.prepare_native_local('/问 ' + name + ' HD谱面', self.repo)
-            direct = resolve_command('/查谱面 millsage HD', self.repo)
-            self.assertEqual(answer.result.songs, direct.songs)
-            self.assertEqual(answer.result.query_spec.difficulty, 'HARD')
-            self.assertEqual({s.id for s in answer.result.songs},
+            answer = resolve_command('/查谱面 ' + name + ' HD', self.repo)
+            self.assertEqual(answer.songs, resolve_command('/查谱面 millsage HD', self.repo).songs)
+            self.assertEqual(answer.query_spec.difficulty, 'HARD')
+            self.assertEqual({s.id for s in answer.songs},
                              {s.id for s in self.repo.songs if s.band == 'millsage'})
 
     def test_version_filter_matches_direct_song_query(self):
@@ -124,14 +109,9 @@ class AliasEvidenceTests(unittest.TestCase):
         for level, expected in ((20, [100007]), (22, [100091]), (26, [])):
             direct = resolve_command(f'/查曲 春日影 EX{level}', self.repo)
             self.assertEqual([s.id for s in direct.songs], expected)
-            for q in (f'春日影 EX {level}级 的歌曲', f'春日影EX{level}级的歌曲'):
-                with self.subTest(q=q):
-                    a = self.parser.prepare_native_local('/问 ' + q, self.repo)
-                    self.assertEqual(a.code.value, 'success' if expected else 'empty')
-                    self.assertEqual([s.id for s in a.result.songs], expected)
         for level, expected in ((20, [100007, 100091]), (22, [100091]), (26, [])):
-            a = self.parser.prepare_native_local(f'/问 春日影 EX {level}级以上的歌', self.repo)
-            self.assertEqual([s.id for s in a.result.songs], expected)
+            direct = resolve_command(f'/查曲 春日影 EX{level}级以上', self.repo)
+            self.assertEqual([s.id for s in direct.songs], expected)
 
     def test_chat_song_choices_and_band_boundaries(self):
         from ournotes_bot.application.chat_tasks import explicit_entities
@@ -200,27 +180,23 @@ class AliasEvidenceTests(unittest.TestCase):
                        if line.strip() and not line.startswith('#')]
         self.assertEqual(source_rows, [(r['line'], r['source'], r['translation']) for r in audit['entries']])
         imports = {e['alias']: e for e in self.entries if e['status'] == 'maintainer_import'}
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            for row in audit['entries']:
-                if row['category'] != 'character':
-                    self.assertEqual(row['status'], 'reference_only')
-                    continue
-                expected = {c.id for c in self.repo.cards if c.character == row['target']}
-                self.assertEqual(len(expected), 1)
-                for term in row['terms']:
-                    name = term['name']
-                    with self.subTest(name=name, line=row['line']):
-                        if term['status'] == 'deferred_single_character':
-                            self.assertEqual(name, '枣')
-                            self.assertNotIn(name, self.words['character'])
-                            continue
-                        if term['status'] == 'imported':
-                            entry = imports[name]
-                            self.assertEqual(entry['source_line'], row['line'])
-                            self.assertEqual(entry['target'], row['target'])
-                            self.assertEqual(entry['sources'], ['docs/research/feed-glossary/glossary.txt'])
-                        direct = resolve_command('/查卡 ' + name, self.repo)
-                        self.assertEqual({c.id for c in direct.cards}, expected)
-                        answer = self.parser.answer_with_outcome('/问 ' + name + '的成员卡有哪些', self.repo)
-                        self.assertEqual(answer.code.value, 'success', answer.text)
-                        self.assertEqual({c.id for c in answer.result.cards}, expected)
+        for row in audit['entries']:
+            if row['category'] != 'character':
+                self.assertEqual(row['status'], 'reference_only')
+                continue
+            expected = {c.id for c in self.repo.cards if c.character == row['target']}
+            self.assertEqual(len(expected), 1)
+            for term in row['terms']:
+                name = term['name']
+                with self.subTest(name=name, line=row['line']):
+                    if term['status'] == 'deferred_single_character':
+                        self.assertEqual(name, '枣')
+                        self.assertNotIn(name, self.words['character'])
+                        continue
+                    if term['status'] == 'imported':
+                        entry = imports[name]
+                        self.assertEqual(entry['source_line'], row['line'])
+                        self.assertEqual(entry['target'], row['target'])
+                        self.assertEqual(entry['sources'], ['docs/research/feed-glossary/glossary.txt'])
+                    direct = resolve_command('/查卡 ' + name, self.repo)
+                    self.assertEqual({c.id for c in direct.cards}, expected)

@@ -5,7 +5,6 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from aiohttp import web
-from ..natural_query.parser import LocalQueryParser
 from .query_runtime import QueryRuntime
 from .backend_sources import CODE_FILES, QUERY_CODE_FILES
 from ..data import SongRepository
@@ -60,14 +59,10 @@ def _build_backend(args, settings, *, query_only, assert_recovery_current=None):
         settings = replace(settings, app_id='', app_secret='')
         if query_only:
             settings = replace(settings, ai_api_key='', chat_engine='legacy', update_notices=False)
-            parser = LocalQueryParser(settings)
-        else:
-            from ..ai_query import AIQueryParser
-            parser = AIQueryParser(settings)
         repository = SongRepository(settings.data_base, settings.cache_file, settings.cache_ttl_hours,
                                     chart_source=settings.chart_source, data_source=settings.data_source, haneoka_token_file=settings.haneoka_token_file)
         configure_sources(repository, settings)
-        backend = Backend(repository, parser, settings, instance_id=args.instance_id,
+        backend = Backend(repository, settings, instance_id=args.instance_id,
                           app_id=args.app_id, ledger_path=Path(args.state_dir)/'deliveries-v1.sqlite3',
                           diagnostics_enabled=diagnostics=='1',
                           reference_profiles=() if query_only else ('qq-msg-idx-v1',),

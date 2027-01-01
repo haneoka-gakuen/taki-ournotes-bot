@@ -103,17 +103,14 @@ class Settings:
     ai_api_key: str = field(default="", repr=False)
     ai_model: str = "deepseek-chat"
     ai_base_url: str = "https://api.deepseek.com"
-    ai_daily_limit: int = 100
     query_concurrency: int = 2
     query_queue_limit: int = 4
-    ai_quota_file: Path | None = None
     multi_command_limit: int = MAX_MULTI_COMMAND_LIMIT
     qq_gateway_host: str = DEFAULT_QQ_GATEWAY_HOST
     # Send replies in arrival order. On by default: unordered replies read as
     # an answer to the wrong question. Turn it off to favour latency instead.
     reply_order: bool = True
     update_notices: bool = True
-    ai_metrics_file: Path | None = None
     cutoff_history_enabled: bool = True
     cutoff_history_file: Path | None = None
     cutoff_sampling_enabled: bool = False
@@ -162,15 +159,6 @@ class Settings:
         raw_cache = Path(configured_cache) if configured_cache else runtime_data_dir() / "ournotes-cache.json"
         if configured_cache and not raw_cache.is_absolute():
             raw_cache = CONFIG_ROOT / raw_cache
-        configured_quota = os.getenv("OURNOTES_AI_QUOTA_FILE", "").strip()
-        quota_file = Path(configured_quota) if configured_quota else raw_cache.with_name("ai-quota.json")
-        if configured_quota and not quota_file.is_absolute():
-            quota_file = CONFIG_ROOT / quota_file
-        configured_metrics = os.getenv("OURNOTES_AI_METRICS_FILE", "").strip()
-        metrics_file = (Path(configured_metrics) if configured_metrics
-                        else raw_cache.with_name("ai-metrics.json"))
-        if configured_metrics and not metrics_file.is_absolute():
-            metrics_file = CONFIG_ROOT / metrics_file
         configured_history = os.getenv("OURNOTES_CUTOFF_HISTORY_FILE", "").strip()
         history_file = Path(configured_history) if configured_history else raw_cache.with_name("moenotes-history-v1.sqlite3")
         if configured_history and not history_file.is_absolute():
@@ -232,10 +220,8 @@ class Settings:
             ai_base_url=os.getenv("AI_BASE_URL", "https://api.deepseek.com").rstrip("/"),
             ai_reasoning_effort=os.getenv('AI_REASONING_EFFORT','').strip() or None,
             ai_openai_proxy=os.getenv('OURNOTES_OPENAI_PROXY','').strip() or None,
-            ai_daily_limit=max(0, int(os.getenv("AI_DAILY_LIMIT", "100"))),
             query_concurrency=max(1, int(os.getenv("OURNOTES_QUERY_CONCURRENCY", "2"))),
             query_queue_limit=max(0, int(os.getenv("OURNOTES_QUERY_QUEUE_LIMIT", "4"))),
-            ai_quota_file=quota_file,
             multi_command_limit=min(MAX_MULTI_COMMAND_LIMIT,
                                     max(1, int(os.getenv("OURNOTES_MULTI_COMMAND_LIMIT",
                                                          str(MAX_MULTI_COMMAND_LIMIT))))),
@@ -243,7 +229,6 @@ class Settings:
                                       DEFAULT_QQ_GATEWAY_HOST).strip(),
             reply_order=read_flag("OURNOTES_REPLY_ORDER", True),
             update_notices=read_flag("OURNOTES_UPDATE_NOTICES", True),
-            ai_metrics_file=metrics_file,
             arena_history_enabled=arena_history,
             arena_sampling_enabled=arena_sampling,
             arena_sampling_servers=sampling_servers("OURNOTES_ARENA_SAMPLING_SERVERS"),

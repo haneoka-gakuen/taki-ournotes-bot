@@ -1,9 +1,7 @@
-# L3
-# Input: ON question text and current repository identities.
-# Output: Bounded local QuerySpec / diagnostic or an information command.
-# Pos: Natural Query; shared lexical evidence for model validation, see L2-2.md.
-# Effects: Reads local aliases; no model, source refresh or platform calls.
-"""ON vocabulary mapped to the existing deterministic query contracts."""
+# L3: Read-only evidence for the Agent's catalog and calendar tools.
+# Input: Original question and current repository identities.
+# Effects: Read local aliases only. No source refresh, model or platform calls.
+"""Recover explicit conditions for comparison with structured tool arguments."""
 from __future__ import annotations
 
 import re
@@ -11,13 +9,12 @@ import unicodedata
 
 from ..commands import split_page
 from ..data import SongNames
-from ..domain.regions import REGION_ALIASES, strip_query_prefix
+from ..domain.regions import REGION_ALIASES
 from ..query.entity_lexicon import known_alias_names, resolve_entity, find_anchor
 from ..query.song_identity import QueryProblem, song_choice_problem
 from ..query.song_query import parse_filter
 from ..query.song_conditions import DIFFICULTY_PATTERN, INTEGER_LEVEL_HINT, extract_song_conditions, remove_song_conditions
 from ..query.card_catalog import LIVE, parse_card_request
-from ..query.ranking_positions import RANK_PART
 from ..structured_query import QuerySpec
 
 LIVE_LABELS = "|".join(map(re.escape, LIVE.values()))
@@ -88,58 +85,19 @@ def color_conditions(text):
     return text
 
 
-_RANK_QUESTION_END = re.compile(r'\s*(?:现在\s*)?(?:是\s*)?(?:积分\s*)?多少(?:分|积分|AP)?$', re.I)
-
-
-def public_information_command(question):
-    """Whole-question grammar; execution and identity checks stay in direct queries."""
+def calendar_command(question, repository):
+    """Ground calendar modes only when the whole question selects the same scope."""
     text = question.strip()
-    if re.match(r'^[/／]?查激奏榜线(?:\s|$)', text):
-        return _RANK_QUESTION_END.sub('', text.rstrip('？?。'))
-    if re.match(r'^[/／]?(?:查激奏舞台|查竞技场)(?:\s|$)', text):
-        return text
     text = text.strip('？?。！!')
     text = re.sub(r'^(?:请|帮我|查询|查看|查一下)\s*', '', text)
     event = re.fullmatch(REGION_PREFIX +
                          r'(?:本期|这期|当前|最近)活动(?:的)?(?:加成|奖励|任务|卡池)', text, re.I)
     if event:
         return '/查活动 ' + (event[1] + ' ' if event[1] else '') + '当前'
-    board = re.fullmatch(
-        r'(?:查\s*)?' + REGION_PREFIX + r'(.*?)\s*(?:的\s*)?激奏榜线\s*(.*)',
-        unicodedata.normalize('NFKC', text), re.I)
-    if board:
-        region, band, tail = board.groups()
-        tail = _RANK_QUESTION_END.sub('', tail).strip()
-        mode = {'排名': '榜单', '排行榜': '榜单', '段位人数': '人数', '段位人数明细': '人数明细'}.get(tail, tail)
-        selectors = mode.replace(',', ' ')
-        if mode in {'', '榜单', '人数', '人数明细'} or (RANK_PART.search(selectors) and not RANK_PART.sub(' ', selectors).strip()):
-            return ' '.join(value for value in ('/查激奏榜线', region, band.strip(), mode) if value)
-        return '/查激奏榜线 用法'
-    arena = re.fullmatch(
-        r'(?:查\s*)?' + REGION_PREFIX + r'(.*?)(竞技场|激奏舞台)'
-        r'\s*(?:的\s*)?(总览|概览|规则|日程|排期|曲池|乐曲|段位与奖励|段位|奖励|榜单|排行榜|排名|人数|段位人数)?', text, re.I)
-    if arena:
-        region, band, kind, mode = arena.groups()
-        command = '/查竞技场' if kind == '竞技场' else '/查激奏舞台'
-        if kind == '激奏舞台' and mode in {'榜单', '排行榜', '排名', '人数', '段位人数'}:
-            command = '/查激奏榜线'
-        return ' '.join(value for value in (command, region, band.strip(), '榜单' if mode == '排名' else mode) if value)
-    return None
-
-
-def information_command(question, repository):
-    public = public_information_command(question)
-    if public:
-        return public
     text, saved = protected_text(question, repository)
     if re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色|属性", color_conditions(text)):
         return None  # Colored members refer to cards, not character profiles.
-    text = strip_query_prefix(text).strip(" ？?。！!")
-    if chart := _CHART.fullmatch(text):
-        term = restore(chart[1], saved)
-        anchor = find_anchor("song", term, repository)
-        if anchor.entity and anchor.entity.kind == "band":
-            return f"/查谱面 {term} {chart[2] or 'EX'}"
+    text = re.sub(r'^(?:(?:请|請|帮我|幫我|查一下|查询|查詢|查看|看看|想看)\s*)+', '', text).strip(" ？?。！!")
     calendar = re.fullmatch(
         REGION_PREFIX +
         r"(现在|当前|最近|这期|本期|这次|下期|下一期|下次|下一次|下一个)(?:的)?\s*活动\s*"
@@ -159,77 +117,23 @@ def information_command(question, repository):
     if current:
         region, which, kind = current.groups()
         region = (region or "").casefold()
-        if kind == "卡池":
-            if region not in {"", "jp", "日服"}:
-                return None
-            return "/查卡池 最近" if which == "最近" else "/查卡池 当前"
-        return "/查活动 " + region + " 当前"
-    listing = re.fullmatch(r"(历史)?(活动|卡池)(?:有哪些|有什么|列表)", text)
+        mode = "最近" if kind == "卡池" and which == "最近" else "当前"
+        return f"/查{kind} " + (region + " " if region else "") + mode
+    listing = re.fullmatch(REGION_PREFIX + r"(历史)?(活动|卡池)(?:有哪些|有什么|列表)", text, re.I)
     if listing:
-        return ("/查活动 " if listing[2] == "活动" else "/查卡池 ") + ("历史" if listing[1] else "列表")
-    detail = re.fullmatch(r"(?:活动|卡池)\s*(.+?)\s*(?:的)?详情", text)
+        region, history, kind = listing.groups()
+        return f"/查{kind} " + (region + " " if region else "") + ("历史" if history else "列表")
+    detail = re.fullmatch(REGION_PREFIX + r"(活动|卡池)\s*(.+?)\s*(?:的)?详情", text, re.I)
     if detail:
-        return ("/查活动 " if text.startswith("活动") else "/查卡池 ") + restore(detail[1], saved)
+        return "/查" + detail[2] + " " + (detail[1] + " " if detail[1] else "") + restore(detail[3], saved)
     detail = re.fullmatch(r"(.+?)\s*的?\s*(活动|卡池)详情", text)
     if detail:
         return ("/查活动 " if detail[2] == "活动" else "/查卡池 ") + restore(detail[1], saved).removesuffix("的")
-    if re.search(r"歌曲|谱面|SNAP|快照|成员卡|角色卡|技能", text, re.I):
-        return None
-    person = re.fullmatch(r"(.+?)的?(?:生日(?:是什么|是哪天|在什么时候)?|(?:角色|人物)?(?:资料|简介|介绍))", text)
-    if person:
-        name = restore(person[1].removesuffix("的"), saved)
-        if name:
-            return "/查角色 " + name
-    band = re.fullmatch(r"(.+?)的?(?:成员|角色)(?:有哪些|都有谁)", text)
-    if band:
-        return "/查角色 乐队=" + restore(band[1].removesuffix("的"), saved)
-    if text in {"角色目录", "角色有哪些", "所有角色", "全部角色"}:
-        return "/查角色"
     return None
 
 
-def activity_time_field(question, repository):
-    """A short reply only for an entirely grounded current-activity time question."""
-    command = information_command(question, repository)
-    if command and command.startswith('/查活动 ') and command.split()[-1] in {'日程', '日程开始', '下期'}:
-        return 'calendar'
-    if command and command.startswith('/查活动 ') and command.endswith(' 当前'):
-        for word, field in (('结束', 'end'), ('开始', 'start')):
-            if word in question:
-                return field
-    return None
-
-
-_DECIMAL = re.compile(r"(?<![\d.])\d{1,2}\.\d+(?![\d.])")
-
-
-def decimal_song_question(question, repository):
-    """Recognize a decimal level before either the direct-command or model route."""
-    if not _DECIMAL.search(unicodedata.normalize("NFKC", question)):
-        return False
-    text, _ = protected_text(question, repository)
-    if re.search(r"卡|技能|SNAP|快照|^/?(?:查谱面?|chart)\s", text, re.I):
-        return False
-    for match in _DECIMAL.finditer(text):
-        left, right = text[:match.start()].rstrip(), text[match.end():].lstrip()
-        if re.search(r"(?:日期|时间|时长|密度|NPS|BPM)\s*"
-                     r"(?:是|为|[<>=:≥≤]+|超过|大于|小于|至少|至多|不低于|不高于|等于)?$", left, re.I):
-            continue
-        if re.match(r"秒|分钟|分半|日|号|发布|首发|上线|更新|[/%]|s\b", right, re.I):
-            continue
-        if re.search(r"(?:等级|难度|lv\.?)\s*(?:是|为|[<>=:]+)?$", left, re.I) or right.startswith("级"):
-            return True
-        if re.match(r"(?:的|(?:都?有(?:哪些|什么|啥))|最(?:简单|容易|难)的?)?(?:歌曲?|乐曲|曲子|曲目|谱面)", right):
-            return True
-        if not right.rstrip("?!。呢吗") and (re.search(r"(?:歌曲?|查曲|song|曲目)(?:是|为)?$", left, re.I)
-                                         or any(m.end() == len(left) for m in DIFFICULTY_PATTERN.finditer(left))):
-            return True
-        if "哪" in left and right.startswith("最") and "首" in left:
-            return True
-    return False
-
-
-def parse_on_query(question, repository, *, include_legacy=False):
+def catalog_conditions(question, repository):
+    """Compare typed card or song filters against the original text, preserving titles."""
     text, saved = protected_text(question, repository)
     text = color_conditions(text)
     if re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色=", text):
@@ -247,7 +151,7 @@ def parse_on_query(question, repository, *, include_legacy=False):
         # Textual skill search stays in the existing skill grammar. These are
         # source-classified LIVE / gekisou categories, not skill-description guesses.
         trigger = re.search(r"SNAP|快照|生日卡|[红蓝绿黄紫黑白橙青灰]色|(?<![A-Za-z])(?:BD|EX)(?![A-Za-z])|得意|LIVE|击奏|激奏|(?:SSR|SR|R)\s*(?:或|/|、)\s*(?:SSR|SR|R)|[=：:]", text, re.I)
-        if not trigger and not (include_legacy and re.search(r"(?<![A-Za-z])(?:SSR|SR|R)(?![A-Za-z])", text, re.I)):
+        if not trigger and not re.search(r"(?<![A-Za-z])(?:SSR|SR|R)(?![A-Za-z])", text, re.I):
             return None
         support = snap_card is not None
         text = text[:card.start()] + " " + re.sub(r"^\s*(?:是|为)", "", text[card.end():])
@@ -292,8 +196,6 @@ def parse_on_query(question, repository, *, include_legacy=False):
                 return song_choice_problem(subject.song_choices, difficulty)
             if subject.ambiguous:
                 return QueryProblem("匹配多个歌曲，请用 ID 选择。", "ambiguous")
-            if subject.entity and subject.entity.kind == "song":
-                return QuerySpec("chart", subject.entity, difficulty, display_name=term)
         return None
     if not re.search(r"[红蓝绿黄紫黑白橙青灰]色|颜色|属性|激奏|击奏|纯|全难度", text) and extract_song_conditions(text).has_level:
         return None

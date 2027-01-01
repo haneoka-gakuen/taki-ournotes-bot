@@ -6,12 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from ournotes_bot.ai_query import AIQueryParser
 from ournotes_bot.commands import resolve_command
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Chart, SongRepository
-from ournotes_bot.natural_query.query_capabilities import CAPABILITIES
-from ournotes_bot.natural_query.query_validation import validate_capability_action
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
+from ournotes_bot.application.chat_tool_validation import CAPABILITIES, validate_arguments
+from ournotes_bot.domain.model_calls import ModelError
 from ournotes_bot.query.event_cutoff_query import parse_cutoff, parse_natural_cutoff
 from ournotes_bot.sources.haneoka.song_traits import SongTraits
 from ournotes_bot.sources.yatta import BASE, build_data, detail_catalog
@@ -48,22 +47,18 @@ class QuerySpecificationTests(unittest.TestCase):
             load = patch.object(self.repo, name, side_effect=lambda card: card)
             load.start()
             self.addCleanup(load.stop)
-        self.parser = AIQueryParser(Settings('', '', BASE, self.repo.cache_file, 6, 'fixture-key',
-            ai_quota_file=root / 'quota.json', ai_metrics_file=root / 'metrics.json'))
 
     def test_spoken_rarity_multiselect_preserves_color_and_ids(self):
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')) as model, \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')) as quota:
-            for separator in ('或', ' 或 ', '/', '、', '|', ','):
-                answer = self.parser.answer_with_outcome('/问 蓝色 SSR' + separator + 'SR 成员卡', self.repo)
-                self.assertEqual(answer.code.value, 'success', answer.text)
-                self.assertEqual(tuple(c.id for c in answer.result.catalog.cards), (1, 2))
-                direct = resolve_command('/查卡 颜色=蓝 稀有度=SSR/SR', self.repo)
-                self.assertEqual(answer.result.catalog.request.filters, direct.catalog.request.filters)
-            invalid = self.parser.answer_with_outcome('/问 蓝色 SSR或未知 成员卡', self.repo)
-            self.assertNotIn(invalid.code.value, ('success', 'empty'))
-            model.assert_not_called()
-            quota.assert_not_called()
+        tool = TOOLS['member_card_search']
+        args = dict(colors=[2], rarities=[4, 3])
+        direct = resolve_command('/查卡 颜色=蓝 稀有度=SSR/SR', self.repo)
+        for separator in ('或', ' 或 ', '/', '、', '|', ','):
+            question = '蓝色 SSR' + separator + 'SR 成员卡'
+            result = execute(tool, args, question, self.repo).results[0]
+            self.assertEqual(tuple(c.id for c in result.catalog.cards), (1, 2))
+            self.assertEqual(result.catalog.request.filters, direct.catalog.request.filters)
+        with self.assertRaisesRegex(ModelError, 'invalid_argument'):
+            execute(tool, args, '蓝色 SSR或未知 成员卡', self.repo)
 
     def test_direct_card_multiselect_punctuation_and_unknown_value(self):
         for command in ("/查卡", "/查留影卡"):
@@ -82,7 +77,7 @@ class QuerySpecificationTests(unittest.TestCase):
         from ournotes_bot.application.replies import recognizes_message
         from ournotes_bot.commands import HELP_TEXTS, handle_command
         from ournotes_bot.domain.model_calls import ModelError, ToolCall
-        from ournotes_bot.natural_query.native_tools import validate_call
+        from ournotes_bot.application.chat_native_tools import validate_call
 
         for head in ('查缩写', 'abbrev', '略称'):
             for suffix in ('', ' tmr'):
@@ -109,10 +104,8 @@ class QuerySpecificationTests(unittest.TestCase):
         with patch.object(self.repo, 'support_card_with_detail', side_effect=lambda card: card):
             result = resolve_command('/查留影卡 照片', self.repo)
         self.assertEqual(tuple(card.id for card in result.support_cards), (7,))
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            answer = self.parser.answer_with_outcome('/问 照片的留影卡', self.repo)
-            self.assertEqual(answer.code.value, 'success', answer.text)
+        tool = execute(TOOLS['support_card_search'], {'query': '照片'}, '照片的留影卡', self.repo)
+        self.assertEqual(tool.results[0].support_cards, result.support_cards)
         path.write_text(json.dumps({'support_card': {'照片': '7'}, 'card': {'照片': '1'}}), encoding='utf-8')
         self.assertEqual(resolve_entity('card', '照片', self.repo), '1')
         self.assertEqual(resolve_entity('support_card', '照片', self.repo), '7')
@@ -132,83 +125,47 @@ class QuerySpecificationTests(unittest.TestCase):
         self.assertIn('沿用本进程最后有效版本', handle_command('/数据状态', self.repo))
         self.assertIn('灯照片', known_alias_names(self.repo))
 
-    def test_alias_change_invalidates_query_and_continuation_versions(self):
+    def test_alias_change_invalidates_continuation_version(self):
         from ournotes_bot.query.continuation import catalog_version
-        from ournotes_bot.natural_query.query_agent import QueryAgent
         import os
         path = Path(os.environ['OURNOTES_ALIAS_FILE'])
-        self.parser._agent._sync_cache(self.repo)
-        self.parser._agent._cache["sentinel"] = object()
-        before = (QueryAgent._source(self.repo), catalog_version(self.repo))
+        before = catalog_version(self.repo)
         stat = path.stat()
         path.write_text(json.dumps({'support_card': {'照片': '7'}}), encoding='utf-8')
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        after = (QueryAgent._source(self.repo), catalog_version(self.repo))
-        self.parser._agent._sync_cache(self.repo)
-        self.assertEqual(len(self.parser._agent._cache), 0)
-        self.assertNotEqual(before[0], after[0])
-        self.assertNotEqual(before[1], after[1])
+        after = catalog_version(self.repo)
+        self.assertNotEqual(before, after)
         path.write_text('{', encoding='utf-8')
-        self.assertEqual(after, (QueryAgent._source(self.repo), catalog_version(self.repo)))
+        self.assertEqual(after, catalog_version(self.repo))
 
     def test_song_normalization_and_complete_sets(self):
         cases = (
-            ('蓝色 lv25', '蓝色 lv25的歌曲', True, '=', 25.0, (100001, 100002)),
-            ('蓝色 lv<=20', '蓝色 20级以下的歌曲', True, '<=', 20.0, ()),
-            ('蓝色 HD lv<=20', '蓝色 HD 20级以下的歌曲', True, '<=', 20.0, (100001,)),
+            ('蓝色 lv25', '蓝色 lv25的歌曲', '=', 'eq', 25, '', (100001, 100002)),
+            ('蓝色 lv<=20', '蓝色 20级以下的歌曲', '<=', 'lte', 20, '', ()),
+            ('蓝色 HD lv<=20', '蓝色 HD 20级以下的歌曲', '<=', 'lte', 20, 'HARD', (100001,)),
         )
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')) as model, \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')) as quota:
-            for query in ('蓝色 lv25.0的歌曲', '蓝色 EX 25.5级以上的歌曲', 'EX25.5的歌曲', 'HD 20.0的歌曲'):
-                rejected = self.parser.answer_with_outcome('/问 ' + query, self.repo)
-                self.assertIn('仅支持整数等级查询', rejected.text)
-                self.assertIsNone(rejected.result)
-            for direct, question, integer, operator, level, ids in cases:
-                with self.subTest(direct=direct):
-                    a = resolve_command('/查曲 ' + direct, self.repo)
-                    b = self.parser.answer_with_outcome('/问 ' + question, self.repo)
-                    self.assertIsNotNone(b.result, b.text)
-                    for selection in (a.song_selection, b.result.song_selection):
-                        self.assertEqual(selection.request.colors, (2,))
-                        self.assertEqual(selection.request.integer_level, integer)
-                        self.assertEqual(selection.request.comparison, operator)
-                        self.assertEqual(selection.request.level, level)
-                        self.assertEqual(tuple(s.id for s in selection.songs), ids)
-                    self.assertEqual(b.code.value, 'success' if ids else 'empty')
-            model.assert_not_called()
-            quota.assert_not_called()
-
-    def test_decimal_song_questions_stop_before_model_or_quota(self):
-        from ournotes_bot.natural_query.on_query import decimal_song_question
-
-        for text in ('时长大于95.5秒的歌', 'NPS 9.2的歌曲', '9.2发布的曲子', '查谱面 迷星叫 EX 6.5',
-                     '留影卡 延长3.5', '9月2日的歌曲', '25级的歌', 'EX25的歌曲', '2026.9.2的歌'):
-            self.assertFalse(decimal_song_question(text, self.repo), text)
-        original = self.repo.songs[0]
-        self.repo.songs[0] = replace(original, title='叙事25.5的歌')
-        self.assertFalse(decimal_song_question('查一下叙事25.5的歌', self.repo))
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            for question in ('EX25.5有哪些歌曲', 'EX 25.5 有啥歌', '25.5的歌曲', '蓝色 25.5 的歌曲',
-                             '查曲 25.5', '歌曲 25.5', '查一下25.0的歌', '等级25.5的歌', '歌曲等级是25.5',
-                             '25.5有哪些歌', '哪些歌是 25.0？', 'EX 25.5-26.5的歌曲', '哪首25.50最简单',
-                             '哪首EX25.0最简单', '25.5最简单的曲子', 'ＥＸ２５．５有哪些歌'):
-                with self.subTest(question=question):
-                    for run in (self.parser.prepare_native_local, self.parser.answer_with_outcome):
-                        outcome = run('/问 ' + question, self.repo)
-                        self.assertEqual(outcome.text, '仅支持整数等级查询。')
-                        self.assertIsNone(outcome.result)
+        for command, question, symbol, operator, level, difficulty, ids in cases:
+            with self.subTest(command=command):
+                args = dict(colors=[2], level_operator=operator, level=level,
+                            difficulty=difficulty, integer_level=True)
+                direct = resolve_command('/查曲 ' + command, self.repo)
+                result = execute(TOOLS['song_search'], args, question, self.repo).results[0]
+                for selection in (direct.song_selection, result.song_selection):
+                    self.assertEqual(selection.request.colors, (2,))
+                    self.assertTrue(selection.request.integer_level)
+                    self.assertEqual(selection.request.comparison, symbol)
+                    self.assertEqual(selection.request.level, level)
+                    self.assertEqual(tuple(s.id for s in selection.songs), ids)
 
     def test_decimal_metric_filters_keep_their_units_and_comparisons(self):
         from ournotes_bot.domain.meta_query import MetaFilter, MetaSnapshot, MetaSong, MetaSource
+        from ournotes_bot.query.song_metrics import parse_meta_question, execute_meta
 
         chart = (('level', 25), ('notes', 910), ('nps', 9.2), ('bpm_min', 95.5),
                  ('bpm_first', 95.5), ('bpm_max', 122))
         song = MetaSong('100001', '甲', (1,), 'MyGO!!!!!', '', 95.5, ((), (), (), chart))
         snapshot = MetaSnapshot(MetaSource('jp', 'fixture', 'offline', 1), (song,))
-        with patch.object(self.repo.song_metrics, 'current', return_value=snapshot), \
-             patch.object(self.parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
+        with patch.object(self.repo.song_metrics, 'current', return_value=snapshot):
             for question, field, op, value in (
                 ('EX NPS至少9.2的歌', 'nps', 'gte', 9.2),
                 ('EX密度不高于9.2的歌曲', 'nps', 'lte', 9.2),
@@ -217,10 +174,9 @@ class QuerySpecificationTests(unittest.TestCase):
                 ('EX BPM等于95.5的歌曲', 'bpm_min', 'eq', 95.5),
             ):
                 with self.subTest(question=question):
-                    result = self.parser.prepare_native_local('/问 ' + question, self.repo)
-                    self.assertIsNotNone(result.result, result.text)
-                    self.assertEqual(result.result.meta.spec.filters, (MetaFilter(field, op, value),))
-                    self.assertEqual([row.song.song_id for row in result.result.meta.rows], ['100001'])
+                    spec = parse_meta_question(question, self.repo)
+                    self.assertEqual(spec.filters, (MetaFilter(field, op, value),))
+                    self.assertEqual([row.song.song_id for row in execute_meta(spec, self.repo).rows], ['100001'])
 
     def test_song_tool_accepts_only_integer_levels_with_or_without_color(self):
         capability = CAPABILITIES['song.search']
@@ -229,10 +185,9 @@ class QuerySpecificationTests(unittest.TestCase):
             if color:
                 args['colors'] = [2]
             for level in (25, 25.0, 25.5):
-                action = dict(action='call_tool', capability='song.search', arguments=dict(args, level=level))
-                result = validate_capability_action(action, capability, color + 'EX25以上的歌曲',
-                                                    self.repo, allow_empty_subject=True)
-                self.assertEqual(result.spec is not None, type(level) is int, action)
+                arguments = dict(args, level=level)
+                result = validate_arguments(arguments, capability, color + 'EX25以上的歌曲', self.repo)
+                self.assertEqual(result.spec is not None, type(level) is int, arguments)
 
     def test_mission_modes_and_order_are_not_interchangeable(self):
         for value, mode, ids in (
@@ -246,23 +201,19 @@ class QuerySpecificationTests(unittest.TestCase):
                 self.assertEqual(tuple(s.id for s in answer.songs), ids)
 
     def test_card_filters_bd_ex_and_list_detail_parity(self):
-        cases = (
-            ('/查卡 颜色=蓝 稀有度=SSR/SR', '成员卡 颜色=蓝 稀有度=SSR/SR', False, (1, 2)),
-            ('/查卡 BD', 'BD成员卡有哪些', False, (3,)),
-            ('/查留影卡 EX', 'EX留影卡有哪些', True, (7,)),
-        )
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            for command, question, support, ids in cases:
-                with self.subTest(command=command):
-                    direct = resolve_command(command, self.repo)
-                    local = self.parser.answer_with_outcome('/问 ' + question, self.repo)
-                    self.assertIsNotNone(local.result, local.text)
-                    self.assertEqual(local.code.value, 'success')
-                    self.assertEqual(local.result.catalog.request.filters, direct.catalog.request.filters)
-                    self.assertEqual(tuple(c.id for c in local.result.catalog.cards), ids)
-                    self.assertEqual(direct.catalog.request.mode, 'detail' if len(ids) == 1 else 'list')
-                    self.assertEqual(tuple(c.id for c in direct.catalog.cards), ids)
+        for command, question, tool, rarities, ids in (
+            ('/查卡 颜色=蓝 稀有度=SSR/SR', '成员卡 颜色=蓝 稀有度=SSR/SR', 'member_card_search', [4, 3], (1, 2)),
+            ('/查卡 BD', 'BD成员卡有哪些', 'member_card_search', [20], (3,)),
+            ('/查留影卡 EX', 'EX留影卡有哪些', 'support_card_search', [10], (7,)),
+        ):
+            with self.subTest(command=command):
+                direct = resolve_command(command, self.repo)
+                args = dict(rarities=rarities, colors=[2] if '蓝' in question else [])
+                result = execute(TOOLS[tool], args, question, self.repo).results[0]
+                self.assertEqual(result.catalog.request.filters, direct.catalog.request.filters)
+                self.assertEqual(tuple(c.id for c in result.catalog.cards), ids)
+                self.assertEqual(direct.catalog.request.mode, 'detail' if len(ids) == 1 else 'list')
+                self.assertEqual(tuple(c.id for c in direct.catalog.cards), ids)
         with patch.object(self.repo, 'card_with_detail', side_effect=lambda card: card):
             self.assertEqual(resolve_command('/查卡 3', self.repo).catalog.request.mode, 'detail')
         self.assertEqual(resolve_command('/查卡 EX', self.repo).status, 'invalid_arguments')
@@ -270,10 +221,8 @@ class QuerySpecificationTests(unittest.TestCase):
 
     def test_model_contract_parity_only_for_exposed_fields(self):
         question = '高松灯的SSR成员卡有哪些'
-        validated = validate_capability_action({
-            'action': 'call_tool', 'capability': 'member_card.search',
-            'arguments': {'query': '高松灯', 'rarity': 4, 'page': 1},
-        }, CAPABILITIES['member_card.search'], question, self.repo)
+        validated = validate_arguments({'query': '高松灯', 'rarity': 4, 'page': 1},
+                                       CAPABILITIES['member_card.search'], question, self.repo)
         self.assertIsNotNone(validated.spec)
         self.assertEqual(validated.spec.rarity, 4)
         actual = resolve_query(validated.spec, self.repo)
@@ -289,18 +238,17 @@ class QuerySpecificationTests(unittest.TestCase):
                 self.assertIn(field, CAPABILITIES[capability].invalid_fields(arguments))
 
     def test_missing_zero_unknown_and_ambiguity_are_distinct(self):
-        with patch.object(self.parser, '_request', side_effect=AssertionError('model called')), \
-             patch.object(self.parser._quota, 'reserve', side_effect=AssertionError('quota used')):
-            missing = self.parser.answer_with_outcome('/问 100001 EX Note', self.repo)
-            zero = self.parser.answer_with_outcome('/问 100001 HD Note', self.repo)
-            unknown = self.parser.answer_with_outcome('/问 不存在歌曲 EX Note', self.repo)
-            self.assertIn('暂无资料', missing.text)
-            self.assertIn('0 Notes', zero.text)
-            self.assertEqual(zero.code.value, 'success')
-            self.assertEqual(unknown.code.value, 'unknown_entity')
-            self.repo.songs.append(replace(self.repo.songs[0], id=100003))
-            ambiguous = self.parser.answer_with_outcome('/问 迷星叫 EX Note', self.repo)
-            self.assertEqual(ambiguous.code.value, 'ambiguous')
+        def field(question):
+            return execute(TOOLS['field_query'], {}, question, self.repo).results[0]
+        missing = field('100001 EX Note')
+        zero = field('100001 HD Note')
+        unknown = field('不存在歌曲 EX Note')
+        self.assertIn('暂无资料', missing.short_text)
+        self.assertIn('0 Notes', zero.short_text)
+        self.assertEqual(zero.status, 'success')
+        self.assertEqual(unknown.status, 'unknown_entity')
+        self.repo.songs.append(replace(self.repo.songs[0], id=100003))
+        self.assertEqual(field('迷星叫 EX Note').status, 'ambiguous')
 
     def test_cutoff_numbers_keep_their_namespaces(self):
         direct = parse_cutoff('/查榜线 hk id1 20-40')
@@ -336,31 +284,27 @@ class QuerySpecificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):QuerySpec('support_card',card_request=request)
         with self.assertRaises(ValueError):CardRequest(card_id=1,filters=filters)
 
-    def test_canonical_local_model_direct_parity_and_no_execution_reparse(self):
-        from ournotes_bot.natural_query import on_query
+    def test_canonical_agent_direct_parity_and_no_execution_reparse(self):
+        from ournotes_bot.application import chat_catalog_evidence
         from ournotes_bot.query.card_catalog import parse_card_request
         question='成员卡 颜色=蓝 稀有度=SSR/SR 角色=高松灯'
         command='/查卡 颜色=蓝 稀有度=SSR/SR 角色=高松灯'
         direct=resolve_command(command,self.repo)
-        local=self.parser.answer_with_outcome('/问 '+question,self.repo)
-        with patch.object(on_query,'parse_card_request',wraps=parse_card_request) as parsed:
-            grounded=validate_capability_action({'action':'call_tool','capability':'member_card.search',
-                'arguments':{'query':'','colors':[2],'rarities':[3,4],'characters':['tmr'],'page':1}},
-                CAPABILITIES['member_card.search'],question,self.repo)
+        with patch.object(chat_catalog_evidence,'parse_card_request',wraps=parse_card_request) as parsed:
+            grounded=validate_arguments({'query':'','colors':[2],'rarities':[3,4],'characters':['tmr'],'page':1},
+                                        CAPABILITIES['member_card.search'],question,self.repo)
             self.assertIsNotNone(grounded.spec,grounded)
             self.assertEqual(parsed.call_count,1)
         with patch('ournotes_bot.structured_query.parse_card_request',side_effect=AssertionError('display reparsed')):
             model=resolve_query(grounded.spec,self.repo)
             label_only=resolve_query(replace(grounded.spec,card_request=replace(
                 grounded.spec.card_request,query='展示标签不能作为过滤条件')),self.repo)
-        self.assertEqual(local.result.cards,direct.cards)
         self.assertEqual(model.cards,direct.cards)
         self.assertEqual(label_only.cards,direct.cards)
         for changes in ({'colors':[]},{'rarities':[4]},{'characters':['skk']},{'bands':['MyGO']},
                         {'page':2},{'query':'角色=高松灯'},{'tags':['invented']},{'live_categories':['life']}):
             arguments={'query':'','colors':[2],'rarities':[3,4],'characters':['tmr'],'page':1,**changes}
-            rejected=validate_capability_action({'action':'call_tool','capability':'member_card.search',
-                'arguments':arguments},CAPABILITIES['member_card.search'],question,self.repo)
+            rejected=validate_arguments(arguments,CAPABILITIES['member_card.search'],question,self.repo)
             self.assertIsNone(rejected.spec,changes)
 
     def test_typed_count_and_followup_never_parse_display_text(self):

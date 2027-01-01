@@ -10,9 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
-from ournotes_bot.ai_query import AIQueryParser
 from ournotes_bot.commands import handle_command, resolve_command
-from ournotes_bot.config import Settings
 from ournotes_bot.data import Song, Chart, SongRepository
 from ournotes_bot.sources.haneoka.song_traits import SongTraits, SongTraitsRepository, SOURCE, collect, validate, fetch_json
 from ournotes_bot.query.song_query import parse_filter, execute
@@ -296,17 +294,16 @@ class SongTraitsTests(unittest.TestCase):
 
         base = self.repo.songs[0]
         self.repo.songs = [base]
-        parser = AIQueryParser(Settings('', '', BASE, self.repo.cache_file, 6, ''))
         with patch('ournotes_bot.application.replies.visual_asset', return_value=None), \
              patch('ournotes_bot.sources.haneoka.game_assets.asset_bytes', return_value=None), \
              patch('ournotes_bot.application.replies.load_chart_score', return_value=None):
-            suggestion = prepare_reply('/查曲 迷星咬', self.repo, parser)
+            suggestion = prepare_reply('/查曲 迷星咬', self.repo)
             self.assertEqual(suggestion.business_status, 'ambiguous')
             self.assertIn('迷星叫 · MyGO!!!!! · ID 100001', suggestion.text)
             self.assertIn('/查曲 ID', suggestion.text)
             self.assertIsNone(suggestion.image)
             self.assertIsNone(suggestion.context)
-            exact = prepare_reply('/查曲 迷星叫', self.repo, parser)
+            exact = prepare_reply('/查曲 迷星叫', self.repo)
             self.assertEqual(exact.business_status, 'success')
             # Exact title resolution succeeds even when this offline fixture
             # deliberately withholds the score and jacket.
@@ -314,9 +311,9 @@ class SongTraitsTests(unittest.TestCase):
             self.assertIsNone(exact.image)
             self.assertEqual(exact.text, '暂无资料')
             for term in ('迷星', '迷 叫', 'まよいうた'):
-                self.assertEqual(prepare_reply('/查曲 ' + term, self.repo, parser).business_status, 'success')
+                self.assertEqual(prepare_reply('/查曲 ' + term, self.repo).business_status, 'success')
             for term in ('咬', '星咬', '星迷叫', '迷星A'):
-                self.assertEqual(prepare_reply('/查曲 ' + term, self.repo, parser).business_status, 'empty')
+                self.assertEqual(prepare_reply('/查曲 ' + term, self.repo).business_status, 'empty')
         literal = replace(base, id=100002, title='迷星咬之歌', titles=('迷星咬之歌',))
         self.repo.songs = [base, literal]
         self.assertEqual(resolve_command('/查曲 迷星咬', self.repo).songs, (literal,))
@@ -358,24 +355,6 @@ class SongTraitsTests(unittest.TestCase):
         self.assertIn('缺少颜色／激奏', handle_command(command, self.repo, result))
         self.repo.songs = [fourth]
         self.assertEqual(resolve_command(command, self.repo).status, 'empty')
-
-    def test_local_and_direct_identical_without_model(self):
-        parser = AIQueryParser(Settings('', '', BASE, self.repo.cache_file, 6, ''))
-        pairs = [('蓝色', '蓝色的歌有哪些'), ('MyGO 激奏=JUST', 'MyGO有哪些带JUST激奏的歌'),
-                 ('激奏=纯COMBO', '哪些歌是纯COMBO'), ('激奏=COMBO/JUST/LUCK', '找激奏顺序是combo/just/luck的歌曲'),
-                 ('蓝色 EX lv<=25', '蓝色EX 25级以下的歌曲'), ('蓝色 激奏=JUST', '蓝色 激奏=JUST的歌曲')]
-        with patch.object(parser, '_request', side_effect=AssertionError('model called')) as model:
-            for direct, natural in pairs:
-                with self.subTest(natural=natural):
-                    text, result = parser.answer_with_plan('/问 ' + natural, self.repo)
-                    expected = resolve_command('/查曲 ' + direct, self.repo)
-                    self.assertIsNotNone(result, text)
-                    self.assertEqual(result.songs, expected.songs)
-                    self.assertEqual(result.status, expected.status)
-                    self.assertEqual(result.song_selection.warning, expected.song_selection.warning)
-                    for song in expected.songs:
-                        self.assertIn(str(song.id), text)
-            model.assert_not_called()
 
     def test_one_direct_result_set_with_no_page_argument(self):
         self.repo.songs = [replace(self.repo.songs[0], id=i) for i in range(100001, 100039)]
@@ -522,16 +501,15 @@ class SongTraitsTests(unittest.TestCase):
             return {**value, 'musicType': 5} if path.startswith('songs/') else value
         with self.assertRaises(ValueError): collect(conflict, evidence['fetched_at'])
 
-    def test_result_cache_reexecutes_after_traits_update(self):
-        parser = AIQueryParser(Settings('', '', BASE, self.repo.cache_file, 6, ''))
-        with patch.object(parser, '_request', side_effect=AssertionError('model called')):
-            before, result = parser.answer_with_plan('/问 蓝色的歌有哪些', self.repo)
-            self.assertEqual(len(result.songs), 2)
-            self.repo.songs = [replace(s, traits=SongTraits(3, ('LUCK',))) for s in self.repo.songs]
-            self.repo.song_traits.saved = snapshot()
-            after, result = parser.answer_with_plan('/问 蓝色的歌有哪些', self.repo)
-            self.assertFalse(result.songs)
-            self.assertNotEqual(before, after)
+    def test_command_reflects_traits_update(self):
+        command = '/查曲 蓝色'
+        before = resolve_command(command, self.repo)
+        self.assertEqual(len(before.songs), 2)
+        self.repo.songs = [replace(s, traits=SongTraits(3, ('LUCK',))) for s in self.repo.songs]
+        self.repo.song_traits.saved = snapshot()
+        after = resolve_command(command, self.repo)
+        self.assertFalse(after.songs)
+        self.assertNotEqual(handle_command(command, self.repo, before), handle_command(command, self.repo, after))
 
     def test_fractional_levels_and_original_routes(self):
         self.repo.songs = [replace(self.repo.songs[0], charts=(Chart('EXPERT', 27, 27.5, 200, ''),))]
@@ -547,7 +525,9 @@ class SongTraitsTests(unittest.TestCase):
         self.assertIn('EXPERT Lv.27 · 200', handle_command('/查谱面 100001 EX', self.repo, resolved=natural))
         self.assertIn('激奏', handle_command('/帮助', self.repo))
         self.assertIn('Taki', handle_command('/介绍', self.repo))
-        self.assertIn('歌曲颜色', handle_command('/数据状态', self.repo))
+        status = handle_command('/数据状态', self.repo)
+        self.assertIn('歌曲颜色', status)
+        self.assertEqual(handle_command('/调试数据', self.repo), status)
 
 
 class SongRecommendationTests(unittest.TestCase):

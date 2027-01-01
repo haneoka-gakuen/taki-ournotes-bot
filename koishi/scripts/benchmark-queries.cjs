@@ -74,7 +74,6 @@ const queries = {
   cold: i => `/查留影卡 ${cards[i % cards.length]}`,
   chart: () => '/查谱面 100091',
   mixed: i => i % 3 === 0 ? '/查谱面 100091' : i % 3 === 1 ? '/帮助' : '/查曲 100091',
-  'ask-mixed': i => i % 2 ? '/问 查曲 100091' : '/查曲 100091',
 }
 function percentile(values, q) {
   const ordered = [...values].sort((a, b) => a-b)
@@ -101,7 +100,7 @@ async function main() {
     return bytes
   }
   // Hot material is warmed through the same full request/delivery/ACK path.
-  if (['hot', 'mixed', 'ask-mixed'].includes(scenario)) await send('/查曲 100091', 'warmup')
+  if (['hot', 'mixed'].includes(scenario)) await send('/查曲 100091', 'warmup')
   const startUploads = uploads, startImages = imageCount
   const loop = monitorEventLoopDelay({ resolution: 10 }); loop.enable()
   const start = performance.now()

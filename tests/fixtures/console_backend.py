@@ -20,8 +20,7 @@ def offline(event,args):
 sys.addaudithook(offline)
 root=Path(sys.argv[1])/f'run-{os.getpid()}'; root.mkdir(parents=True,exist_ok=True)
 repository=SimpleNamespace(capture_catalog=lambda:SimpleNamespace(cache_state='stale',songs=[],last_successful_sync_at=None))
-parser=SimpleNamespace(metrics_snapshot=lambda:{'available':False,'reason_code':'metrics_not_collected'})
-backend=Backend(repository,parser,Settings('','','fixture',root/'cache.json',6,ai_profile_file=root/'model.json'),instance_id='fixture',app_id='app',ledger_path=root/'ledger.sqlite3')
+backend=Backend(repository,Settings('','','fixture',root/'cache.json',6,ai_profile_file=root/'model.json'),instance_id='fixture',app_id='app',ledger_path=root/'ledger.sqlite3')
 if os.getenv('TAKI_FIXTURE_MODEL_ADMIN') == '1':
     from dataclasses import asdict
     import json

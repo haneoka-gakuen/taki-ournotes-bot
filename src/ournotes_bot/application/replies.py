@@ -1,5 +1,5 @@
 # L3: Shared captured reply preparation, pagination and bounded workers.
-# Input: Plain commands, repository/parser and backend-owned contexts.
+# Input: Plain commands, repository and backend-owned contexts.
 # Output: PreparedReply/DeliveryCursor; no SDK, upload or send dependency.
 # Effects: Existing business/source reads and rendering; fixed replies read packaged images.
 from __future__ import annotations
@@ -12,8 +12,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib.resources import files
-from ..natural_query.parser import LocalQueryParser
-from ..natural_query.query_agent import is_ai_request, query_text
 from ..sources.chart_data import ChartDataError, load_chart_data, load_chart_score
 from ..commands import (HELP_HEADS, CommandResult, command_help, handle_command, locale_for, page_notice,
                        page_slice, resolve_command, split_commands, split_joined_info_head)
@@ -29,7 +27,7 @@ from ..structured_query import QueryResult, query_page_notice
 from ..query.continuation import (QueryContext, catalog_version,
                                   capture_context, execute_followup, parse_operation)
 from ..query.entity_lexicon import alias_scope
-from ..query.song_metrics import meta_question_text, parse_chat_ranking_question
+from ..query.song_metrics import parse_chat_ranking_question
 from ..query.song_analysis_intent import parse_analysis
 from ..domain.query_policy import CURRENT_CONTENT_DEADLINE, CURRENT_POLICY, continuation_allowed
 from .runtime_tasks import finish_thread
@@ -47,7 +45,7 @@ CHAT_TOO_LONG = '这次没能把完整回答精简到一条消息里'
 
 
 _MENTION_TAG = re.compile(r"<@!?[\w-]+>")
-_CHAT_COMMAND = re.compile(r"^((?:<@!?[\w-]+>\s*)*)[/／]聊(?:\s+|$)")
+_CHAT_COMMAND = re.compile(r"^((?:<@!?[\w-]+>\s*)*)[/／](聊|查|问|ask)(?:\s+|$)", re.I)
 _NO_CAR_QUESTION = re.compile(
     r"(?:ycm|(?:[现現]在)?[还還]?(?:有[车車][吗嗎嘛么麼没沒]|有[没沒]有[车車]))[\s?？!！~～。]*", re.I
 )
@@ -65,10 +63,13 @@ def chat_command(content: str) -> str | None:
     return None
 
 
-def explicit_chat(content: str, *, allow_leading_mentions: bool = True) -> bool:
-    if allow_leading_mentions:
-        return chat_command(content) is not None
-    return bool(re.match(r'^[/／]聊(?:\s|$)', content.strip()))
+def explicit_chat(content: str, *, allow_leading_mentions: bool = True, direct_only: bool = False) -> bool:
+    match = _CHAT_COMMAND.match(content.strip())
+    if not match or (match[1] and not allow_leading_mentions):
+        return False
+    # Only /聊 has the gateway's unaddressed trigger. Question aliases still
+    # require normal admission and must leave explicit list operations alone.
+    return match[2] == '聊' or (not direct_only and parse_operation(command_text(content)) is None)
 
 
 def named_chat(content: str) -> bool:
@@ -94,8 +95,6 @@ def command_kind(content: str) -> str:
     """Finite observation categories; never store query arguments or question text."""
     if explicit_chat(content) or named_chat(content):
         return 'chat'
-    if is_ai_request(content):
-        return 'ask'
     if parse_operation(content) is not None:
         return 'continuation'
     head = content.split(None, 1)[0].lstrip('/／').casefold()
@@ -120,7 +119,7 @@ def catalog_command(text: str) -> bool:
     head = text.split(None, 1)[0].lstrip('/／').casefold()
     joined = split_joined_info_head(head)
     return (head in ALIASES or head in {"查角色", "查卡池", "查活动", "查竞技场", "查激奏舞台", "查激奏榜线", "event", "イベント"}
-            or joined is not None or parse_operation(text) is not None or is_ai_request(text))
+            or joined is not None or parse_operation(text) is not None)
 
 
 def is_no_car_question(command: str) -> bool:
@@ -147,12 +146,10 @@ def recognizes_message(content: str, *, allow_leading_mentions: bool = True) -> 
 
 
 def describe(content: str) -> str:
-    """Text for the log. Direct commands are shown; /问 bodies stay out of it."""
+    """Keep conversation content out of the command log."""
     cleaned = (content or "").strip()
-    if explicit_chat(cleaned) or named_chat(cleaned):
+    if _CHAT_COMMAND.match(cleaned) or _CHAT_COMMAND.match('/' + cleaned) or named_chat(cleaned):
         return f'/聊（{len(cleaned)} 字，正文不记录）'
-    if is_ai_request(cleaned):
-        return f"/问（{len(cleaned)} 字，正文不记录）"
     return cleaned[:60]
 
 
@@ -406,10 +403,9 @@ class QueryGate:
                 else:
                     self._render_batches[scope] = batch, users - 1
 
-    async def prepare(self, content: str, repository: SongRepository,
-                      ai_parser: LocalQueryParser) -> PreparedReply | None:
+    async def prepare(self, content: str, repository: SongRepository) -> PreparedReply | None:
         function = partial(prepare_reply, log_content=False) if self.redact else prepare_reply
-        return await self._run(function, content, repository, ai_parser)
+        return await self._run(function, content, repository)
 
     async def prepare_followup(self, context, operation, repository):
         return await self._run(prepare_followup, context, operation, repository)
@@ -490,7 +486,7 @@ class ReplySequencer:
 
 
 async def prepare_commands(commands: list[str], gate: "QueryGate", repository: SongRepository,
-                           ai_parser: LocalQueryParser, limit: int, *, observe=None, prepare=None, text_limit=1800) -> tuple[list["PreparedReply"], int]:
+                           limit: int, *, observe=None, prepare=None, text_limit=1800) -> tuple[list["PreparedReply"], int]:
     """Prepare several commands concurrently and return replies in asked order.
 
     Preparation is bounded by `gate`, so a burst queues instead of swamping the
@@ -504,7 +500,7 @@ async def prepare_commands(commands: list[str], gate: "QueryGate", repository: S
     async def prepare_one(command):
         if len(commands) > 1 and parse_operation(command) is not None:
             return PreparedReply("连续查询请单独发送；同一条消息中的新查询和续查不会按依赖链执行。")
-        return await prepare(command) if prepare is not None else await gate.prepare(command, repository, ai_parser)
+        return await prepare(command) if prepare is not None else await gate.prepare(command, repository)
     results = await asyncio.gather(
         *(prepare_one(command) for command in selected),
         return_exceptions=True,
@@ -659,8 +655,7 @@ def _help_reply(topic: Guide | str) -> PreparedReply:
 
 
 def prepare_reply(content: str, repository: SongRepository,
-                   ai_parser: LocalQueryParser, *, log_content: bool = True, outcome=None,
-                   catalog_before=None) -> PreparedReply | None:
+                  *, log_content: bool = True) -> PreparedReply | None:
     commands = split_commands(content)
     if len(commands) == 1 and (topic := command_help(commands[0])) is not None:
         return _help_reply(topic)
@@ -676,9 +671,8 @@ def prepare_reply(content: str, repository: SongRepository,
     if easter_egg is not None:
         return replace(easter_egg, original_size=True, parse_origin='direct', processing_route='direct')
     if region is None:
-        with _captured_query(repository, enabled=not is_ai_request(content)) as view:
-            return _prepare_reply(content, view, ai_parser, log_content=log_content,
-                                  outcome=outcome, catalog_before=catalog_before)
+        with _captured_query(repository) as view:
+            return _prepare_reply(content, view, log_content=log_content)
     temporary = region != CURRENT_REGION.get()
     token = CURRENT_REGION.set(region)
     try:
@@ -690,28 +684,13 @@ def prepare_reply(content: str, repository: SongRepository,
                 view = regional_view(view, region)
                 if isinstance(view, PreparedReply):
                     return view
-            prepared = _prepare_reply(command, view, ai_parser, log_content=log_content,
-                                      outcome=outcome, catalog_before=catalog_before,
+            prepared = _prepare_reply(command, view, log_content=log_content,
                                       date_region=region if command != commands[0] else None)
             if temporary and prepared is not None:
                 return pin_link_region(prepared, region.code)
             return prepared
     finally:
         CURRENT_REGION.reset(token)
-
-
-def needs_regional_catalog(content):
-    if CURRENT_REGION.get().catalog == 'jp':
-        return False
-    # Rankings and song metrics read independent snapshots. An unavailable
-    # static catalog must not prevent either query.
-    from ..natural_query.on_query import public_information_command
-    from ..query.event_cutoff_query import parse_natural_cutoff
-    question = query_text(content)
-    command = public_information_command(question)
-    if command:
-        return command.lstrip('/／').split(None, 1)[0] not in RANKING_HEADS
-    return parse_natural_cutoff(question) is None and meta_question_text(question) is None
 
 
 def regional_view(repository, region):
@@ -758,27 +737,16 @@ def infographic_reply(content):
                          parse_origin='direct', processing_route='direct')
 
 
-def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, catalog_before, date_region=None):
-    if is_ai_request(content) and CURRENT_POLICY.get().natural_query == 'off':
-        outcome = ai_parser.answer_with_outcome(content, repository)
-        return PreparedReply(outcome.text, business_status=outcome.code.value, parse_origin='policy',processing_route='local')
+def _prepare_reply(content, repository, *, log_content, date_region=None):
     started = time.monotonic()
 
     def elapsed() -> float:
         return (time.monotonic() - started) * 1000
 
     try:
-        before = catalog_version(repository) if catalog_before is None else catalog_before
-        if is_ai_request(content):
-            outcome = outcome if outcome is not None else ai_parser.answer_with_outcome(content, repository)
-            reply, result = outcome.text, outcome.result
-            origin = outcome.state.parse_origin
-            route = outcome.state.processing_route
-        else:
-            origin = 'direct'
-            route = 'direct'
-            result = resolve_command(content, repository, date_region=date_region)
-            reply = handle_command(content, repository, resolved=result)
+        before = catalog_version(repository)
+        result = resolve_command(content, repository, date_region=date_region)
+        reply = handle_command(content, repository, resolved=result)
     except Exception as exc:
         logger.error("查询结果生成失败；错误类型=%s 耗时=%.0fms", type(exc).__name__, elapsed())
         return PreparedReply("查询暂时失败，请稍后重试。")
@@ -786,19 +754,12 @@ def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, cata
         logger.info("未识别为查询，不回复；内容=%s", describe(content) if log_content else '[redacted]')
         return None
     if isinstance(result, CommandResult) and result.status == "data_unavailable" and result.hint:
-        return PreparedReply(reply, business_status=result.status, parse_origin=origin, processing_route=route)
+        return PreparedReply(reply, business_status=result.status, parse_origin='direct', processing_route='direct')
     try:
         candidate = capture_context(result, repository, catalog_before=before, complete=True)
         if candidate is not None:
-            candidate = replace(candidate, origin=origin, locale=locale_for(content))
-        short = None
-        if is_ai_request(content) and isinstance(result, CommandResult) and result.activity is not None:
-            from ..natural_query.on_query import activity_time_field
-            field = activity_time_field(outcome.state.question, repository)
-            if field:
-                short = activity_time_reply(result.activity, field)
-        prepared = (PreparedReply(short, complete_text=True) if short is not None else
-                    render_prepared(reply, result, repository, locale_for(content), candidate))
+            candidate = replace(candidate, origin='direct', locale=locale_for(content))
+        prepared = render_prepared(reply, result, repository, locale_for(content), candidate)
     except Exception as exc:
         # Result text has already been captured and validated. If context
         # construction or even the normal rendering fallback fails, retain
@@ -807,35 +768,11 @@ def _prepare_reply(content, repository, ai_parser, *, log_content, outcome, cata
         prepared = PreparedReply(reply, complete_text=True, keep_text_lines=True)
     prepared = bind_info_expiry(prepared, result)
     prepared = replace(prepared, business_status=prepared.business_status or getattr(result, 'status', None),
-                       parse_origin=origin, processing_route=route)
+                       parse_origin='direct', processing_route='direct')
     logger.info("查询完成；内容=%s 文本=%d字 图片=%s 耗时=%.0fms",
                 describe(content) if log_content else '[redacted]', len(reply),
                 f"{len(prepared.image):,}B" if prepared.image else "无", elapsed())
     return prepared
-
-
-def activity_time_reply(answer, field):
-    """Use the captured schedule, including its timezone and source warnings."""
-    if answer.status != 'success' or field == 'calendar':
-        return answer.text
-    schedules = [(view, row.schedule) for view in answer.views for row in view.rows if row.schedule]
-    label = '结束' if field == 'end' else '开始'
-    if len(schedules) != 1:
-        return f'当前资料还不能确定活动的{label}时间，请稍后再查。'
-    view, schedule = schedules[0]
-    value = schedule.end if field == 'end' else schedule.start
-    if not value or value == '未知':
-        text = f'《{view.title}》的{label}时间暂未提供。'
-    else:
-        text = f'《{view.title}》的{label}时间是 {value}（{schedule.zone}）。'
-        if field == 'end' and schedule.status == '进行中' and not schedule.stale and schedule.end_reminder:
-            text += '\n' + schedule.end_reminder
-        elif schedule.status == '已结束':
-            text += '\n这期活动已经结束了。'
-        elif schedule.status == '尚未开始':
-            text += '\n这期活动还没开始。'
-    # Keep the region, source and any incomplete/stale-data notice from this same result.
-    return '\n'.join((text, view.subtitle, *view.footer))
 
 
 def prepare_followup(context, operation, repository):

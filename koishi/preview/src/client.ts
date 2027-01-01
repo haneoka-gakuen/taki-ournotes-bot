@@ -16,6 +16,7 @@ const escape = (value: unknown) =>
 let groups = structuredClone(initialGroups),
   filter = "all",
   selectedGroup = "",
+  previewLocal = false,
   groupDirty = false,
   globalDirty = false;
 let settings = {
@@ -203,7 +204,7 @@ function showRequest(id: string) {
     ["平台发送", item.send],
   ] as const;
   $("#request-detail").innerHTML =
-    `<div class="detail-command"><span class="command-icon purple">${item.kind === "歌曲" ? "♫" : "▤"}</span><h3>${escape(item.command)}</h3>${statePill(item.state)}</div><dl class="key-values"><div><dt>群</dt><dd><button class="text-link" data-related-group="${item.groupId}">${escape(groupName(item.groupId))} ↗</button></dd></div><div><dt>受理时间</dt><dd>今天 ${item.time}</dd></div><div><dt>总耗时</dt><dd>${item.duration}</dd></div><div><dt>片段确认</dt><dd>${item.state === "complete" ? "1 / 1" : item.state === "partial" ? "1 / 2" : "0 / 1"}</dd></div></dl><h3 class="section-label">阶段耗时</h3><div class="timings">${spans.map(([name, time]) => `<div class="timing-row"><span>${name}</span><div class="timing-track">${time !== null ? `<span style="width:${Math.max(2, Math.min(100, time / 70))}%"></span>` : ""}</div><span class="numeric">${time === null ? "尚未采集" : time + " ms"}</span></div>`).join("")}</div>${item.state === "uncertain" ? '<p class="inline-alert">发送结果待确认，请先核对 QQ 群。</p>' : ""}<details><summary>更多记录</summary><dl class="key-values"><div><dt>请求 ID</dt><dd><code>${item.id}</code></dd></div><div><dt>解析来源</dt><dd>${item.kind === "问" ? "本地" : "直接指令"}</dd></div><div><dt>排序等待</dt><dd>尚未采集</dd></div><div><dt>回执提交</dt><dd>尚未采集</dd></div></dl></details>`;
+    `<div class="detail-command"><span class="command-icon purple">${item.kind === "歌曲" ? "♫" : "▤"}</span><h3>${escape(item.command)}</h3>${statePill(item.state)}</div><dl class="key-values"><div><dt>群</dt><dd><button class="text-link" data-related-group="${item.groupId}">${escape(groupName(item.groupId))} ↗</button></dd></div><div><dt>受理时间</dt><dd>今天 ${item.time}</dd></div><div><dt>总耗时</dt><dd>${item.duration}</dd></div><div><dt>片段确认</dt><dd>${item.state === "complete" ? "1 / 1" : item.state === "partial" ? "1 / 2" : "0 / 1"}</dd></div></dl><h3 class="section-label">阶段耗时</h3><div class="timings">${spans.map(([name, time]) => `<div class="timing-row"><span>${name}</span><div class="timing-track">${time !== null ? `<span style="width:${Math.max(2, Math.min(100, time / 70))}%"></span>` : ""}</div><span class="numeric">${time === null ? "尚未采集" : time + " ms"}</span></div>`).join("")}</div>${item.state === "uncertain" ? '<p class="inline-alert">发送结果待确认，请先核对 QQ 群。</p>' : ""}<details><summary>更多记录</summary><dl class="key-values"><div><dt>请求 ID</dt><dd><code>${item.id}</code></dd></div><div><dt>处理路径</dt><dd>${item.kind === "聊天" ? "聊天 Agent" : "直接指令"}</dd></div><div><dt>排序等待</dt><dd>尚未采集</dd></div><div><dt>回执提交</dt><dd>尚未采集</dd></div></dl></details>`;
   openInspector($<HTMLDialogElement>("#request-dialog"));
 }
 document.addEventListener("click", (event) => {
@@ -221,21 +222,15 @@ document.addEventListener("click", (event) => {
   }
 });
 function effective(g: (typeof groups)[number]) {
+  const query = settings.queries && settings.groups && g.queries !== "pause";
   return {
-    query: settings.queries && settings.groups && g.queries !== "pause",
+    query,
     notice:
       settings.notices &&
       settings.groups &&
       g.notifications !== "pause" &&
       g.permission === "已允许",
-    ask:
-      g.ask === "inherit"
-        ? "本地优先"
-        : g.ask === "off"
-          ? "关闭"
-          : g.ask === "local"
-            ? "仅本地"
-            : "允许模型",
+    chat: query && (g.chat === "inherit" || g.chat === "model") && !(previewLocal && g.id === "demo-star"),
   };
 }
 function renderGroups() {
@@ -254,6 +249,8 @@ function renderGroups() {
         `<span class="group-chip"><i class="avatar tiny ${g.color}">${escape(g.label.slice(0, 1))}</i>${escape(g.label)}</span>`,
     )
     .join("");
+  const demo = groups.find((g) => g.id === "demo-star")!;
+  $("#preview-local-status").textContent = demo.label + (effective(demo).chat ? " · 允许模型" : " · 聊天关闭");
   renderEffectiveGroup();
   const related = document.querySelector<HTMLButtonElement>(
     "[data-related-group]",
@@ -266,7 +263,7 @@ function renderEffectiveGroup() {
   if (!g) return;
   const e = effective(g);
   $("#effective-policy").innerHTML =
-    `<span class="pill ${e.query ? "success" : "neutral"}">查询 ${e.query ? "允许" : "暂停"}</span><span class="pill ${e.notice ? "success" : "neutral"}">通知 ${e.notice ? "允许" : "暂停"}</span><span class="pill purple">/问 ${e.ask}</span>`;
+    `<span class="pill ${e.query ? "success" : "neutral"}">查询 ${e.query ? "允许" : "暂停"}</span><span class="pill ${e.notice ? "success" : "neutral"}">通知 ${e.notice ? "允许" : "暂停"}</span><span class="pill ${e.chat ? "purple" : "neutral"}">聊天 ${e.chat ? "允许模型" : "关闭"}</span>`;
 }
 function showGroup(id: string) {
   const g = groups.find((g) => g.id === id);
@@ -282,7 +279,7 @@ function showGroup(id: string) {
   selectedGroup = id;
   groupDirty = false;
   const form = $<HTMLFormElement>("#group-form");
-  for (const key of ["label", "queries", "notifications", "ask"] as const)
+  for (const key of ["label", "queries", "notifications", "chat"] as const)
     (form.elements.namedItem(key) as HTMLInputElement).value = g[key];
   $("#group-detail-title").textContent = g.label;
   $("#group-identifier").textContent = g.id;
@@ -297,7 +294,7 @@ $("#group-search").addEventListener("input", renderGroups);
 $("#group-form").addEventListener("input", () => {
   const form = $<HTMLFormElement>("#group-form"),
     g = groups.find((g) => g.id === selectedGroup)!;
-  groupDirty = ["label", "queries", "notifications", "ask"].some(
+  groupDirty = ["label", "queries", "notifications", "chat"].some(
     (key) =>
       (form.elements.namedItem(key) as HTMLInputElement).value !==
       g[key as keyof typeof g],
@@ -317,7 +314,7 @@ $("#group-form").addEventListener("submit", (event) => {
     return;
   }
   const g = groups.find((g) => g.id === selectedGroup)!;
-  for (const key of ["label", "queries", "notifications", "ask"] as const)
+  for (const key of ["label", "queries", "notifications", "chat"] as const)
     g[key] = (form.elements.namedItem(key) as HTMLInputElement).value;
   g.label = label;
   groupDirty = false;
@@ -491,7 +488,7 @@ renderGroups();
 refreshGlobalDirty();
 
 let previewOperationCount=0;
-let previewMaintenance=false,previewLocal=false;
+let previewMaintenance=false;
 $('#preview-maintenance').addEventListener('click',()=>{
   previewMaintenance=true;
   $<HTMLButtonElement>('#preview-restore').disabled=false;
@@ -508,14 +505,15 @@ $('#preview-restore').addEventListener('click',()=>{
 $('#preview-local').addEventListener('click',()=>{
   previewLocal=true;
   $<HTMLButtonElement>('#preview-local-restore').disabled=false;
-  $('#preview-local-status').textContent='星之屋 · 临时本地解析 · 原关闭群保持关闭';
-  toast('演示本地解析已开启');
+  renderGroups();
+  toast('已暂停演示群聊天');
 });
 $('#preview-local-restore').addEventListener('click',()=>{
   if(!previewLocal)return;
   previewLocal=false;
   $<HTMLButtonElement>('#preview-local-restore').disabled=true;
-  $('#preview-local-status').textContent='星之屋 · 允许模型 · 已恢复';
+  renderGroups();
+  toast('已恢复演示群聊天设置');
 });
 $$('[data-preview-op]').forEach(el=>el.addEventListener('click',()=>{
   const list=$('#preview-ops-results');

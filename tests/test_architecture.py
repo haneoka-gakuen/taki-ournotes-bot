@@ -85,14 +85,15 @@ class ArchitectureTests(unittest.TestCase):
     def test_query_composition_rejects_personal_code_including_helpers(self):
         for source, code in (
             ("application.query_runtime", "from .model_runtime import ModelRuntime"),
+            ("application.query_runtime", "from .chat_native_tools import TOOLS"),
             ("application.reply_preparation", "from ..ai_client import AIClient"),
             ("application.backend_protocol", "from .model_runtime import ModelRuntime"),
             ("application.replies", "def f():\n from .chat_agent import ChatAgent"),
-            ("natural_query.parser", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n import ournotes_bot.application.chat_store"),
+            ("query.continuation", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n import ournotes_bot.application.chat_store"),
             ("query.test", "import ournotes_bot.agent.executor"),
             ("structured_query", "from importlib import import_module as load\nload('ournotes_bot.application.proactive_chat')"),
             ("commands", "import ournotes_bot.sources.chat_images"),
-            ("natural_query.query_agent", "from ..ai_client import AIClient"),
+            ("query.tool", "from ..ai_client import AIClient"),
         ):
             with self.subTest(source=source, code=code):
                 self.write(source, code)
@@ -104,22 +105,22 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn(gate.Violation("deterministic-no-model", "ournotes_bot.application.helper",
                                      "ournotes_bot.application.chat_agent"), self.check()[0])
 
-    def test_legacy_client_type_does_not_allow_client_imports(self):
-        self.policy["debts"] = {"old": {"reason": "Error handling", "owner": "Query", "remove_when": "Move error"}}
-        for module, rule in (("natural_query.query_agent", "deterministic-no-model"),
+    def test_query_and_backend_reject_even_model_client_types(self):
+        for module, rule in (("query.new", "deterministic-no-model"),
                              ("application.backend", "host-no-chat-core")):
-            self.policy["exceptions"] = [["query-client-type", module, "ai_client", "AIClientError", "old"]]
-            allowed = "from ..ai_client import AIClientError as Error"
-            self.write(module, allowed)
-            self.assertEqual(self.check(), (set(), set()))
-            for extra in (", AIClient", "\nimport ournotes_bot.ai_client as client"):
-                with self.subTest(module=module, extra=extra):
-                    self.write(module, allowed + extra)
-                    new, stale = self.check()
-                    self.assertFalse(stale)
-                    self.assertIn(gate.Violation(rule, "ournotes_bot." + module, "ournotes_bot.ai_client"), new)
-            self.write(module, "")
-            self.assertTrue(self.check()[1])
+            for symbol in ("AIClientError", "AIInvalidResponse", "ModelResponse", "AIClient"):
+                with self.subTest(module=module, symbol=symbol):
+                    self.write(module, f"from ..ai_client import {symbol} as Imported")
+                    self.assertIn(gate.Violation(rule, "ournotes_bot." + module, "ournotes_bot.ai_client"),
+                                  self.check()[0])
+
+    def test_retired_query_cannot_return_through_lazy_or_dynamic_imports(self):
+        for code in ("from ournotes_bot import ai_query",
+                     "def run():\n from ..natural_query.parser import LocalQueryParser",
+                     "import importlib\nimportlib.import_module('ournotes_bot.natural_query.query_agent')"):
+            with self.subTest(code=code):
+                self.write("application.chat_agent", code)
+                self.assertIn("retired-query", {v.rule for v in self.check()[0]})
 
     def test_shared_image_contract_does_not_grant_execution_access(self):
         self.write("domain.chat_images", "from dataclasses import dataclass")
@@ -132,7 +133,7 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_composition_root_can_wire_chat_but_shared_backend_cannot_load_it(self):
         self.write("application.backend_bootstrap", "def _build_backend(query_only):\n if query_only: pass\n"
-                   " else:\n  from .personal_runtime import configure_personal\n  from ..ai_query import AIQueryParser")
+                   " else:\n  from .personal_runtime import configure_personal")
         self.write("application.personal_runtime", "from .model_runtime import ModelRuntime")
         self.write("application.model_runtime", "from .chat_agent import ChatAgent")
         self.write("application.backend", "async def chat_status(request):\n from .chat_admin import status")
@@ -147,7 +148,7 @@ class ArchitectureTests(unittest.TestCase):
         self.write("application.helper.child", "")
         for source, code in (
             ("backend_bootstrap", "from .personal_runtime import configure_personal"),
-            ("backend_bootstrap", "def build_query_backend():\n from ..ai_query import AIQueryParser"),
+            ("backend_bootstrap", "def build_query_backend():\n from .personal_runtime import configure_personal"),
             ("backend", "from .chat_admin import status"),
             ("backend", "from .helper.child import item"),
             ("query_runtime", "import ournotes_bot.application.helper.child"),

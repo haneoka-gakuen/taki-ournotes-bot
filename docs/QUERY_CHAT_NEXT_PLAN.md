@@ -26,7 +26,7 @@
 
 ### 群回复合同
 
-1. 指令触发的群回复，文字消息原生 @ 本次发起者一次，包括直接查询、`/问`、错误提示、慢提示、文字回退和 `/继续`。图片自身携带原用户消息的 `msg_id` 与递增序号，按原生被动回复合同验收，不另发提及提示。同一条消息里不重复叠加 @。
+1. 指令触发的群回复，文字消息原生 @ 本次发起者一次，包括直接查询、错误提示、慢提示、文字回退和 `/继续`。图片自身携带原用户消息的 `msg_id` 与递增序号，按原生被动回复合同验收，不另发提及提示。同一条消息里不重复叠加 @。
 2. 目标只来自当前已核验入站事件的用户身份；不采用模型给出的用户、正文里提到的人、手填 QQ 号或上一个提问者。多人并发时分别绑定各自请求。
 3. `/继续` 和新的追问提及本次发起者，并继续执行原用户／群上下文隔离。私聊沿用现有输出；定时公告没有指令发起者，继续走独立通知合同。
 4. 提及与原消息绑定由 QQ 发送适配层处理，业务答案保持平台无关。提及占用的载荷长度纳入限制；文字提及与正文同条发送；原生图片附文不放提及标签。单轮五页，真实慢提示占用一条时为四页，其余保留 `/继续`。
@@ -40,7 +40,7 @@
 
 在活动与卡池等相应语境内规范“这期／本期／这次／现在”的指代，保留明确区服、时间和对象要求。未指定且无有效上下文时按现有日服默认，回答标清区服和时区。有多个真正候选时只问必要区别；“上期／下期”不得硬转为当前。没有进行中活动时区分最近结束与即将开始，不拿最近一条伪装成当前。
 
-主要位置：`koishi/src/ingress.ts`、`delivery.ts`、`scripts/probe.cjs`；`natural_query/native_tools.py`、`query/activity_query.py` 与对应既有测试。以现有 Koishi 发送链为主，不迁移平台、不扩展到独立推特机器人。
+主要位置：`koishi/src/ingress.ts`、`delivery.ts`、`scripts/probe.cjs`；`application/chat_native_tools.py`、`query/activity_query.py` 与对应既有测试。以现有 Koishi 发送链为主，不迁移平台、不扩展到独立推特机器人。
 
 ## U2：扩大聊天，建立语义路由
 
@@ -128,7 +128,7 @@ Haneoka API 优先，通过现有用户权限检查后，复用连接、缓存�
 
 ## 源码与外部依据
 
-- 当前入口：`application/model_runtime.py`、`application/persona.py`、`natural_query/native_tools.py`、`query/activity_query.py`、`sources/haneoka/`；详见 [包 3](QUERY_CHAT_PACKAGE3.md)、[人格原型](TAKI_PERSONALITY.md)、[现有 Haneoka 接入](HANEOKA_UNIFIED.md)。
+- 当前入口：`application/model_runtime.py`、`application/chat_native_tools.py`、`query/activity_query.py`、`sources/haneoka/`；详见 [包 3](QUERY_CHAT_PACKAGE3.md)、[人格原型](TAKI_PERSONALITY.md)、[现有 Haneoka 接入](HANEOKA_UNIFIED.md)。
 - 群交付：`koishi/src/ingress.ts`、`delivery.ts`、`backend.ts`、`scripts/probe.cjs`；源码中的旧 QQ 注释是历史线索，不是当前客户端验收。
 - [腾讯官方发送文档源码](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/send-receive/send.md)：本次读取 blob `26d8ec7606e4f6d3058cb87a221067cc16a44b28`，支持被动消息绑定、序号及 URL 配置要求；原生 @ 的当前表现仍须验证。官网旧路径会重定向，不能据旧文档猜测新字段。
 - [Haneoka 资料 API](https://docs.haneoka.org/reference/catalog/)、[版本绑定](https://docs.haneoka.org/concepts/servers-and-releases/)、[公告](https://docs.haneoka.org/reference/announcements/)、[剧情播放器](https://docs.haneoka.org/embeds/vega/)；[MoeNotes 页面目录](https://bdon.moe/)。公开文档覆盖不等于 Taki 已接入，也不等于本轮已完成所有端点实测。

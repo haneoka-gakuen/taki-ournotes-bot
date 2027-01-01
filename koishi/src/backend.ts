@@ -140,8 +140,10 @@ export class BackendClient implements DeliveryEvents {
   private encode(input: Inbound, seq: number, policy: PolicySnapshot) {
     if (input.proactiveId!==undefined && (input.trigger!=='proactive' || !/^[a-f0-9]{32}$/.test(input.proactiveId))
         || input.trigger==='proactive' && input.proactiveId===undefined) throw new BackendError('proactive_identity')
-    const trigger = input.trigger ?? (/^[/／]?(?:问|ask)(?:\s|$)/i.test(input.body)?'ask':'command')
-    const canIncludeCommands = trigger==='command' || trigger==='ask'
+    const trigger = input.trigger ?? 'command'
+    const command = trigger==='command' || trigger==='ask'
+    const quotedRegion = trigger==='quoted_reply' && input.reference
+      && this.readiness?.execution_profile==='personal-v1' && this.readiness.features.includes('chat_quote_region_v1')
     const supplement = trigger==='observation' && input.kind==='group' && !input.body && !input.senderName
       && !input.quoteHint && !input.quotedText && !input.quotedAttachments && !input.refreshAttachments
     if (input.imageIssue && (trigger!=='command' && !supplement || input.attachments?.length || input.reference
@@ -160,9 +162,8 @@ export class BackendClient implements DeliveryEvents {
       ...(input.proactiveId===undefined ? {} : {proactive_id:input.proactiveId}),
       capability, gateway_epoch: this.epoch, ingress_seq: seq, policy:{
         epoch:policy.epoch,global_revision:policy.global_revision,group_revision:policy.group_revision,
-        ...(policy.group_region && input.kind==='group' && canIncludeCommands ? {group_region:policy.group_region} : {}),
-        natural_query:policy.natural_query,haneoka_unpublished:policy.haneoka_unpublished===true && input.kind==='group'
-          && (input.trigger===undefined || input.trigger==='command' || input.trigger==='ask')},
+        ...(policy.group_region && input.kind==='group' && (command || quotedRegion) ? {group_region:policy.group_region} : {}),
+        natural_query:policy.natural_query,haneoka_unpublished:policy.haneoka_unpublished===true && input.kind==='group' && command},
       trigger,
       reference:input.reference ?? null, interaction:null }
     if (input.verifiedQuoteSourceId && input.quotedAttachments?.length && input.quoteHint==='image' && !input.reference

@@ -19,14 +19,11 @@ PACKAGE = "ournotes_bot"
 NETWORK = ("urllib", "http", "socket", "requests", "aiohttp", "httpx")
 APP = PACKAGE + ".application."
 CLIENT = PACKAGE + ".ai_client"
-LEGACY_CLIENT_TYPES = {
-    PACKAGE + ".natural_query.query_agent": {"AIClientError", "AIInvalidResponse", "ModelResponse"},
-    APP + "backend": {"AIClientError"},
-}
+RETIRED_QUERIES = {PACKAGE + ".ai_query", PACKAGE + ".natural_query"}
 SHARED_HOSTS = {"backend", "backend_bootstrap", "backend_protocol", "delivery_ledger",
                 "model_execution", "usage_ledger"}
 HARD_RULES = {"deterministic-no-model", "core-no-qq", "pure-contract", "source-foundation",
-              "no-bootstrap-backedge", "chat-no-host", "host-no-chat-core"}
+              "no-bootstrap-backedge", "chat-no-host", "host-no-chat-core", "retired-query"}
 
 
 def under(name: str, prefix: str) -> bool:
@@ -56,12 +53,12 @@ def area(name: str) -> str:
     if common_source(name):
         return "common-source"
     suffix = name[len(PACKAGE) + 1:]
-    for prefix in ("sources", "query", "rendering", "natural_query", "platforms", "application", "agent"):
+    for prefix in ("sources", "query", "rendering", "platforms", "application", "agent"):
         if under(suffix, prefix):
             return prefix
     return {"data": "catalog", "commands": "query-entry", "structured_query": "query-entry",
             "visuals": "rendering-entry", "main": "bootstrap", "bootstrap": "bootstrap",
-            "ai_query": "natural_query", "update_notice": "platforms"}.get(suffix, "support")
+            "update_notice": "platforms"}.get(suffix, "support")
 
 
 def app_module(name: str) -> str:
@@ -82,13 +79,12 @@ def personal(name: str) -> bool:
         "chat_admin", "chat_jobs", "personal_runtime", "model_runtime", "model_admin", "model_config",
         "usage_ledger", "knowledge_service", "story_service", "notice_reports",
     } or any(under(name, PACKAGE + "." + leaf) for leaf in (
-        "ai_client", "ai_query", "sources.model_provider", "sources.chat_images", "sources.knowledge_embeddings"
+        "ai_client", "sources.model_provider", "sources.chat_images", "sources.knowledge_embeddings"
     )))
 
 
 def query_entry(name: str) -> bool:
     return (name in {PACKAGE, PACKAGE + ".application"} or area(name) in {"query", "query-entry"}
-            or under(name, PACKAGE + ".natural_query")
             or app_module(name) in {"query_runtime", "replies", "reply_preparation", "backend_protocol",
                                     "backend", "backend_bootstrap"})
 
@@ -108,8 +104,7 @@ def personal_wiring(module: str, tree: ast.Module) -> dict[ast.stmt, set[tuple[s
             for node in ast.walk(fn):
                 if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "query_only":
                     for stmt in node.orelse:
-                        wiring[stmt] = {(PACKAGE + ".ai_query", "AIQueryParser"),
-                                        (APP + "personal_runtime", "configure_personal")}
+                        wiring[stmt] = {(APP + "personal_runtime", "configure_personal")}
     elif module == APP + "backend":
         # Registered route handlers are lazy. Importing their services at file
         # scope or during construction would also affect the pure query app.
@@ -263,15 +258,10 @@ def collect(source_root: Path) -> tuple[set[Edge], dict[Edge, int]]:
                 for alias in node.names:
                     candidate = target + "." + alias.name
                     bindings[node][alias.asname or alias.name] = candidate
-                    if candidate in files:
+                    if candidate in files or candidate in RETIRED_QUERIES:
                         add(candidate, "", node)
                     else:
-                        # Distinguish the legacy DTO/error imports from
-                        # importing the client module itself or a new symbol.
-                        if target == CLIENT and alias.name in LEGACY_CLIENT_TYPES.get(module, ()):
-                            add(target, alias.name, node)
-                        else:
-                            add(target, "", node, (target, alias.name) in wiring.get(node, ()))
+                        add(target, "", node, (target, alias.name) in wiring.get(node, ()))
                         if alias.name.startswith("_"):
                             add(target, alias.name, node)
         for node, aliases in scoped_references(tree, bindings):
@@ -314,8 +304,10 @@ def violations(edges: set[Edge]) -> set[Violation]:
 
         def fail(rule):
             result.add(Violation(rule, edge.source, edge.target,
-                                 edge.symbol if rule in {"private-boundary", "query-client-type"} else ""))
+                                 edge.symbol if rule == "private-boundary" else ""))
 
+        if any(under(edge.target, root) for root in RETIRED_QUERIES):
+            fail("retired-query")
         if edge.target == "<dynamic-import>":
             fail("dynamic-import")
         if source not in {"platforms", "bootstrap"} and (under(edge.target, "botpy") or target == "platforms"):
@@ -336,25 +328,22 @@ def violations(edges: set[Edge]) -> set[Violation]:
                                     or target == "support" and edge.target != PACKAGE + ".config"):
             fail("source-direction")
         src, dst = app_module(edge.source), app_module(edge.target)
-        legacy_type = edge.target == CLIENT and edge.symbol in LEGACY_CLIENT_TYPES.get(edge.source, ())
-        if legacy_type:
-            fail("query-client-type")
-        elif edge.source in queries and not edge.personal_only and personal(edge.target):
+        if edge.source in queries and not edge.personal_only and personal(edge.target):
             fail("deterministic-no-model")
-        if edge.source in chat and not legacy_type and (dst in {
+        if edge.source in chat and (dst in {
             "backend", "backend_bootstrap", "personal_runtime", "model_runtime", "model_admin", "model_config",
             "usage_ledger", "delivery_ledger", "model_execution", "chat_admin", "admin", "operations",
-        } or under(edge.target, CLIENT) or under(edge.target, PACKAGE + ".ai_query")
+        } or under(edge.target, CLIENT)
                 or under(edge.target, PACKAGE + ".sources.model_provider")):
             fail("chat-no-host")
-        if edge.source in hosts and not legacy_type and not edge.personal_only and personal(edge.target):
+        if edge.source in hosts and not edge.personal_only and personal(edge.target):
             fail("host-no-chat-core")
-        if source in {"query", "query-entry"} and (target in {"rendering", "rendering-entry", "natural_query", "sources"}
+        if source in {"query", "query-entry"} and (target in {"rendering", "rendering-entry", "sources"}
                                                    or source == "query" and target == "query-entry"
                                                    or target == "common-source"
                                                    or any(under(edge.target, prefix) for prefix in NETWORK)):
             fail("query-direction")
-        if source in {"rendering", "rendering-entry"} and target in {"sources", "common-source", "query", "query-entry", "natural_query"}:
+        if source in {"rendering", "rendering-entry"} and target in {"sources", "common-source", "query", "query-entry"}:
             fail("rendering-direction")
         # Sibling implementations are part of the same subsystem. Haneoka's
         # concrete transport borrowing and legacy facade borrowing are debt.

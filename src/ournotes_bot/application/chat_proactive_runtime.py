@@ -409,7 +409,7 @@ class ProactiveChat:
                             and work.request.user_id==request.user_id and work.request.ingress_seq<request.ingress_seq
                             and work.request.message_id!=request.message_id):
                         self.agent.runtime.backend.finish(work,'aborted',reason='continuation_replaced')
-            if replies.recognizes_message(request.body) and not replies.is_ai_request(request.body):
+            if replies.recognizes_message(request.body):
                 self.followups.clear(scope,request.user_id);self.controller.cancel(scope);return False
             if active and self.platform_allowed(request):
                 if re.fullmatch(r'(?:不用了|先这样|先不查了|停止|结束|算了)[。！!~～\s]*',request.body.strip()):
@@ -568,7 +568,7 @@ class ProactiveChat:
         lightweight = not continuation and self.uses_lightweight(request.conversation_id, profile, policy)
         if lightweight and (not request.body.strip() or request.attachments or request.quote_hint == 'image'
                             or not request.reference and (request.quote_hint or request.quoted_text)
-                            or replies.is_ai_request(request.body)
+                            or replies.explicit_chat(request.body)
                             or _WEB_URL.search(unicodedata.normalize('NFKC', request.body))):
             self.control_event(request,'chat_service_lightweight_skip')
             return None
@@ -642,7 +642,7 @@ class ProactiveChat:
                 and not (request.attachments or request.reference or request.quote_hint or request.quoted_text)
                 and not (avoid_spoilers(request.body) or web_excluded(request.body) or private_context(request.body)
                          or _WEB_URL.search(unicodedata.normalize('NFKC', request.body))
-                         or replies.is_ai_request(request.body) or explicit_evidence_route(request.body))
+                         or replies.explicit_chat(request.body) or explicit_evidence_route(request.body))
                 and (public_source_question(request.body) or public_lookup_candidate(request.body))):
             evidence_route = 'public_lookup'
         if lightweight and not evidence_route and lightweight_needs_evidence(request.body):

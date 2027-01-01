@@ -82,7 +82,7 @@ export const requests = [
     id: "demo-007",
     time: "14:12:20",
     command: "/问 蓝色的歌曲",
-    kind: "问",
+    kind: "聊天",
     group: "羽丘同好会",
     groupId: "demo-feather",
     state: "complete",
@@ -115,7 +115,7 @@ export const groups = [
     last: "14:32",
     queries: "inherit",
     notifications: "inherit",
-    ask: "local",
+    chat: "inherit",
     permission: "已允许",
   },
   {
@@ -127,7 +127,7 @@ export const groups = [
     last: "14:30",
     queries: "inherit",
     notifications: "pause",
-    ask: "inherit",
+    chat: "local",
     permission: "待确认",
   },
   {
@@ -139,7 +139,7 @@ export const groups = [
     last: "14:26",
     queries: "inherit",
     notifications: "inherit",
-    ask: "off",
+    chat: "model",
     permission: "已允许",
   },
 ];

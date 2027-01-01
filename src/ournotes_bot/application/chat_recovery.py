@@ -1,6 +1,7 @@
 # L3: Exact final-text staging and receipt-bound history projection.
 # Effects: Local ChatStore/Ledger transactions; never sends or restores send rights.
 import json
+import sqlite3
 import time
 from dataclasses import asdict
 from ..domain.model_calls import ModelError
@@ -18,6 +19,9 @@ class ChatRecovery:
         self.store=agent.store
         self.runtime=agent.runtime
         self.ledger=self.runtime.backend.ledger
+        # Repair split keys left by earlier image fallbacks before checking
+        # receipts or opening a history read. A conflict must stop startup.
+        self.store.bind_fallbacks(self.ledger.projection_rows(None))
 
     def stage(self,work):
         # Old readers cannot revoke derivatives of an original with no verified timestamp.
@@ -64,7 +68,9 @@ class ChatRecovery:
             expires = min(expires, self.store.clock()+oldest+60-self.runtime.backend.clock())
         staged=[]
         for position,reply in enumerate(work.prepared):
-            if reply.business_status!='success' or reply.image or not reply.text:continue
+            if reply.business_status!='success' or not reply.text:continue
+            # Chat illustrations carry the same text as their upload fallback.
+            if reply.image and reply.image_caption != reply.text:continue
             staged.append(self.store.stage_final(work.delivery,str(position),work.request.scope,reply.text,proof,
                 [dict(message_id=mid,timestamp_ms=stamp) for mid,stamp in sources.items()],reply_to,expires))
         return staged
@@ -113,6 +119,24 @@ class ChatRecovery:
                 if current is None or asdict(current)!=proof[kind]:return False
         return True
 
+    def _revoke(self, stored):
+        revoked = []
+        removed = self.store.revoke_projection(stored, revoked=revoked)
+        if self.on_revoke is not None:
+            self.on_revoke(json.loads(stored['scope']), removed)
+        self.ledger.projection_done(stored['delivery'], stored['part'], 'blocked', revoked=revoked)
+
+    def revocations_current(self, scope):
+        """Reconcile prior denials before validating any derived model or send permit."""
+        try:
+            for key in self.ledger.unverified_revocations():
+                stored = self.store.projected(*key)
+                if stored is not None and stored['scope'] == self.store._scope(scope):
+                    self._revoke(stored)
+            return True
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+
     def recover(self,delivery=None,*,scope=None):
         # Also expire candidates staged before a crash that prevented Ledger.prepared.
         self.store.sweep()
@@ -120,6 +144,16 @@ class ChatRecovery:
         scope_key=self.store._scope(scope) if scope else None
         history_check = None
         receipts=self.ledger.projection_rows(delivery)
+        # A retry for just one delivery cannot see a denial on a source
+        # delivery in by_part. Resolve it before promoting any pending answer.
+        if delivery is not None:
+            for receipt in receipts:
+                if receipt['state'] != 'pending':
+                    continue
+                key = (delivery, receipt['part'])
+                row = self.store.projected(*key) or self.store.final_candidate(*key)
+                if row and not self.revocations_current(json.loads(row['scope'])):
+                    return False
         by_part={(r['delivery'],r['part']):r for r in receipts}
         for stored in self.store.db.execute('SELECT * FROM chat_projection_history WHERE (? IS NULL OR scope=?)',
                                              (scope_key,scope_key)).fetchall():
@@ -144,10 +178,7 @@ class ChatRecovery:
                 allowed = self.valid(proof, projected=True, history_check=history_check)
             if allowed is None:ready=False
             elif not allowed:
-                removed=self.store.revoke_projection(stored)
-                if self.on_revoke is not None:
-                    self.on_revoke(json.loads(stored['scope']),removed)
-                self.ledger.projection_done(stored['delivery'],stored['part'],'blocked')
+                self._revoke(stored)
         if delivery is None:
             for row in self.store.db.execute('SELECT * FROM chat_final_candidates WHERE (? IS NULL OR scope=?)',
                                              (scope_key,scope_key)).fetchall():

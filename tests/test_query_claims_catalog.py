@@ -13,7 +13,7 @@ from ournotes_bot.commands import resolve_command
 from ournotes_bot.config import Settings
 from ournotes_bot.data import Skill
 from ournotes_bot.domain.public_queries import ArenaRequest, PublicQueryError
-from ournotes_bot.natural_query.query_capabilities import CAPABILITIES
+from ournotes_bot.application.chat_tool_validation import CAPABILITIES, validate_arguments
 from ournotes_bot.query import entity_lexicon
 from ournotes_bot.query.event_cutoff_query import parse_cutoff, parse_natural_cutoff
 from ournotes_bot.sources.haneoka import catalog_access
@@ -29,9 +29,8 @@ class CatalogFieldClaimsTests(unittest.TestCase):
     setUp = query_fixture.QuerySpecificationTests.setUp
 
     def ask(self, text):
-        with patch.object(self.parser, "_request", side_effect=AssertionError("local question called model")), \
-             patch.object(self.parser._quota, "reserve", side_effect=AssertionError("local question reserved quota")):
-            return self.parser.answer_with_outcome("/问 " + text, self.repo)
+        from ournotes_bot.application.chat_native_tools import TOOLS, execute
+        return execute(TOOLS['field_query'], {}, text, self.repo).results[0]
 
     def test_note_level_and_skill_source_follow_the_owning_catalog(self):
         skill = Skill("liveSkill", "合成演出", "夹具技能。")
@@ -49,26 +48,26 @@ class CatalogFieldClaimsTests(unittest.TestCase):
             for question in questions:
                 with self.subTest(source=source, question=question):
                     answer = self.ask(question)
-                    self.assertEqual(answer.code.value, "success", answer.text)
-                    self.assertIn("来源：" + label, answer.text)
+                    self.assertEqual(answer.status, "success", answer.short_text)
+                    self.assertIn("来源：" + label, answer.short_text)
             # Legacy catalogs enrich color/mission fields through the Haneoka traits adapter.
             traits = self.ask(number + "的颜色是什么")
-            self.assertIn("来源：Haneoka", traits.text)
-            self.assertNotIn("Haneoka 日服", traits.text)
+            self.assertIn("来源：Haneoka", traits.short_text)
+            self.assertNotIn("Haneoka 日服", traits.short_text)
 
     def test_omitted_difficulty_missing_chart_and_unknown_song_stay_distinct(self):
         all_levels = self.ask("100001等级")
-        self.assertEqual(all_levels.code.value, "success", all_levels.text)
-        self.assertIn("HARD：Lv.20", all_levels.text)
-        self.assertIn("EXPERT：Lv.25", all_levels.text)
+        self.assertEqual(all_levels.status, "success", all_levels.short_text)
+        self.assertIn("HARD：Lv.20", all_levels.short_text)
+        self.assertIn("EXPERT：Lv.25", all_levels.short_text)
         for question, code, text in (
             ("100001 EZ 等级", "data_unavailable", "该难度暂无资料"),
             ("陌生歌曲 EX 等级", "unknown_entity", "未找到"),
         ):
             with self.subTest(question=question):
                 result = self.ask(question)
-                self.assertEqual(result.code.value, code, result.text)
-                self.assertIn(text, result.text)
+                self.assertEqual(result.status, code, result.short_text)
+                self.assertIn(text, result.short_text)
 
     def test_counts_deduplicate_across_pages_and_distinguish_zero_for_each_kind(self):
         for attr in ("songs", "cards", "support_cards"):
@@ -78,11 +77,11 @@ class CatalogFieldClaimsTests(unittest.TestCase):
         for term, unit in (("歌曲", "首"), ("成员卡", "张"), ("留影卡", "张")):
             with self.subTest(term=term):
                 matches = self.ask("蓝色" + term + "有多少" + unit)
-                self.assertEqual(matches.code.value, "success", matches.text)
-                self.assertIn("34 " + unit, matches.text)
+                self.assertEqual(matches.status, "success", matches.short_text)
+                self.assertIn("34 " + unit, matches.short_text)
                 empty = self.ask("黄色" + term + "有多少" + unit)
-                self.assertEqual(empty.code.value, "empty", empty.text)
-                self.assertIn("0 " + unit, empty.text)
+                self.assertEqual(empty.status, "empty", empty.short_text)
+                self.assertIn("0 " + unit, empty.short_text)
 
     def test_changing_alias_bytes_or_path_changes_the_sha256_identity(self):
         path = Path(os.environ["OURNOTES_ALIAS_FILE"]).resolve()
@@ -93,17 +92,7 @@ class CatalogFieldClaimsTests(unittest.TestCase):
                     expected = hashlib.sha256(str(target).encode() + b"\0" + raw).digest()
                     self.assertEqual(entity_lexicon.alias_version(), int.from_bytes(expected, "big"))
 
-    def test_fenced_model_output_never_executes_a_query(self):
-        question = "/问 展示迷星叫 EXPERT 完整谱面资料呀"
-        output = '```json\n{"action":"call_tool","capability":"chart.get","arguments":{"query":"迷星叫","difficulty":"EXPERT"}}\n```'
-        with patch.object(self.parser, "_request", return_value=output) as model:
-            self.parser.answer(question, self.repo)
-        state = self.parser.state_for(question)
-        self.assertEqual((model.call_count, state.repairs, state.tool_executions), (1, 0, 0))
-        self.assertEqual(state.final_code.value, "invalid_output")
-
     def test_omitted_filter_arrays_equal_explicit_empty_arrays(self):
-        from ournotes_bot.natural_query.query_validation import validate_capability_action
         from ournotes_bot.query.song_query import parse_filter
 
         for name, question, args, optional in (
@@ -117,9 +106,9 @@ class CatalogFieldClaimsTests(unittest.TestCase):
             with self.subTest(name=name, question=question):
                 results = []
                 for defaults in ({}, dict.fromkeys(optional, [])):
-                    action = {"action": "call_tool", "capability": name, "arguments": {"query": "", **args, **defaults}}
-                    checked = validate_capability_action(action, CAPABILITIES[name], question,
-                                                         self.repo, allow_empty_subject=True)
+                    arguments = {"query": "", **args, **defaults}
+                    checked = validate_arguments(arguments, CAPABILITIES[name], question,
+                                                         self.repo)
                     self.assertIsNotNone(checked.spec, checked.invalid_fields)
                     results.append(checked.spec)
                 self.assertEqual(results[0], results[1])
@@ -132,37 +121,29 @@ class CatalogFieldClaimsTests(unittest.TestCase):
                     self.assertEqual({k for k, _ in results[0].card_request.filters.conditions()}, expected)
 
     def test_model_skill_types_and_keywords_must_be_grounded_independently(self):
-        from ournotes_bot.natural_query.query_validation import validate_capability_action
-
         name = "member_card.search"
         for kind, word in (("leader", "队长"), ("live", "LIVE"), ("gekisou", "激奏")):
             args = {"query": "", "skill_query": "得分提升", "skill_kind": kind}
-            action = {"action": "call_tool", "capability": name, "arguments": args}
             for question, expected in ((word+"技能得分提升的成员卡", True), ("技能得分提升的成员卡", False),
                                        (word+"技能回复的成员卡", False)):
                 with self.subTest(kind=kind, question=question):
-                    checked = validate_capability_action(action, CAPABILITIES[name], question, self.repo,
-                                                         allow_empty_subject=True)
+                    checked = validate_arguments(args, CAPABILITIES[name], question, self.repo)
                     self.assertEqual(checked.spec is not None, expected, checked)
 
     def test_double_bounds_exclusions_and_two_song_questions_cannot_be_narrowed_by_the_model(self):
-        from ournotes_bot.natural_query.query_validation import validate_capability_action
-
         for question, args in (
             ("蓝色至少25级并且低于27级的歌曲", {"colors": [2], "level_operator": "gte", "level": 25}),
             ("蓝色25至27级的歌曲", {"colors": [2]}), ("蓝色而且排除红色的歌曲", {"colors": [2]}),
             ("不是红色的歌", {"colors": [2]}),
         ):
-            action = {"action": "call_tool", "capability": "song.search", "arguments": {"query": "", **args}}
-            result = validate_capability_action(action, CAPABILITIES["song.search"], question, self.repo,
-                                                allow_empty_subject=True)
+            arguments = {"query": "", **args}
+            result = validate_arguments(arguments, CAPABILITIES["song.search"], question, self.repo)
             self.assertIsNone(result.spec, question)
             self.assertEqual(result.code.value, "invalid_arguments", question)
         for question in ("迷星叫和合成乙 EXPERT", "100001 / 100002 EXPERT"):
             for proposed in ("迷星叫", "合成乙"):
-                action = {"action": "call_tool", "capability": "chart.get",
-                          "arguments": {"query": proposed, "difficulty": "EXPERT"}}
-                result = validate_capability_action(action, CAPABILITIES["chart.get"], question, self.repo)
+                arguments = {"query": proposed, "difficulty": "EXPERT"}
+                result = validate_arguments(arguments, CAPABILITIES["chart.get"], question, self.repo)
                 self.assertIsNone(result.spec)
                 self.assertEqual(result.code.value, "ambiguous", (question, proposed))
 
@@ -171,21 +152,17 @@ class CatalogFieldClaimsTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.repo.songs[0] = replace(self.repo.songs[0], title=name, titles=(name,), localized={})
                 result = self.ask(name + " HD Note")
-                self.assertEqual(result.code.value, "success", result.text)
-                self.assertIn(name + "（ID 100001）", result.text)
-                self.assertIn("HARD：0 Notes", result.text)
+                self.assertEqual(result.status, "success", result.short_text)
+                self.assertIn(name + "（ID 100001）", result.short_text)
+                self.assertIn("HARD：0 Notes", result.short_text)
 
     def test_model_cannot_smuggle_direct_commands_or_raw_query_parameters(self):
-        from ournotes_bot.natural_query.query_validation import validate_capability_action
-
         for name, question in (("song.search", "蓝色的歌"), ("member_card.search", "蓝色成员卡"),
                                ("support_card.search", "蓝色留影卡")):
             for extra in ("song_query", "card_query", "command"):
                 with self.subTest(capability=name, extra=extra):
                     args = {"query": "", "colors": [2], extra: "/查曲 全部"}
-                    action = {"action": "call_tool", "capability": name, "arguments": args}
-                    checked = validate_capability_action(action, CAPABILITIES[name], question, self.repo,
-                                                         allow_empty_subject=True)
+                    checked = validate_arguments(args, CAPABILITIES[name], question, self.repo)
                     self.assertIsNone(checked.spec)
                     self.assertIn(extra, checked.invalid_fields)
 
@@ -714,213 +691,6 @@ class CatalogDirectoryAndSourceClaimsTests(unittest.TestCase):
         self.assertEqual(fixture.fetch.call_count, count)
         self.assertEqual(fresh.cache_state, "fresh")
 
-class ModelBoundaryClaimsTests(unittest.TestCase):
-    def setUp(self):
-        from test_query_refactor import QueryRefactorTests
-        QueryRefactorTests.setUp(self)
-
-    def test_repair_stops_at_midquery_quota_and_same_question_recovers(self):
-        from ournotes_bot.ai_query import AIQueryParser
-
-        parser = AIQueryParser(self.settings)
-        question = "/问 展示迷星叫 EXPERT 完整谱面资料"
-        invalid = {"action": "call_tool", "capability": "chart.get",
-                   "arguments": {"query": "迷星叫", "difficulty": "MASTER"}}
-        valid = {**invalid, "arguments": {"query": "迷星叫", "difficulty": "EXPERT"}}
-        with patch.object(parser._quota, "reserve", side_effect=(True, False, True)) as reserve, \
-                patch.object(parser, "_request", side_effect=(invalid, valid)) as model:
-            first = parser.answer_with_outcome(question, self.repo)
-            self.assertEqual(first.code.value, "quota_exhausted")
-            self.assertIn("额度已用完", first.text)
-            self.assertEqual((model.call_count, reserve.call_count, first.state.tool_executions), (1, 2, 0))
-            recovered = parser.answer_with_outcome(question, self.repo)
-            self.assertEqual(recovered.code.value, "success")
-            self.assertIn("768 Notes", recovered.text)
-            cached = parser.answer_with_outcome(question, self.repo)
-            self.assertEqual(cached.text, recovered.text)
-            self.assertEqual((model.call_count, reserve.call_count, cached.state.model_calls), (2, 3, 0))
-
-    def test_cache_hit_and_debug_command_leave_the_real_quota_file_unchanged(self):
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.commands import handle_command
-        from ournotes_bot.ai_client import AIClient
-
-        parser = AIQueryParser(self.settings)
-        question = "/问 展示迷星叫 EXPERT 完整谱面资料"
-        valid = {"action": "call_tool", "capability": "chart.get",
-                 "arguments": {"query": "迷星叫", "difficulty": "EXPERT"}}
-        with patch.object(parser, "_request", return_value=valid) as model, \
-                patch.object(AIClient, "request", side_effect=AssertionError("debug called model")):
-            self.assertIn("768 Notes", parser.answer(question, self.repo))
-            original = self.settings.ai_quota_file.read_bytes()
-            self.assertEqual(json.loads(original)["used"], 1)
-            self.assertIn("768 Notes", parser.answer(question, self.repo))
-            self.assertIn("成功 API 调用", handle_command("/调试数据", self.repo))
-            self.assertEqual(self.settings.ai_quota_file.read_bytes(), original)
-            model.assert_called_once()
-
-    def test_provider_5xx_takes_one_http_attempt_per_question_and_never_caches_failure(self):
-        from urllib.error import HTTPError
-        from ournotes_bot.ai_query import AIQueryParser
-
-        question = "/问 展示迷星叫 EXPERT 完整谱面资料"
-        parser = AIQueryParser(self.settings)
-        for status in (500, 501, 502, 503, 504, 599):
-            with self.subTest(status=status), patch("ournotes_bot.ai_client.urlopen",
-                         side_effect=HTTPError("https://fixture.invalid", status, "fixture", {}, None)) as http:
-                result = parser.answer_with_outcome(question, self.repo)
-                self.assertEqual((result.code.value, result.state.model_calls, result.state.tool_executions),
-                                 ("temporary_failure", 1, 0))
-                http.assert_called_once()
-
-    def test_success_and_deterministic_failure_invalidate_on_each_catalog_or_alias_change(self):
-        from itertools import cycle
-        from ournotes_bot.ai_query import AIQueryParser
-
-        parser = AIQueryParser(self.settings)
-        success = "/问 展示迷星叫 EXPERT 完整谱面资料"
-        reject = "/问 帮我分析高松灯相关的成员卡内容"
-        good = {"action": "call_tool", "capability": "chart.get",
-                "arguments": {"query": "迷星叫", "difficulty": "EXPERT"}}
-        bad = {"action": "reject", "reason": "unsupported"}
-        alias = Path(self.temp.name) / "aliases.json"
-        alias.write_text('{"song":{}}', encoding="utf-8")
-        def skill_index_ready():
-            self.repo.cards = [replace(c, skills=(Skill("liveSkill", "fixture", "fixture"),)) for c in self.repo.cards]
-            self.assertTrue(self.repo.member_skill_index_ready())
-        self.assertFalse(self.repo.member_skill_index_ready())
-        changes = (
-            ("initial queries", lambda: None),
-            ("cached_at", lambda: self.repo.metadata.update(cached_at="new")),
-            ("data_version", lambda: self.repo.metadata.update(data_version="r-next")),
-            ("song count", lambda: self.repo.songs.append(replace(self.repo.songs[0], id=500, title="曲二", titles=("曲二",)))),
-            ("member count", lambda: self.repo.cards.append(replace(self.repo.cards[0], id=501))),
-            ("SNAP count", lambda: self.repo.support_cards.append(replace(self.repo.support_cards[0], id=502))),
-            ("skill index", skill_index_ready),
-            ("alias content", lambda: alias.write_text('{"song":{"曲别名":"100001"}}', encoding="utf-8")),
-        )
-        with patch.dict(os.environ, {"OURNOTES_ALIAS_FILE": str(alias)}), \
-                patch.object(parser, "_request", side_effect=cycle((good, bad))) as model:
-            for i, (dimension, change) in enumerate(changes, 1):
-                with self.subTest(dimension=dimension):
-                    change()
-                    for _ in range(2):
-                        self.assertEqual(parser.answer_with_outcome(success, self.repo).code.value, "success")
-                        self.assertEqual(parser.answer_with_outcome(reject, self.repo).code.value, "unsupported")
-                    self.assertEqual(model.call_count, 2*i)
-
-    def test_debug_logs_and_persisted_metrics_exclude_query_identity_key_and_model_payload(self):
-        import io
-        import logging
-        from ournotes_bot.ai_query import AIQueryParser
-
-        markers = ("问句PRIVATEZZ123", "userPRIVATEZZ456", "groupPRIVATEZZ789",
-                   "keyPRIVATEZZabc", "responsePRIVATEZZdef")
-        parser = AIQueryParser(replace(self.settings, ai_api_key=markers[3]))
-        sink = io.StringIO()
-        handler = logging.StreamHandler(sink)
-        root = logging.getLogger()
-        previous = root.level
-        root.addHandler(handler)
-        self.addCleanup(root.removeHandler, handler)
-        root.setLevel(logging.DEBUG)
-        self.addCleanup(root.setLevel, previous)
-        from ournotes_bot.domain.query_policy import CURRENT_QUERY_SCOPE
-        from unittest.mock import MagicMock
-        question = "/问 " + markers[0]
-        token = CURRENT_QUERY_SCOPE.set(("fixture-instance", markers[1], markers[2]))
-        self.addCleanup(CURRENT_QUERY_SCOPE.reset, token)
-        response = MagicMock()
-        model_payload = {"action": "invalid", "payload": markers[4]}
-        response.__enter__.return_value.read.return_value = json.dumps({
-            "choices": [{"message": {"content": json.dumps(model_payload)}}]}).encode()
-        with patch("ournotes_bot.ai_client.urlopen", return_value=response) as http:
-            outcome = parser.answer_with_outcome(question, self.repo)
-        self.assertEqual(outcome.code.value, "invalid_output")
-        http.assert_called_once()
-        wire = http.call_args.args[0]
-        self.assertEqual(wire.get_header("Authorization"), "Bearer " + markers[3])
-        self.assertIn(markers[0], str(json.loads(wire.data)["messages"]))
-        metrics = parser._metrics.path.read_text(encoding="utf-8")
-        self.assertIn("ask_total", metrics)
-        logged = sink.getvalue()
-        for secret in markers:
-            self.assertNotIn(secret, metrics)
-            self.assertNotIn(secret, logged)
-
-    def test_cache_lock_remains_available_during_model_executor_and_rendering(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.application.replies import prepare_reply
-        from ournotes_bot.rendering.readable_pages import ImagePart
-
-        parser = AIQueryParser(self.settings)
-        seen = []
-        cap = CAPABILITIES["chart.get"]
-        with ThreadPoolExecutor(max_workers=1) as other:
-            def probe(stage):
-                def take_lock():
-                    acquired = parser._agent._lock.acquire(blocking=False)
-                    if acquired:
-                        parser._agent._lock.release()
-                    return acquired
-                self.assertTrue(other.submit(take_lock).result(timeout=3), stage)
-                seen.append(stage)
-            def model(*args):
-                probe("model")
-                return {"action": "call_tool", "capability": "chart.get",
-                        "arguments": {"query": "迷星叫", "difficulty": "EXPERT"}}
-            def executor(spec, repo):
-                probe("executor")
-                return cap.executor(spec, repo)
-            def render(cards, *args, **kwargs):
-                probe("render")
-                return ((ImagePart(b"fixture-image", 0, 1),), tuple(cards), ((0, len(cards)),))
-            with patch.dict(CAPABILITIES, {"chart.get": replace(cap, executor=executor)}), \
-                    patch.object(parser, "_request", side_effect=model):
-                self.assertIn("768 Notes", parser.answer("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo))
-            with patch("ournotes_bot.rendering.catalog_layout.render_list", side_effect=render):
-                reply = prepare_reply("/问 tmr的支援卡有哪些", self.repo, parser)
-                self.assertEqual(reply.image, b"fixture-image")
-            self.assertEqual(seen, ["model", "executor", "render"])
-
-    def test_each_deterministic_model_terminal_has_a_bounded_cache_lifetime(self):
-        from ournotes_bot.ai_query import AIQueryParser
-        from ournotes_bot.natural_query.query_agent import AgentState, TerminalOutcome, TERMINAL_CACHE_TTL_SECONDS
-        from ournotes_bot.natural_query.query_validation import OutcomeCode
-
-        agent = AIQueryParser(self.settings)._agent
-        for code in (OutcomeCode.UNSUPPORTED, OutcomeCode.UNKNOWN_ENTITY,
-                     OutcomeCode.AMBIGUOUS, OutcomeCode.INVALID_ARGUMENTS):
-            with self.subTest(code=code):
-                now = 1000
-                agent.clock = lambda: now
-                question = "fixture-" + code.value
-                agent._finish_model_terminal(AgentState(question, now, now + 30, parse_origin="model"),
-                                             TerminalOutcome(code, "fixture"))
-                now += TERMINAL_CACHE_TTL_SECONDS - 0.001
-                self.assertEqual(agent._cache_get(question).code, code)
-                now = 1000 + TERMINAL_CACHE_TTL_SECONDS
-                self.assertIsNone(agent._cache_get(question))
-
-    def test_concurrent_queries_charge_and_record_once_per_real_attempt(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-        from ournotes_bot.ai_query import AIQueryParser
-
-        parser = AIQueryParser(self.settings)
-        ready = Barrier(4)
-        def provider(*args):
-            ready.wait(timeout=5)
-            return {"action": "reject", "reason": "unsupported"}
-        questions = ["/问 帮我分析高松灯相关的成员卡内容" + "呀"*i for i in range(4)]
-        with patch.object(parser, "_request", side_effect=provider) as model, ThreadPoolExecutor(max_workers=4) as pool:
-            outcomes = list(pool.map(lambda question: parser.answer_with_outcome(question, self.repo), questions))
-        self.assertEqual([outcome.code.value for outcome in outcomes], ["unsupported"]*4)
-        self.assertEqual(model.call_count, 4)
-        self.assertEqual(json.loads(self.settings.ai_quota_file.read_bytes())["used"], 4)
-        bucket = next(iter(json.loads(parser._metrics.path.read_bytes())["days"].values()))
-        self.assertEqual((bucket["ask_total"], bucket["outcome_unsupported"]), (4, 4))
 
 class CatalogRefreshClaimsTests(unittest.TestCase):
     def test_immediate_catalog_refresh_returns_to_half_hour_alignment(self):

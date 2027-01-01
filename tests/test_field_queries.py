@@ -5,11 +5,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from ournotes_bot.ai_query import AIQueryParser
-from ournotes_bot.config import Settings
-from ournotes_bot.commands import resolve_command, handle_command
+from ournotes_bot.commands import handle_command
 from ournotes_bot.data import SongRepository, Skill
-from ournotes_bot.platforms.qq.qq import _prepare_reply
 from ournotes_bot.sources.yatta import BASE, build_data, build_support_cards
 from ournotes_bot.sources.haneoka.song_traits import SongTraits
 from test_query import CHARACTERS, CARDS, SONGS, META, SUPPORTS
@@ -23,18 +20,22 @@ class FieldTests(unittest.TestCase):
         self.repo.songs, self.repo.cards = build_data(CHARACTERS, CARDS, SONGS, META)
         self.repo.support_cards = build_support_cards(CHARACTERS, SUPPORTS)
         self.repo.songs = [replace(self.repo.songs[0], traits=SongTraits(2, ("JUST", "COMBO")))]
-        self.parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6, ""))
         for target in ("ournotes_bot.application.replies.chart_image", "ournotes_bot.application.replies.render_song_list",
                        "ournotes_bot.application.replies.render_card", "ournotes_bot.application.replies.render_support_card"):
             blocked = patch(target, side_effect=AssertionError("unrelated rendering"))
             blocked.start()
             self.addCleanup(blocked.stop)
-        model = patch.object(self.parser, "_request", side_effect=AssertionError("model called"))
-        model.start()
-        self.addCleanup(model.stop)
 
     def ask(self, question):
-        reply = _prepare_reply("/问 " + question, self.repo, self.parser)
+        from ournotes_bot.query.field_query import parse_field_question
+        from ournotes_bot.structured_query import resolve_query, answer_for
+        from ournotes_bot.application.replies import render_prepared
+        spec = parse_field_question(question, self.repo)
+        if isinstance(spec, str):
+            return spec
+        result = resolve_query(spec, self.repo)
+        text = answer_for(spec, self.repo, result=result)
+        reply = render_prepared(text, result, self.repo, "zh")
         self.assertIsNone(reply.image)
         return reply.text
 

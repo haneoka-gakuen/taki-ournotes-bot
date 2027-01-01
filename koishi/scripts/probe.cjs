@@ -346,6 +346,16 @@ async function main() {
     assert.equal(seen.at(-1).body.policy.group_region,undefined)
     await client.submit({...input,body:'/一图流',trigger:'command'},base.ingress_seq,regionPolicy)
     assert.equal(seen.at(-1).body.policy.group_region,'kr')
+    const reply={...ask,trigger:'quoted_reply',reference:{message_id:'previous',adapter_profile_version:'qq-msg-idx-v1'}}
+    const policy={...regionPolicy,haneoka_unpublished:true}
+    await client.submit(reply,base.ingress_seq,policy)
+    assert.equal(seen.at(-1).body.policy.group_region,undefined)
+    client.readiness={execution_profile:'personal-v1',features:['chat_quote_region_v1']}
+    await client.submit(reply,base.ingress_seq,policy)
+    assert.equal(seen.at(-1).body.policy.group_region,'kr')
+    assert.equal(seen.at(-1).body.policy.haneoka_unpublished,false)
+    await client.submit({...reply,kind:'c2c'},base.ingress_seq,policy)
+    assert.equal(seen.at(-1).body.policy.group_region,undefined)
   })
   await run('Name classification rechecks pause, disposal and raw conflicts before admission',async()=>{
     for(const change of ['pause','dispose','conflict']) {
@@ -466,7 +476,7 @@ async function main() {
         ['＠tAkI\u00a0／\ufeff查曲 A\u200bB','／查曲 A\u200bB'],
         ['立希，\u200b'+chart+' EX 镜像 5/6.5/8/5/5',chart+' EX 镜像 5/6.5/8/5/5'],
         ['@立希：\n/查卡 86\n/查留影卡 89','/查卡 86\n/查留影卡 89'],
-        ['@Taki/问 今天有什么活动','/问 今天有什么活动','ask'],
+        ['@Taki/问 今天有什么活动','/问 今天有什么活动','command'],
         ['@Taki /聊 看看 <@peer> 和 @Taki','/聊 看看 <@peer> 和 @Taki'],
       ]
       for(const [index,[content,expected,trigger='command']] of cases.entries()){
@@ -2842,6 +2852,12 @@ async function main() {
       binding.appId='another'
       assert.equal(restarted.effective('a').haneoka_unpublished,true)
       assert.equal(restarted.policySnapshot(input).haneoka_unpublished,true)
+      restarted.regions.update({group_id:'a',region:'kr',revision:0})
+      const reply={...input,trigger:'quoted_reply',reference:{message_id:'earlier',adapter_profile_version:'qq-msg-idx-v1'}}
+      assert.equal(restarted.policySnapshot(reply).group_region,'kr')
+      assert.equal(restarted.policySnapshot(reply).haneoka_unpublished,false)
+      for (const other of [{appId:'wrong'},{kind:'c2c'},{trigger:'observation'},{trigger:'proactive'}])
+        assert.equal(restarted.policySnapshot({...reply,...other}).group_region,undefined)
       for(const target of [{...input,conversationId:'b'},{...input,conversationId:'new'},{...input,kind:'c2c'},{...input,appId:'wrong'},{...input,instanceId:undefined},
         ...['proactive','observation','quoted_reply'].map(trigger=>({...input,trigger}))])
         assert.equal(restarted.policySnapshot(target).haneoka_unpublished,false)

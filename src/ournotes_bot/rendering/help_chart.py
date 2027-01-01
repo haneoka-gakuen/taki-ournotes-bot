@@ -208,9 +208,7 @@ def _direct(g):
             '聊': t(('群里已开启聊天', '谱面分析'), ('Chat enabled', 'Chart analysis'), ('チャット有効', '譜面の分析')),
             '数据状态': t(('资料状态', '资料数量、同步时间和缓存'), ('Data status', 'Totals, last sync and cache'),
                         ('データの状態', '件数、最終同期とキャッシュ')),
-            '调试数据': t(('本次启动以来', 'AI 调用次数和有效查询次数'), ('Since startup', 'AI calls and useful queries'),
-                        ('起動後の集計', 'AI呼び出しと有効な検索の回数')),
-        }[g.topic]
+        }['数据状态' if g.topic == '调试数据' else g.topic]
         if g.topic in ('介绍', '聊'):
             c.portraits(313, 5)
             c.word(704, MID, title, 68, limit=552)

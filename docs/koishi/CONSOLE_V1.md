@@ -8,11 +8,11 @@
 
 登录限频按 WebSocket 连接隔离（同一连接每秒一次），失败尝试不会占用其他连接的登录预算。公网域名入口还须使用 [受限反向代理](CONSOLE_DOMAIN.md) 的每 IP 连接数／握手速率限制；不把本机端口直接暴露到公网。
 
-在受保护的 Koishi Console 打开 **Taki 管理**，总览显示服务健康、三个模型角色、今日费用、所选群接话状态及最近 24 小时**已受理请求**。查询详情显示发送生命周期、片段事实、业务结果和观测缺失。群管理使用已观察/通知/配置的群候选，可关联备注、查询、通知与 `/问` 策略；不表示完整平台群名单。
+在受保护的 Koishi Console 打开 **Taki 管理**，总览显示服务健康、三个模型角色、今日费用、所选群接话状态及最近 24 小时**已受理请求**。查询详情显示发送生命周期、片段事实、业务结果和观测缺失。群管理使用已观察/通知/配置的群候选，可关联备注、查询、通知与聊天策略；不表示完整平台群名单。
 
 日常使用先看总览的运行状态，再到请求记录排查单次回复。群管理先选群，再在「主动接话」「交流与记忆」或「查询策略」查看状态和编辑设置。窄屏通过抽屉切页，群详情提供全屏表单和保存回执，返回群列表时保留草稿。导航与详情支持键盘焦点，单请求诊断在请求详情内导出。默认跟随 Koishi 明暗主题，手动切换只影响 Taki 页面并保存在浏览器本地。来源、采集状态、完整请求记录和通知许可可展开查看；未采集的数据仍明确标为缺失。全局与群设置各自显示未保存提示，分别保存。手动关联入口使用 QQ 平台 OpenID，不是 QQ 群号。
 
-总览的主目录状态来自 `sources.catalog`；当前管理接口没有独立的 Moenotes 状态或准备耗时中位数，这两处显示“尚未采集”，不会用预览数据或其他来源推算。今日 `/问` 数量只使用已采集的今日桶，桶或字段缺失时显示“—”。
+总览的主目录状态来自 `sources.catalog`；当前管理接口没有独立的 Moenotes 状态或准备耗时中位数，这两处显示“尚未采集”，不会用预览数据或其他来源推算。
 
 平台确认发送不代表客户端看到或已读。`processing` 表示准备/运输尚未关闭；有成功片段但未全成功为 `partial`，同时单独显示 uncertain 片段数；无成功但有 sending/uncertain 为 `uncertain`；全部非零片段成功为 `complete`；明确 failure 为 `failed`；关闭且零片段或无发送确认为 `closed_unsent`。生命周期保留 expired/aborted 等原因，合法晚到 ACK 可更新片段事实。汇总、列表、详情共用 `delivery_state()`。
 
@@ -29,7 +29,6 @@
 | 上传、发送、回执提交耗时 | Koishi 本进程 performance.now，旁路遥测 | 缺失不补零；不跨进程相减，不承诺阶段总和 |
 | 主目录缓存 | repository.capture_catalog 的内存快照 | 实际后台尝试/完成/错误快照与采样配置；刷新失败仍保留缓存可用事实，未采集字段保持缺失 |
 | 通知状态与群许可 | 现有通知 owner 只读 SQL | NULL 许可保留未知；关闭通知为 unsupported；不领取/生成报告 |
-| /问 今日、近七日计数 | QueryMetrics.v2 加锁快照 | 缺日不填零；无文件 unavailable；损坏不改变写入器状态 |
 
 命令到片段的归属来自实际准备结果 command_index，缺失时保持 null；运输覆盖不保证完整，观测质量保留 partial。业务状态归一化为 ok/no_result/invalid/unavailable/unknown，多种业务结果为 mixed。不持久化问句、用户 ID、原消息 ID、图片或完整日志。
 
@@ -41,15 +40,15 @@
 
 V1 初版的九个 Console RPC 如下。现行方法和会话测试见[本机 WebSocket 探针](../../koishi/scripts/console-rpc-probe.cjs)。
 
-`taki/overview`、`taki/requests/list`、`taki/requests/detail`、`taki/sources`、`taki/notices/list`、`taki/query-metrics`、`taki/groups/list`、`taki/groups/update`、`taki/settings/update`。所有读取和写入要求独立管理员会话及 authority 5；浏览器不获得后端 token。原 `taki/settings` 只返回 `upgrade_required`。
+`taki/overview`、`taki/requests/list`、`taki/requests/detail`、`taki/sources`、`taki/notices/list`、`taki/groups/list`、`taki/groups/update`、`taki/settings/update`。所有读取和写入要求独立管理员会话及 authority 5；浏览器不获得后端 token。原 `taki/settings` 只返回 `upgrade_required`。
 
-Python 对应 `/v1/admin/{overview,requests,requests/{id},sources,notices,groups,query-metrics}`，遥测 POST `/v1/admin/telemetry`。继续要求 Bearer 与实例标识；遥测另验证活跃网关 epoch、后端 epoch、请求/交付/片段/attempt 关联，不允许更新发送状态。
+Python 对应 `/v1/admin/{overview,requests,requests/{id},sources,notices,groups}`，遥测 POST `/v1/admin/telemetry`。继续要求 Bearer 与实例标识；遥测另验证活跃网关 epoch、后端 epoch、请求/交付/片段/attempt 关联，不允许更新发送状态。
 
 响应：`schema_version=1,generated_at,backend_epoch,capabilities,sections`；每个 section 包含 `availability,observed_at,stale,data,reason_code`。availability 为 available/partial/unavailable/unsupported。未采集数据为 null，不反推历史。
 
 请求列表接受 limit（默认25，1–100）、from/to（秒，半开区间，最多7日）、state、group_id、attention、cursor。首次默认最近24小时；游标绑定窗口、过滤条件与 `(created,id)` 排序点并校验签名，重启后重新读取。attention 包含仍保留的历史未决记录。未知参数、非法窗口/状态/游标返回受控 400；身份不匹配 403，未知请求 404，关联冲突 409。返回不包含正文或平台消息 ID。通知列表默认25、最多100，签名游标固定首次插入窗口并按rowid倒序；旧账本无时间戳，不能按24小时筛选或用版本SHA推断时间，返回partial及notice_timestamps_not_collected。群候选默认25、最多100，以进程内有界快照游标固定排序，绑定会话、全局guard和策略revision，5分钟过期；配置群优先，切换页不丢编辑草稿。
 
-页面总览15秒，未结束详情5秒，来源及指标60秒；隐藏、退出、卸载暂停。管理读取预算约2秒，共享缓存5秒并合并并发，读取错误保留最近数据与草稿；明确 unauthorized 或页面卸载时清除登录状态。轮询不替换脏草稿；保存冲突提供服务器值。
+页面总览15秒，未结束详情5秒，来源60秒；隐藏、退出、卸载暂停。管理读取预算约2秒，共享缓存5秒并合并并发，读取错误保留最近数据与草稿；明确 unauthorized 或页面卸载时清除登录状态。轮询不替换脏草稿；保存冲突提供服务器值。
 
 保存提交时固定快照；等待响应期间的新编辑继续作为未保存草稿保留。失效页面的保存响应不能重新填入管理数据。同一标签页断线或刷新后可通过浏览器 sessionStorage 恢复未保存的全局、分群和模型设置草稿，以及支持重试的未确认运维操作标识；需重新登录。草稿可能包含管理员可见的群标识，未提交的模型密钥不会存入浏览器并会清除。主动退出会清除暂存；浏览器禁止暂存时提示风险，不承诺关闭标签页或浏览器后的恢复。网关实例变化或原实例未知时，分群草稿只能查看，须核对后载入服务器值才能继续保存；再次断线或刷新不能替换草稿原来的实例身份。组合包仅对指纹匹配的 Koishi 5.30.11 客户端修正重连：卸载扩展页前保存首次断线的完整 URL，连续失败时递归保留，恢复后返回该地址；避免先跳欢迎页再刷新而丢失 `/taki`、查询参数或锚点。指纹不符时构建失败。指标写锁忙时返回 `metrics_snapshot_busy`，不等待查询线程的磁盘写入，也不停止后续指标写入。
 
@@ -59,7 +58,7 @@ Python 对应 `/v1/admin/{overview,requests,requests/{id},sources,notices,groups
 
 独立诊断库由 Backend 单写，保留24小时，最多4096请求、每请求32跨度。SQLite使用失败即返回的锁预算；异常只降低观测可用性，不影响发送许可。设置 `TAKI_DIAGNOSTICS_ENABLED=0` 可关闭旁路采集而继续业务，不创建诊断库。新增span_results采用附表，不改原span列数；V1a旧模块升级前后仍能读写。Koishi 队列256条，每批32条且不超过24KiB，失败最多重试一次；关键运输流程仅同步入队，不等待遥测 HTTP。库故障与丢弃计数在采集健康中显示。队列进程退出未送达部分会缺失，不能当作完整覆盖。
 
-管理读取不触发目录刷新、通知 claim、发送 intent/ACK、过期处理或指标写入。QueryMetrics 的 ask_total 是问请求口径，route 与 AI 工作计数不能相加作为请求总数；不计算账单、客户端送达率。
+管理读取不触发目录刷新、通知 claim、发送 intent/ACK 或过期处理。
 
 ## 分群策略与保存
 
@@ -73,7 +72,7 @@ queries/notifications支持inherit、allow、pause；allow仍受全局范围与�
 
 新群和缺少 `haneoka_unpublished` 的旧群默认仅查公开资料。站点管理员在 **群管理** 中选择一个群，打开 **查询策略**，勾选 **允许本群查询未公开资料** 并保存。确认列表和详情的当前范围显示 **可查未公开**。开启后，返回的资料全群可见，成员可能转发。取消勾选并保存即可关闭。已经送达的消息无法收回。
 
-只有单群保存能新增授权。QQ 群主、消息正文和批量设置不能开启。开关只在群查询有效时生效，仍受 Haneoka 的资源权限限制。暂停查询不会清除已保存的开关，恢复前请核对。聊天、点名、主动接话、通知和私聊保持公开。/问、/查 的本地查询可使用群授权，模型阶段只使用公开资料。
+只有单群保存能新增授权。QQ 群主、消息正文和批量设置不能开启。开关只在群查询有效时生效，仍受 Haneoka 的资源权限限制。暂停查询不会清除已保存的开关，恢复前请核对。聊天、点名、主动接话、通知和私聊保持公开。聊天别名也只使用公开资料。
 
 「可查未公开」表示本群策略允许查询。后端重启会先使用公开资料，配置了 Haneoka 授权时会立即安排后台刷新。只读本地目录的查询要等授权目录刷新成功才有新增内容。需要实时核对版本的请求也可以在当次查询中更新目录。授权目录只存于内存，上游未授权、目录过期或刷新失败时，公开资料仍按原有可用范围提供。
 
@@ -85,7 +84,7 @@ queries/notifications支持inherit、allow、pause；allow仍受全局范围与�
 
 通知 all/selected/none 在领取前过滤，发送前复查当前规则。selected 不能为空，零个可发群为 none。
 
-/问使用每请求ContextVar，off受控拒绝，local仅本地解析且不调用模型、修复或额度预留；local不复用model/unknown来源缓存。结果、上下文、混合续查携带实际解析来源，权限收紧后不扩大旧续查的许可；直接指令继续按原顺序执行且不调用模型。group-policies不是业务账本，页面不管理密钥或任意插件。
+群策略中的 `natural_query` 保留原有协议值。有效值为 `model` 且具备配置、许可和额度时可以调用聊天模型。`local` 与 `off` 不启用聊天模型。直接指令继续按原顺序执行。页面不管理密钥或任意插件。
 
 ## 回退与恢复
 

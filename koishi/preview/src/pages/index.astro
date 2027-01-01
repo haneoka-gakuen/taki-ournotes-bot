@@ -143,36 +143,23 @@ const nav = [
                   >全部记录 <Icon name="arrow" size={18} /></a>
               </div><div id="recent-list"></div>
             </article>
-            <div class="side-stack">
-              <article class="card source-summary">
-                <div class="card-heading">
-                  <h2>数据来源</h2><a
-                    href="#sources"
-                    class="icon-button"
-                    aria-label="查看数据来源"
-                    ><Icon name="arrow" size={18} /></a>
-                </div><div class="source-mini">
-                  <img class="source-symbol site-icon" src="/brand/haneoka.svg" width="36" height="36" alt="" /><div>
-                    <strong>Haneoka</strong><small>主目录</small>
-                  </div><span class="pill success">可用</span>
-                </div><div class="source-mini">
-                  <img class="source-symbol site-icon" src="/brand/moenotes.png" width="36" height="36" alt="" /><div>
-                    <strong>Moenotes</strong><small>活动榜线</small>
-                  </div><span class="pill warm">缓存</span>
-                </div>
-              </article><article class="card ask-card">
-                <div class="card-heading">
-                  <h2>/问</h2><span class="pill purple">今日</span>
-                </div><div class="ask-total">1<span>次请求</span></div><div
-                  class="ask-bar"
-                >
-                  <span></span>
-                </div><div class="ask-legend">
-                  <span><i class="dot"></i>本地 1</span><span>缓存 0</span><span
-                    >模型 0</span>
-                </div>
-              </article>
-            </div>
+            <article class="card source-summary">
+              <div class="card-heading">
+                <h2>数据来源</h2><a
+                  href="#sources"
+                  class="icon-button"
+                  aria-label="查看数据来源"
+                  ><Icon name="arrow" size={18} /></a>
+              </div><div class="source-mini">
+                <img class="source-symbol site-icon" src="/brand/haneoka.svg" width="36" height="36" alt="" /><div>
+                  <strong>Haneoka</strong><small>主目录</small>
+                </div><span class="pill success">可用</span>
+              </div><div class="source-mini">
+                <img class="source-symbol site-icon" src="/brand/moenotes.png" width="36" height="36" alt="" /><div>
+                  <strong>Moenotes</strong><small>活动榜线</small>
+                </div><span class="pill warm">缓存</span>
+              </div>
+            </article>
           </div>
         </section>
         <section class="page" data-page="requests" hidden>
@@ -283,14 +270,14 @@ const nav = [
                 ><option value="pause">暂停</option></select
               ></label
             ><label class="field"
-              >/问<select name="ask"
+              >聊天模型权限<select name="chat"
                 ><option value="inherit">继承</option><option value="off"
                   >关闭</option
-                ><option value="local">仅本地</option><option value="model"
+                ><option value="local">仅直接指令</option><option value="model"
                   >允许模型</option
                 ></select
               ></label>
-          </div><div class="effective-block">
+          </div><p class="muted">选择“仅直接指令”或“关闭”后不启用聊天。允许新查询时仍可使用 /查曲、/查卡等指令。</p><div class="effective-block">
             <h3>当前生效</h3><div id="effective-policy"></div>
           </div><details>
             <summary>群标识</summary><code id="group-identifier"></code>
@@ -381,7 +368,7 @@ const nav = [
               hidden>未保存</span>
           </div>
           <article class="card settings-card" style="margin-bottom:20px"><div class="card-heading"><h2>运行与恢复准备</h2><span class="pill purple">演示数据</span></div><dl class="key-values"><div><dt>网关与后端</dt><dd>版本配套</dd></div><div><dt>自动更新</dt><dd>已暂停</dd></div><div><dt>备份</dt><dd>归档存在 · 恢复核验尚未采集</dd></div></dl><details><summary>恢复准备清单</summary><p>代码与环境、业务数据、设置与群策略、受信配置、隔离恢复、异地副本</p></details></article>
- <article class="card settings-card" style="margin-bottom:20px"><div class="card-heading"><h2>维护与恢复</h2><span class="pill purple">演示数据</span></div><div class="scope-options"><button type="button" class="button subtle" id="preview-maintenance">进入维护</button><button type="button" class="button subtle" id="preview-restore" disabled>恢复这次变更</button></div><p id="preview-maintenance-status" class="muted">正常接收新查询 · 主动通知已暂停</p><details><summary>后台检查</summary><div class="scope-options"><button type="button" class="button subtle" data-preview-op="检查并恢复后台任务">检查并恢复后台任务</button><button type="button" class="button subtle" data-preview-op="检查当前活动">检查当前活动</button><button type="button" class="button subtle" data-preview-op="立即采样">立即采样</button><button type="button" class="button subtle" data-preview-op="检查上游连接">检查上游连接</button><button type="button" class="button subtle" id="preview-local">选中群临时本地解析</button><button type="button" class="button subtle" id="preview-local-restore" disabled>恢复解析设置</button></div><p id="preview-local-status" class="muted">星之屋 · 允许模型</p></details></article>
+ <article class="card settings-card" style="margin-bottom:20px"><div class="card-heading"><h2>维护与恢复</h2><span class="pill purple">演示数据</span></div><div class="scope-options"><button type="button" class="button subtle" id="preview-maintenance">进入维护</button><button type="button" class="button subtle" id="preview-restore" disabled>恢复这次变更</button></div><p id="preview-maintenance-status" class="muted">正常接收新查询 · 主动通知已暂停</p><details><summary>后台检查</summary><div class="scope-options"><button type="button" class="button subtle" data-preview-op="检查并恢复后台任务">检查并恢复后台任务</button><button type="button" class="button subtle" data-preview-op="检查当前活动">检查当前活动</button><button type="button" class="button subtle" data-preview-op="立即采样">立即采样</button><button type="button" class="button subtle" data-preview-op="检查上游连接">检查上游连接</button><button type="button" class="button subtle" id="preview-local">临时关闭演示群聊天</button><button type="button" class="button subtle" id="preview-local-restore" disabled>恢复聊天设置</button></div><p id="preview-local-status" class="muted">星之屋 · 允许模型</p></details></article>
  <div class="settings-workspace">
             <nav class="settings-tree card" aria-label="设置分组"><span class="tree-heading">全局配置</span><button type="button" data-setting="general" aria-current="page"><Icon name="shield" size={19}/><span>查询与通知</span><i class="dirty-dot" hidden></i></button><button type="button" data-setting="scope"><Icon name="groups" size={19}/><span>群范围</span><i class="dirty-dot" hidden></i></button><span class="tree-heading">用户设置</span><button type="button" data-setting="appearance"><Icon name="sun" size={19}/><span>外观</span></button></nav>
             <form id="global-form" class="settings-layout">

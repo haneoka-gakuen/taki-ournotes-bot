@@ -2,7 +2,7 @@
 # Input: 命令文本、SongRepository；handle_command 可复用已捕获的 CommandResult。
 # Output: resolve_command → CommandResult | None；handle_command → str | None，含确定性查询、帮助或状态文本。
 # Pos: Query / Deterministic 的直接命令入口与结果契约；见 query/L2-2.md。
-# Effects/Dependencies: 依赖 query 专项模块、文案与进程内调试计数；实体解析可读别名，详情可经 Data 联网或读写缓存，不调用模型。
+# Effects/Dependencies: 依赖 query 专项模块、文案与资料状态；实体解析可读别名，详情可经 Data 联网或读写缓存，不调用模型。
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from .query.chart_parameters import parse_chart_parameters
 from .query.release_query import release_query, split_dated_head, unquote_title
 from .query.song_parameters import DECIMAL_LEVEL, SongFilter
 from .i18n import tr
-from .natural_query.query_debug import QUERY_DEBUG_COUNTERS
 from .query.song_query import SongAnswer, parse_filter, execute as execute_song_filter, song_order
 from .query.song_identity import direct_song_names, exact_songs, song_suggestions, song_suggestion_text
 from .sources.haneoka.song_traits import describe as describe_song
@@ -31,7 +30,7 @@ from .domain.watch_records import WatchAnswer
 from .query.contracts.info import InfoAnswer
 from .bot_info import INTRO
 from .domain.command_help import GUIDES, HELP_TEXTS, Guide
-from .domain.regions import CURRENT_REGION, RANKING_HEADS, REGION_ALIASES, preference_argument, ranking_arguments
+from .domain.regions import CURRENT_REGION, RANKING_HEADS, REGION_TERMS, preference_argument, ranking_arguments
 from .domain.query_dates import DATE_HINT
 
 
@@ -358,7 +357,7 @@ def _info_argument(text: str, head: str) -> bool:
 
 def _regional_argument(word: str, head: str) -> str:
     folded = unicodedata.normalize('NFKC', word).casefold()
-    for region in REGION_ALIASES:
+    for region in REGION_TERMS:
         if folded.startswith(region) and len(folded) > len(region) and _info_argument(folded[len(region):], head):
             return word[:len(region)] + ' ' + word[len(region):]
     return word
@@ -374,7 +373,7 @@ def split_joined_info_head(head: str) -> tuple[str, str] | None:
                 return name, term
             regional = _regional_argument(term, name)
             folded = unicodedata.normalize('NFKC', term).casefold()
-            if regional != term or folded in REGION_ALIASES or _info_argument(folded, name):
+            if regional != term or folded in REGION_TERMS or _info_argument(folded, name):
                 return name, regional
     return None
 
@@ -383,7 +382,7 @@ _JOINED_RANKING = re.compile(
     r'^(查激奏榜线|查榜线|查榜線|榜线|榜線)(?=\S)'
     r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|(?:单档|多档|走势|档线走势|赛季|[sS]\d+|上上?期|上上?季|历史)(?=$|[tT\d=])|'
     r'(?:上|本|这|下|今|去|昨|明|前|后)(?:个)?[年天月日周季]|[qQ][1-4]|'
-    + '|'.join(sorted(REGION_ALIASES, key=len, reverse=True)) + r')', re.I)
+    + '|'.join(map(re.escape, REGION_TERMS)) + r')', re.I)
 
 
 def _split_info_input(text: str) -> str:
@@ -883,20 +882,15 @@ def handle_command(content: str, repository: SongRepository,
     from .query.continuation import parse_operation, MISSING
     if parse_operation(text) is not None:
         return MISSING
+    if text.split(None, 1)[0].casefold() in {'聊', '问', '查', 'ask'}:
+        return '聊天功能尚未启用，请使用直接查询指令。'
     if (help_topic := command_help(text)) is not None:
         return help_topic.text() if isinstance(help_topic, Guide) else help_topic
     if text.casefold() in {"语言", "language", "言語"}:
         return tr(locale, "language")
     if text.split(None, 1)[0].casefold() in UNAVAILABLE_COMMANDS:
         return tr(locale, "unavailable")
-    if text.casefold() == "调试数据":
-        snapshot = QUERY_DEBUG_COUNTERS.snapshot()
-        return (
-            "AI 调试数据（本次进程启动后）\n"
-            f"成功 API 调用：{snapshot.successful_api_calls} 次\n"
-            f"产生实际检索内容的 AI 查询：{snapshot.useful_ai_queries} 次"
-        )
-    if text.casefold() in {"数据状态", "状态", "版本", "status", "状態"}:
+    if text.casefold() in {"调试数据", "数据状态", "状态", "版本", "status", "状態"}:
         repository = getattr(repository, "_query_owner", None) or repository
         catalog = repository.capture_catalog()
         state = catalog.cache_state

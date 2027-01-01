@@ -28,7 +28,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.now = 1700000000
-        self.backend = Backend(SimpleNamespace(), SimpleNamespace(), Settings("", "", "fixture", self.root/"cache", 6),
+        self.backend = Backend(SimpleNamespace(), Settings("", "", "fixture", self.root/"cache", 6),
                                instance_id="instance", app_id="app", ledger_path=self.root/"ledger.sqlite3",
                                clock=lambda: self.now)
         self.addAsyncCleanup(self.backend.close)
@@ -144,8 +144,9 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.close)
         headers = {"Authorization": "Bearer "+"x"*32, "X-Taki-Instance": "instance"}
         routes = {(route.method,route.resource.canonical) for route in client.server.app.router.routes()}
-        for route in ("overview","requests","requests/{rid}","sources","notices","groups","query-metrics","model/proactive"):
+        for route in ("overview","requests","requests/{rid}","sources","notices","groups","model/proactive"):
             self.assertIn(("GET","/v1/admin/"+route), routes)
+        self.assertNotIn(("GET", "/v1/admin/query-metrics"), routes)
         for route in ("telemetry","model/proactive","model/proactive/probe","model/budget"):
             self.assertIn(("POST","/v1/admin/"+route), routes)
         for route in client.server.app.router.routes():

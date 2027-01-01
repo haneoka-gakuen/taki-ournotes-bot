@@ -12,6 +12,7 @@ from ..domain.attributes import ATTRIBUTE_NAMES
 from ..domain.info_catalog import CardRef, character_options
 from ..domain.model_calls import ModelError, require
 from ..domain.regions import REGIONS
+from ..query.activity_query import CALENDAR_SOURCES
 from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_id, band_name_variants, mentions_alias,
                                     character_name_variants, information_character_aliases)
 from ..sources.errors import ChartDataError
@@ -533,13 +534,25 @@ def card_skill_fields(card, source_catalog, server, requested, *, compact=False)
 SKILL_VIEWS = {'none': (), 'text': ('skills',), 'mechanics': ('skill_mechanics',), 'all': ('skills', 'skill_mechanics')}
 
 
+def check_catalog_edition(source, view, server):
+    # The owner pins both releases. A regional view may only project that publication.
+    require(view is not None and view.metadata.get('catalog_server', 'jp') == server,
+            'source_unavailable')
+    release = source.metadata.get('text_version' if server == 'intl' else 'data_version')
+    require(not release or view.metadata.get('data_version') == release, 'source_unavailable')
+
+
 class SiteLookup:
     def __init__(self,repository,question,*,notices=None,verify=None,allow_rewrite=False,max_operations=3,
-                 max_chars=6000,allow_intl_catalog=False,rich_details=False,clock=None):
+                 max_chars=6000,allow_intl_catalog=False,rich_details=False,clock=None,default_region=None):
         self.repository,self.question=repository,question
+        self.default_region = default_region
         self.notices,self.verify=notices or Notices(),verify or verify_catalog
         self.catalog=None;self.catalogs={};self.notice_snapshots={};self.handles={};self.records={}
         self.handle_servers={}
+        self.regions={}
+        # A turn's related handles inherit the originating catalog's comparison scope.
+        self.reading_editions: dict[str, frozenset[str]] = {}
         self.source_catalog=None
         self.operations=0;self.evidence=[];self.expires_at=None;self.source_notes=[]
         self.reader_links={}
@@ -556,7 +569,35 @@ class SiteLookup:
             text+='\n'+'\n'.join(f'[{label}]({url})' for label,url in self.reader_links.values())
         return text
 
+    def bind_readings(self, result, editions):
+        # Handles are allocated before size and deadline checks. Only a
+        # successful result can authorize the next read, including related rows.
+        if result['kind'] == 'candidates':
+            rows = result['items']
+        elif 'release' in result:
+            rows = result['fields']['related']
+        else:
+            rows = (result,)  # Automatically read notice, no catalog relations.
+        for row in rows:
+            handle = row.get('handle')
+            if handle and self.handle_servers.get(handle) == result['server']:
+                self.reading_editions[handle] = editions
+
+    def event_calendar_matches(self, server, region=None):
+        # KR and EN share the international catalog, but its event windows
+        # describe TW. An unrelated card or pool can only link a static ID.
+        region = region or self.regions.get(server) or self.default_region
+        return region is None or CALENDAR_SOURCES.get(region.code) == server
+
+    def pool_catalog_matches(self, server):
+        region = self.regions.get(server) or self.default_region
+        return region is None or region.catalog == server
+
     def handle(self,resource,row,*,server='jp'):
+        if resource == 'events' and not self.event_calendar_matches(server):
+            return None
+        if resource == 'gachas' and not self.pool_catalog_matches(server):
+            return None
         rid=row['id'] if isinstance(row,dict) else row.id
         key=(resource,server,rid)
         if key not in self.records:
@@ -570,8 +611,11 @@ class SiteLookup:
     def label(self,row):
         return row['title'] if isinstance(row,dict) else getattr(row,'title',None) or row.name
 
-    def catalog_view(self,deadline,server='jp'):
+    def catalog_view(self,deadline,server='jp',*,region=None):
         require(server in ('jp','intl'),'tool_arguments_invalid')
+        if region is not None:
+            require(region.catalog == server, 'query_server_mismatch')
+            require(self.regions.setdefault(server, region) == region, 'query_server_mismatch')
         if server!='jp':
             require(self.allow_intl_catalog,'query_server_mismatch')
         if self.source_catalog is None:
@@ -592,10 +636,10 @@ class SiteLookup:
             select_region=getattr(self.repository,'for_query_region',None)
             if callable(select_region):
                 try:
-                    intl_view=regional_catalog(select_region(REGIONS['tw']).capture_catalog())
+                    intl_view=regional_catalog(select_region(region or REGIONS['tw']).capture_catalog())
                 except DataError:
                     intl_view=None
-            require(intl_view is not None,'source_unavailable')
+            check_catalog_edition(self.source_catalog, intl_view, server)
             self.catalogs['intl']=intl_view
             return intl_view
         require(False,'source_unavailable')
@@ -608,15 +652,18 @@ class SiteLookup:
         release=(cat.metadata.get('data_version')
                  if server=='jp' or cat.metadata.get('catalog_server')=='intl'
                  else cat.metadata.get('text_version') or cat.metadata.get('data_version'))
-        return dict(source='Haneoka 固定主资料',server=server,release=release,
-                    text_release=cat.metadata.get('text_version'),observed_at=cat.metadata.get('cached_at'))
+        source = dict(source='Haneoka 固定主资料',server=server,release=release,
+                      text_release=cat.metadata.get('text_version'),observed_at=cat.metadata.get('cached_at'))
+        if region := self.regions.get(server):
+            source.update(region=region.code, timezone=region.zone_label)
+        return source
 
-    def execute(self,name,args,deadline):
+    def execute(self,name,args,deadline,*,region=None):
         self.notice_read_status = None
         require(self.operations<self.max_operations and time.monotonic()<deadline,'execution_timeout')
         self.operations+=1
         if name == 'site_search':
-            result = self.search(args, deadline)
+            result = self.search(args, deadline, region=region)
         else:
             require(name=='site_read' and args['handle'] in self.handles,'query_entity_mismatch')
             offset = args.get('offset', 0)
@@ -776,11 +823,11 @@ class SiteLookup:
                 item['band'] = row.band
         return item
 
-    def search(self,args,deadline):
+    def search(self,args,deadline,*,region=None):
         resource,server,query=args['resource'],args['server'],args['query']
         require(query==query.strip() and (self.allow_rewrite or not query or normalize(query) in normalize(self.question)),
                 'query_entity_mismatch')
-        # Explicit server/date checks are performed by native scope_for before entry.
+        # The host checks operating scope or notice permissions before entry.
         card_lookup = None
         if resource=='notices':
             if server not in self.notice_snapshots:
@@ -789,7 +836,9 @@ class SiteLookup:
                 self.expires_at=min(self.expires_at or expires,expires)
             rows=self.notice_snapshots[server]['rows'];resource='notices:'+server
         else:
-            view=self.catalog_view(deadline,server=server)
+            if resource == 'events':
+                require(self.event_calendar_matches(server, region), 'query_server_unsupported')
+            view=self.catalog_view(deadline,server=server,region=region)
             require(resource in RESOURCES,'tool_arguments_invalid')
             if resource in ('characters','events','gachas'):
                 require(view.metadata.get('info_catalog_available',{}).get(RESOURCES[resource]) is True,'source_unavailable')
@@ -906,6 +955,10 @@ class SiteLookup:
     def detail(self,handle,deadline,*,offset=0,skill_view='all'):
         resource,row=self.handles[handle]
         server=self.handle_servers.get(handle,'jp')
+        if resource == 'events':
+            require(self.event_calendar_matches(server), 'query_server_unsupported')
+        if resource == 'gachas':
+            require(self.pool_catalog_matches(server), 'query_server_mismatch')
         source=self.provenance(resource,server=server)
         if resource.startswith('notices:'):
             server=resource.split(':')[1]
@@ -979,13 +1032,11 @@ class SiteLookup:
                         continue
                     rel_kind = rel.get('kind', '')
                     rel_id = rel.get('id')
-                    rel_items.append({
-                        'kind': rel_kind,
-                        'id': rel_id,
-                        'name': _localized_pick(rel.get('name')),
-                        'start': rel.get('start', ''),
-                        'end': rel.get('end', ''),
-                    })
+                    item = dict(kind=rel_kind, id=rel_id, name=_localized_pick(rel.get('name')))
+                    if (('活动' not in rel_kind or self.event_calendar_matches(server))
+                            and ('卡池' not in rel_kind or self.pool_catalog_matches(server))):
+                        item.update(start=rel.get('start', ''), end=rel.get('end', ''))
+                    rel_items.append(item)
                     if len(related) < related_cap and str(rel_id).isdecimal():
                         rid = int(rel_id)
                         if '活动' in rel_kind:
@@ -1152,25 +1203,3 @@ class SiteLookup:
                 item['source_complete'] is not True or item['truncated'] for item in fields['relation_status'].values())
         return dict(**source,kind='detail',handle=handle,fields=fields,
                     note='title/name为登记名称，不判断正式性；空字段只表示该字段未登记；relation_status中source_complete=false或null表示无法确认完整性，只有true且未截断的空列表才表示确认没有该关联；活动关联歌曲不是挑战歌曲声明。只按同版本已知关联继续读取。')
-
-    def song_name_answer(self,handle):
-        """Only claim a complete name answer for one unambiguous known target."""
-        resource,row=self.handles[handle]
-        require(resource=='songs','query_entity_mismatch')
-        complete=False
-        for text in reversed(self.evidence[:-1]):
-            value=json.loads(text)
-            if value['kind']=='detail':
-                related=value['fields'].get('related',[])
-                if any(r.get('handle')==handle for r in related):
-                    state=value['fields'].get('relation_status',{}).get('song_ids',{})
-                    songs=[r for r in related if r['resource']=='songs']
-                    complete=len(songs)==1 and state.get('source_complete') is True and not state.get('truncated',False)
-                    break
-            elif any(item['handle']==handle for item in value.get('items',[])):
-                complete=value['total_in_snapshot']==1
-                break
-        text='歌曲名称：'+self.label(row)+'。'
-        if not complete:
-            text+='\n这里只列本次已读取的歌曲，尚未确认完整歌名列表。'
-        return text,complete

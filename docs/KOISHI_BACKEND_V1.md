@@ -1,5 +1,7 @@
 # Koishi 本机业务后端协议 v1（M2 / M3 / M4）
 
+> 以下记录对应当时的版本。现行查询入口与聊天依赖以[聊天架构](CHAT_AGENT_ARCHITECTURE.md)为准。
+
 本文保留 M2–M4 阶段记录。查询聊天包 1 曾将载荷升级为 2.0；可选对话 Agent 的配对协议现为 2.2（能力 `qq-query-chat-v6`），新增可选昵称字段并同步六次许可上限，见 [聊天架构](CHAT_AGENT_ARCHITECTURE.md)。许可与锚点原合同见 [包 1 协议说明](QUERY_CHAT_PACKAGE1.md)，旧请求示例不能直接用于新后端。
 
 本阶段以 `b60c12dc2acff3d170894e3fb60c15f12392c65b` 的 M0/M1 为起点，在同一迁移分支继续。实现 Python 常驻查询后端和共享回复准备；Koishi 消息接收器/HTTP 客户端与网关接线已在 [M3](KOISHI_MIGRATION_M3.md) 实现，真实平台送达待验；后台任务和通知发送已在 [M4](KOISHI_MIGRATION_M4.md) 接线。生产切换仍需另行确认。

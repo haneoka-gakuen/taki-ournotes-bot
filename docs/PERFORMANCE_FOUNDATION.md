@@ -75,9 +75,9 @@ python -B scripts/prepare_note_assets.py --cache-dir runtime/performance/assets/
 python -B scripts/benchmark_queries.py --output runtime/performance/baseline --assets runtime/performance/assets/game-assets --runs 3 --requests 8
 ```
 
-每次使用新的 output 目录，不覆盖旧证据。`--scenarios` 可选择 `light,hot,cold,chart,mixed,ask-mixed`，`--concurrency` 可用 `1`、`2`、`4` 或 `1,2,4`。每组启用独立后端、账本和素材目录，使用实际 Receiver、HTTP Backend、QueryGate、业务查询、绘图编码、QQDelivery 和 intent／ACK。QQBot 的 HTTP 与 COS PUT 为本地桩，不登录、上传或发送真实消息。进程内清空账号凭据，运行时状态仅写指定目录。
+每次使用新的 output 目录，不覆盖旧证据。`--scenarios` 可选择 `light,hot,cold,chart,mixed`，`--concurrency` 可用 `1`、`2`、`4` 或 `1,2,4`。每组启用独立后端、账本和素材目录，使用实际 Receiver、HTTP Backend、QueryGate、业务查询、绘图编码、QQDelivery 和 intent／ACK。QQBot 的 HTTP 与 COS PUT 为本地桩，不登录、上传或发送真实消息。进程内清空账号凭据，运行时状态仅写指定目录。
 
-输入是仓库固定 Haneoka 夹具、确定性合成封面与 128 节点谱面、固定哈希原生音符素材。身份 I/O 设 3 ms、首次封面准备设 15 ms、COS PUT 设 120 ms、消息回执设 5 ms；`/问` 使用正式本地解析，不调用付费模型。这些延迟与合成谱面只用于可比较场景，不代表上游、真实曲目或 QQ 时延。cold 从空素材缓存开始轮流查七张不同留影卡，超过七条会复用，报告实际上传数。
+输入是仓库固定 Haneoka 夹具、确定性合成封面与 128 节点谱面、固定哈希原生音符素材。身份 I/O 设 3 ms、首次封面准备设 15 ms、COS PUT 设 120 ms、消息回执设 5 ms。这些延迟与合成谱面只用于可比较场景，不代表上游、真实曲目或 QQ 时延。cold 从空素材缓存开始轮流查七张不同留影卡，超过七条会复用，报告实际上传数。
 
 输出 `results.json` 记录起始 HEAD、源码与编译产物、输入／锁文件／字体哈希、运行时版本、场景及每次结果；子目录保存成功延迟、拒绝／降级、吞吐、事件循环延迟、阶段计数、账本事实及外部采样的 Node/Python RSS 与 CPU。运行结束再次核对文件哈希，变化则拒绝生成有效比较。Windows 使用后端实际 PID，避免虚拟环境启动器造成错误采样。
 

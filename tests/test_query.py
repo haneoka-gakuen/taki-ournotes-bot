@@ -9,13 +9,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from ournotes_bot.ai_query import AIQueryParser, UNKNOWN_ENTITY, UNSUPPORTED
+from ournotes_bot.application.chat_native_tools import TOOLS, execute
 from ournotes_bot.commands import handle_command, parse_query, resolve_command, song_matches
-from ournotes_bot.config import Settings
 from ournotes_bot.data import DataError, SongRepository
 from ournotes_bot.sources.yatta import BASE, build_data, build_skills, build_support_cards, fetch_json
-from ournotes_bot.application.replies import prepare_reply
-from ournotes_bot.platforms.qq.qq import _image_from_result
+from ournotes_bot.application.replies import prepare_reply, render_prepared
 from ournotes_bot.rendering.readable_pages import ImagePart
 
 
@@ -60,14 +58,15 @@ class QueryTests(unittest.TestCase):
         self.assertIn("迷星叫", handle_command("/查曲 100001", self.repo))
         self.assertIn("迷星叫", handle_command("/查曲 迷星叫", self.repo))
         self.assertIn("768 Notes", handle_command("/查谱面 100001 EXPERT", self.repo))
-        with patch("ournotes_bot.sources.yatta.card_detail", return_value={}):
+        with patch("ournotes_bot.sources.yatta.card_detail", return_value={}), \
+             patch("ournotes_bot.sources.yatta.support_card_detail", return_value={}):
             self.assertIn("高松灯", handle_command("/查卡 1", self.repo))
-        self.assertIn("高松灯", handle_command("/查卡 我们现在就在这里", self.repo))
-        self.assertIn("并肩前行", handle_command("/查支援卡 高松灯", self.repo))
+            self.assertIn("高松灯", handle_command("/查卡 我们现在就在这里", self.repo))
+            self.assertIn("并肩前行", handle_command("/查支援卡 高松灯", self.repo))
         self.assertEqual(parse_query("/查谱面 100001 EXPERT"), ("chart", "100001", "EXPERT"))
         self.assertEqual(parse_query("/查支援卡 tmr 页2"), ("support_cards", "tmr", 2))
 
-    def test_card_rarity_filters_entities_and_skills_without_ai(self):
+    def test_card_rarity_filters_entities(self):
         skill = build_skills([{"type": "liveSkill", "name": "得分提升", "description": "5秒内提升50%"}])
         base = replace(self.repo.cards[0], localized={}, skills=skill)
         self.repo.cards = [
@@ -76,141 +75,77 @@ class QueryTests(unittest.TestCase):
             replace(base, id=4, rarity=4, character="丰川祥子", band="Ave Mujica"),
             replace(base, id=5, rarity=0), replace(base, id=6, rarity=2),
         ]
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6, "test-key"))
-        with patch.object(parser, "_request", side_effect=AssertionError("unexpected AI call")), \
-             patch.object(parser._quota, "reserve", side_effect=AssertionError("unexpected AI charge")), \
-             patch.object(self.repo, "support_card_with_detail", side_effect=lambda card: card), \
+        with patch.object(self.repo, "support_card_with_detail", side_effect=lambda card: card), \
              patch.object(self.repo, "card_with_detail", side_effect=lambda card: card):
             for token in ("SSR", "ssr", "四星", "4星", "４星", "★4", "4★", "★★★★", "星级=4", "rarity=4", "4-star"):
                 with self.subTest(token=token):
                     direct = resolve_command(f"/查卡 {token}", self.repo)
-                    _, natural = parser.answer_with_plan(f"/问 所有{token}卡有哪些", self.repo)
-                    self.assertEqual([card.id for card in natural.cards], [1, 3, 4])
                     if token.upper() == "SSR":
-                        self.assertEqual(natural.cards, direct.cards)
+                        self.assertEqual([card.id for card in direct.cards], [1, 3, 4])
                     else:
                         self.assertEqual(direct.status, "invalid_arguments")
-            for question, expected in (
-                ("高松灯的三星卡有哪些", [2]), ("tmr有哪些4星卡", [1]),
-                ("只看SSR的MyGO卡", [1, 3]), ("查看mygo的四星卡", [1, 3]),
-                ("SSR", [1, 3, 4]), ("SR卡有哪些", [2]), ("R卡有哪些", [6]),
-                ("高松灯的SSR卡有哪些", [1]), ("高松灯的四星Live技能的成员卡", [1]),
-                ("SSR得分提升技能的成员卡", [1, 3, 4]),
-                ("四星5秒技能的成员卡", [1, 3, 4]),
-            ):
-                with self.subTest(question=question):
-                    _, selected = parser.answer_with_plan("/问 " + question, self.repo)
-                    self.assertIsNotNone(selected)
-                    self.assertEqual([card.id for card in selected.cards], expected)
             for command, expected in (("/查卡 tmr SR", [2]), ("/查卡 SSR mygo", [1, 3]),
                                       ("/查卡 SR", [2]), ("/查卡 R", [6]),
                                       ("/查卡 id 1 SSR", [1]), ("/查卡 5", [5])):
                 with self.subTest(command=command):
                     self.assertEqual([card.id for card in resolve_command(command, self.repo).cards], expected)
             direct = resolve_command("/查支援卡 SR", self.repo)
-            _, natural = parser.answer_with_plan("/问 tmr的SR支援卡", self.repo)
-            self.assertEqual(direct.support_cards, natural.support_cards)
-            self.assertEqual(len(natural.support_cards), 1)
+            self.assertEqual(len(direct.support_cards), 1)
             support = self.repo.support_cards[0]
             self.repo.support_cards = [replace(support, id=stars, rarity=stars) for stars in (2, 3, 4, 10)]
             for grade, stars in (("SSR", 4), ("SR", 3), ("R", 2)):
                 with self.subTest(support_grade=grade):
                     direct = resolve_command(f"/查支援卡 {grade}", self.repo)
-                    _, natural = parser.answer_with_plan(f"/问 tmr的{grade}支援卡有哪些", self.repo)
-                    self.assertEqual(direct.support_cards, natural.support_cards)
-                    self.assertEqual([card.id for card in natural.support_cards], [stars])
+                    self.assertEqual([card.id for card in direct.support_cards], [stars])
 
     def test_card_rarity_rejects_invalid_filters_and_keeps_empty_results(self):
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6, "test-key"))
-        with patch.object(parser, "_request", side_effect=AssertionError("unexpected AI call")):
-            for condition in ("零星", "一星", "五星", "6星", "4.5星", "-4星", "三到四星", "四星以上", "至少四星", "★★★★★★"):
-                with self.subTest(condition=condition):
-                    self.assertIn("不支持星级", handle_command("/查卡 " + condition, self.repo))
-                    answer, selected = parser.answer_with_plan("/问 " + condition + "卡", self.repo)
-                    self.assertIn("请指定", answer)
-                    self.assertIsNone(selected)
-            answer, selected = parser.answer_with_plan("/问 不存在的角色的SSR卡", self.repo)
-            self.assertEqual(answer, UNKNOWN_ENTITY)
-            self.assertIsNone(selected)
-            answer, selected = parser.answer_with_plan("/问 tmr的四星卡", self.repo)
-            self.assertEqual(selected.cards, ())
-            self.assertIn("4星", answer)
-            self.assertEqual(resolve_command("/查卡 tmr SSR", self.repo).cards, ())
+        for condition in ("零星", "一星", "五星", "6星", "4.5星", "-4星", "三到四星", "四星以上", "至少四星", "★★★★★★"):
+            with self.subTest(condition=condition):
+                self.assertIn("不支持星级", handle_command("/查卡 " + condition, self.repo))
+        self.assertEqual(resolve_command("/查卡 tmr SSR", self.repo).cards, ())
 
-    def test_card_rarity_pagination_preserves_filters_and_image_selection(self):
+    def test_card_rarity_filters_keep_complete_lists(self):
         base = self.repo.cards[0]
         self.repo.cards = [replace(base, id=i, rarity=4, title=f"卡{i}") for i in range(1, 18)]
         self.repo.cards.append(replace(base, id=99, rarity=3))
         support = self.repo.support_cards[0]
         self.repo.support_cards = [replace(support, id=i, rarity=3) for i in range(1, 18)]
         self.repo.support_cards.append(replace(support, id=99, rarity=4))
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6))
-        for command, renderer in (
-            ("/查卡 mygo SSR 页2", "render_card_list"), ("/问 mygo的四星卡第2页", "render_card_list"),
-            ("/查支援卡 SR 页2", "render_support_card_list"), ("/问 SR支援卡第2页", "render_support_card_list"),
-        ):
+        for command in ("/查卡 mygo SSR", "/查支援卡 SR"):
             with self.subTest(command=command):
-                if command.startswith("/问"):
-                    answer, selected = parser.answer_with_plan(command, self.repo)
-                else:
-                    self.assertEqual(resolve_command(command, self.repo).status, "invalid_arguments")
-                    selected = resolve_command(command.removesuffix(" 页2"), self.repo)
-                    self.assertEqual([card.id for card in selected.catalog.visible], list(range(1, 18)))
-                    self.assertNotIn("下一页", selected.catalog.text())
-                    continue
-                self.assertIn("第 2/2 页", answer)
-                self.assertIn("共17张", answer.replace(" ", ""))
-                with patch("ournotes_bot.application.replies." + renderer, return_value=b"image") as render:
-                    self.assertEqual(_image_from_result(selected, self.repo, "zh"), b"image")
-                self.assertEqual([card.id for card in render.call_args.args[0]], [17])
-        first = parser.answer("/问 mygo的SSR卡", self.repo)
-        next_command = first.split("下一页：", 1)[1].splitlines()[0]
-        self.assertIn("4星", next_command)
-        answer, selected = parser.answer_with_plan(next_command, self.repo)
-        self.assertIn("第 2/2 页", answer)
-        self.assertEqual([card.id for card in selected.cards], list(range(1, 18)))
-        first = parser.answer("/问 SR支援卡有哪些", self.repo)
-        next_command = first.split("下一页：", 1)[1].splitlines()[0]
-        self.assertIn("3星", next_command)
-        answer, selected = parser.answer_with_plan(next_command, self.repo)
-        self.assertIn("第 2/2 页", answer)
-        self.assertEqual([card.id for card in selected.support_cards], list(range(1, 18)))
+                self.assertEqual(resolve_command(command + " 页2", self.repo).status, "invalid_arguments")
+                selected = resolve_command(command, self.repo)
+                self.assertEqual([card.id for card in selected.catalog.visible], list(range(1, 18)))
+                self.assertNotIn("下一页", selected.catalog.text())
 
-    def test_chart_image_loads_notes_for_direct_and_natural_queries(self):
+    def test_chart_image_loads_notes_for_direct_query(self):
         score = {"notes": [{"t": 0, "pos": 6, "size": 6}]}
         with patch("ournotes_bot.application.replies.load_chart_score", return_value=score) as load, \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"full chart",)) as render:
-            self.assertEqual(prepare_reply("/查谱面 100001 EXPERT", self.repo, None).image, b"full chart")
+            self.assertEqual(prepare_reply("/查谱面 100001 EXPERT", self.repo).image, b"full chart")
             load.assert_called_with(self.repo.songs[0], self.repo.songs[0].charts[-1])
             self.assertIs(render.call_args.args[2], score)
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 4)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={"intent": "chart", "query": "迷星叫", "difficulty": "EXPERT"}), \
-             patch("ournotes_bot.application.replies.load_chart_score", return_value=score) as load, \
-             patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"full chart",)):
-            self.assertEqual(prepare_reply("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo, parser).image, b"full chart")
-            load.assert_called_with(self.repo.songs[0], self.repo.songs[0].charts[-1])
 
     def test_haneoka_chart_source_is_used_for_direct_and_structured_queries(self):
         from ournotes_bot.sources.chart_data import ChartData
         self.repo.chart_source = "haneoka"
         score = {"notes": [{"t": 0, "pos": 6, "size": 6}]}
         result = ChartData(score, "haneoka", cache_state="stale")
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example")
-        parser = AIQueryParser(settings)
         with patch("ournotes_bot.application.replies.load_chart_data", return_value=result) as load, \
              patch("ournotes_bot.application.replies.load_chart_score", side_effect=AssertionError("old source")), \
              patch("ournotes_bot.rendering.chart_layout.render", return_value=(b"chart",)) as render:
-            reply = prepare_reply("/查谱面 100001 EXPERT", self.repo, None)
+            reply = prepare_reply("/查谱面 100001 EXPERT", self.repo)
             self.assertEqual(reply.image, b"chart")
             load.assert_called_with(self.repo.songs[0], self.repo.songs[0].charts[-1], source="haneoka")
             self.assertIs(render.call_args.args[2], score)
             self.assertNotIn("notice", render.call_args.kwargs)
             self.assertFalse(reply.image_caption.strip())
             self.assertIn("旧缓存", reply.text)
-            with patch.object(parser, "_request", return_value={"intent": "chart", "query": "迷星叫", "difficulty": "EXPERT"}):
-                self.assertEqual(prepare_reply("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo, parser).image, b"chart")
-                load.assert_called_with(self.repo.songs[0], self.repo.songs[0].charts[-1], source="haneoka")
+            output = execute(TOOLS["chart_get"], {"query": "迷星叫", "difficulty": "EXPERT"},
+                             "展示迷星叫 EXPERT 完整谱面资料", self.repo)
+            self.assertEqual(render_prepared(output.texts[0], output.results[0], self.repo, "zh").image, b"chart")
+            self.assertEqual(load.call_count, 2)
+            load.assert_called_with(self.repo.songs[0], self.repo.songs[0].charts[-1], source="haneoka")
 
     def test_only_yatta_assets_and_localized_data(self):
         card = self.repo.cards[0]
@@ -263,85 +198,44 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(card.skills[0].description, "提升25.0%")
         with patch.object(self.repo, "support_card_with_detail", return_value=card), \
              patch("ournotes_bot.rendering.card_detail_layout.render", return_value=(ImagePart(b"support image", 0, 1),)) as render:
-            self.assertEqual(prepare_reply("/查支援卡 1", self.repo, None).image, b"support image")
+            self.assertEqual(prepare_reply("/查支援卡 1", self.repo).image, b"support image")
             self.assertEqual(render.call_args.args[0], card)
 
-    def test_ask_skill_and_support_queries_use_regular_list_renderers(self):
+    def test_skill_and_support_tools_use_regular_list_renderers(self):
         skills = build_skills([{
             "type": "liveSkill", "name": ["スコアUP", "Score Up", "分数UP", "得分提升"],
             "description": ["得分提升", "Score rises", "得分提升", "得分提升50%"],
         }])
         self.repo.cards = [replace(self.repo.cards[0], skills=skills)]
-        parser = AIQueryParser(Settings("", "", BASE, self.repo.cache_file, 6))
-        for command, card in (("/问 得分提升技能的成员卡有哪些", self.repo.cards[0]),
-                              ("/问 tmr的支援卡有哪些", self.repo.support_cards[0])):
+        for command, args, question, card in (
+            ("member_card_search", {"skill_query": "得分提升"}, "得分提升技能的成员卡有哪些", self.repo.cards[0]),
+            ("support_card_search", {"query": "tmr"}, "tmr的支援卡有哪些", self.repo.support_cards[0]),
+        ):
             parts = ((ImagePart(b"list", 0, 1),), (card,), ((0, 1),))
             with self.subTest(command=command), patch("ournotes_bot.rendering.catalog_layout.render_list",
                                                       return_value=parts) as render:
-                reply = prepare_reply(command, self.repo, parser)
+                output = execute(TOOLS[command], args, question, self.repo)
+                reply = render_prepared(output.texts[0], output.results[0], self.repo, "zh")
                 self.assertEqual(reply.image, b"list")
                 self.assertEqual(tuple(render.call_args.args[0]), (card,))
 
-    def test_model_is_query_parser_only_and_budgeted(self):
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 1)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={"intent": "chart", "query": "迷星叫", "difficulty": "EXPERT"}) as request:
-            self.assertIn("768 Notes", parser.answer("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo))
-            self.assertIn("768 Notes", parser.answer("/问 展示迷星叫 EXPERT 完整谱面资料", self.repo))
-            self.assertEqual(request.call_count, 1)
-            self.assertIn("额度", parser.answer("/问 另一首歌的谱面", self.repo))
-        with patch.object(parser, "_request", return_value={"intent": "unsupported", "query": "", "difficulty": ""}):
-            self.assertIn("额度", parser.answer("/问 那首歌的谱面", self.repo))
-        self.assertEqual(UNSUPPORTED.startswith("目前只能查询"), True)
-        with patch.object(parser, "_request", side_effect=AssertionError("should not call model")):
-            self.assertEqual(parser.answer("/问 推荐最强阵容", self.repo), UNSUPPORTED)
-
-    def test_natural_song_level_floor_uses_local_data_without_ai(self):
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 1)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", side_effect=AssertionError("should not call model")):
-            self.assertIn("迷星叫", parser.answer("/问 mygo25级以上的歌曲", self.repo))
-            self.assertIn("仅支持整数等级", parser.answer("/问 MyGO EX 25.5以上的歌", self.repo))
-            for question, command, found in (
-                ("/问 MyGO 25级及以上的歌", "查曲 MyGO lv>=25", True),
-                ("/问 25级以上的MyGO歌曲", "查曲 MyGO lv>=25", True),
-                ("/问 MyGO中至少25级的歌曲", "查曲 MyGO lv>=25", True),
-                ("/问 MyGO不少于25级的歌曲", "查曲 MyGO lv>=25", True),
-                ("/问 MyGO高于25级的歌", "查曲 MyGO lv>25", False),
-                ("/问 MyGO不超过25级的歌", "查曲 MyGO lv<=25", True),
-                ("/问 MyGO不高于25级的歌", "查曲 MyGO lv<=25", True),
-                ("/问 MyGO低于25级的歌", "查曲 MyGO lv<25", False),
-                ("/问 MyGO不到25级的歌", "查曲 MyGO lv<25", False),
-                ("/问 EX25级以上的MyGO歌曲", "查曲 MyGO lv>=25 diff=EXPERT", True),
-
-                ("/问 25级以上的歌", "查曲 lv>=25", True),
-                ("/问 MyGO 25以上第2页", "查曲 MyGO lv>=25 页2", False),
-            ):
-                response = parser.answer(question, self.repo)
-                self.assertEqual(parser.command_for(question), command)
-                self.assertEqual(response.startswith("歌曲列表"), found, question)
-        self.assertEqual(parser.command_for("/问 mygo25级以上的歌曲"), "查曲 mygo lv>=25")
+    def test_song_level_filters(self):
         self.assertEqual(len(song_matches(self.repo, "mygo lv>=25")), 1)
         self.assertEqual(song_matches(self.repo, "mygo lv>=25.5"), [])
         self.assertEqual(len(song_matches(self.repo, "mygo lv<=25")), 1)
         self.assertEqual(song_matches(self.repo, "mygo lv<25"), [])
         self.assertEqual(song_matches(self.repo, "mygo lv>=25.5 diff=EXPERT"), [])
-        with patch("ournotes_bot.rendering.song_layout.render_list",
-                   return_value=((ImagePart(b"song image", 0, 1),), ((0, 1),))) as render:
-            reply = prepare_reply("/问 mygo25级以上的歌曲", self.repo, parser)
-            self.assertEqual(reply.image, b"song image")
-            self.assertEqual(tuple(render.call_args.args[0]), tuple(self.repo.songs))
 
-    def test_model_can_return_bounded_song_level_filter(self):
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 4)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={"intent": "song", "query": "MyGO!!!!!", "difficulty": "EXPERT", "level_operator": "lte", "level": 25}):
-            self.assertIn("迷星叫", parser.answer("/问 MyGO专家谱面中级数不大于25的歌曲", self.repo))
-        self.assertEqual(parser.command_for("/问 MyGO专家谱面中级数不大于25的歌曲"), "查曲 MyGO!!!!! lv<=25 diff=EXPERT")
-        with patch.object(parser, "_request", return_value={"intent": "song", "query": "", "difficulty": "", "level_operator": "gte", "level": True}):
-            self.assertEqual(parser.answer("/问 奇怪的等级条件", self.repo), UNSUPPORTED)
-        with patch.object(parser, "_request", return_value={"intent": "song", "query": "MyGO", "difficulty": "EXPERT", "level_operator": "", "level": None}):
-            self.assertEqual(parser.answer("/问 另一个奇怪条件", self.repo), UNSUPPORTED)
+    def test_song_tool_bounds_and_types(self):
+        from ournotes_bot.application.chat_native_tools import validate_call
+        from ournotes_bot.domain.model_calls import ModelError, ToolCall
+        result = execute(TOOLS["song_search"],
+                         {"query": "MyGO!!!!!", "difficulty": "EXPERT", "level_operator": "lte",
+                          "integer_level": True, "level": 25},
+                         "MyGO专家谱面中级数不大于25的歌曲", self.repo)
+        self.assertIn("迷星叫", result.texts[0])
+        with self.assertRaises(ModelError):
+            validate_call(ToolCall("bad", "song_search", '{"level_operator":"gte","level":true}'))
 
     def test_fetch_rejects_other_hosts(self):
         with self.assertRaises(ValueError):
@@ -389,13 +283,10 @@ class QueryTests(unittest.TestCase):
             self.assertEqual(self.repo.card_with_detail(self.repo.cards[0]), self.repo.cards[0])
             self.assertEqual(self.repo.support_card_with_detail(self.repo.support_cards[0]), self.repo.support_cards[0])
 
-    def test_ai_card_query_uses_regular_image_renderer(self):
-        settings = Settings("", "", BASE, self.repo.cache_file, 6, "test-key", "test-model", "https://ai.example", 2)
-        parser = AIQueryParser(settings)
-        with patch.object(parser, "_request", return_value={"intent": "card", "query": "1", "difficulty": ""}), \
-             patch.object(self.repo, "card_with_detail", return_value=self.repo.cards[0]), \
+    def test_card_query_uses_regular_image_renderer(self):
+        with patch.object(self.repo, "card_with_detail", return_value=self.repo.cards[0]), \
              patch("ournotes_bot.rendering.card_detail_layout.render", return_value=(ImagePart(b"image", 0, 1),)) as render:
-            reply = prepare_reply("/问 1号卡面", self.repo, parser)
+            reply = prepare_reply("/查卡 1", self.repo)
             self.assertIn("高松灯", reply.text)
             self.assertEqual(reply.image, b"image")
             self.assertEqual(render.call_args.args[0].id, 1)

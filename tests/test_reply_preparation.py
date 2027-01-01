@@ -149,7 +149,7 @@ class ReplyPreparationTests(unittest.TestCase):
                      patch.object(repo, "card_with_detail", return_value=card), \
                      patch("ournotes_bot.application.member_html.build_member_detail", return_value=sheet) as model, \
                      html_sheet._SLOT:
-                    result = replies.prepare_reply("/查卡 94", repo, None)
+                    result = replies.prepare_reply("/查卡 94", repo)
                 model.assert_called_once()
                 self.assertLess(time.monotonic() - started, 1)
                 self.assertIn("ID 94", result.text)
@@ -158,7 +158,7 @@ class ReplyPreparationTests(unittest.TestCase):
                 for path in ("capture_context", "render_prepared"):
                     with patch.object(repo, "card_with_detail", return_value=card), \
                          patch.object(replies, path, side_effect=ValueError("fixture")):
-                        result = replies.prepare_reply("/查卡 94", repo, None)
+                        result = replies.prepare_reply("/查卡 94", repo)
                     self.assertIn("ID 94", result.text)
                     self.assertIsNone(result.image)
         finally:
@@ -207,7 +207,7 @@ class ReplyPreparationTests(unittest.TestCase):
                                 ("/帮助 /3", "/2 HD 5")):
             with self.subTest(request=request):
                 self.assertTrue(replies.recognizes_message(request))
-                reply = replies.prepare_reply(request, None, None)
+                reply = replies.prepare_reply(request, None)
                 self.assertEqual(reply.processing_route, "direct")
                 self.assertEqual(reply.text, handle_command(request, None))
                 self.assertIn(sample, reply.text)
@@ -221,10 +221,10 @@ class ReplyPreparationTests(unittest.TestCase):
         from ournotes_bot.rendering.help_diagram import Statechart
 
         for board in ("查榜线", "查激奏榜线"):
-            parent = replies.prepare_reply("/帮助 " + board, None, None)
+            parent = replies.prepare_reply("/帮助 " + board, None)
             with patch.object(Statechart, "command", autospec=True, side_effect=Statechart.command) as draw:
                 replies.render_guide.cache_clear()
-                focused = replies.prepare_reply(f"/帮助 {board} 查岗", None, None)
+                focused = replies.prepare_reply(f"/帮助 {board} 查岗", None)
             self.assertEqual(focused.text, parent.text)
             self.assertNotEqual(focused.image, parent.image)
             self.assertEqual(draw.call_count, 1)
@@ -235,7 +235,7 @@ class ReplyPreparationTests(unittest.TestCase):
 
         with patch.object(Statechart, "command", autospec=True, side_effect=Statechart.command) as draw:
             replies.render_guide.cache_clear()
-            reply = replies.prepare_reply("/帮助 查激奏榜线", None, None)
+            reply = replies.prepare_reply("/帮助 查激奏榜线", None)
         self.assertEqual(draw.call_args.args[2], "/查激奏榜线 MyGO T10")
         self.assertIn("单档 T100 历史", reply.text)
         self.assertIn("时速表", reply.text)
@@ -269,13 +269,13 @@ class ReplyPreparationTests(unittest.TestCase):
                             self.assertTrue(replies.recognizes_message(example), example)
 
     def test_help_index_unknown_topics_and_art_instructions_only_use_text(self):
-        index = replies.prepare_reply("/帮助", None, None)
+        index = replies.prepare_reply("/帮助", None)
         self.assertIsNone(index.image)
         for arg in ("无此指令", "/查曲 25.5", "/聊 帮我查", "查分数表", "预测线"):
-            self.assertEqual(replies.prepare_reply("/帮助 " + arg, None, None), index)
+            self.assertEqual(replies.prepare_reply("/帮助 " + arg, None), index)
         for arg, sample in (("查卡面", "/查卡面 65"), ("查留影卡面", "/查留影卡面 51"),
                             ("查支援卡面", "/查留影卡面 51"), ("查SNAP卡面", "/查留影卡面 51")):
-            reply = replies.prepare_reply("/帮助 " + arg, None, None)
+            reply = replies.prepare_reply("/帮助 " + arg, None)
             self.assertIsNone(reply.image)
             self.assertIn(sample, reply.text)
             self.assertEqual(len(reply.text.splitlines()), 1)
@@ -285,7 +285,7 @@ class ReplyPreparationTests(unittest.TestCase):
 
         with patch.object(replies, "render_guide", side_effect=OSError("missing font")), \
              self.assertLogs("ournotes_bot.replies", level="WARNING"):
-            reply = replies.prepare_reply("/帮助 查曲", None, None)
+            reply = replies.prepare_reply("/帮助 查曲", None)
         self.assertIsNone(reply.image)
         self.assertEqual(reply.text, handle_command("/帮助 查曲", None))
         self.assertIn("整数", reply.text)
@@ -358,7 +358,7 @@ class CommandFailureTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("ournotes_bot.replies", level="ERROR"):
             parts, _ = await replies.prepare_commands(
                 ["/查卡 93", "/查卡 94", "ordinary chat"], replies.QueryGate(2, 4),
-                None, None, 5, prepare=prepare)
+                None, 5, prepare=prepare)
         self.assertEqual([part.text for part in parts], ["card 93", "查询暂时失败，请稍后重试。"])
         self.assertEqual(parts[1].business_status, "unavailable")
         self.assertEqual(parts[1].command_index, 1)
@@ -370,5 +370,5 @@ class CommandFailureTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertLogs("ournotes_bot.replies", level="ERROR"):
             parts, _ = await replies.prepare_commands(
-                ["/查卡 94"], replies.QueryGate(2, 4), None, None, 5, prepare=cancelled)
+                ["/查卡 94"], replies.QueryGate(2, 4), None, 5, prepare=cancelled)
         self.assertEqual(parts, [])

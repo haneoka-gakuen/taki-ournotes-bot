@@ -1,5 +1,5 @@
 # L3
-# Input: QQ 事件／消息、Settings、SongRepository、AIQueryParser 及 CommandResult／QueryResult。
+# Input: QQ 事件／消息、Settings、SongRepository 及 CommandResult／QueryResult。
 # Output: PreparedReply 同捕获图片／完整文字、预算与选择快照；DeliveryOutcome 明确全部交付回执；批内顺序固定。
 # Pos: Platform / QQ 事件、交付与后台任务；回复准备复用 application.replies；见 ../../../L2-QQ.md。
 # Effects/Dependencies: botpy 连接、上传／发送、线程与 asyncio 任务、去重／队列状态；经业务模块联网及读写缓存；彩蛋读取随包静态图片；固定 logger ournotes_bot.qq 供更新器识别就绪。
@@ -29,7 +29,6 @@ Route.SANDBOX_DOMAIN = "api.bot.qq.com"
 # Only that host is rewritten, so a future region-specific address stays intact.
 LEGACY_GATEWAY_HOSTS = frozenset({"api.sgroup.qq.com", "sandbox.api.sgroup.qq.com"})
 
-from ...ai_query import AIQueryParser, is_ai_request
 from ...commands import ALIASES, HELP_HEADS, command_help, locale_for, split_commands
 from ...config import QQ_PASSIVE_REPLY_LIMIT, Settings
 from ... import config
@@ -87,21 +86,13 @@ def install_gateway_host(host: str) -> bool:
     return True
 
 
-def describe(content: str) -> str:
-    """Text for the log. Direct commands are shown; /问 bodies stay out of it."""
-    cleaned = (content or "").strip()
-    if is_ai_request(cleaned):
-        return f"/问（{len(cleaned)} 字，正文不记录）"
-    return cleaned[:60]
-
-
 def _is_group_query(content: object) -> bool:
     if not isinstance(content, str):
         return False
     cleaned = re.sub(r"<@!?\w+>", "", content).strip()
     if not cleaned:
         return False
-    if cleaned.startswith(("/", "／")) or is_ai_request(cleaned):
+    if cleaned.startswith(("/", "／")):
         return True
     first = cleaned.split(None, 1)[0].casefold()
     return (first in ALIASES or parse_operation(cleaned) is not None
@@ -144,7 +135,7 @@ def install_group_parser(connection, dispatch, app_id: str, observe=None) -> Non
 
 
 from ...application.replies import (
-    chart_image as _chart_image,
+    chart_image as _chart_image, describe,
     PreparedReply,
     DeliveryCursor,
     fallback_cursor as _fallback_cursor,
@@ -281,7 +272,7 @@ def context_key(message, target_id, group):
 
 
 async def reply_commands(message, target_id, group, commands, *, gate, repository,
-                         ai_parser, limit, sequencer, contexts):
+                         limit, sequencer, contexts):
     """Coordinate arrivals and explicit receipts; SDK objects stay in this module."""
     key = context_key(message, target_id, group)
     operation = parse_operation(commands[0]) if len(commands) == 1 else None
@@ -319,7 +310,7 @@ async def reply_commands(message, target_id, group, commands, *, gate, repositor
                 async with contexts.lock(key):
                     await followup()
             return
-        replies, overflow = await prepare_commands(commands, gate, repository, ai_parser, limit)
+        replies, overflow = await prepare_commands(commands, gate, repository, limit)
         await sequencer.wait_turn(ticket)
         candidates = [r for r in replies if r.context is not None]
         confirmed_candidate = None
@@ -379,7 +370,6 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
     except ImportError as exc:
         raise RuntimeError("缺少 qq-botpy，请在仓库根目录运行 python -m pip install -e .") from exc
 
-    ai_parser = AIQueryParser(settings)
     repository.chart_source = settings.chart_source
     query_gate = QueryGate(settings.query_concurrency, settings.query_queue_limit)
     from ...sources.cutoff_history import configure_sources
@@ -436,7 +426,7 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
             logger.info("%s收到 %d 条指令：%s", "群聊" if group else "单聊", len(commands),
                         " | ".join(describe(command) for command in commands))
             await reply_commands(message, target_id, group, commands, gate=query_gate,
-                                 repository=repository, ai_parser=ai_parser,
+                                 repository=repository,
                                  limit=settings.multi_command_limit,
                                  sequencer=reply_sequencer, contexts=contexts)
 
@@ -496,7 +486,6 @@ def run_bot(app_id: str, app_secret: str, repository: SongRepository, settings: 
         while True:
             await asyncio.sleep(1)
             contexts.sweep()
-            ai_parser.sweep()
 
     async def point_loop():
         loop = asyncio.get_running_loop()

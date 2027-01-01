@@ -272,16 +272,6 @@ def scoped_song_matches(term, songs) -> tuple[str, ...]:
     return tuple(key for key, titles in names.items() if targets.intersection(titles))
 
 
-def mentions_outside_catalog(query: str) -> bool:
-    """Known unsupported nicknames are resolved before asking the model."""
-    text = normalize(query)
-    entries = _aliases().get("outside_catalog", [])
-    return isinstance(entries, list) and any(
-        isinstance(alias, str) and normalize(alias) and normalize(alias) in text
-        for alias in entries
-    )
-
-
 def _names(item, field: str) -> set[str]:
     values = [getattr(item, field), *item.localized.get(field, {}).values()]
     if field == "title" and hasattr(item, "titles"):

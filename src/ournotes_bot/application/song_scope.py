@@ -5,7 +5,7 @@ import re
 
 from ..domain.regions import CURRENT_REGION, REGIONS
 from ..domain.query_cancellation import music_deadline
-from ..natural_query.native_tools import chat_query_question
+from .chat_native_tools import chat_query_question
 from ..query.song_selection import answer_selection, parse_selection, shared_scope_requested
 from .replies import PreparedReply
 

@@ -1,7 +1,7 @@
 # L3
 # Input: Schema-checked model parameters, original question, repository identities.
-# Output: A grounded QuerySpec or named mismatches; None means legacy fields only.
-# Pos: Natural Query condition validation; see L2-2.md.
+# Output: A grounded QuerySpec or named mismatches; None means no extended filters.
+# Pos: Chat tool argument validation.
 # Effects: Reads local aliases; never executes model-supplied command/filter strings.
 """Compare typed model dimensions with independently parsed ON evidence."""
 from ..data import normalize, character_identity
@@ -11,14 +11,14 @@ from ..query.card_catalog import card_entity_filters
 from ..query.entity_lexicon import find_anchor, resolve_entity
 from ..query.song_query import parse_filter
 from ..structured_query import QuerySpec
-from .on_query import parse_on_query
+from .chat_catalog_evidence import catalog_conditions
 
 EXTENDED = ("colors", "mission_mode", "missions", "rarities",
             "live_categories", "gekisou_categories", "tags", "characters", "bands")
 
 
 def grounded_catalog(arguments, intent, question, repository):
-    parsed = parse_on_query(question, repository, include_legacy=True)
+    parsed = catalog_conditions(question, repository)
     active = any(arguments.get(key) for key in EXTENDED) or arguments.get("level_operator") == "eq" or arguments.get("difficulty") == "ALL"
     if isinstance(parsed, str):
         return None, ("conditions",)

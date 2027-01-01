@@ -30,7 +30,7 @@ from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
 from .chat_catalog_evidence import calendar_command
 from .chat_native_tools import can_illustrate, catalog_selection, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
-from .chat_tool_validation import EntityEvidence
+from .chat_tool_validation import CAPABILITIES, EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
 from ..query.continuation import capture_context, catalog_version
 from ..query.entity_lexicon import band_aliases, alias_scope, alias_status, alias_version
@@ -5370,10 +5370,9 @@ class ChatAgent:
                 reason = exc.reason if isinstance(exc, MetaGroundingError) else str(exc)
                 return rejected({'status':str(exc),'retryable':str(exc)=='invalid_argument',
                         'data':'歌曲指标查询未执行。按原句核对区服、难度、筛选、排序和数量；条件无法确认时只问缺少的条件。不能用候选详情替代全库排序。'}, reason)
-            if tool.kind in ('song.search','chart.get') and str(exc)=='invalid_argument':
-                return rejected({'status':'invalid_argument','retryable':True,
-                        'data':'歌曲或谱面条件与原话不符，未执行查询。区分难易评价和 EASY、HARD 等难度档。'
-                               '保留等级、难度和其他限制，按已查到的资料回答或只追问缺项，别猜曲名和排名。'})
+            if str(exc)=='invalid_argument' and (tool.kind in CAPABILITIES or tool.kind=='cutoff'):
+                return rejected({'status':'invalid_argument','retryable':tool.kind in CAPABILITIES,
+                        'data':'这次查询条件无效，未执行。可用已有结果回答或向用户确认缺项。'})
             if tool.kind in ('field','info') and str(exc) in ('invalid_argument','query_entity_mismatch','tool_arguments_invalid'):
                 schedule_hint = ('问的是《Our Notes》活动日程时，改用 activity_schedule。'
                                  if tool.name=='catalog_info' and registry and _ACTIVITY_SCHEDULE_TOOL.name in registry else '')
@@ -5392,7 +5391,7 @@ class ChatAgent:
                 return rejected({'status':'query_server_unsupported','retryable':False})
             if tool_trace is not None and str(exc) in (
                     'query_server_mismatch','query_server_unsupported','query_date_mismatch','query_version_mismatch',
-                    'knowledge_scope_ambiguous','query_difficulty_mismatch'):
+                    'knowledge_scope_ambiguous'):
                 tool_trace.reject(str(exc))
             if str(exc) in ('query_server_mismatch','query_server_unsupported'):
                 # Reject the mismatched read before IO; let this chat turn ask
@@ -5407,11 +5406,9 @@ class ChatAgent:
             if tool.kind in ('knowledge','knowledge_read') and str(exc) in ('query_date_mismatch','query_version_mismatch','knowledge_scope_ambiguous'):
                 return {'status':str(exc),'retryable':True,
                         'data':'日期或版本未能从当前问题确认；切换区服时不自动沿用旧区条件。请结合对话重新查询，或自然澄清需要的条件。'},leases
-            if tool.kind=='chart.get' and str(exc)=='query_difficulty_mismatch':
-                # Do not execute an ungrounded difficulty, but allow the agent to
-                # answer a follow-up from other evidence or request clarification.
-                return {'status':'query_difficulty_mismatch','retryable':False,
-                        'data':'本轮消息中的谱面难度与调用参数不一致；该查询未执行。可依据其他已核实资料回答，或请用户明确难度。'},leases
+            if tool.kind=='chart.get' and str(exc) in ('query_difficulty_mismatch','query_difficulty_ambiguous'):
+                return rejected({'status':str(exc),'retryable':False,
+                        'data':'这次谱面查询未能确定单一难度。可用已有资料回答或澄清所需的难度。'})
             if tool.kind=='web' and work.proactive is None and str(exc)=='primary_budget_exceeded':
                 return {'status':'quota_exceeded','retryable':False},leases
             if tool.kind=='web' and str(exc)=='private_search_query':

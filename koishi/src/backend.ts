@@ -141,7 +141,9 @@ export class BackendClient implements DeliveryEvents {
     if (input.proactiveId!==undefined && (input.trigger!=='proactive' || !/^[a-f0-9]{32}$/.test(input.proactiveId))
         || input.trigger==='proactive' && input.proactiveId===undefined) throw new BackendError('proactive_identity')
     const trigger = input.trigger ?? 'command'
-    const canIncludeCommands = trigger==='command' || trigger==='ask'
+    const command = trigger==='command' || trigger==='ask'
+    const quotedRegion = trigger==='quoted_reply' && input.reference
+      && this.readiness?.execution_profile==='personal-v1' && this.readiness.features.includes('chat_quote_region_v1')
     const request = { protocol, request_id: input.requestId, instance_id: input.instanceId,
       app_id: input.appId, platform: input.platform, kind: input.kind, conversation_id: input.conversationId,
       user_id: input.userId, message_id: input.messageId, timestamp_ms: input.timestampMs, body: input.body,
@@ -153,9 +155,8 @@ export class BackendClient implements DeliveryEvents {
       ...(input.proactiveId===undefined ? {} : {proactive_id:input.proactiveId}),
       capability, gateway_epoch: this.epoch, ingress_seq: seq, policy:{
         epoch:policy.epoch,global_revision:policy.global_revision,group_revision:policy.group_revision,
-        ...(policy.group_region && input.kind==='group' && canIncludeCommands ? {group_region:policy.group_region} : {}),
-        natural_query:policy.natural_query,haneoka_unpublished:policy.haneoka_unpublished===true && input.kind==='group'
-          && (input.trigger===undefined || input.trigger==='command' || input.trigger==='ask')},
+        ...(policy.group_region && input.kind==='group' && (command || quotedRegion) ? {group_region:policy.group_region} : {}),
+        natural_query:policy.natural_query,haneoka_unpublished:policy.haneoka_unpublished===true && input.kind==='group' && command},
       trigger,
       reference:input.reference ?? null, interaction:null }
     if (input.verifiedQuoteSourceId && input.quotedAttachments?.length && input.quoteHint==='image' && !input.reference

@@ -205,13 +205,13 @@ export class Management {
   }
   policySnapshot(input:Inbound):PolicySnapshot {
     const group=input.kind==='group'?this.effective(input.conversationId):undefined
-    const groupRegion=group && input.instanceId===this.identity?.instanceId && input.appId===this.identity?.appId
-      && (input.trigger===undefined || input.trigger==='command' || input.trigger==='ask')
+    const sameGroup=group!==undefined && input.instanceId===this.identity?.instanceId && input.appId===this.identity?.appId
+    const command=input.trigger===undefined || input.trigger==='command' || input.trigger==='ask'
+    const groupRegion=sameGroup && (command || input.trigger==='quoted_reply' && input.reference)
       ? this.regions?.get(input.conversationId) : undefined
     return Object.freeze({natural_query:group?.natural_query??'model',
       ...(groupRegion ? {group_region:groupRegion} : {}),
-      haneoka_unpublished:group?.haneoka_unpublished===true && input.instanceId===this.identity?.instanceId
-        && input.appId===this.identity?.appId && (input.trigger===undefined || input.trigger==='command' || input.trigger==='ask'),
+      haneoka_unpublished:sameGroup && command && group.haneoka_unpublished===true,
       epoch:this.epoch,global_revision:this.revision,group_revision:this.groups.snapshot().revision})
   }
 }

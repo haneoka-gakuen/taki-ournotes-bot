@@ -114,6 +114,26 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([p['kind'] for p in plan['parts']], ['text'])
             draw.assert_not_called()
 
+    async def test_bad_lookup_returns_control_to_the_agent_without_drawing(self):
+        bodies = self.capture_native_bodies()
+        cases = (
+            ('哪张四星成员卡适合上场', self.call('member_card_search', rarity=3, show_image=True)),
+            ('推荐一张四星留影', self.call('support_card_search', rarity=3, show_image=True)),
+            ('前百大概多少分', self.call('event_cutoff', show_image=True)),
+            ('HARD 和 EXPERT 差别大吗', self.call('chart_get', query='迷星叫', difficulty='HARD', show_image=True)),
+        )
+        with patch('ournotes_bot.application.chat_agent.render_prepared') as draw:
+            for seq, (question, call) in enumerate(cases, 1):
+                with self.subTest(question=question):
+                    self.client.request.side_effect = [self.result(calls=(call,)), self.result('能再说具体一点吗？')]
+                    plan, attempts = await self.prepare_native('/聊 '+question, seq=seq)
+                    self.acknowledge(plan)
+                    self.assertEqual(len(attempts), 2, plan['parts'])
+                    output = json.loads(next(m['content'] for m in reversed(bodies[-1]['messages']) if m['role']=='tool'))
+                    self.assertIn(output['status'], ('invalid_argument','query_difficulty_ambiguous'))
+                    self.assertEqual(plan['parts'][0]['text'], '能再说具体一点吗？')
+            draw.assert_not_called()
+
     async def test_render_failure_keeps_one_text_and_one_round_of_tools(self):
         with patch('ournotes_bot.application.chat_agent.render_prepared', side_effect=OSError) as draw:
             self.client.request.side_effect = [self.result(calls=(self.call(),)), self.result('这首是迷星叫。')]
@@ -225,6 +245,24 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(attempts), count, plan['parts'][0])
                 self.assertEqual([call.args[0] for call in read.call_args_list], [server] if server else [])
                 self.assertEqual(plan['parts'][0]['business_status'],'success')
+
+    async def test_new_board_question_in_reply_uses_the_asking_groups_default(self):
+        source = self.repo.event_cutoffs
+        self.client.request.return_value = self.result('已收到。')
+        previous, _ = await self.prepare_native('/聊 今天打歌了')
+        self.acknowledge(previous)
+        for seq, (question, expected) in enumerate((
+                ('/查 活动榜线T37多少分', 'kr'), ('/聊 港服活动榜线T37多少分', 'tw')), 2):
+            raw = self.request('board'+str(seq), seq)
+            raw.update(trigger='quoted_reply', reference=dict(message_id='native1', adapter_profile_version='fixture'))
+            raw['policy'].update(group_region='kr', haneoka_unpublished=True)
+            self.client.request.side_effect = [self.result(calls=(self.call('event_cutoff', show_image=False),)),
+                                               self.result('查到了。')]
+            with patch.object(self, 'request', return_value=raw), patch.object(source, 'event', wraps=source.event) as read:
+                plan, _ = await self.prepare_native(question, seq=seq)
+                self.assertIsNone(self.backend.works[plan['delivery_id']].request.catalog_grant)
+                self.acknowledge(plan)
+                self.assertEqual([c.args[0] for c in read.call_args_list], [expected])
 
     async def test_region_calendar_uses_local_day_and_never_inherits_other_servers_dates(self):
         from datetime import datetime, timezone

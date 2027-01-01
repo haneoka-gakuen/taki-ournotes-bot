@@ -29,10 +29,16 @@ REGIONS = {
 }
 REGION_ALIASES = {
     'jp': 'jp', '日服': 'jp', 'kr': 'kr', '韩服': 'kr', '韓服': 'kr',
+    '韩国服': 'kr', '韓國服': 'kr', '韩國服': 'kr', '韓国服': 'kr',
     'en': 'en', '英服': 'en', 'tw': 'tw', 'hk': 'tw', 'intl': 'tw',
     '港服': 'tw', '港澳台服': 'tw', '港澳臺服': 'tw', '国服': 'tw', '國服': 'tw',
     '台服': 'tw', '臺服': 'tw', '国际服': 'tw', '國際服': 'tw',
 }
+# Match whole names before the 国服 / 國服 suffix. Unsupported selectors
+# stay visible to callers but never resolve to an operating server.
+_UNSUPPORTED_REGIONS = ('美服', '欧服', '歐服',
+                        *(name + suffix for name in '美英法德泰俄' for suffix in ('国服', '國服')))
+REGION_TERMS = tuple(sorted((*REGION_ALIASES, *_UNSUPPORTED_REGIONS), key=len, reverse=True))
 CURRENT_REGION = ContextVar('taki_ranking_default', default=REGIONS['jp'])
 RANKING_HEADS = frozenset({'查榜线', '榜线', '查榜線', '榜線', '查激奏舞台', '查激奏榜线', '查竞技场'})
 REGION_USAGE = '请用 /主服务器 日服、港澳台服、韩服或英服，或用 /主服务器 重置。'
@@ -49,7 +55,7 @@ def catalog_arguments(command: str) -> tuple[Region, str]:
         alias = re.sub(r'^(?:server|服务器|伺服器)[=:]', '', token)
         code = REGION_ALIASES.get(alias)
         if not code:
-            if alias != token:
+            if alias != token or alias in _UNSUPPORTED_REGIONS:
                 raise ValueError('本次查询可指定日服、港澳台服、韩服或英服。')
             break
         if chosen and chosen != code:
@@ -89,7 +95,7 @@ _ARGUMENT = re.compile(r'(?:活动ID|活动名称|活动名稱|活动|活動ID|�
 # Adjacent selectors are valid in a ranking command. Do not break English band
 # names or split a title such as 活动="日服 11月" into another region and date.
 _RANK_REGION = re.compile(
-    r'(?<![a-z])(?:' + '|'.join(sorted(REGION_ALIASES, key=len, reverse=True)) +
+    r'(?<![a-z])(?:' + '|'.join(map(re.escape, REGION_TERMS)) +
     r')(?=$|[^a-z]|t\d|id\d)', re.I)
 
 

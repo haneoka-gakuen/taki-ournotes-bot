@@ -194,6 +194,8 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
         source = self.repo.event_cutoffs
         cases = (
             ('/查 活动榜线T37多少分', 'tw', 2),
+            ('/问 韩国服活动榜线T37多少分', 'kr', 2),
+            ('/查榜线韓國服T37', 'kr', 0),
             ('/主服务器 韩服', None, 0),
             ('/查 活动榜线T37多少分', 'kr', 2),
             ('/查榜线 T37', 'kr', 0),
@@ -243,6 +245,7 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
         cases = (
             ('/查 活动什么时候结束', '港澳台服《合成港服》2027-01-01 00:30:00（UTC+8）结束'),
             ('/查 韩服，活动什么时候结束', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束'),
+            ('/问 韩国服活动什么时候结束', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束'),
             ('/查 我想问韩服，活动什么时候结束', '韩服《合成kr》2027-01-01 01:30:00（UTC+9）结束'),
             ('/问 EN，活动什么时候结束', '英服《合成en》2026-12-31 16:30:00（UTC）结束'),
             ('/问 日服，活动什么时候结束', '日服《合成日服》2027-01-01 01:30:00（UTC+9）结束'),
@@ -270,7 +273,7 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
                         self.assertIn(expected, plan['parts'][0]['text'])
                     else:
                         self.assertEqual(plan['parts'][0]['text'], expected)
-            self.assertEqual([call.args[0] for call in read.call_args_list], ['kr', 'kr', 'en', 'kr', 'kr', 'en', 'kr', 'kr', 'en'])
+            self.assertEqual([call.args[0] for call in read.call_args_list], ['kr', 'kr', 'kr', 'en', 'kr', 'kr', 'en', 'kr', 'kr', 'en'])
             read.side_effect = SourceError('not_found')
             plan, attempts = await self.prepare_native('/问 韩服活动什么时候结束', seq=seq+1)
             self.acknowledge(plan)
@@ -278,6 +281,28 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(read.call_args.args[0], 'kr')
             self.assertEqual(plan['parts'][0]['business_status'], 'source_unavailable')
             self.assertNotIn('合成', plan['parts'][0]['text'])
+
+    async def test_unsupported_country_names_never_borrow_the_group_catalog_or_board(self):
+        self.catalog_editions()
+        cases = (
+            ('/问 美国服活动什么时候结束', 'source_unavailable'),
+            ('/查活动 美國服 当前', 'invalid_arguments'),
+            ('/查卡池英国服当前', 'invalid_arguments'),
+            ('/查榜线法国服T37', 'invalid_arguments'),
+        )
+        with patch.object(self.repo.event_cutoffs, 'event') as read:
+            for seq, (question, status) in enumerate(cases, 1):
+                raw = self.request('country'+str(seq), seq)
+                raw['policy']['group_region'] = 'tw'
+                with self.subTest(question=question), patch.object(self, 'request', return_value=raw):
+                    plan, attempts = await self.prepare_native(question, seq=seq)
+                    self.acknowledge(plan)
+                    self.assertEqual(attempts, [])
+                    part, = plan['parts']
+                    self.assertEqual(part['kind'], 'text')
+                    self.assertEqual(part['business_status'], status)
+                    read.assert_not_called()
+                    self.repo.for_query_region.assert_not_called()
 
     async def test_region_calendar_missing_in_each_default_scope_never_borrows_another_region(self):
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
@@ -354,6 +379,10 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
             ('/查 这期卡池有哪些', 'jp', '当前', False),
             ('/查 这期卡池有哪些', 'tw', '当前', True),
             ('/查卡池 当前', 'tw', None, True),
+            ('/查卡池韓國服当前', 'kr', None, True),
+            ('/问 韩国服卡池 201 详情', 'kr', '201', True),
+            ('/问 韩國服这期卡池有哪些', 'kr', '当前', False),
+            ('/问 国服这期卡池有哪些', 'tw', '当前', False),
             ('/主服务器 韩服', None, None, False),
             ('/问 这期卡池有哪些', 'kr', '当前', True),
             ('/问 这期卡池有哪些', 'kr', '当前', False),

@@ -30,7 +30,7 @@ from .domain.watch_records import WatchAnswer
 from .query.contracts.info import InfoAnswer
 from .bot_info import INTRO
 from .domain.command_help import GUIDES, HELP_TEXTS, Guide
-from .domain.regions import CURRENT_REGION, RANKING_HEADS, REGION_ALIASES, preference_argument, ranking_arguments
+from .domain.regions import CURRENT_REGION, RANKING_HEADS, REGION_TERMS, preference_argument, ranking_arguments
 from .domain.query_dates import DATE_HINT
 
 
@@ -357,7 +357,7 @@ def _info_argument(text: str, head: str) -> bool:
 
 def _regional_argument(word: str, head: str) -> str:
     folded = unicodedata.normalize('NFKC', word).casefold()
-    for region in REGION_ALIASES:
+    for region in REGION_TERMS:
         if folded.startswith(region) and len(folded) > len(region) and _info_argument(folded[len(region):], head):
             return word[:len(region)] + ' ' + word[len(region):]
     return word
@@ -373,7 +373,7 @@ def split_joined_info_head(head: str) -> tuple[str, str] | None:
                 return name, term
             regional = _regional_argument(term, name)
             folded = unicodedata.normalize('NFKC', term).casefold()
-            if regional != term or folded in REGION_ALIASES or _info_argument(folded, name):
+            if regional != term or folded in REGION_TERMS or _info_argument(folded, name):
                 return name, regional
     return None
 
@@ -382,7 +382,7 @@ _JOINED_RANKING = re.compile(
     r'^(查激奏榜线|查榜线|查榜線|榜线|榜線)(?=\S)'
     r'(?=[tT]?\d|id\d|查[岗崗]|第\d+[期季]|总榜|總榜|单曲|單曲|榜单|(?:单档|多档|走势|档线走势|赛季|[sS]\d+|上上?期|上上?季|历史)(?=$|[tT\d=])|'
     r'(?:上|本|这|下|今|去|昨|明|前|后)(?:个)?[年天月日周季]|[qQ][1-4]|'
-    + '|'.join(sorted(REGION_ALIASES, key=len, reverse=True)) + r')', re.I)
+    + '|'.join(map(re.escape, REGION_TERMS)) + r')', re.I)
 
 
 def _split_info_input(text: str) -> str:

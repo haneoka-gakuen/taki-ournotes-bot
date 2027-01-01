@@ -2013,6 +2013,12 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
         defaults=dict(server='jp',version=None,date=None)
         cases=[('韩服规则',{},'knowledge_server_unsupported'),
                ('韓服规则',{},'knowledge_server_unsupported'),
+               ('韩国服规则',{},'knowledge_server_unsupported'),
+               ('韓國服公告',{},'knowledge_server_unsupported'),
+               ('美国服公告',{},'knowledge_server_unsupported'),
+               ('英国服规则',{},'knowledge_server_unsupported'),
+               ('国服规则',{},'knowledge_server_unsupported'),
+               ('國服公告',{},'knowledge_server_unsupported'),
                ('英服规则',{},'knowledge_server_unsupported'),
                ('TW规则',{},'knowledge_server_unsupported'),
                ('港服规则',{},'knowledge_server_unsupported'),
@@ -2104,6 +2110,7 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('event','tw 当前','国际服这期活动详情','/查活动 国际服 当前'),
             ('event','intl 当前','港澳台服这期活动详情','/查活动 港澳台服 当前'),
             ('event','en 当前','英服这期活动详情','/查活动 英服 当前'),
+            ('event','kr 当前','韩国服这期活动详情','/查活动 韩国服 当前'),
             ('event','历史','历史活动有哪些','/查活动 历史'),
             ('gacha','当前','本期卡池啥时候结束','/查卡池 当前'),
             ('gacha','当前','本期卡池什么时候结束呢','/查卡池 当前'),
@@ -2132,7 +2139,8 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('event','en 当前','国际服当前活动什么时候开始'),
             ('event','国际服 当前','英服这期活动详情'),
             ('event','当前','这期活动和下期活动有什么不同'),
-            ('gacha','201','韩国服卡池 201 详情'),
+            ('gacha','201','英国服卡池 201 详情'),
+            ('gacha','tw 当前','韩国服这期卡池有哪些'),
             ('event','8','美國服活动 8 详情'),
             ('gacha','jp 当前','国际服本期卡池什么时候结束'),
             ('gacha','当前','日服和国际服的本期卡池什么时候结束'),
@@ -2707,6 +2715,25 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(attempts)
         self.assertIn('造型', plan['parts'][0]['text'])
         self.repo.song_metrics.current.assert_not_called()
+
+    async def test_operating_region_aliases_cannot_authorize_notice_reads(self):
+        from datetime import datetime, timezone
+        from ournotes_bot.domain.model_calls import ToolCall
+        with patch('ournotes_bot.application.site_lookup.Notices.read') as read:
+            for seq, (name, edition) in enumerate((
+                ('国服','jp'), ('國服','jp'), ('国服','intl'), ('英国服','jp'), ('韩国服','intl'), ('EN','jp'),
+            ), 1):
+                with self.subTest(name=name):
+                    read.reset_mock()
+                    read.return_value = dict(source='Haneoka', server=edition, rows=[],
+                        language='ja' if edition == 'jp' else 'en', observed_at=datetime.now(timezone.utc).isoformat())
+                    call = ToolCall('n','site_search',json.dumps(dict(resource='notices',server=edition,query='')))
+                    self.client.request.side_effect = [self.result(calls=(call,)), self.result('没有该服公告。')]
+                    plan, attempts = await self.prepare_native('/问 去站内查'+name+'公告', seq=seq)
+                    self.event(plan, 'intent')
+                    self.event(plan, 'ack')
+                    self.assertTrue(attempts)
+                    read.assert_not_called()
 
     async def test_named_quoted_notice_deadline_reads_body_before_reply(self):
         from datetime import datetime, timezone
@@ -3306,6 +3333,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             ('请问 JP, KR, EN, TW 活动什么时候结束', ('日服', '韩服', '英服', '港澳台服')),
             ('日服，韩服，活动到几点', ('日服', '韩服')),
             ('TW, 港服, 韩服活动什么时候结束', ('港澳台服', '韩服')),
+            ('请问国服，韓国服，英服活动几点结束', ('港澳台服', '韩服', '英服')),
+            ('韩国服，韩國服，韓國服活动几点结束', ('韩服',)),
+            ('美国服，英国服活动几点结束', ('美国服', '英国服')),
         ):
             with self.subTest(question=question):
                 intent = activity_time_intent(question)

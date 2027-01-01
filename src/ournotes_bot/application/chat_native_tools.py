@@ -12,7 +12,7 @@ from ..data import SongRepository, normalize
 from ..domain.model_calls import ModelError, require
 from ..domain.meta_query import MetaError, MetaQuerySpec
 from ..domain.knowledge import KnowledgeScope
-from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGIONS, Region
+from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGION_TERMS, REGIONS, Region
 from ..sources.json_validation import decode_json
 from ..structured_query import QuerySpec, QueryResult, answer_for, resolve_query
 from ..commands import resolve_command, handle_command
@@ -163,14 +163,17 @@ def validate_call(call,registry=None):
 _SCOPE_DATE = re.compile(r'(?<!\d)\d{4}\s*(?:[-/]\s*\d+\s*[-/]\s*\d+|年\s*\d+\s*月\s*\d+\s*[日号號])')
 # Use the command aliases for catalog scope. ASCII selectors may touch CJK
 # characters, but an "en" within a song title such as "Encore" is not a selector.
-# Match unsupported names whole. In particular, 韩国服 is not the 国服 alias.
 _CATALOG_REGION = re.compile('|'.join(
     rf'(?<![a-z]){re.escape(alias)}(?![a-z])' if alias.isascii() else re.escape(alias)
-    for alias in REGION_ALIASES
-) + r'|[韩韓美英][国國]服|美服|欧服|歐服', re.I)
+    for alias in REGION_TERMS
+), re.I)
 _JP_SERVER = r'(?:日服|(?a:\bjp\b))'
 _INTL_SERVER = r'(?:国际服|國際服|台服|臺服|(?a:\bintl\b))'
-_OTHER_SERVER = r'(?:港服|韩服|韓服|英服|美服|欧服|歐服|(?a:\b(?:tw|hk|kr|en)\b))'
+# 国服 selects the TW operating catalog, but does not authorize a notice or rule edition.
+_OTHER_SERVER = r'(?:港服|[国國]服|(?a:\b(?:tw|hk|kr|en)\b)|' + '|'.join(
+    re.escape(name) for name in REGION_TERMS
+    if not name.isascii() and REGION_ALIASES.get(name) in ('kr', 'en', None)
+) + ')'
 _SERVER_TERM = rf'(?:{_JP_SERVER}|{_INTL_SERVER}|{_OTHER_SERVER})'
 _ASK_TARGET = r'(?:(?:我|本人)?(?:(?:问|指|说)的是|(?:想|要)问)|(?:我|本人)问)'
 _QUERY_TARGET = re.compile(rf'{_ASK_TARGET}\s*(?P<region>{_SERVER_TERM})', re.I)

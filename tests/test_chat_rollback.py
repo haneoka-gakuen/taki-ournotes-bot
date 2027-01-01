@@ -51,6 +51,17 @@ class ChatRollbackTests(unittest.TestCase):
             check(self.root)
         self.assertFalse(self.chat_path.exists())
 
+    def test_closed_wal_pair_never_creates_sidecars(self):
+        for path in (self.chat_path, self.ledger_path):
+            self.change(path, 'PRAGMA journal_mode=WAL')
+        before = {f: f.read_bytes() for f in self.root.iterdir()}
+        check(self.root)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.root.iterdir()})
+        check(self.root)
+        Path(str(self.chat_path) + '-wal').touch()
+        with self.assertRaisesRegex(ValueError, 'need_closed_databases'):
+            check(self.root)
+
     def test_rejects_old_split_key_and_unapplied_revocation(self):
         self.change(self.chat_path, "UPDATE chat_projection_history SET part='0'")
         with self.assertRaisesRegex(ValueError, 'inconsistent_history'):

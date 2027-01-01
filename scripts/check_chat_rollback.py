@@ -9,9 +9,9 @@ def check(state_dir: Path) -> None:
     """Read only the pair of databases. Never repair, replay or print message data."""
     def database(name):
         path = (state_dir / name).resolve(strict=True)
-        if not path.is_file() or any(Path(str(path) + suffix).exists() for suffix in ('-journal', '-wal')):
+        if not path.is_file() or any(Path(str(path) + suffix).exists() for suffix in ('-journal', '-wal', '-shm')):
             raise ValueError('need_closed_databases')
-        return path.as_uri() + '?mode=ro'
+        return path.as_uri() + '?mode=ro&immutable=1'
 
     with closing(sqlite3.connect(database('deliveries-v1.sqlite3'), uri=True, timeout=0)) as db:
         db.execute('ATTACH DATABASE ? AS chat', (database('chat-v1.sqlite3'),))

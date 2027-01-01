@@ -133,8 +133,8 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.event(fallback, 'ack')['duplicate'])
         self.assertEqual(self.backend.ledger.projection_rows(plan['delivery_id'])[0]['state'], 'done')
         store = self.backend.model_runtime.agent.store
-        self.assertIsNotNone(store.projected(plan['delivery_id'], '0'))
-        self.assertIsNone(store.final_candidate(plan['delivery_id'], '0'))
+        self.assertIsNotNone(store.projected(plan['delivery_id'], '0:f'))
+        self.assertIsNone(store.final_candidate(plan['delivery_id'], '0:f'))
         self.assertEqual(self.backend.ledger.db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     async def test_denied_model_permission_cannot_query_or_draw(self):

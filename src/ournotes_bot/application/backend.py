@@ -962,7 +962,7 @@ class Backend:
             projection=None
             if self.model_runtime and self.model_runtime.agent:
                 self.model_runtime.agent.audit(self.model_runtime.agent.recovery.recover,delivery)
-                projection=next((p for p in self.ledger.projection_rows(delivery) if p['wire_id']==part_id),None)
+                projection=next((p for p in self.ledger.projection_rows(delivery) if p['part']==part_id),None)
             service_ack_ok=False
             if changed and payload['result']=='success' and self.model_runtime and self.model_runtime.agent:
                 service_ack_ok=self.model_runtime.agent.audit(self.model_runtime.agent.store.service_ack,delivery)
@@ -1069,10 +1069,14 @@ class Backend:
                     and work.prepared[part['position']].image is not None, 'fallback_transition', 409)
             if part['mode'] == 'primary': self.ledger.fallback(delivery, part_id)
             return self.snapshot(row, payload['gateway_epoch'])
-        projection=next((p for p in self.ledger.projection_rows(delivery) if p['wire_id']==part_id),None)
+        projection=next((p for p in self.ledger.projection_rows(delivery) if p['part']==part_id),None)
         if projection is not None:
             store=self.model_runtime.agent.store
-            candidate=store.final_candidate(delivery,projection['part'])
+            # The receipt and the staged text must have the same durable key
+            # before *either* version of the backend can see a successful ACK.
+            if part['mode']=='fallback' and part['attempt'] is None:
+                store.bind_fallbacks((projection,))
+            candidate=store.final_candidate(delivery,part_id)
             require(projection['state']=='candidate' and candidate is not None
                     and candidate['digest']==projection['digest'] and candidate['expires']>store.clock()
                     and store.candidate_matches(candidate),

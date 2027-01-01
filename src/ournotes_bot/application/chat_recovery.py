@@ -18,6 +18,9 @@ class ChatRecovery:
         self.store=agent.store
         self.runtime=agent.runtime
         self.ledger=self.runtime.backend.ledger
+        # Repair split keys left by earlier image fallbacks before checking
+        # receipts or opening a history read. A conflict must stop startup.
+        self.store.bind_fallbacks(self.ledger.projection_rows(None))
 
     def stage(self,work):
         # Old readers cannot revoke derivatives of an original with no verified timestamp.

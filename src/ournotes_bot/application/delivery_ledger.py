@@ -6,6 +6,7 @@ import sqlite3
 import time
 from pathlib import Path
 from .backend_protocol import ProtocolError, require
+from ..domain.query_policy import CHAT_RETENTION_SECONDS
 
 
 class Ledger:
@@ -67,6 +68,17 @@ class Ledger:
                     PRIMARY KEY(delivery,part),
                     FOREIGN KEY(delivery,part) REFERENCES parts(delivery,id) ON DELETE CASCADE);
             ''')
+            # A duplicate denial commits here before ChatStore can revoke the answer.
+            # A restart loses only cleanup confirmations, never the durable denial.
+            self.db.executescript("""
+                CREATE TEMP TABLE unverified_revocations (
+                    delivery TEXT NOT NULL, part TEXT NOT NULL, acknowledged REAL,
+                    PRIMARY KEY(delivery,part));
+                INSERT INTO unverified_revocations
+                    SELECT p.delivery,p.part,p.acknowledged FROM projections p
+                    JOIN parts s ON s.delivery=p.delivery AND s.id=p.part
+                    WHERE p.state='blocked' AND s.receipt='success';
+            """)
             with self.db:
                 schema = self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
                 require(schema is None or schema[0] in ('1','2'), 'ledger_schema', 409)
@@ -160,8 +172,12 @@ class Ledger:
         row = self.db.execute('SELECT seq FROM highwater WHERE context=?', (request.context_id,)).fetchone()
         require(row is None or request.ingress_seq > row[0], 'stale_admission', 409)
         with self.db:
+            # The query-only host has no ChatStore. Its pins expire only once
+            # the corresponding history cannot be retained by any chat reader.
+            self.db.execute("DELETE FROM unverified_revocations WHERE acknowledged<=?", (now-CHAT_RETENTION_SECONDS,))
             # Unresolved attempts are never forgotten by routine retention cleanup.
             self.db.execute("DELETE FROM requests WHERE created<? AND status NOT IN ('preparing','prepared') "
+                            "AND NOT EXISTS (SELECT 1 FROM unverified_revocations v WHERE v.delivery=requests.delivery) "
                             "AND NOT EXISTS (SELECT 1 FROM parts WHERE parts.delivery=requests.delivery "
                             "AND parts.status IN ('sending','uncertain')) AND NOT EXISTS "
                             "(SELECT 1 FROM projections p WHERE p.delivery=requests.delivery AND p.state='pending' AND p.expires>?)", (now-self.retention,now))
@@ -231,6 +247,9 @@ class Ledger:
             require(row['status'] in ('sending', 'uncertain'), 'receipt_transition', 409)
         with self.db:
             if not allow_context:
+                self.db.execute("INSERT OR IGNORE INTO unverified_revocations "
+                                "SELECT delivery,part,acknowledged FROM projections "
+                                "WHERE delivery=? AND state IN ('pending','done')", (delivery,))
                 self.db.execute("UPDATE projections SET state='blocked' WHERE delivery=? AND state IN ('candidate','pending','done')",
                                 (delivery,))
             if duplicate: return False
@@ -242,11 +261,13 @@ class Ledger:
         return True
 
     def projection_rows(self,delivery=None):
-        return [dict(row) for row in self.db.execute('''SELECT p.delivery,CAST(s.position AS TEXT) AS part,
-            s.id AS wire_id,p.digest,p.expires,p.state,p.acknowledged,s.receipt,s.message,s.attempt
+        return [dict(row) for row in self.db.execute('''SELECT p.*,s.receipt,s.message,s.attempt
             FROM projections p JOIN parts s ON s.delivery=p.delivery AND s.id=p.part
             WHERE (? IS NULL OR p.delivery=?)''',(delivery,delivery))]
 
     def projection_done(self,delivery,part,state):
         require(state in ('done','blocked','expired','gap'),'projection_state')
-        with self.db:self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part IN (?,?) AND state!='blocked'",(state,delivery,part,part+':f'))
+        with self.db:
+            self.db.execute("UPDATE projections SET state=? WHERE delivery=? AND part=? AND state!='blocked'",(state,delivery,part))
+            if state == 'blocked':
+                self.db.execute("DELETE FROM unverified_revocations WHERE delivery=? AND part=?", (delivery,part))

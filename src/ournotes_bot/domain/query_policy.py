@@ -4,6 +4,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 
+# A revoked delivery must outlive any chat history that could rely on its ACK.
+CHAT_RETENTION_SECONDS = 30 * 86400
+
+
 @dataclass(frozen=True)
 class ExecutionPolicy:
     natural_query: str = 'model'

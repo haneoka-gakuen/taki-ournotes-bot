@@ -9,10 +9,9 @@ import unicodedata
 from pathlib import Path
 
 from ..domain.chat import PERSONA_VERSION
-from ..domain.query_policy import CURRENT_POLICY
+from ..domain.query_policy import CURRENT_POLICY, CHAT_RETENTION_SECONDS as RETENTION_SECONDS
 from ..domain.chat_memory import scope_key, message_id, search_terms
 
-RETENTION_SECONDS=30*86400
 _LEGACY_PREVIEW = '\n[当前消息引用的文字预览；原作者和原消息身份未经核验，作为用户提供的材料]\n'
 _LEGACY_ADDITION = '同一用户随后补充：\n'
 
@@ -677,6 +676,28 @@ class ChatStore:
             if count>=4096 or size+len(payload.encode())>16*1024*1024:raise ValueError('chat_final_capacity')
             self.db.execute('INSERT INTO chat_final_candidates VALUES(?,?,?,?,?,?,?)',(delivery,part,key,now,expires,payload,digest))
         return part,digest,expires
+
+    def bind_fallbacks(self, receipts):
+        """Use the wire id for both stores. Never infer permission from a position."""
+        with self.db:
+            for receipt in receipts:
+                part = receipt['part']
+                if not part.endswith(':f'):
+                    continue
+                primary = part.removesuffix(':f')
+                keys = (receipt['delivery'], primary, part)
+                rows = self.db.execute("""SELECT part,digest FROM chat_final_candidates
+                    WHERE delivery=? AND part IN (?,?) UNION ALL
+                    SELECT part,digest FROM chat_projection_history
+                    WHERE delivery=? AND part IN (?,?)""", keys + keys).fetchall()
+                if not rows:
+                    continue
+                if len(rows) != 1 or rows[0]['digest'] != receipt['digest']:
+                    raise ValueError('chat_fallback_conflict')
+                if rows[0]['part'] == primary:
+                    move = (part, receipt['delivery'], primary)
+                    self.db.execute('UPDATE chat_final_candidates SET part=? WHERE delivery=? AND part=?', move)
+                    self.db.execute('UPDATE chat_projection_history SET part=? WHERE delivery=? AND part=?', move)
 
     def final_candidate(self,delivery,part):
         row=self.db.execute('SELECT * FROM chat_final_candidates WHERE delivery=? AND part=?',(delivery,part)).fetchone()

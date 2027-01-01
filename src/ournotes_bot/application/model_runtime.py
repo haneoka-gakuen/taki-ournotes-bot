@@ -154,6 +154,7 @@ ERRORS={
     'image_not_available':'这张图片当前无法读取，请重新发送原图。',
     'image_too_large':'原图每张最多 12 MiB、2500 万像素，长边最多 16384 像素。每轮最多下载 24 MiB，请压缩或分开发送。',
     'image_count_exceeded':'每次最多能看 3 张图片，引用图也算在内。请分开发送。',
+    'image_identity_mismatch':'引用图片和原消息不一致，我没能看到这张图片。请重新发送原图。',
     'image_invalid_content':'我没能读到完整的图片，请重新发送原图。',
     'image_type_mismatch':'图片格式与附件信息不符，请转成 PNG 或 JPEG 再发一次。',
     'image_metadata_mismatch':'图片尺寸或大小与附件信息不符，请重新发送原图。',
@@ -465,9 +466,8 @@ class ModelRuntime:
 
     async def prepare_chat(self,work,question):
         try:
-            if work.request.image_issue:
-                return failure({'too_large':'image_too_large', 'too_many':'image_count_exceeded',
-                                'unsupported':'image_unsupported_type'}[work.request.image_issue])
+            if work.request.image_issue or work.chat_addition_image_error:
+                return failure(work.request.image_error or work.chat_addition_image_error)
             require(bool(question or work.request.attachments or work.request.quoted_text
                          or work.request.quote_hint or work.missing_anchor),'invalid_argument')
             question=question or ('[图片]' if work.request.attachments else '[引用消息]')

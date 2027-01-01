@@ -6526,7 +6526,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         raw=self.request('quote-digest',1)
         legacy=Request.parse(raw,'fixture','app',self.now)
         old_shape={k:v for k,v in asdict(legacy).items()
-                   if k not in ('gateway_epoch','ingress_seq','quote_hint','quoted_attachments','image_issue')}
+                   if k not in ('gateway_epoch','ingress_seq','quote_hint','quoted_attachments','image_issue','refresh_attachments')}
         old_shape['policy'] = raw['policy']
         self.assertEqual(legacy.content_digest,digest(old_shape))
         image=Request.parse({**raw,'quote_hint':'image'},'fixture','app',self.now)
@@ -14682,6 +14682,41 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['parts'][0]['business_status'],'image_capability_unverified')
         self.client.request.assert_not_awaited()
 
+    async def test_rejected_supplement_only_fails_same_speaker_open_turn(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        self.backend.model_runtime.capabilities.proactive=Mock(return_value=True)
+        self.attachments=[]
+        proactive=self.backend.model_runtime.agent.proactive
+        def issue(seq):
+            raw=dict(self.request('bad-image'+str(seq),seq),body='',trigger='observation',image_issue='too_large')
+            return Request.parse(raw,'fixture','app',self.now)
+        self.assertFalse(proactive.observe(issue(1)))
+        self.assertFalse(self.backend.works)
+        task=asyncio.create_task(self.prepare_native('/聊 看看',seq=2))
+        await asyncio.sleep(.02)
+        work=next(iter(self.backend.works.values()))
+        self.current_user='u2'
+        self.assertFalse(proactive.observe(issue(3)))
+        self.current_user='u1'
+        self.assertFalse(proactive.observe(replace(issue(4),gateway_epoch='other')))
+        self.assertFalse(proactive.observe(replace(issue(5),conversation_id='other')))
+        self.assertFalse(proactive.observe(issue(1)))
+        self.assertIsNone(work.chat_addition_image_error)
+        self.assertEqual(proactive.gateway_observation(issue(6))[:2],(False,0))
+        self.assertEqual(proactive.gateway_observation(issue(6))[:2],(False,0))
+        plan,attempts=await task
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'image_too_large')
+        self.assertIn('12 MiB', plan['parts'][0]['text'])
+        self.assertFalse(work.chat_additions)
+        self.event(plan,'intent');self.event(plan,'ack')
+        self.assertFalse(proactive.observe(issue(7)))
+        self.client.request.assert_not_awaited()
+        self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+        for change in ({'body':'开个新话题'}, {'quote_hint':'image'}, {'quoted_text':'预览'}):
+            raw=dict(self.request('invalid-bad',8),body='',trigger='observation',image_issue='too_large')
+            with self.assertRaises(ProtocolError): Request.parse({**raw,**change},'fixture','app',self.now)
+
     async def test_invalid_supplement_image_fails_without_silent_text_reply(self):
         from ournotes_bot.application.backend_protocol import Request
         self.backend.model_runtime.capabilities.proactive=Mock(return_value=True)
@@ -14744,6 +14779,73 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         store=self.backend.model_runtime.agent.store
         self.assertFalse(any(row['role']=='assistant' for row in store.recent(Request_scope())))
         self.assertFalse(any('已撤权图片产生的私密正文' in row[0] for row in store.db.execute('SELECT data FROM events')))
+
+    async def test_qq_refreshed_quote_keeps_original_image_identity_and_lifetime(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        from ournotes_bot.domain.chat_images import parse_attachments
+        agent=self.backend.model_runtime.agent
+        self.backend.reference_profiles=frozenset({'qq-msg-idx-v1'})
+        scope=json.dumps(Request_scope(),sort_keys=True,separators=(',',':'))
+        stamp=int(self.now*1000)-1000
+        old=dict(self.attachments[0],url='https://multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old',width=1000)
+        new=dict(old,id='quote-local',url=old['url'].replace('old','new'))
+        agent.images.remember(scope,'original','u2',stamp,parse_attachments([old]))
+        self.attachments=[]
+        self.reference=dict(message_id='original',adapter_profile_version='qq-msg-idx-v1')
+        self.client.request.return_value=self.result('蓝色。')
+        bodies=self.capture_native_bodies()
+        for seq in (1,2):
+            raw=dict(self.request('native'+str(seq),seq),quote_hint='image',refresh_attachments=[new])
+            with patch.object(self,'request',return_value=raw):
+                plan,attempts=await self.prepare_native('/聊 这张图是什么？',seq=seq)
+            self.assertEqual(plan['parts'][0]['business_status'],'success')
+            self.assertEqual(len(attempts),1)
+            self.event(plan,'intent');self.event(plan,'ack')
+        agent.image_loader.load_many.assert_awaited_once()
+        fetched=agent.image_loader.load_many.await_args
+        self.assertEqual(fetched.args[0],parse_attachments([dict(old,url=new['url'])]))
+        self.assertEqual(fetched.kwargs['timestamp_ms'],stamp)
+        ref=agent.images.get(scope,'original')
+        self.assertEqual((ref.speaker_id,ref.timestamp_ms,ref.attachments,ref.images),
+                         ('u2',stamp,parse_attachments([old]),(self.image,)))
+        visual=next(item for item in bodies[0]['input'] if isinstance(item.get('content'),list))
+        self.assertEqual(json.loads(visual['content'][0]['text'])['image_reference'],
+                         dict(message_id='original',speaker_id='u2',timestamp_ms=stamp))
+        self.assertNotIn('rkey=',json.dumps(bodies))
+        with self.assertRaisesRegex(ProtocolError,'request_conflict'):
+            await self.backend.submit({**raw,'body':'/聊 这张图是什么？','refresh_attachments':[dict(new,url=new['url']+'2')]})
+        agent.forget(Request_scope(),['original'])
+        self.assertFalse(any(row['role']=='assistant' for row in agent.store.recent(Request_scope())))
+
+    async def test_qq_refresh_rejects_unlinked_and_conflicting_images(self):
+        from ournotes_bot.application.backend_protocol import ProtocolError
+        from ournotes_bot.domain.chat_images import parse_attachments
+        agent=self.backend.model_runtime.agent
+        profile='qq-msg-idx-v1'
+        scope=json.dumps(Request_scope(),sort_keys=True,separators=(',',':'))
+        old=dict(self.attachments[0],url='https://multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old',width=1000)
+        agent.images.remember(scope,'original','u2',int(self.now*1000)-1000,parse_attachments([old]),(self.image,))
+        self.attachments=[]
+        self.reference=dict(message_id='original',adapter_profile_version=profile)
+        new=dict(old,url=old['url'].replace('old','new'))
+        raw=dict(self.request('native1',1),quote_hint='image',refresh_attachments=[new])
+        with self.assertRaises(ProtocolError): Request.parse(raw,'fixture','app',self.now)
+        for change in ({'trigger':'command','reference':None}, {'trigger':'observation'}, {'quoted_attachments':[new]},
+                       {'quote_hint':'unknown'}, {'image_issue':'too_large'}, {'refresh_attachments':[]},
+                       {'policy':{**raw['policy'],'natural_query':'off'}}):
+            with self.assertRaises(ProtocolError):
+                Request.parse({**raw,**change},'fixture','app',self.now,reference_profiles=(profile,))
+        self.backend.reference_profiles=frozenset({profile})
+        for seq,change in enumerate(({'url':new['url'].replace('fixture','other')}, {'width':1},
+                                     {'url':new['url']+'&r%6bey=extra'}, {'content_type':'image/jpeg'}),1):
+            raw=dict(self.request('native'+str(seq),seq),quote_hint='image',refresh_attachments=[{**new,**change}])
+            with patch.object(self,'request',return_value=raw):
+                plan,attempts=await self.prepare_native('/聊 这张图是什么？',seq=seq)
+            self.assertFalse(attempts)
+            self.assertEqual(plan['parts'][0]['business_status'],'image_identity_mismatch')
+            self.event(plan,'intent');self.event(plan,'ack')
+        self.client.request.assert_not_awaited()
+        agent.image_loader.load_many.assert_not_awaited()
 
     async def referenced_observation(self):
         from ournotes_bot.domain.chat_images import parse_attachments

@@ -1294,6 +1294,8 @@ class ChatAgent:
         request=work.request;scope=self.image_scope(request);references=[]
         image_deadline=deadline-self.turn_timing(work)[1]
         quoted_id=request.reference['message_id'] if request.reference and not work.missing_anchor else None
+        if request.refresh_attachments:
+            require(quoted_id,'image_not_available')
         automatic=False
         if request.attachments:
             self.images.remember(scope,request.message_id,request.user_id,request.timestamp_ms,request.attachments)
@@ -1306,6 +1308,7 @@ class ChatAgent:
         if quoted_id:
             try:references.insert(0,self.images.get(scope,quoted_id))
             except ImageError:
+                if request.refresh_attachments:raise ModelError('image_not_available') from None
                 if not quote_preview and any('[图片附件 ' in item['content'] and
                         json.loads(item['content']).get('message_id')==request.reference['message_id'] for item in history):
                     raise ModelError('image_not_available') from None
@@ -1335,7 +1338,9 @@ class ChatAgent:
                                     'image_identity_mismatch')
                 work.private_search_ids=tuple(dict.fromkeys((*work.private_search_ids,ref.message_id,ref.speaker_id)))
                 require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
-                try:loaded=await self.load_images(work,ref.attachments,ref.timestamp_ms,image_deadline,cached=ref.images)
+                refresh=ref.message_id==quoted_id and request.refresh_attachments
+                attachments=ImageLoader.refreshed_attachments(ref.attachments,refresh) if refresh else ref.attachments
+                try:loaded=await self.load_images(work,attachments,ref.timestamp_ms,image_deadline,cached=ref.images)
                 except ImageError as exc:
                     self.proactive.trace(work,'image',automatic=automatic,loaded_images=0,status=exc.code)
                     if (exc.code=='image_not_available' and quote_preview and ref.message_id==quoted_id
@@ -1359,6 +1364,10 @@ class ChatAgent:
                     continue
                 self.runtime.check(work,deadline)
                 require(self.store.source_valid(request.scope,ref.message_id,ref.timestamp_ms),'chat_memory_deleted')
+                if refresh:
+                    current=self.images.get(scope,ref.message_id)
+                    require((current.speaker_id,current.timestamp_ms,current.attachments)==
+                            (ref.speaker_id,ref.timestamp_ms,ref.attachments),'image_identity_mismatch')
                 self.images.remember(scope,ref.message_id,ref.speaker_id,ref.timestamp_ms,ref.attachments,loaded)
                 self.proactive.trace(work,'image',automatic=automatic,loaded_images=len(loaded),status='loaded')
                 matching=[item for item in messages if item['role']=='user' and json.loads(item['content']).get('message_id')==ref.message_id]

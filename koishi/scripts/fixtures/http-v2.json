@@ -43,6 +43,8 @@
         "chat_quote_hint_v1",
         "chat_quote_images_v1",
         "chat_image_issue_v1",
+        "chat_quote_refresh_v1",
+        "chat_image_supplement_issue_v1",
         "abort_reason_v1"
       ],
       "reference_profiles": []

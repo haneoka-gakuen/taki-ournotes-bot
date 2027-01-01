@@ -1560,6 +1560,63 @@ async function main() {
       assert.equal(f.submitted.length,count)
     } finally {await f.close()}
   })
+  await run('A failed QQ supplement reports only the issue to the same pending speaker without replacing observations',async()=>{
+    const ready=wire.decodeReady(httpV2.python_to_ts.ready)
+    assert.ok(ready.features.includes('chat_image_supplement_issue_v1'))
+    const client=new BackendClient('http://127.0.0.1:8765','x'.repeat(32),identity.instanceId,'fixture-epoch',deny)
+    const issues=[], resume=deferred()
+    const f=receiverFixture({readiness:ready, async directChat(body){return body.startsWith('Taki')},
+      async chatObservation(input,seq,policy) {
+        if(input.imageIssue) issues.push({input,seq,policy})
+        return {protocol:wire.protocol,observed:true,delay_ms:30000}
+      }})
+    const big={content_type:'image/png',width:16385,url:'https://multimedia.nt.qq.com.cn/download?fileid=hidden'}
+    const bad=(id,extra={})=>f.ordinary(id,{content:'',attachments:[big],...extra})
+    const submit=f.client.submit,lookup=f.client.lookup
+    f.client.submit=async(input,seq)=>{
+      const plan=await submit(input,seq)
+      return input.messageId==='owner'?{...plan,status:'preparing',send_allowed:false,parts:[]}:plan
+    }
+    f.client.lookup=async id=>{await resume.promise;return lookup(id)}
+    let pending
+    try {
+      await f.receiver.receive(await bad('no-owner'))
+      pending=f.receiver.receive(await f.session('owner',raw=>{raw.d.content='/聊 这张图是什么？'}))
+      await until(()=>f.receiver.jobs.size===1)
+      await f.receiver.receive(await f.ordinary('watch',{author:{id:'other'}}))
+      const task=[...f.receiver.observations.values()][0]
+      assert.ok(task)
+      await f.receiver.receive(await bad('another',{author:{id:'other'}}))
+      await f.receiver.receive(await bad('elsewhere',{group_id:'another'}))
+      assert.equal(issues.length,0)
+      const data={author:{id:'fixture-user',username:'hidden-name'},content:'hidden-caption',
+        message_type:103,msg_elements:[{content:'hidden-quote'}]}
+      for (let n=0;n<2;n++) assert.equal(await f.receiver.receive(await bad('failed',data)),false)
+      assert.equal(issues.length,1)
+      const {input,seq,policy}=issues[0]
+      assert.equal(seq,task.backendSeq+1)
+      client.readiness=ready
+      const body=client.encode(input,seq,policy)
+      assert.deepEqual([body.trigger,body.body,body.image_issue],['observation','','too_large'])
+      assert.ok(!JSON.stringify(body).includes('hidden'))
+      assert.equal(f.submitted.length,1)
+      assert.equal(f.receiver.observationAlive(task),true)
+      assert.deepEqual(f.sent,[])
+      assert.throws(()=>client.encode({...input,body:'ignored'},seq,policy))
+      client.readiness={...ready,features:ready.features.filter(v=>v!=='chat_image_supplement_issue_v1')}
+      assert.throws(()=>client.encode(input,seq,policy))
+      resume.resolve();await pending
+      await f.receiver.receive(await bad('closed'))
+      assert.equal(issues.length,1)
+      const named=await bad('named',{content:'Taki 看这个'})
+      f.release('named')
+      assert.equal(await f.receiver.receive(named),true)
+      assert.equal(f.submitted.at(-1).input.trigger,'command')
+      assert.equal(f.submitted.at(-1).seq,seq)
+      assert.equal(f.receiver.groupArrivals.get(task.key).backendSeq,seq)
+      assert.deepEqual(f.sent,['named'])
+    } finally {resume.resolve();await pending;await f.close()}
+  })
   await run('missing/conflicting IDs, invalid times and oversized input rejected', async () => {
     const env = createBot()
     for (const data of [{ group_openid: 'conflict' }, { author: {} }, { author: { id: 'a', member_openid: 'b' } },
@@ -3159,7 +3216,11 @@ async function main() {
     })
     await run('QQ 103 quotes use the admitted source across group and C2C, never a substituted image',async()=>{
       const ready={...wire.decodeReady(httpV2.python_to_ts.ready),reference_profiles:['qq-msg-idx-v1']}
-      const original={content_type:'image/png',url:'//multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old'}
+      assert.ok(ready.features.includes('chat_quote_refresh_v1'))
+      const legacy={...ready,features:ready.features.filter(feature=>feature!=='chat_quote_refresh_v1')}
+      const policy={natural_query:'model',epoch:'fixture-epoch',global_revision:0,group_revision:0}
+      const client=new BackendClient('http://127.0.0.1:8765','x'.repeat(32),identity.instanceId,'fixture-epoch',deny)
+      const original={content_type:'image/png',url:'//multimedia.nt.qq.com.cn/download?fileid=fixture&rkey=old',size:100,width:32,height:16}
       const renewed={...original,url:original.url.replace('old','new')}
       const quote=(attachments,msg_idx='index')=>({message_type:103,msg_elements:[{msg_idx,content:'',attachments}]})
       for(const kind of ['group','c2c']) {
@@ -3175,20 +3236,43 @@ async function main() {
             return f.submitted.at(-1).input
           }
           await send('source',{content:'',message_scene:{ext:['msg_idx=index']},attachments:[original]},kind==='group'?'other':'speaker')
+          client.readiness=ready
           for(const [n,attachments] of [[original],[renewed],[]].entries()) {
             const input=await send('reply-'+n,quote(attachments))
             assert.equal(input.trigger,'quoted_reply')
             assert.equal(input.reference.message_id,'source')
             assert.equal(input.quoteHint,'image')
             assert.equal(input.quotedAttachments,undefined)
+            const wireBody=client.encode(input,1,policy)
+            assert.equal(wireBody.quoted_attachments,undefined)
+            assert.equal(wireBody.refresh_attachments?.[0].url,n===1?'https:'+renewed.url:undefined)
+            if (n===1) {
+              for (const overrides of [{trigger:'observation'},{trigger:'command'},{trigger:'ask'},
+                {verifiedQuoteSourceId:'wrong'},{quotedIndex:undefined}])
+                assert.equal(client.encode({...input,...overrides},1,policy).refresh_attachments,undefined)
+              assert.equal(client.encode(input,1,{...policy,natural_query:'local'}).refresh_attachments,undefined)
+              for (const readiness of [legacy,{...ready,reference_profiles:[]},{...ready,execution_profile:'query-local-v1'}]) {
+                client.readiness=readiness
+                assert.equal(client.encode(input,1,policy).refresh_attachments,undefined)
+              }
+              client.readiness=ready
+            }
           }
+          f.client.readiness=legacy
+          const old=await send('legacy',quote([renewed]))
+          assert.equal(old.reference.message_id,'source')
+          assert.equal(old.refreshAttachments,undefined)
+          f.client.readiness=ready
           for(const [n,attachments] of [[{...renewed,url:'https://not-qq.invalid/file'}],
             [{...renewed,url:renewed.url.replace('fixture','other')}],[{...renewed,content_type:'image/jpeg'}],
+            [{...renewed,width:31}],[{...renewed,height:17}],[{...renewed,size:101}],
+            [{...renewed,url:renewed.url+'&rkey=extra'}],[{...renewed,url:renewed.url+'&fileid=fixture'}],
             [original,renewed],Array(4).fill(original),[{...original,width:20000}],
             [{content_type:'file',url:'https://unused.invalid/a'}]].entries()) {
             const input=await send('conflict-'+n,quote(attachments))
             assert.equal(input.reference,undefined)
             assert.equal(input.quotedAttachments,undefined)
+            assert.equal(input.refreshAttachments,undefined)
             assert.equal(input.quotedText,undefined)
             assert.equal(input.quoteHint,'image')
           }

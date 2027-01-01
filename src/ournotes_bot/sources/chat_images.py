@@ -9,8 +9,9 @@ import socket
 import time
 import warnings
 from collections import OrderedDict
+from dataclasses import replace
 from io import BytesIO
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -46,6 +47,18 @@ def validate_image_url(url: str) -> str:
             raise
         raise ImageError('image_untrusted_source') from None
     return url
+
+
+def _qq_file_identity(url: str) -> str:
+    """Mask only a single literal rkey, leaving all other bytes in place."""
+    path, _, query = validate_image_url(url).partition('?')
+    params = parse_qs(query, keep_blank_values=True)
+    if any(len(params.get(key, ())) != 1 or not params[key][0].strip() for key in ('fileid', 'rkey')):
+        raise ImageError('image_identity_mismatch')
+    parts = query.split('&')
+    if not any(part.startswith('rkey=') for part in parts):
+        raise ImageError('image_identity_mismatch')
+    return path + '?' + '&'.join('rkey=' if part.startswith('rkey=') else part for part in parts)
 
 
 class PublicQQResolver(aiohttp.abc.AbstractResolver):
@@ -159,6 +172,20 @@ class ImageLoader:
         self._wall_clock = wall_clock
         self._monotonic = monotonic
         self._decoder = asyncio.Lock()
+
+    @staticmethod
+    def refreshed_attachments(original, refreshed):
+        """Use a verified QQ quote's new URL transiently, preserving the original attachment identity."""
+        if len(original) != len(refreshed) or all(a.url == b.url for a, b in zip(original, refreshed)):
+            raise ImageError('image_identity_mismatch')
+        result = []
+        for old, new in zip(original, refreshed):
+            if (old.content_type != new.content_type or _qq_file_identity(old.url) != _qq_file_identity(new.url)
+                    or any(a is not None and b is not None and a != b
+                           for a, b in ((old.size, new.size), (old.width, new.width), (old.height, new.height)))):
+                raise ImageError('image_identity_mismatch')
+            result.append(replace(old, url=new.url))
+        return tuple(result)
 
     async def _decode(self, attachment, data, content_type, deadline):
         # A cancelled waiter cannot stop Pillow. Hold the slot until the worker actually exits.

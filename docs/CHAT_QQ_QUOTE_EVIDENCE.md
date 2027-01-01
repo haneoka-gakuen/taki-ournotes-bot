@@ -34,6 +34,12 @@ Node SDK [parseRefIndices](https://github.com/tencent-connect/qqbot-nodejs/blob/
 
 这种附件可能没有可核验的原消息 ID、作者或时间。模型会收到独立的引用图片材料，图片和基于它的回复只用于本轮，不写入图片缓存、聊天审计、回复锚点或续聊。由于无法识别被撤回的原消息，有删除或整群清理记录的会话会跳过这种未关联附件。可信引用仍使用独立的原消息关联路径。真实账号能否取得有效图片需实机验收，QQ 仅提供预览或签名过期时仍需重发原图。
 
+## 已关联原图的签名变化
+
+双方协商 `chat_quote_refresh_v1` 和 `qq-msg-idx-v1` 后，显式聊天可在 `reference` 旁传递 `refresh_attachments`。后端要求同一会话内仍有有效的原消息图片记录，再逐张核对顺序、MIME、双方都有的尺寸和字节数，以及除唯一非空 `rkey` 值外的完整地址。原图缓存命中时直接复用，只有原附件元数据时才临时用新地址取图。仍沿用原作者、图片 ID、消息时间和过期时间，原消息被删除、过期或被缓存驱逐后，不能用新地址恢复。旧端或报文超限时保留原引用。
+
+离线重放用同一 `fileid` 的旧地址返回 403、新地址返回 200，只验证网关和后端对这种输入的处理。未验证真实 QQ 是否会返回可用的新签名，也不会主动申请续签或从文字中取链接。
+
 ## 群消息撤回仍未核实
 
 当前 [Node SDK 网关事件表](https://github.com/tencent-connect/qqbot-nodejs/blob/main/src/protocol/gateway/constants.ts#L57-L91) 未列出 QQ 群消息撤回事件。旧 botpy [Intents](https://github.com/tencent-connect/botpy/blob/master/botpy/flags.py#L186-L214) 与[分发实现](https://github.com/tencent-connect/botpy/blob/master/botpy/connection.py#L125-L198) 的 `MESSAGE_DELETE/PUBLIC_MESSAGE_DELETE/DIRECT_MESSAGE_DELETE` 对应频道及频道私信；群/C2C 事件表列出消息创建、机器人入退群和主动消息授权状态，不能据此推出群撤回回执已经接入。`GROUP_DEL_ROBOT` 是机器人退群，也不是消息删除。

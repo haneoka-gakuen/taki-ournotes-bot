@@ -33,6 +33,7 @@ export interface Inbound {
   quotedText?: string
   quoteHint?: 'image' | 'unknown'
   quotedAttachments?: ImageAttachment[]
+  refreshAttachments?: ImageAttachment[]
   quotedNonImage?: true
   senderName?: string
   attachments?: ImageAttachment[]
@@ -105,6 +106,10 @@ function imageAttachments(value: unknown, messageId: string): ImageAttachment[] 
   if (new Set(result.map(item => item.id)).size !== result.length) return
   if (result.reduce((total, item) => total + (item.size || 0), 0) > 24 * 1024 * 1024) return 'too_large'
   return result
+}
+
+export function hasImageIssue(attachments: unknown, messageId: string): boolean {
+  return typeof imageAttachments(attachments, messageId)==='string'
 }
 
 function quoteIndices(data: Record<string,unknown>): Pick<Inbound,'ownQuoteIndex'|'quotedIndex'|'invalidQuoteIndex'> {

@@ -458,6 +458,7 @@ class Backend:
                     (self.model_runtime.is_chat(request.body) or not request.body.strip() and (request.attachments or request.image_issue))
                     and parse_operation(command_body) is None)
             require(not request.image_issue or (personal and chat),'image_issue_admission')
+            require(not request.refresh_attachments or (personal and chat),'refresh_image_admission')
             lines=request.body.strip().splitlines()
             explicit_lines=[replies.explicit_chat(line,allow_leading_mentions=personal) for line in lines]
             mixed_modes=any(explicit_lines) and any(not explicit and
@@ -1294,7 +1295,8 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                      'features': ['classify', 'gateway_retire', 'ack_context_guard', 'notice_gateway_v1',
                                   'quoted_context_v1', 'fixed_snapshot_v1', 'current_model_permit_v1', 'independent_delivery_v1',
                                    'chat_observation_v1','chat_images_v1','chat_quote_hint_v1','chat_quote_images_v1',
-                                   'chat_image_issue_v1','abort_reason_v1'] if backend.query_runtime is None else
+                                   'chat_image_issue_v1','chat_quote_refresh_v1','chat_image_supplement_issue_v1',
+                                   'abort_reason_v1'] if backend.query_runtime is None else
                                  ['classify','gateway_retire','ack_context_guard','quoted_context_v1',
                                   'fixed_snapshot_v1','independent_delivery_v1'],
                      'reference_profiles': sorted(backend.reference_profiles)}, 200 if accepting else 503)

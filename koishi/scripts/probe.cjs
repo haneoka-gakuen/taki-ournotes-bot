@@ -338,6 +338,14 @@ async function main() {
     await assert.rejects(client.chatCandidate({...proactive,proactiveId:'forged'},1,base.policy),/proactive_identity/)
     await assert.rejects(client.chatObservation(proactive,1,base.policy),/observation_identity/)
     assert.equal(seen.length,2)
+    client.readiness={execution_profile:'personal-v1',features:['chat_proactive_region_v1']}
+    result={protocol:wire.protocol,observed:false,delay_ms:0}
+    await client.chatObservation(input,base.ingress_seq,regionPolicy)
+    result={protocol:wire.protocol,candidate:false}
+    await client.chatCandidate(proactive,base.ingress_seq,regionPolicy)
+    for(const {body} of seen.slice(-2)) {
+      assert.deepEqual(body.policy,{...publicPolicy,group_region:'kr'})
+    }
     result=httpV2.python_to_ts.terminal
     const ask={...input,body:'/问 这期活动什么时候结束',trigger:'ask'}
     await client.submit(ask,base.ingress_seq,regionPolicy)
@@ -2856,7 +2864,16 @@ async function main() {
       const reply={...input,trigger:'quoted_reply',reference:{message_id:'earlier',adapter_profile_version:'qq-msg-idx-v1'}}
       assert.equal(restarted.policySnapshot(reply).group_region,'kr')
       assert.equal(restarted.policySnapshot(reply).haneoka_unpublished,false)
-      for (const other of [{appId:'wrong'},{kind:'c2c'},{trigger:'observation'},{trigger:'proactive'}])
+      for (const trigger of ['observation','proactive']) {
+        for (const message of [input,reply]) {
+          const service={...message,trigger}
+          assert.equal(restarted.policySnapshot(service).group_region,'kr')
+          assert.equal(restarted.policySnapshot(service).haneoka_unpublished,false)
+          for (const other of [{appId:'wrong'},{kind:'c2c'},{conversationId:'b'},{instanceId:undefined}])
+            assert.equal(restarted.policySnapshot({...service,...other}).group_region,undefined)
+        }
+      }
+      for (const other of [{appId:'wrong'},{kind:'c2c'},{trigger:'button'},{reference:undefined}])
         assert.equal(restarted.policySnapshot({...reply,...other}).group_region,undefined)
       for(const target of [{...input,conversationId:'b'},{...input,conversationId:'new'},{...input,kind:'c2c'},{...input,appId:'wrong'},{...input,instanceId:undefined},
         ...['proactive','observation','quoted_reply'].map(trigger=>({...input,trigger}))])

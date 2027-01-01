@@ -427,12 +427,22 @@ def _static(query, repository, now):
     catalog = regional_catalog(repository.capture_catalog())
     if not available(catalog, 'activities'):
         return unavailable('活动')
+    activities = catalog.activities
+    if region.code not in CALENDAR_SOURCES:
+        # The international edition supplies static facts, not operating dates
+        # for KR or EN. Keep filters, text and image on the same projection.
+        if not query:
+            return _current(region.code, repository, now)
+        activities = tuple(replace(row, start_at=None, end_at=None, display_end_at=None, notice=None)
+                           for row in activities)
     try:
-        selection = select(query, catalog.activities, now, '活动')
+        selection = select(query, activities, now, '活动')
         words = selection.words.split()
         controls = {'列表', '全部', 'all', '历史'}
         modes = {word.casefold() for word in words if word.casefold() in controls}
         mode = 'history' if '历史' in modes else 'list' if modes else 'search'
+        if region.code not in CALENDAR_SOURCES and (selection.date_label or mode == 'history'):
+            return unavailable(region.label + '活动日程')
         term = ' '.join(word for word in words if word.casefold() not in controls)
         term, filters = _read_activity_filters(term, catalog)
         term = ' '.join(filter(None, (selection.title, term)))

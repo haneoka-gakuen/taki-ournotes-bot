@@ -3001,7 +3001,8 @@ class ChatAgent:
         web_citations={}
         catalog = runtime.backend.query_repository()
         site=SiteLookup(catalog,scoped_question,allow_rewrite=True,max_operations=budget.tool_calls,
-                        max_chars=16000,allow_intl_catalog=True,rich_details=True,clock=runtime.backend.clock)
+                        max_chars=16000,allow_intl_catalog=True,rich_details=True,clock=runtime.backend.clock,
+                        default_region=work.query_region)
         try:
             cat_ver=catalog_version(catalog.capture_catalog())
         except (DataError, AttributeError, KeyError, TypeError):

@@ -12,6 +12,7 @@ from ..domain.attributes import ATTRIBUTE_NAMES
 from ..domain.info_catalog import CardRef, character_options
 from ..domain.model_calls import ModelError, require
 from ..domain.regions import REGIONS
+from ..query.activity_query import CALENDAR_SOURCES
 from ..query.entity_lexicon import (BANDS, exact_song_selection, band_aliases, band_id, band_name_variants, mentions_alias,
                                     character_name_variants, information_character_aliases)
 from ..sources.errors import ChartDataError
@@ -543,8 +544,9 @@ def check_catalog_edition(source, view, server):
 
 class SiteLookup:
     def __init__(self,repository,question,*,notices=None,verify=None,allow_rewrite=False,max_operations=3,
-                 max_chars=6000,allow_intl_catalog=False,rich_details=False,clock=None):
+                 max_chars=6000,allow_intl_catalog=False,rich_details=False,clock=None,default_region=None):
         self.repository,self.question=repository,question
+        self.default_region = default_region
         self.notices,self.verify=notices or Notices(),verify or verify_catalog
         self.catalog=None;self.catalogs={};self.notice_snapshots={};self.handles={};self.records={}
         self.handle_servers={}
@@ -565,7 +567,21 @@ class SiteLookup:
             text+='\n'+'\n'.join(f'[{label}]({url})' for label,url in self.reader_links.values())
         return text
 
+    def event_calendar_matches(self, server, region=None):
+        # KR and EN share the international catalog, but its event windows
+        # describe TW. An unrelated card or pool can only link a static ID.
+        region = region or self.regions.get(server) or self.default_region
+        return region is None or CALENDAR_SOURCES.get(region.code) == server
+
+    def pool_catalog_matches(self, server):
+        region = self.regions.get(server) or self.default_region
+        return region is None or region.catalog == server
+
     def handle(self,resource,row,*,server='jp'):
+        if resource == 'events' and not self.event_calendar_matches(server):
+            return None
+        if resource == 'gachas' and not self.pool_catalog_matches(server):
+            return None
         rid=row['id'] if isinstance(row,dict) else row.id
         key=(resource,server,rid)
         if key not in self.records:
@@ -804,6 +820,8 @@ class SiteLookup:
                 self.expires_at=min(self.expires_at or expires,expires)
             rows=self.notice_snapshots[server]['rows'];resource='notices:'+server
         else:
+            if resource == 'events':
+                require(self.event_calendar_matches(server, region), 'query_server_unsupported')
             view=self.catalog_view(deadline,server=server,region=region)
             require(resource in RESOURCES,'tool_arguments_invalid')
             if resource in ('characters','events','gachas'):
@@ -921,6 +939,10 @@ class SiteLookup:
     def detail(self,handle,deadline,*,offset=0,skill_view='all'):
         resource,row=self.handles[handle]
         server=self.handle_servers.get(handle,'jp')
+        if resource == 'events':
+            require(self.event_calendar_matches(server), 'query_server_unsupported')
+        if resource == 'gachas':
+            require(self.pool_catalog_matches(server), 'query_server_mismatch')
         source=self.provenance(resource,server=server)
         if resource.startswith('notices:'):
             server=resource.split(':')[1]
@@ -994,13 +1016,11 @@ class SiteLookup:
                         continue
                     rel_kind = rel.get('kind', '')
                     rel_id = rel.get('id')
-                    rel_items.append({
-                        'kind': rel_kind,
-                        'id': rel_id,
-                        'name': _localized_pick(rel.get('name')),
-                        'start': rel.get('start', ''),
-                        'end': rel.get('end', ''),
-                    })
+                    item = dict(kind=rel_kind, id=rel_id, name=_localized_pick(rel.get('name')))
+                    if (('活动' not in rel_kind or self.event_calendar_matches(server))
+                            and ('卡池' not in rel_kind or self.pool_catalog_matches(server))):
+                        item.update(start=rel.get('start', ''), end=rel.get('end', ''))
+                    rel_items.append(item)
                     if len(related) < related_cap and str(rel_id).isdecimal():
                         rid = int(rel_id)
                         if '活动' in rel_kind:

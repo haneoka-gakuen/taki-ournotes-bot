@@ -152,6 +152,42 @@ class ChatListOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.case.select())
         self.assertEqual((await self.case.select(4, quote=old)).context.selected.entity_id, 100005)
 
+    async def three_lists(self, *, first_pending):
+        first = await self.prepare(False, 1)
+        self.case.event(first, 'intent')
+        middle = await self.prepare(True, 2)
+        self.case.event(middle, 'intent')
+        if not first_pending:
+            self.case.event(first, 'ack')
+        latest = await self.case.direct(3, 'MyGO')
+        self.case.event(middle, 'ack')
+        if first_pending:
+            self.case.event(first, 'ack')
+        self.case.current_user = 'u2'
+        self.assertEqual((await self.case.select(4)).context.selected.entity_id, 100002)
+        self.assertTrue(self.receipt(latest, allow=False)['duplicate'])
+        self.assertIsNone(await self.case.select(5))
+        self.assertEqual((await self.case.select(6, quote=first)).context.selected.entity_id, 100005)
+
+    async def test_late_middle_chat_ack_supersedes_only_the_older_direct_list(self):
+        await self.three_lists(first_pending=False)
+
+    async def test_late_middle_chat_ack_still_retires_an_older_pending_list(self):
+        await self.three_lists(first_pending=True)
+
+    async def test_read_only_errors_do_not_replace_chat_rows_or_obstruct_a_new_list(self):
+        self.case.acknowledge(await self.prepare(True, 1))
+        self.assertIn('已展示的序号', (await self.case.select(2, number='九')).text)
+        self.assertFalse((await self.case.select(3, body='/查 详情')).image)
+        self.assertEqual((await self.case.select(4)).context.selected.entity_id, 100002)
+        self.assertIn('页码超出范围', (await self.case.select(5, body='/查 下一页')).text)
+        self.assertEqual((await self.case.select(6, number='一')).context.selected.entity_id, 100001)
+        self.assertFalse((await self.case.select(7, number='九')).image)
+        await self.case.direct(8)
+        self.assertEqual((await self.case.select(9)).context.selected.entity_id, 100005)
+        quoted_error = await self.case.select(10, quote=self.case.request('select5', 5))
+        self.assertFalse(quoted_error and quoted_error.image)
+
     async def test_late_detail_receipt_cannot_revive_the_superseded_topic(self):
         original = await self.prepare(True, 1)
         self.case.acknowledge(original)

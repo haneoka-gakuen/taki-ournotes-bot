@@ -151,18 +151,20 @@ class Conversations:
             query = getattr(anchor.context, 'query_context', anchor.context)
             if not isinstance(query, QueryContext) or not (chat or query.origin == 'model'):
                 continue
-            competing.append(key)
             if order and anchor.order and anchor.order[0] == order[0]:
                 previous_source = max(previous_source, anchor.order[1])
                 previous_sent = max(previous_sent, anchor.order[2])
+                # A late middle receipt still retires older displays and
+                # pending sends. Only a strictly newer focus is untouched.
+                if order[1] < anchor.order[1] and order[2] < anchor.order[2]:
+                    continue
+            competing.append(key)
 
         if order is None:
             for key in competing:
                 self.recent.pop(key)
             return not competing
         epoch, source, sent = order
-        if source < previous_source and sent < previous_sent:
-            return False  # A late success remains explicitly quotable.
         # Preserve the order on overlapping requests even if the newer
         # display is revoked, evicted, or only delivered as a caption.
         for other in pending:
@@ -176,9 +178,18 @@ class Conversations:
         # A tie or contradictory orders cannot authorize an implicit choice.
         return source > previous_source and sent > previous_sent
 
+    def _page_turn(self, work):
+        if work.anchor is None or work.operation is None or work.operation.kind != 'page':
+            return False
+        snapshot = self.snapshots.get(work.anchor.snapshot_id)
+        # A single chat image has no next page. Its error reply gets its own
+        # read-only snapshot, not an invalid index in the original display.
+        return (not snapshot or not snapshot.chat_source
+                or 0 <= work.anchor.page + work.operation.value < len(snapshot.pages))
+
     def capture(self, work, pages):
         self.sweep()
-        if work.anchor is not None and work.operation is not None and work.operation.kind == 'page':
+        if self._page_turn(work):
             return self.snapshots.get(work.anchor.snapshot_id)
         if work.lease is None:
             return None
@@ -216,7 +227,7 @@ class Conversations:
 
     def confirm(self, work, message_id, page, context, *, fallback_notice=False, implicit=True, pending=()):
         self.sweep()
-        is_page = work.anchor is not None and work.operation is not None and work.operation.kind == 'page'
+        is_page = self._page_turn(work)
         snapshot = self.snapshots.get(work.anchor.snapshot_id if is_page else work.delivery)
         if is_page:
             page = work.anchor.page + work.operation.value
@@ -267,6 +278,7 @@ class Conversations:
         topic = (snapshot.scope, snapshot.key)
         previous = self.recent.get(topic)
         if (implicit and getattr(work.request, 'reference', None) is None
+                and not (snapshot.chat_source and isinstance(context, ReadOnlyContext))
                 and (work.anchor is None or previous and previous.lineage == snapshot.lineage)
                 and (len(snapshot.pages) != 1 or not snapshot.pages[0].is_help)):
             if (snapshot.chat_source and isinstance(query, QueryContext) and query.selected is not None

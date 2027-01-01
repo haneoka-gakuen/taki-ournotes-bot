@@ -15,44 +15,21 @@ from ..domain.knowledge import KnowledgeScope
 from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGION_TERMS, REGIONS, Region
 from ..sources.json_validation import decode_json
 from ..structured_query import QuerySpec, QueryResult, answer_for, resolve_query
-from ..commands import resolve_command, handle_command
-from ..query.card_catalog import LIVE, MEMBER_LIVE
+from ..commands import PAGE_SIZE, page_slice, resolve_command, handle_command
 from ..query.song_metrics import parse_meta_question, execute_many
 from ..query.field_query import parse_field_question
 from ..query.song_conditions import extract_song_conditions
 from ..query.event_cutoff_query import parse_natural_cutoff
+from .chat_catalog_arguments import CARD_FILTER_KEYS
 from .chat_catalog_evidence import calendar_command
 from .chat_tool_validation import (
     AMBIGUOUS_ENTITY, CAPABILITIES, UNKNOWN_ENTITY, EntityEvidence, OutcomeCode, validate_arguments,
+    obj, enum, string, array, PARAMETERS, canonicalize_codes, check_schema,
 )
 from .replies import PreparedReply, regional_view
 from .site_lookup import SKILL_VIEWS, check_catalog_edition
 
 
-def obj(properties,required=()):
-    return {'type':'object','properties':properties,'required':list(required),'additionalProperties':False}
-
-
-def enum(values): return {'type':'string','enum':list(values)}
-def string(limit=50): return {'type':'string','maxLength':limit}
-def array(item,limit=16): return {'type':'array','items':item,'maxItems':limit}
-
-
-PARAMETERS={
-    'query':string(),'difficulty':enum(('', 'EASY','NORMAL','HARD','EXPERT','ALL')),
-    'level_operator':enum(('', 'gte','gt','lte','lt','eq')),
-    'level':{'type':['integer','null'],'minimum':1,'maximum':40},
-    'page':{'type':'integer','minimum':1,'maximum':100},'integer_level':{'type':'boolean'},
-    'skill_query':string(30),'skill_kind':enum(('', 'leader','live','gekisou')),
-    'rarity':{'type':['integer','null'],'enum':[None,2,3,4]},
-    'rarities':array({'type':'integer','enum':[2,3,4,10,20]}),
-    'colors':array({'type':'integer','enum':[1,2,3,4,5]}),
-    'mission_mode':enum(('', 'contains','all','pure','mixed','exact')),
-    'missions':array(enum(('JUST','COMBO','LUCK'))),
-    'live_categories':array(enum(LIVE)),
-    'gekisou_categories':array(enum(('JUST','COMBO','LUCK'))),
-    **{key:array(string()) for key in ('tags','characters','bands')},
-}
 METRIC_FIELDS=('song_id','band_ids','duration_seconds','level','notes','nps','bpm_first','bpm_min','bpm_max')
 META_SCHEMA=obj({
     'resource_server':enum(('jp','intl')),
@@ -100,16 +77,13 @@ class Tool:
 TOOLS={}
 for capability in CAPABILITIES.values():
     name=capability.id.replace('.','_')
-    parameters={k:PARAMETERS[k] for k in capability.allowed_parameters}
-    if capability.intent=='card':
-        parameters['live_categories']=array(enum(MEMBER_LIVE))
-    TOOLS[name]=Tool(name,capability.description,
-                     obj(parameters),capability.id)
+    TOOLS[name]=Tool(name,capability.description,obj(capability.parameters),capability.id,('jp','intl'))
 TOOLS.update({
     'site_search':Tool('site_search',
-        '查 Haneoka 目录（日服 jp，港澳台、韩、英服 intl），gachas/events 支持“当前”“最近”。公告仅日服与国际服，默认正文，索引用 index。',
+        '查 Haneoka 目录（日服 jp，港澳台、韩、英服 intl），cards/support_cards 按 card_filters 先筛后翻页。gachas/events 支持“当前”“最近”。公告仅日服与国际服，默认正文，索引用 index。',
         obj({'resource':enum(('songs','cards','support_cards','characters','events','gachas','notices')),
              'server':enum(('jp','intl')),'query':string(80),'page':{'type':'integer','minimum':1,'maximum':10},
+             'card_filters':obj({key:PARAMETERS[key] for key in CARD_FILTER_KEYS}),
              'notice_view':enum(('body','index'))},
             ('resource','server','query')),'site'),
     'site_read':Tool('site_read','读本轮 handle。卡牌 skill_view 选 text 各级说明、mechanics 触发条件、none 不读技能，默认 all。卡池含概率/点数/SP，长公告用 offset。',
@@ -128,32 +102,15 @@ TOOLS.update({
 })
 
 
-def check_schema(value,schema):
-    if 'anyOf' in schema:
-        for candidate in schema['anyOf']:
-            try: check_schema(value,candidate);return
-            except ModelError: pass
-        raise ModelError('invalid_argument')
-    types=schema['type'];types=types if isinstance(types,list) else [types]
-    kind='null' if value is None else 'boolean' if type(value) is bool else 'integer' if type(value) is int else 'number' if type(value) is float else 'string' if type(value) is str else 'array' if type(value) is list else 'object' if type(value) is dict else 'invalid'
-    require(kind in types or kind=='integer' and 'number' in types,'invalid_argument')
-    require('enum' not in schema or value in schema['enum'],'invalid_argument')
-    if kind=='object':
-        require(not set(value)-set(schema['properties']) and set(schema['required'])<=set(value),'invalid_argument')
-        for key,item in value.items(): check_schema(item,schema['properties'][key])
-    elif kind=='array':
-        require(schema.get('minItems',0)<=len(value)<=schema['maxItems'],'invalid_argument')
-        for item in value: check_schema(item,schema['items'])
-    elif kind=='string': require(len(value)<=schema.get('maxLength',100),'invalid_argument')
-    elif kind in ('integer','number'):
-        require(schema.get('minimum',-10**15)<=value<=schema.get('maximum',10**15),'invalid_argument')
-
-
 def validate_call(call,registry=None):
     tool=(TOOLS if registry is None else registry).get(call.name)
     require(tool is not None,'tool_unregistered')
     try:
         args=decode_json(call.arguments)
+        if tool.kind in CAPABILITIES:
+            canonicalize_codes(args)
+        elif tool.name == 'site_search' and isinstance(args, dict):
+            canonicalize_codes(args.get('card_filters'))
         check_schema(args,tool.schema)
     except (ValueError,UnicodeError,RecursionError):
         raise ModelError('tool_arguments_invalid') from None
@@ -384,10 +341,9 @@ class MetaGroundingError(ModelError):
         self.reason = reason
 
 
-def grounded_meta(question,args,repository):
+def grounded_meta(question, args, repository, default_region=None):
+    """Return typed metric reads and whether their selection is the agent's own."""
     questions=meta_questions(question)
-    if len(args['queries']) != len(questions):
-        raise MetaGroundingError('query_count_mismatch')
     try:
         expected=tuple(parse_meta_question(q,repository,named_songs=False) for q in questions)
     except MetaError as exc:
@@ -396,11 +352,21 @@ def grounded_meta(question,args,repository):
         specs=tuple(MetaQuerySpec.from_dict(value) for value in args['queries'])
     except MetaError as exc:
         raise MetaGroundingError('spec_rejected', exc.status) from None
-    if not all(expected):
-        raise MetaGroundingError('no_metric_intent')
-    if specs != expected:
-        raise MetaGroundingError('condition_mismatch')
-    return specs
+    if any(expected):
+        if len(specs) != len(expected):
+            raise MetaGroundingError('query_count_mismatch')
+        if specs != expected:
+            raise MetaGroundingError('condition_mismatch')
+        return specs, False
+    difficulties = extract_song_conditions(question).difficulties
+    for spec in specs:
+        try:
+            catalog_selection(question, default_region, edition=spec.resource_server)
+        except ModelError as exc:
+            raise MetaGroundingError(str(exc)) from None
+        if difficulties and (spec.difficulty or '').upper() not in difficulties:
+            raise MetaGroundingError('condition_mismatch')
+    return specs, True
 
 
 @dataclass(frozen=True)
@@ -410,6 +376,29 @@ class ToolOutput:
     status: str | None = None
     # A regional info sheet must render against the same edition it read.
     catalog: tuple[Region, SongRepository] | None = None
+    exploratory: bool = False
+
+    def evidence(self):
+        payload = {'status': self.status or 'ok', 'data': list(self.texts)}
+        if self.exploratory:
+            payload['scope'] = 'exploration'
+            payload['note'] = '只核对了本次筛选，其他条件未确认。不能据此认定用户要求、全库最优或各服实装进度。'
+        if self.results and isinstance(self.results[0], QueryResult) and self.results[0].meta is not None:
+            statuses = {result.meta.status for result in self.results}
+            payload['status'] = next(iter(statuses)) if len(statuses) == 1 else 'partial'
+            if statuses != {'ok'}:
+                payload['note'] = payload.get('note', '') + '按每组结果的来源和覆盖作答。字段缺失为未知，部分覆盖不能确认全库极值。'
+            return payload
+        if not self.exploratory:
+            return payload
+        result, = self.results
+        if result.chart is None and result.status in ('success', 'empty'):
+            rows = result.cards or result.support_cards or result.songs
+            page = result.spec.page
+            visible = result.catalog.visible if result.catalog else page_slice(rows, page)
+            payload['selection'] = dict(total=len(rows), page=page, shown=len(visible),
+                                        more=page * PAGE_SIZE < len(rows), ids=[r.id for r in visible])
+        return payload
 
 
 @contextmanager
@@ -427,7 +416,7 @@ def catalog_scope(catalog, repository):
 
 def can_illustrate(tool, args, question, output):
     """An unfiltered catalog read can inform the model without sending a whole index."""
-    if len(output.results) != 1:
+    if output.exploratory or len(output.results) != 1:
         return False
     result = output.results[0]
     if result is None or result.status != 'success':
@@ -462,25 +451,45 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
                    for name in _CATALOG_REGION.findall(unicodedata.normalize('NFKC', question))}
         require(servers <= {'jp'}, 'query_server_unsupported')
     if tool.kind in CAPABILITIES:
+        # Mechanics and numerical values are shared. A lookup does not establish
+        # regional availability, and a different edition must not acquire a JP picture.
+        regions = {REGION_ALIASES.get(m.casefold()) for m in _CATALOG_REGION.findall(
+            unicodedata.normalize('NFKC', question))}
+        require(None not in regions, 'query_server_unsupported')
         capability=CAPABILITIES[tool.kind]
-        if tool.kind=='chart.get':
-            # Ground difficulty separately from the song identity.
-            conditions=question.replace(args.get('query',''),' ') if args.get('query') else question
-            evidence=extract_song_conditions(conditions)
-            require(not evidence.difficulty_conflict,'query_difficulty_ambiguous')
-            require(args.get('difficulty','')==evidence.difficulty,'query_difficulty_mismatch')
-        validated=validate_arguments(args,capability,question,repository,entity_evidence=entity_evidence)
+        # A JP operating record cannot supply an unmentioned international identity.
+        shared = bool(regions - {'jp'})
+        validated=validate_arguments(args,capability,question,repository,
+                                     entity_evidence=() if shared else entity_evidence)
+        if shared and entity_evidence and validated.code == OutcomeCode.UNKNOWN_ENTITY:
+            raise ModelError('query_server_unsupported')
+        exploratory = validated.exploratory or shared
+        if tool.kind == 'chart.get':
+            # A comparison may inspect individual charts of the identified song.
+            evidence = extract_song_conditions(question.replace(args['query'], ' '))
+            chosen = args.get('difficulty', '')
+            if evidence.difficulty_conflict:
+                require(validated.spec is not None and chosen, 'query_difficulty_ambiguous')
+            require(not evidence.difficulties or chosen in evidence.difficulties, 'query_difficulty_mismatch')
+            exploratory |= chosen != evidence.difficulty
         if validated.spec is None or validated.code!=OutcomeCode.SUCCESS:
             if validated.code not in (OutcomeCode.UNKNOWN_ENTITY,OutcomeCode.AMBIGUOUS):
                 raise ModelError('invalid_argument')
             message = UNKNOWN_ENTITY if validated.code == OutcomeCode.UNKNOWN_ENTITY else AMBIGUOUS_ENTITY
             return ToolOutput((message,),(None,),validated.code.value)
+        if args.get('skill_kind') or args.get('skill_query', '').strip():
+            require(repository.member_skill_index_ready(), 'source_unavailable')
         result=resolve_query(validated.spec,repository)
-        return ToolOutput((answer_for(validated.spec,repository,result=result),),(result,))
+        text=(result.song_selection.text(tool_page=True) if exploratory and result.song_selection is not None
+              else answer_for(validated.spec,repository,result=result))
+        return ToolOutput((text,),(result,),
+                          status=None if result.status=='success' else result.status,
+                          exploratory=exploratory)
     if tool.kind=='meta':
-        specs=grounded_meta(question,args,repository)
+        specs, exploratory = grounded_meta(question, args, repository, default_region)
         results=tuple(QueryResult(QuerySpec('song_meta',meta_request=s),meta=r) for s,r in zip(specs,execute_many(specs,repository)))
-        return ToolOutput(tuple(answer_for(r.spec,repository,result=r) for r in results),results)
+        return ToolOutput(tuple(answer_for(r.spec,repository,result=r) for r in results), results,
+                          exploratory=exploratory)
     if tool.kind in ('field','cutoff'):
         spec=parse_field_question(question,repository) if tool.kind=='field' else parse_natural_cutoff(question, default_region=default_region)
         require(spec is not None and not isinstance(spec,str),'invalid_argument')

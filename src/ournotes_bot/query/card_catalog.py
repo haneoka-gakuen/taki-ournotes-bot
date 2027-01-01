@@ -327,6 +327,20 @@ def _legacy_bare_filter(value):
     return None
 
 
+def card_tag_id(value, repository, *, allow_id=False):
+    """Resolve a tag inside the selected catalog, including its localized names."""
+    available = {k: names for c in repository.cards for k, names in c.catalog.get("tags", {}).items()}
+    if allow_id and value in available:
+        return value
+    found = [k for k, names in available.items() if normalize(value) in {normalize(n) for n in names.values()}]
+    if not found:
+        _, band = _entity(value, "band", repository)
+        found = [k for k, names in available.items() if normalize(band) in {normalize(n) for n in names.values()}]
+    if len(found) != 1:
+        raise ValueError("得意乐曲标签不存在或映射不完整；未扩大筛选范围。")
+    return found[0]
+
+
 def _card_filter(value, key, repository, *, support=False):
     from ..commands import split_card_rarity
     upper = value.upper()
@@ -373,14 +387,7 @@ def _card_filter(value, key, repository, *, support=False):
     if key == "tags":
         if support:
             raise ValueError("SNAP 数据没有已核实的得意乐曲字段。")
-        available = {k: names for c in repository.cards for k, names in c.catalog.get("tags", {}).items()}
-        found = [k for k, names in available.items() if normalize(value) in {normalize(n) for n in names.values()}]
-        if not found:
-            _, band = _entity(value, "band", repository)
-            found = [k for k, names in available.items() if normalize(band) in {normalize(n) for n in names.values()}]
-        if len(found) != 1:
-            raise ValueError("得意乐曲标签不存在或映射不完整；未扩大筛选范围。")
-        return key, found[0]
+        return key, card_tag_id(value, repository)
     return _entity(value, key, repository)
 
 
@@ -824,6 +831,23 @@ def execute_card_request(req, repository, *, days=None):
             return CardAnswer(req, (matches[0],), cache_state=cache_state)
         detail = repository.support_card_with_detail if req.support else repository.card_with_detail
         return CardAnswer(req, (detail(matches[0]),), cache_state=cache_state)
+    answer = filter_card_rows(req, cards, cache_state=cache_state, data_source=repository.data_source)
+    if answer.error:
+        return answer
+    selected = list(answer.cards)
+    if req.direct and len(selected) == 1:
+        req = replace(req, mode="detail")
+    if req.mode == "detail" and selected:
+        detail = repository.support_card_with_detail if req.support else repository.card_with_detail
+        selected = [detail(selected[0])]
+    selected.sort(key=lambda c: (-c.rarity, c.id))
+    if days is not None:
+        selected.sort(key=lambda c: days[c.id], reverse=True)
+    return CardAnswer(req, tuple(selected), cache_state=cache_state)
+
+
+def filter_card_rows(req, cards, *, cache_state, data_source):
+    """Filter rows within the caller's pinned snapshot, preserving order and missing data."""
     suggested = set(req.suggested_title_ids)
     if req.matched_title_ids is not None:
         matching_ids = set(req.matched_title_ids) | suggested
@@ -923,7 +947,7 @@ def execute_card_request(req, repository, *, days=None):
                 missing.update(card_missing)
             else:
                 selected.append(card)
-    if "获取分类" in missing and repository.data_source == "yume":
+    if "获取分类" in missing and data_source == "yume":
         return CardAnswer(req, error="当前数据源 Project Yume 不提供获取分类，此筛选需要 Haneoka 卡表。",
                           status="data_unavailable", cache_state=cache_state)
     if missing == {"获取分类"}:
@@ -935,14 +959,6 @@ def execute_card_request(req, repository, *, days=None):
         lines = [f"未找到符合“{req.query}”的卡牌。你可能想查以下卡名："]
         lines.extend(f"{card.title} · {req.command} {card.id}" for card in corrections[:5])
         return CardAnswer(req, error="\n".join(lines), status="ambiguous", cache_state=cache_state)
-    if req.direct and len(selected) == 1:
-        req = replace(req, mode="detail")
-    if req.mode == "detail" and selected:
-        detail = repository.support_card_with_detail if req.support else repository.card_with_detail
-        selected = [detail(selected[0])]
-    selected.sort(key=lambda c: (-c.rarity, c.id))
-    if days is not None:
-        selected.sort(key=lambda c: days[c.id], reverse=True)
     return CardAnswer(req, tuple(selected), cache_state=cache_state)
 
 

@@ -179,6 +179,11 @@ def _support(text, scope):
     return None
 
 
+def mentions_skill_scope(text: str, scope: str) -> bool:
+    """Use the same scope vocabulary for display eligibility and filter parsing."""
+    return any(word in text.casefold() for word, kind in _SCOPES.items() if kind == scope)
+
+
 def parse_skill_term(value: str, *, support: bool, field: str | None = None) -> SkillTerm | None:
     text = unicodedata.normalize("NFKC", (field or "") + value).casefold().strip()
     scope = ""

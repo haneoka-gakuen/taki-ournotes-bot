@@ -123,7 +123,7 @@ class SongAnswer:
         value = page_notice("songs", self.request.query, self.page, len(self.songs), "zh")
         return value + ("\n" + self.warning if self.warning else "")
 
-    def text(self, locale="zh"):
+    def text(self, locale="zh", *, tool_page=False):
         from ..commands import page_slice
         if self.suggestions:
             return song_suggestion_text(self.suggestions, locale, self.warning, limit=self.suggestion_limit)
@@ -136,16 +136,22 @@ class SongAnswer:
                 message = "现有资料中未确认有歌曲符合条件。"
             else:
                 message = "没有符合条件的歌曲。"
+            if tool_page:
+                return "\n".join(filter(None, (message, self.warning)))
             if self.direct:
                 return "\n".join(filter(None, (message, f"条件：{self.label}", self.warning)))
             return message + "\n" + (self.warning + "\n" if self.warning else "") + HELP
-        lines = ["歌曲筛选 · " + self.label]
-        visible = self.songs if self.direct else page_slice(self.songs, self.page)
+        # Typed tools page even exact IDs. Don't serialize their OR filters
+        # as a direct command with a different meaning.
+        lines = [] if tool_page else ["歌曲筛选 · " + self.label]
+        visible = self.songs if self.direct and not tool_page else page_slice(self.songs, self.page)
         for index, song in enumerate(visible, 1):
             levels = " / ".join(str(chart.level) for chart in song.charts)
             lines.append(f"{index:02d}. ID {song.id}  {localized_text(song, 'title', locale)} · "
                          f"{localized_text(song, 'band', locale)}  {levels}\n{describe(song)}")
-        if self.direct:
+        if tool_page and not visible:
+            lines.append("本页没有歌曲。")
+        if self.direct or tool_page:
             return "\n".join(filter(None, (*lines, self.warning)))
         return "\n".join(lines) + "\n" + self.footer
 

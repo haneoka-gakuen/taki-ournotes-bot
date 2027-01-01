@@ -172,18 +172,52 @@ class OnLanguageTests(unittest.TestCase):
             name="member_card.search" if key=="rarities" else "song.search"
             self.assertIn(key,CAPABILITIES[name].invalid_fields({"query":"",key:value}))
 
+    def test_open_questions_allow_private_catalog_searches_without_authorizing_a_picture(self):
+        from ournotes_bot.application.chat_native_tools import TOOLS, can_illustrate, execute
+        for question, name, args, ids in (
+            ('你觉得on最强的卡是哪一张', 'member_card_search', dict(rarity=4), [1,4,6]),
+            ('换个角度呢', 'member_card_search', dict(rarities=[3,4], characters=['tmr'], colors=[2]), [1,2]),
+            ('谁更适合上场', 'member_card_search', dict(live_categories=['score'], rarity=4), [1,6]),
+            ('只看四星成员卡', 'member_card_search', dict(live_categories=['score'], rarity=4), [1,6]),
+            ('你会选哪张', 'support_card_search', dict(rarity=4), [8]),
+            ('国际服你会怎么选', 'support_card_search', dict(live_categories=['duration']), [9]),
+            ('给我出一道练习题', 'song_search', dict(mission_mode='pure', missions=['JUST']), [100002]),
+            ('蓝色的歌曲', 'song_search', dict(colors=[2], mission_mode='pure', missions=['JUST']), [100002]),
+            ('蓝色SSR成员卡但只要未拥有的', 'member_card_search', dict(colors=[2], rarities=[4]), [1]),
+        ):
+            with self.subTest(question=question, args=args):
+                tool = TOOLS[name]
+                output = execute(tool, args, question, self.repo)
+                result, = output.results
+                self.assertEqual(sorted(r.id for r in result.cards or result.support_cards or result.songs), ids)
+                self.assertEqual(output.evidence()['scope'], 'exploration')
+                self.assertIn('其他条件未确认', output.evidence()['note'])
+                self.assertFalse(can_illustrate(tool, args, question, output))
+
+    def test_agent_filters_before_paging_and_distinguishes_an_explicit_first_page(self):
+        from ournotes_bot.application.chat_native_tools import TOOLS, execute
+        from ournotes_bot.domain.model_calls import ModelError
+        self.repo.cards = [replace(self.repo.cards[0], id=n, rarity=4 if n%2 else 3) for n in range(10, 50)]
+        tool = TOOLS['member_card_search']
+        args = dict(rarity=4, page=2)
+        output = execute(tool, args, '你会选哪张卡', self.repo)
+        answer = output.results[0].catalog
+        self.assertEqual(len(answer.cards), 20)
+        self.assertEqual([c.id for c in answer.visible], [43,45,47,49])
+        for question in ('只要三星卡', '第1页'):
+            with self.subTest(question=question), self.assertRaisesRegex(ModelError, 'invalid_argument'):
+                execute(tool, args, question, self.repo)
+
     def test_no_model_command_escape_or_silent_filter_loss(self):
         bad = [
             ("song.search","蓝色EX25.0级歌曲",{"query":"","colors":[2],"difficulty":"EXPERT","level_operator":"eq","level":25}),
             ("member_card.search","蓝色SSR成员卡",{"query":"","rarity":4}),
             ("member_card.search","高松灯的蓝色成员卡",{"query":"丰川祥子","characters":["高松灯"],"colors":[2]}),
             ("song.search","蓝色的歌曲",{"query":"迷星叫","colors":[2]}),
-            ("song.search","蓝色的歌曲",{"query":"","colors":[2],"mission_mode":"pure","missions":["JUST"]}),
             ("song.search","激奏顺序是JUST/JUST/COMBO的歌曲",{"query":"","mission_mode":"exact","missions":["JUST","COMBO","JUST"]}),
             ("member_card.search","蓝色SSR或SR成员卡",{"query":"颜色=蓝 稀有度=SSR/SR"}),
             ("support_card.search","EX SNAP",{"query":"","rarities":[20]}),
             ("member_card.search","生日卡",{"query":"","rarities":[10]}),
-            ("member_card.search","蓝色SSR成员卡但只要未拥有的",{"query":"","colors":[2],"rarities":[4]}),
         ]
         for name,q,args in bad:
             with self.subTest(q=q,args=args):
@@ -206,6 +240,10 @@ class OnLanguageTests(unittest.TestCase):
             for value in ([],{},True):
                 with self.subTest(field=field,value=value):
                     self.assertIn(field,cap.invalid_fields({"query":"",field:value}))
+        for mode, missions in (("exact", ["JUST"]), ("pure", ["COMBO", "JUST"]),
+                               ("all", ["JUST"] * 4), ("mixed", ["LUCK"])):
+            with self.subTest(mode=mode):
+                self.assertIn("missions", cap.invalid_fields({"mission_mode": mode, "missions": missions}))
         for name in ("activity.get","gacha.search","character.get"):
             self.assertNotIn(name,CAPABILITIES)
         name="song.search"

@@ -2165,7 +2165,14 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertIn('200',result.texts[0])
         for difficulty in ('HARD',''):
             with self.assertRaises(ModelError): execute(tool,{**args,'difficulty':difficulty},question,self.repo)
-        with self.assertRaises(ModelError): execute(tool,args,'请展示合成曲100001 完整谱面资料',self.repo)
+        from ournotes_bot.application.chat_native_tools import can_illustrate
+        full = '请展示合成曲100001 完整谱面资料'
+        partial = execute(tool, args, full, self.repo)
+        self.assertTrue(partial.exploratory)
+        self.assertFalse(can_illustrate(tool, args, full, partial))
+        complete = execute(tool, dict(query=args['query']), full, self.repo)
+        self.assertEqual(complete.results[0].chart[1], self.repo.songs[0].charts)
+        self.assertTrue(can_illustrate(tool, dict(query=args['query']), full, complete))
 
     async def test_deny_releases_reservation_before_any_http(self):
         plan,attempts=await self.prepare_native('/问 你好',allow=lambda _:False)
@@ -2685,7 +2692,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.client.request.side_effect = [
             self.result(calls=(ToolCall('filter', 'song_search', json.dumps(args)),)),
             self.result('你说的是哪支乐队？')]
-        plan, attempts = await self.prepare_native('taki 那个乐队哪首28最简单')
+        plan, attempts = await self.prepare_native('taki 那个乐队哪首28级以上最简单')
         self.assertEqual(len(attempts), 2)
         output = json.loads(next(row['content'] for row in bodies[-1]['messages'] if row['role']=='tool'))
         self.assertEqual(output['status'], 'invalid_argument')
@@ -3141,6 +3148,32 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         knowledge.validate_current.return_value=True
         args=json.dumps(dict(server='intl',date=None,version=None))
         return knowledge, self.result(calls=(ToolCall('approved','knowledge_search',args),))
+
+    async def test_unsupported_knowledge_scope_still_allows_reading_the_same_mechanic(self):
+        question = '韩服 JUST 扩窗怎么叠？'
+        draft = '扩窗按基础窗分别计算。'
+        self.backend.knowledge, _ = self._autonomy_knowledge([
+            ('unrelated', '卡池', '另一条规则。', ('jp',))])
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.rule_search('intl', query=question),
+            self.tool_step('guide_search', query='JUST 判定范围'),
+            self.tool_step('guide_read', article_id='just-window'),
+            self.result(draft)]
+        response = self.mechanic_guide('just-window', draft, 'jp')
+        with patch('ournotes_bot.application.guide_reader.public_response', return_value=response):
+            plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 4, plan['parts'])
+        rejected, search, guide = [json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool']
+        self.assertEqual(rejected['status'], 'query_server_unsupported')
+        self.assertFalse(rejected['retryable'])
+        self.assertIn('just-window', {row['article_id'] for row in search['candidates']})
+        self.assertIn(draft, guide['content'])
+        text = plan['parts'][0]['text']
+        self.assertEqual(text.splitlines()[0], draft)
+        self.assertIn(guide['canonical_url'], text)
+        self.assertEqual(self.event(plan, 'intent')['permission'], 'granted')
+        self.assertTrue(self.event(plan, 'ack')['recorded'])
 
     async def test_mechanic_guide_then_approved_cross_check_keeps_explanation_and_attribution(self):
         question = 'Our Notes 国际服抽卡保底多少抽？'
@@ -5230,6 +5263,26 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_plan['parts'][0]['business_status'],'success')
         self.event(next_plan,'intent');self.event(next_plan,'ack')
 
+    async def test_metric_probe_can_inform_a_recommendation_without_claiming_a_ranking(self):
+        from ournotes_bot.domain.meta_query import MetaSnapshot, MetaSource
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        question = '主要打EX，目前已经攻克了大部分低于25难度的歌曲，请你着重在24~29这个难度区间内找。'
+        queries = [dict(resource_server='jp', difficulty='expert',
+                        filters=[dict(field='level', op='gte', value=24), dict(field='level', op='lte', value=29)])]
+        self.repo.song_metrics.current = Mock(return_value=MetaSnapshot(MetaSource('jp', 'fixture', 'fixture', 1), ()))
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [self.result(calls=(ToolCall('m', 'song_metrics', json.dumps(
+            dict(queries=queries))),)), self.result('这个范围里还没有找到合适的曲子。')]
+        plan, attempts = await self.prepare_native('/聊 ' + question)
+        self.assertEqual(len(attempts), 2)
+        self.repo.song_metrics.current.assert_called_once_with('jp')
+        evidence = json.loads(next(m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool'))
+        self.assertEqual(evidence['scope'], 'exploration')
+        self.assertEqual(evidence['status'], 'empty')
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+
     async def test_batch_records_dispatch_menu_before_trimming_and_pre_budget_results(self):
         from ournotes_bot.domain.model_calls import ToolCall
 
@@ -5238,7 +5291,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         calls = (ToolCall('a', 'knowledge_search', '{}'),
                  ToolCall('b', 'song_metrics', json.dumps(dict(queries=[dict(
-                     resource_server='jp', difficulty='expert', limit=10,
+                     resource_server='jp', difficulty='hard', limit=10,
                      filters=[dict(field='level', op='gte', value=24),
                               dict(field='level', op='lte', value=29)])]))),
                  ToolCall('c', 'site_search', json.dumps(dict(resource='songs', query='SECRET_QUERY'))))
@@ -5275,7 +5328,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e['name'] for e in events], [c.name for c in calls])
         self.assertEqual([e['ordinal'] for e in events], [1, 2, 3])
         self.assertTrue(all(e['offered'] for e in events))
-        self.assertEqual(events[1]['execution_reason'], 'no_metric_intent')
+        self.assertEqual(events[1]['execution_reason'], 'condition_mismatch')
         self.assertEqual(events[2]['execution_status'], 'ok')
         self.assertEqual(events[2]['transcript'], 'tool_result_input_budget')
         self.assertEqual(events[2]['page'], dict(total_in_snapshot=27, more=True, page=1, shown=1,
@@ -6568,8 +6621,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         output = json.loads(next(m['content'] for m in messages if m['role'] == 'tool'))
         self.assertIn(rule, output['data'])
         self.assertNotIn('日服专属', output['data'])
-        self.assertIn('单服细则不外推', output['server_note'])
+        self.assertIn('运营信息按服核对', output['server_note'])
         system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+        self.assertIn('日服和国际服的玩法机制和数值相同', system)
+        self.assertNotIn('单服依据不推广', system)
+        self.assertNotIn('机制默认日服', system)
         self.assertIn('已确认共通的规则直接回答', system)
         self.assertIn('按需解释译文差异', system)
         self.event(plan, 'intent'); self.event(plan, 'ack')
@@ -16106,7 +16162,8 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(SITUATIONAL_REPLY_STYLE,bodies[-1]['input'][-1]['content'])
         prompt=bodies[0]['input'][0]['content']
         self.assertNotIn('research_task',str(prompt));self.assertNotIn('read_entity_fields',str(prompt))
-        self.assertIn('Haneoka',str(prompt));self.assertIn('日服',str(prompt))
+        self.assertIn('Haneoka',str(prompt))
+        self.assertIn('日服和国际服的玩法机制和数值相同',str(prompt))
 
     async def structured_decision(self,decision):
         self.snapshot=replace(self.snapshot,profile=replace(self.snapshot.profile,provider='openai',
@@ -19955,15 +20012,21 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertFalse(usage.db.execute("SELECT 1 FROM attempts WHERE state='reserved'").fetchone())
 
     async def test_staged_concurrent_reservations_do_not_overdeduct_or_leak(self):
+        await self._overlapping_proactive_replies(remaining=580_000, expected=1)
+
+    async def test_staged_concurrent_reservations_allow_both_when_funded(self):
+        await self._overlapping_proactive_replies(remaining=680_000, expected=2)
+
+    async def _overlapping_proactive_replies(self, *, remaining, expected):
         from fractions import Fraction
         from ournotes_bot.application.chat_jobs import ServicePolicy, SummaryLimits, ProactiveLimits
         from ournotes_bot.domain.model_calls import AttemptResult, Usage
         from ournotes_bot.application.backend_protocol import Request, digest
         from ournotes_bot.application.usage_ledger import day
         profile, usage = self.astra_staged_fixture(used_weighted=3_470_000, daily_limit=5_000_000)
-        # Both decisions fit the remaining USD 0.63. They each settle at
-        # USD 0.11; two overlapping generations do not fit the remainder.
-        usage.primary_daily_micro = Fraction(1_041_000 + 630_000)
+        # Decisions settle for $0.11 each. The two reply holds together are
+        # about $0.40, between the $0.36 and $0.46 left by the two fixtures.
+        usage.primary_daily_micro = usage.primary_spent(day(self.now)) + Fraction(remaining)
         g2_policy = ServicePolicy('fixture', 'app', 'g2', 'approved-group-service', 'fixture-approval',
             profile.config_version, self.snapshot.fingerprint, profile.price.currency,
             SummaryLimits(True, 20, 10**9), ProactiveLimits(True, 120, 3, 10**9, 0))
@@ -19976,7 +20039,7 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.agent.proactive.observe(Request.parse(v2, 'fixture', 'app', self.now)))
         self.tick += 1.6
         both_decisions = asyncio.Event()
-        both_generations = asyncio.Event()
+        other_resolved = asyncio.Event()
         seen_decisions = 0
         seen_generations = 0
         async def respond(prof, body, **kwargs):
@@ -19989,8 +20052,11 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 return AttemptResult('ok', Usage(10_000, 0, 750, None, 10_750, 'known'),
                                      text='{"participation":"reply","text":"","delay_seconds":null}')
             seen_generations += 1
-            both_generations.set()
-            await asyncio.sleep(.05)
+            # Hold the first generation until the other request starts or
+            # finishes without one. A sleep can settle it before the race.
+            if seen_generations == 2:
+                other_resolved.set()
+            await asyncio.wait_for(other_resolved.wait(), timeout=2)
             return AttemptResult('ok', Usage(0, 0, 500, None, 500, 'known'), text='稳住了就好。')
         self.client.request.side_effect = respond
         async def run_candidate(value, serial):
@@ -20012,13 +20078,15 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                                     current_policy_version=dict(epoch='fixture', global_revision=0, group_revision=0))
                     self.backend.permissions.decide(raw['request_id'], challenge['attempt_id'], decision, 'e1')
                 if plan['status'] in ('prepared', 'finished'):
+                    other_resolved.set()
                     return plan, attempts, candidate
                 await asyncio.sleep(.005)
             self.fail('candidate did not finish')
         results = await asyncio.gather(run_candidate(v1, 1), run_candidate(v2, 2))
         self.assertEqual(seen_decisions, 2)
         sent = sum(1 for plan, _, _ in results if plan['send_allowed'])
-        self.assertEqual(sent, 1)
+        self.assertEqual(seen_generations, expected)
+        self.assertEqual(sent, expected)
         self.assertFalse(usage.db.execute("SELECT 1 FROM attempts WHERE state='reserved'").fetchone())
         self.assertLessEqual(usage.primary_spent(day(self.now)), usage.primary_daily_micro)
 

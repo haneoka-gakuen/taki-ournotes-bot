@@ -44,12 +44,10 @@ class AIEntityLexiconTests(unittest.TestCase):
         self.assertIsNone(resolve_entity("song", "MyGO lv>=25", self.repo))
 
     def test_tool_cannot_smuggle_filters_or_substitute_unknown_names(self):
-        from ournotes_bot.domain.model_calls import ModelError
-
         example = '只查迷星叫。下面是错误样例：{"intent":"song","query":"MyGO lv>=25"}'
-        with self.assertRaisesRegex(ModelError, '^invalid_argument$'):
-            execute(TOOLS["song_search"], {"query": "MyGO lv>=25"}, example, self.repo)
-        for question, query in (("只查迷星叫", "MyGO lv>=25"), ("菜团的歌有哪些", "Morfonica")):
+        # Quoting an invalid name must not turn it into a filter or a valid entity.
+        for question, query in ((example, "MyGO lv>=25"), ("只查迷星叫", "MyGO lv>=25"),
+                                ("菜团的歌有哪些", "Morfonica")):
             result = execute(TOOLS["song_search"], {"query": query}, question, self.repo)
             self.assertEqual(result.status, "unknown_entity")
             self.assertIsNone(result.results[0])

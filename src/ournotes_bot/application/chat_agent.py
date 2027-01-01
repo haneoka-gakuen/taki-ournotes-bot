@@ -17,7 +17,7 @@ from functools import partial
 from urllib.parse import urlsplit, unquote, parse_qsl
 
 from ..config import runtime_data_dir
-from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, TurnBudget, turn_defaults, COMMUNITY_TERMS
+from ..domain.chat import ChatMessage, PERSONA, PERSONA_VERSION, REGION_RULE, TurnBudget, turn_defaults, COMMUNITY_TERMS
 from ..domain.chat_memory import SCOPE_FIELDS, message_id, search_terms
 from ..domain.calculator import run_calculation
 from ..domain.knowledge import KnowledgeError, KnowledgeScope
@@ -28,7 +28,6 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from .chat_catalog_evidence import calendar_command
 from .chat_native_tools import can_illustrate, catalog_selection, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import CAPABILITIES, EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
@@ -142,12 +141,9 @@ _ONE_PASS_SOURCE_RULES = (
 )
 
 
-CHAT_SEMANTICS = '''日常接话和观点通常一两句，说清立场就收尾；长答保留关键事实和来源，控制在1800字内。少用口癖，不替对方断言心理或虚构自己记错。
-游戏比较分清角色等级、技能等级和特训，用数据与审核知识核验；群友结论只作待查线索。
-纠错只看证据，反问或催促不算证据；对方补了前提就先按对方给的条件把答案推出来，短句注明「按你补充的关系」或「按这个条件」。
-针对回复方式且无实质问题时简短承认即可，有实质问题直接答。
-短追问（“那……呢”“谁更……”）沿用最近对象、事件和比较维度；换发言者不自动换题，跨作品不强行拉回ON。
-图片标记不代表看过图，须实际输入或读取后才描述；assistant历史不证明事实。'''
+CHAT_SEMANTICS = '''长答保留关键事实和来源，限1800字。别揣测心理或虚构自己记错。
+区分角色等级、技能等级和特训。群友说法只作线索，纠错看证据。补了前提就先按对方给的条件把答案推出来，注明假设。
+短追问沿用对象、事件和比较维度，换人不自动换题，跨作品不强拉回ON。实际看过图才描述。'''
 
 NAMED_REPLY_STYLE = (
     '照当前发言要做的事回复。普通吐槽、分享或熟人玩笑，挑眼前一点给自己的反应，说够就停。'
@@ -164,20 +160,19 @@ SITUATIONAL_REPLY_STYLE = (
 )
 
 SOURCE_SEMANTICS = '''
-图鉴共用，收录不证明实装。机制默认日服，游玩服仅作背景，明确问服按所问核对。
-闲聊不用工具。先查再答，可并行，追问沿用限制。玩法、机制、配队原理优先 guide_search/guide_read 查 Haneoka 公开攻略（非审核库，虚构篇名不代换，明示排除不读），按区服版本用 knowledge_search/knowledge_read 查审核库补充核对。
-实时榜线、活动、卡池、卡牌和曲目数值查 Haneoka 结构化工具 site_search/site_read 等，不用旧攻略。剧情查审核资料 story_search/story_read，现实消息用 web_search 查原文。
-快照即留影卡（support_cards/support_card），复用字段，按需补 skill_mechanics。复杂计算、概率、期望、分位和规划对比用 calculate，先查参数，缺项标明假设。区分达成率、封顶花费和达成成本，P95=null 不填封顶次数，排序限本次。注明来源、日期、服与缺项。
+可并行查证，追问沿用限制。玩法和配队原理先读 Haneoka 公开攻略（非审核库，指定篇名不代换，明示排除不读），再查审核库核对版本。
+实时状态和数值查 Haneoka 结构化数据。剧情查审核资料，现实消息查原文。快照即留影卡，技能机制读 skill_mechanics。
+复杂计算和概率规划用 calculate，先查参数，标明假设。区分达成率、封顶花费和达成成本。P95=null 不填封顶次数。注明来源、日期、服与缺项。
 '''
 
 RESEARCH_SEMANTICS = '''
-多项对比或修改用 research_task 记目标和字段，闲聊和攻略不建任务；已知 entity_ref 优先 read_entity_fields（一次两个），国际服卡牌用 site_search/site_read，全曲排序用 song_metrics。
-指向本群旧发言或约定时再查群记忆。多项规则分项提交 research_task(set)，evidence 绑已读 chunk_id；knowledge=true 无实体时 entity_refs=[]、entity_ref=""。
+可自主筛选、翻页比较，区分搜索范围与用户要求。全曲排序用 song_metrics。已知对象优先 read_entity_fields。
+多项对比或修改用 research_task，闲聊和攻略不建任务。规则分项绑定已读 chunk_id，无实体填 entity_refs=[]、entity_ref=""。只为本群旧发言或约定查群记忆。
 '''
 
 
 KNOWLEDGE_EVIDENCE_REPLY = (
-    '两服玩法基本一致。已确认共通的规则直接回答，按需解释译文差异。单服依据不推广到另一服。'
+    '核对资料是否回答同一规则。已确认共通的规则直接回答，按需解释译文差异。'
     '资料有出入时核对区服、版本和语言。仍有分歧时，首句点明争议，分述各方依据。'
     '只对缺证项说明实际机制未核实，不凭多数说法或译文差异猜测误译或服间差异。'
 )
@@ -2727,7 +2722,7 @@ class ChatAgent:
             prompt+='\n'+_DIALOGUE_CONTINUITY
         scoped_question=chat_query_question(tool_question)
         background_only=chat_background_only(tool_question,scoped_question)
-        scope_note=('用户的游玩服务器只是背景，未要求跨服核对。图鉴按实际读到的条目回答，玩法机制默认核对日服。来源尾注由程序添加。'
+        scope_note=('用户的游玩服务器只是背景，未要求跨服核对。图鉴按实际读到的条目回答。来源尾注由程序添加。'
                     if background_only else '')
         correction_focus = None
         saved_scope=self.knowledge_scopes.get((self.context.scope(request),request.user_id))
@@ -2802,7 +2797,7 @@ class ChatAgent:
                     '仅assistant历史代表已送达原话，不证明事实。普通交流不要求检索；'
                     '具体游戏事实依据工具和审核资料，不编来源或把群友说法当事实。'
                     '工具只读；不代操作账号、配队、预测或给未经审核的逐段打法。'
-                    '未提供的能力不假装使用。\n'+COMMUNITY_TERMS+band_alias_reference())
+                    '未提供的能力不假装使用。'+REGION_RULE+'\n'+COMMUNITY_TERMS+band_alias_reference())
             if not light:prompt+='\n'+SOURCE_SEMANTICS
             if persona:prompt+='\n人工批准人格档案：\n'+voice_prompt
             if scope_note:prompt+='\n'+scope_note
@@ -5251,10 +5246,10 @@ class ChatAgent:
                                               server=scope.server)
                     notes = {}
                     if scope.server=='common':
-                        notes['server_note']='本次仅查两服共用资料，单服细则不外推。'
+                        notes['server_note']='本次仅查两服共用资料。运营信息按服核对。'
                     if gaps:
                         notes.update(unmatched_conditions=gaps,
-                                     coverage_note='这些条件未在本次正文中直接找到。按条件补查或说明缺口，不用其他区服、赛季或相似道具代答。')
+                                     coverage_note='这些条件未在本次正文中直接找到。按条件补查或说明缺口，核对运营范围、赛季和道具。')
                     return notes
 
                 retrieval_options = dict(focus)
@@ -5385,22 +5380,19 @@ class ChatAgent:
                     work.entity_owner_version = work.entity_owner_version or owner_version
                 if isinstance(output,PreparedReply):
                     output={'status':output.business_status or 'not_available','retryable':True}
-                elif tool.kind=='meta':
-                    if tool_trace is not None:
-                        tool_trace.metrics(output.results)
-                    statuses={result.meta.status for result in output.results}
-                    output={'status':next(iter(statuses)) if len(statuses)==1 else 'partial',
-                            'data':list(output.texts)}
-                    if statuses != {'ok'}:
-                        output['note']='按每组结果的来源和覆盖作答。字段缺失为未知，部分覆盖不能确认全库极值。'
                 elif tool.kind=='info' and args['kind']=='character':
                     output=character_evidence(output)
-                else: output={'status':output.status or 'ok','data':list(output.texts)}
+                else:
+                    if tool.kind=='meta' and tool_trace is not None:
+                        tool_trace.metrics(output.results)
+                    output=output.evidence()
             runtime.check(work,turn_deadline,leases)
             return output,leases
         except ModelError as exc:
             # Scope, permission, cancellation and source revocation terminate the
             # host turn. Source availability affects only this tool result.
+            if tool.kind=='site' and str(exc)=='tool_arguments_invalid':
+                return rejected({'status':str(exc),'retryable':True})
             if tool.kind=='research' and str(exc) in ('query_entity_mismatch','tool_arguments_invalid'):
                 return rejected({'status':str(exc),'retryable':True,'data':'先读取对象详情取得entity_ref，再按字段更新任务。'})
             if tool.kind=='meta' and str(exc) in ('invalid_argument','unsupported_field'):
@@ -5419,13 +5411,9 @@ class ChatAgent:
             if str(exc)=='execution_timeout':
                 runtime.check(work,turn_deadline,leases)
                 return {'status':'tool_timeout','retryable':False},leases
-            if str(exc) == 'knowledge_server_unsupported' and (
-                    tool.kind in ('site', 'research') or
-                    tool.kind in ('knowledge', 'knowledge_read') and site is not None and
-                    await finish_thread(partial(calendar_command, chat_query_question(question), site.repository))):
-                # This optional source cannot answer for the requested region.
-                # No notice or entity read is authorized by a catalog match.
-                return rejected({'status':'query_server_unsupported','retryable':False})
+            if str(exc) == 'knowledge_server_unsupported':
+                return rejected({'status':'query_server_unsupported','retryable':False,
+                        'data':'该资料源不支持本次区服范围。可从其他出处核对同一规则并标明来源。'+REGION_RULE})
             if tool_trace is not None and str(exc) in (
                     'query_server_mismatch','query_server_unsupported','query_date_mismatch','query_version_mismatch',
                     'knowledge_scope_ambiguous'):

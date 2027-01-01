@@ -120,15 +120,17 @@ class CatalogFieldClaimsTests(unittest.TestCase):
                     expected = {"type"} if "colors" in args else {"rarity"}
                     self.assertEqual({k for k, _ in results[0].card_request.filters.conditions()}, expected)
 
-    def test_model_skill_types_and_keywords_must_be_grounded_independently(self):
+    def test_skill_search_preserves_type_and_keyword_without_authorizing_a_picture(self):
         name = "member_card.search"
         for kind, word in (("leader", "队长"), ("live", "LIVE"), ("gekisou", "激奏")):
             args = {"query": "", "skill_query": "得分提升", "skill_kind": kind}
-            for question, expected in ((word+"技能得分提升的成员卡", True), ("技能得分提升的成员卡", False),
-                                       (word+"技能回复的成员卡", False)):
+            for question in (word+"技能得分提升的成员卡", "技能得分提升的成员卡",
+                             word+"技能回复的成员卡", "你会选哪一张"):
                 with self.subTest(kind=kind, question=question):
                     checked = validate_arguments(args, CAPABILITIES[name], question, self.repo)
-                    self.assertEqual(checked.spec is not None, expected, checked)
+                    self.assertEqual(checked.spec.skill_query, "得分提升")
+                    self.assertEqual(checked.spec.skill_kind, kind)
+                    self.assertTrue(checked.exploratory)
 
     def test_double_bounds_exclusions_and_two_song_questions_cannot_be_narrowed_by_the_model(self):
         for question, args in (

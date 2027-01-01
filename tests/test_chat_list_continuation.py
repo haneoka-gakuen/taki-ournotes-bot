@@ -81,6 +81,39 @@ class ChatListContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.select(4, quote=older)).context.selected.entity_id, 100005)
         self.assertEqual((await self.select(5, quote=latest)).context.selected.entity_id, 100002)
 
+    async def test_successive_song_selections_keep_the_list_but_quotes_only_see_the_detail(self):
+        latest = await self.illustrated(1)
+        self.acknowledge(latest)
+        second = await self.select(2)
+        quoted_detail = self.request('select2', 2)
+        self.assertEqual(second.context.selected.entity_id, 100002)
+        self.current_user = 'u2'
+        self.assertEqual((await self.select(3, number='一')).context.selected.entity_id, 100001)
+        self.assertEqual((await self.select(4, body='/查 详情')).context.selected.entity_id, 100001)
+        self.assertEqual((await self.select(5, quote=quoted_detail, number='一')).context.selected.entity_id, 100002)
+        self.assertEqual((await self.select(6, number='三')).context.selected.entity_id, 100003)
+        hidden = await self.select(7, quote=quoted_detail, number='三')
+        self.assertIn('已展示的序号', hidden.text)
+        self.assertFalse(hidden.image)
+
+    async def test_successive_member_card_selections_use_the_original_numbers(self):
+        self.repo.cards = [replace(self.repo.cards[0], id=n, title=f'卡{n}', localized={}) for n in (51, 52, 53)]
+        call = self.call('member_card_search', query='高松灯', show_image=True)
+        self.client.request.side_effect = [self.result(calls=(call,)), self.result('这是合成卡组。')]
+        with patch.object(self.repo, 'card_with_detail', side_effect=lambda card: card):
+            latest, _ = await self.prepare_native('/问 高松灯有哪些成员卡', seq=1)
+            self.acknowledge(latest)
+            self.assertEqual((await self.select(2)).context.selected.entity_id, 52)
+            self.assertEqual((await self.select(3, number='一')).context.selected.entity_id, 51)
+
+    async def test_direct_reselection_and_distinct_direct_topics_remain_unchanged(self):
+        original = await self.direct(band='MyGO')
+        self.assertEqual((await self.select(2)).context.selected.entity_id, 100002)
+        self.assertEqual((await self.select(3, number='一')).context.selected.entity_id, 100001)
+        await self.direct(4)
+        self.assertIsNone(await self.select(5))
+        self.assertEqual((await self.select(6, quote=original)).context.selected.entity_id, 100002)
+
     async def test_reversed_lists_and_new_direct_query(self):
         await self.direct(band='MyGO')
         latest = await self.illustrated(band='Ave Mujica')
@@ -209,11 +242,22 @@ class ChatListContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         await self.direct()
         latest = await self.illustrated()
         self.acknowledge(latest)
-        blocked = await self.select(quote=latest, natural_query='off')
+        self.assertEqual((await self.select(3)).context.selected.entity_id, 100002)
+        blocked = await self.select(4, number='一', natural_query='off')
         self.assertIn('不允许', blocked.text)
         self.assertFalse(blocked.image)
+        quoted = await self.select(5, quote=latest, natural_query='off')
+        self.assertIn('不允许', quoted.text)
         self.repo.metadata = {**self.repo.metadata, 'data_version': 'later'}
-        changed = await self.select(4, quote=latest)
+        changed = await self.select(6, quote=latest)
+        self.assertIn(CHANGED, changed.text)
+        self.assertFalse(changed.image)
+
+    async def test_new_catalog_invalidates_implicit_reselection_after_a_detail(self):
+        self.acknowledge(await self.illustrated(1))
+        self.assertEqual((await self.select(2)).context.selected.entity_id, 100002)
+        self.repo.metadata = {**self.repo.metadata, 'data_version': 'later'}
+        changed = await self.select(3, number='一')
         self.assertIn(CHANGED, changed.text)
         self.assertFalse(changed.image)
 
@@ -228,9 +272,13 @@ class ChatListContinuationTests(Fixture, unittest.IsolatedAsyncioTestCase):
         draw.assert_called_once()
         self.acknowledge(latest)
         self.assertEqual((await self.select(2)).context.selected.entity_id, 100002)
-        hidden = await self.select(3, quote=latest, number='一')
+        self.assertEqual((await self.select(3, number='三')).context.selected.entity_id, 100003)
+        hidden = await self.select(4, number='一')
         self.assertIn('已展示的序号', hidden.text)
         self.assertFalse(hidden.image)
+        quoted = await self.select(5, quote=latest, number='一')
+        self.assertIn('已展示的序号', quoted.text)
+        self.assertFalse(quoted.image)
 
     async def test_multiple_pages_do_not_publish_selectable_rows(self):
         await self.direct()

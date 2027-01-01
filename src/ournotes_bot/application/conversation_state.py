@@ -231,6 +231,13 @@ class Conversations:
             else:
                 self.supersede_lists(work.request, chat=False)
         self.anchors[(snapshot.scope, message_id)] = anchor
+        if snapshot.chat_source and isinstance(query, QueryContext) and query.selected is not None:
+            # Quoting the detail sees only that entity. Unquoted selections keep
+            # the confirmed list's row numbers and follow the latest selection.
+            previous = self.recent.get((snapshot.scope, snapshot.key))
+            if (previous and previous.lineage == snapshot.lineage
+                    and isinstance(previous.context, QueryContext) and previous.context.visible_indices):
+                anchor = replace(anchor, context=replace(previous.context, selected=query.selected))
         # Help stays quotable but must not compete with the list it explains.
         if len(snapshot.pages) != 1 or not snapshot.pages[0].is_help:
             self.recent[(snapshot.scope, snapshot.key)] = anchor

@@ -2132,6 +2132,8 @@ class NativeRuntimeTests(Fixture,unittest.IsolatedAsyncioTestCase):
             ('event','en 当前','国际服当前活动什么时候开始'),
             ('event','国际服 当前','英服这期活动详情'),
             ('event','当前','这期活动和下期活动有什么不同'),
+            ('gacha','201','韩国服卡池 201 详情'),
+            ('event','8','美國服活动 8 详情'),
             ('gacha','jp 当前','国际服本期卡池什么时候结束'),
             ('gacha','当前','日服和国际服的本期卡池什么时候结束'),
             ('gacha','当前','这期活动啥时候结束'),

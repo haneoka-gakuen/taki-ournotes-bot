@@ -163,10 +163,11 @@ def validate_call(call,registry=None):
 _SCOPE_DATE = re.compile(r'(?<!\d)\d{4}\s*(?:[-/]\s*\d+\s*[-/]\s*\d+|年\s*\d+\s*月\s*\d+\s*[日号號])')
 # Use the command aliases for catalog scope. ASCII selectors may touch CJK
 # characters, but an "en" within a song title such as "Encore" is not a selector.
+# Match unsupported names whole. In particular, 韩国服 is not the 国服 alias.
 _CATALOG_REGION = re.compile('|'.join(
     rf'(?<![a-z]){re.escape(alias)}(?![a-z])' if alias.isascii() else re.escape(alias)
     for alias in REGION_ALIASES
-) + r'|美服|欧服|歐服', re.I)
+) + r'|[韩韓美英][国國]服|美服|欧服|歐服', re.I)
 _JP_SERVER = r'(?:日服|(?a:\bjp\b))'
 _INTL_SERVER = r'(?:国际服|國際服|台服|臺服|(?a:\bintl\b))'
 _OTHER_SERVER = r'(?:港服|韩服|韓服|英服|美服|欧服|歐服|(?a:\b(?:tw|hk|kr|en)\b))'

@@ -3,7 +3,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from .point_forecasting import DAY, HOUR, forecasts
+from .point_forecasting import DAY, HOUR, forecasts, observation_gap
 
 
 def active_points(event, now):
@@ -63,7 +63,8 @@ def hourly_speed(samples):
     return None
 
 
-def summarize(position, score, observed, history, end, *, live, start=None, recorded=None):
+def summarize(position, score, observed, history, end, *, live, start=None, recorded=None,
+              hourly_archive=True):
     """Prefer the decision actually issued at each time. Never reselect past points using today's winner."""
     pairs = tuple((t, v) for t, v in sorted(history.items()) if observed is not None and t <= observed)
     stamps = [t for t, _ in pairs]
@@ -75,7 +76,8 @@ def summarize(position, score, observed, history, end, *, live, start=None, reco
         if value is None:
             segment = i + 1
             continue
-        if i > segment and (t - stamps[i-1] > HOUR or value < pairs[i-1][1]):
+        if i > segment and (observation_gap(stamps[i-1], t, hourly_archive=hourly_archive)
+                            or value < pairs[i-1][1]):
             segment = i
         current = t == observed and value == score
         j = bisect_right(stamps, t-DAY, segment, i)-1
@@ -90,7 +92,7 @@ def summarize(position, score, observed, history, end, *, live, start=None, reco
     if live and gain is not None and observed < end:
         recorded = recorded or {}
         if observed not in recorded:
-            for frame in forecasts(pairs, event_start, end):
+            for frame in forecasts(pairs, event_start, end, hourly_archive=hourly_archive):
                 estimates[frame.at] = frame.estimate
                 if frame.at == observed:
                     model = frame.selected

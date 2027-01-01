@@ -3,15 +3,16 @@
 # Effects: Existing deterministic query/command paths only; no model or platform IO.
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import re
 import unicodedata
 
-from ..data import normalize
+from ..data import SongRepository, normalize
 from ..domain.model_calls import ModelError, require
 from ..domain.meta_query import MetaError, MetaQuerySpec
 from ..domain.knowledge import KnowledgeScope
-from ..domain.regions import CURRENT_REGION, REGION_ALIASES
+from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGIONS, Region
 from ..sources.json_validation import decode_json
 from ..structured_query import QuerySpec, QueryResult, answer_for, resolve_query
 from ..commands import resolve_command, handle_command
@@ -24,6 +25,7 @@ from .chat_catalog_evidence import calendar_command
 from .chat_tool_validation import (
     AMBIGUOUS_ENTITY, CAPABILITIES, UNKNOWN_ENTITY, EntityEvidence, OutcomeCode, validate_arguments,
 )
+from .replies import PreparedReply, regional_view
 from .site_lookup import SKILL_VIEWS
 
 
@@ -161,9 +163,9 @@ def validate_call(call,registry=None):
 _SCOPE_DATE = re.compile(r'(?<!\d)\d{4}\s*(?:[-/]\s*\d+\s*[-/]\s*\d+|年\s*\d+\s*月\s*\d+\s*[日号號])')
 # Use the command aliases for catalog scope. ASCII selectors may touch CJK
 # characters, but an "en" within a song title such as "Encore" is not a selector.
-_NON_JP_CATALOG = re.compile('|'.join(
+_CATALOG_REGION = re.compile('|'.join(
     rf'(?<![a-z]){re.escape(alias)}(?![a-z])' if alias.isascii() else re.escape(alias)
-    for alias, code in REGION_ALIASES.items() if code != 'jp'
+    for alias in REGION_ALIASES
 ) + r'|美服|欧服|歐服', re.I)
 _JP_SERVER = r'(?:日服|(?a:\bjp\b))'
 _INTL_SERVER = r'(?:国际服|國際服|台服|臺服|(?a:\bintl\b))'
@@ -362,6 +364,21 @@ class ToolOutput:
     texts: tuple[str,...]
     results: tuple
     status: str | None = None
+    # A regional info sheet must render against the same edition it read.
+    catalog: tuple[Region, SongRepository] | None = None
+
+
+@contextmanager
+def catalog_scope(catalog, repository):
+    if catalog is None:
+        yield repository
+        return
+    region, view = catalog
+    token = CURRENT_REGION.set(region)
+    try:
+        yield view
+    finally:
+        CURRENT_REGION.reset(token)
 
 
 def can_illustrate(tool, args, question, output):
@@ -390,10 +407,18 @@ def can_illustrate(tool, args, question, output):
 def execute(tool,args,question,repository,*,default_region=None,entity_evidence:tuple[EntityEvidence,...]=()):
     question=re.sub(r'^(?:请|帮我)?(?:解释|分析)(?:一下)?[\s，,：:]*','',question).strip()
     question=re.sub(r'[，,\s]*(?:并|再|然后)(?:解释|分析)(?:一下)?[。！!]*$','',question).strip()
-    calendar=calendar_command(question,repository) if tool.kind=='info' and args['kind'] in ('event','gacha') else None
+    calendar_kind = tool.kind == 'info' and args['kind'] in ('event','gacha')
+    calendar=calendar_command(question,repository) if calendar_kind else None
     current_event=bool(calendar and calendar.startswith('/查活动 ') and calendar.split()[-1] in {'当前','日程','日程开始','下期'})
+    region = None
     if tool.servers==('jp',) and not current_event:
-        require(not _NON_JP_CATALOG.search(unicodedata.normalize('NFKC', question)), 'query_server_unsupported')
+        servers = {REGION_ALIASES.get(name.casefold())
+                   for name in _CATALOG_REGION.findall(unicodedata.normalize('NFKC', question))}
+        if calendar_kind:
+            require(None not in servers and len(servers) <= 1, 'query_server_unsupported')
+            region = REGIONS[servers.pop()] if servers else default_region or CURRENT_REGION.get()
+        else:
+            require(servers <= {'jp'}, 'query_server_unsupported')
     if tool.kind in CAPABILITIES:
         capability=CAPABILITIES[tool.kind]
         if tool.kind=='chart.get':
@@ -442,7 +467,7 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
         if current_event and len(expected)==1 and default_region is not None:
             expected.insert(0, default_region.code)
         if len(tokens)>1:
-            expected_server = CURRENT_REGION.get().code if current_event else 'jp'
+            expected_server = (region or CURRENT_REGION.get()).code
             if len(expected)>1:
                 expected_server = REGION_ALIASES.get(expected[0].casefold())
             require(len(tokens)==2 and expected_server and REGION_ALIASES.get(tokens[0].casefold())==expected_server,
@@ -452,7 +477,17 @@ def execute(tool,args,question,repository,*,default_region=None,entity_evidence:
         require(not query or query in question,'query_entity_mismatch')
     require(kind not in ('help','status') or not query,'tool_arguments_invalid')
     command=heads[kind]+' '+query
-    result=resolve_command(command,repository,calendar_lookup=bool(current_event))
-    text=handle_command(command,repository,resolved=result)
+    catalog = None
+    if region is not None:
+        # Use only the original, permission-checked publication. Current activities
+        # and schedules use their own operating-server sources, not this projection.
+        view = regional_view(repository, region) if region.catalog != 'jp' else repository
+        require(not isinstance(view, PreparedReply), 'source_unavailable')
+        require(view.capture_catalog().metadata.get('catalog_server', 'jp') == region.catalog, 'source_unavailable')
+        catalog = (region, view)
+    with catalog_scope(catalog, repository) as view:
+        result=resolve_command(command,view,calendar_lookup=bool(current_event))
+        text=handle_command(command,view,resolved=result)
     require(bool(text),'invalid_argument')
-    return ToolOutput((text,),(result,))
+    status = result.status if catalog and result.status != 'success' else None
+    return ToolOutput((text,), (result,), status, catalog)

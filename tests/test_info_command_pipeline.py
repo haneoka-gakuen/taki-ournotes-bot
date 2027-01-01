@@ -673,13 +673,14 @@ class InfoCommandPipelineTests(unittest.TestCase):
     def test_calendar_deixis_does_not_discard_history_or_other_conditions(self):
         from ournotes_bot.application.chat_catalog_evidence import calendar_command
         for question in ('上期活动什么时候结束','2020年这期活动什么时候结束',
-                         '国际服本期卡池什么时候结束','日服和国际服这期活动什么时候结束',
+                         '日服和国际服本期卡池什么时候结束','日服和国际服这期活动什么时候结束',
                          '这期活动和下期活动有什么不同','这期活动什么时候结束并预测榜线',
                          '这期活动啥时候结束啊并预测榜线','2020年这期活动什么时候结束啊',
                          '日服和国际服这期活动什么时候结束呢'):
             with self.subTest(question=question):
                 self.assertIsNone(calendar_command(question,self.repo))
         self.assertEqual(calendar_command('国际服这期活动啥时候结束',self.repo),'/查活动 国际服 日程')
+        self.assertEqual(calendar_command('国际服本期卡池什么时候结束',self.repo),'/查卡池 国际服 当前')
 
     def test_announced_time_expiry_reaches_delivery_gate_without_extension(self):
         from ournotes_bot.application.replies import bind_info_expiry, PreparedReply

@@ -117,14 +117,12 @@ def calendar_command(question, repository):
     if current:
         region, which, kind = current.groups()
         region = (region or "").casefold()
-        if kind == "卡池":
-            if region not in {"", "jp", "日服"}:
-                return None
-            return "/查卡池 最近" if which == "最近" else "/查卡池 当前"
-        return "/查活动 " + region + " 当前"
-    listing = re.fullmatch(r"(历史)?(活动|卡池)(?:有哪些|有什么|列表)", text)
+        mode = "最近" if kind == "卡池" and which == "最近" else "当前"
+        return f"/查{kind} " + (region + " " if region else "") + mode
+    listing = re.fullmatch(REGION_PREFIX + r"(历史)?(活动|卡池)(?:有哪些|有什么|列表)", text, re.I)
     if listing:
-        return ("/查活动 " if listing[2] == "活动" else "/查卡池 ") + ("历史" if listing[1] else "列表")
+        region, history, kind = listing.groups()
+        return f"/查{kind} " + (region + " " if region else "") + ("历史" if history else "列表")
     detail = re.fullmatch(r"(?:活动|卡池)\s*(.+?)\s*(?:的)?详情", text)
     if detail:
         return ("/查活动 " if text.startswith("活动") else "/查卡池 ") + restore(detail[1], saved)

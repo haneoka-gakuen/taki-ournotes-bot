@@ -1,21 +1,23 @@
 """One chat reply, one captured query result, no second route or send."""
 import json
 import threading
+from copy import copy
 from dataclasses import replace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import test_console_policies as policies
 from test_continuation import Fixture, CHART_SCORE
 from test_event_cutoffs import PublicFixture, EventCutoffRepository
-from test_info_queries import activity, catalog
+from test_info_queries import activity, catalog, gacha
 from test_query import CARDS, CHARACTERS, META, SONGS
 from ournotes_bot.application import replies
 from ournotes_bot.application.backend_protocol import ProtocolError
 from ournotes_bot.domain.query_policy import CURRENT_POLICY, CURRENT_PRIVATE_RESOURCE
 from ournotes_bot.domain.model_calls import ToolCall
+from ournotes_bot.domain.regions import CURRENT_REGION, REGIONS
 from ournotes_bot.sources.yatta import build_data
 
 
@@ -278,9 +280,7 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('合成', plan['parts'][0]['text'])
 
     async def test_region_calendar_missing_in_each_default_scope_never_borrows_another_region(self):
-        from unittest.mock import Mock
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
-        from ournotes_bot.domain.regions import REGIONS
         from ournotes_bot.sources.moenotes_events import SourceError
 
         self.repo.activities = []
@@ -321,3 +321,120 @@ class ChatQueryImages(Fixture, unittest.IsolatedAsyncioTestCase):
                         read.assert_not_called()
                         expected = 'jp' if code == 'jp' else 'intl'
                         self.assertEqual(self.repo.activity_announcements.next.call_args.args[0], expected)
+
+    def catalog_editions(self):
+        intl = copy(self.repo)
+        for view, server, base in ((self.repo, 'jp', 100), (intl, 'intl', 200)):
+            view.metadata = {**self.repo.metadata, 'catalog_server':server, 'data_version':'release-'+server}
+            view.gachas = [gacha(i, f'{server}卡池{i}', self.now-60, self.now+3600,
+                                 available_relations=frozenset({'detail'})) for i in (base+1, base+2)]
+            view.activities = [activity(8, server+'活动', self.now-60, self.now+3600)]
+        self.repo.for_query_region = Mock(return_value=intl)
+        return intl
+
+    async def test_catalog_info_uses_the_requested_edition_for_evidence_and_image(self):
+        from ournotes_bot.query import gacha_query
+
+        intl = self.catalog_editions()
+        bodies = self.capture_native_bodies()
+        reads, draws = [], []
+        execute = gacha_query.execute_gacha
+
+        def lookup(query, view):
+            answer = execute(query, view)
+            sheet = answer.views[0].gacha_sheet
+            reads.append((CURRENT_REGION.get().code, view, sheet.region, sorted(r.id for r in sheet.records)))
+            return answer
+
+        def draw(text, result, view, *args):
+            draws.append((CURRENT_REGION.get().code, view))
+            return replies.render_prepared(text, result, view, *args)
+
+        cases = (
+            ('/查 这期卡池有哪些', 'jp', '当前', False),
+            ('/查 这期卡池有哪些', 'tw', '当前', True),
+            ('/查卡池 当前', 'tw', None, True),
+            ('/主服务器 韩服', None, None, False),
+            ('/问 这期卡池有哪些', 'kr', '当前', True),
+            ('/问 这期卡池有哪些', 'kr', '当前', False),
+            ('/问 EN这期卡池有哪些', 'en', 'en 当前', True),
+            ('/问 英服这期卡池有哪些', 'en', '当前', False),
+            ('/查 港服这期卡池有哪些', 'tw', '当前', False),
+            ('/问 KR这期卡池有哪些', 'kr', '当前', False),
+            ('/问 日服这期卡池有哪些', 'jp', '当前', True),
+            ('/问 卡池 201 详情', 'kr', '201', True),
+            ('/问 活动 8 的详情', 'kr', '8', True),
+        )
+        for seq, (question, code, query, image) in enumerate(cases, 1):
+            raw = self.request('catalog'+str(seq), seq)
+            if seq > 1:
+                raw['policy']['group_region'] = 'tw'
+            kind = 'event' if '活动' in question else 'gacha'
+            if query:
+                raw['trigger'] = 'ask'
+                call = self.call('catalog_info', kind=kind, query=query, show_image=image)
+                self.client.request.side_effect = [self.result(calls=(call,)), self.result('查到了。')]
+            reads.clear()
+            draws.clear()
+            with self.subTest(question=question, code=code, image=image), patch.object(self, 'request', return_value=raw), \
+                    patch.object(gacha_query, 'execute_gacha', side_effect=lookup), \
+                    patch('ournotes_bot.application.chat_agent.render_prepared', side_effect=draw):
+                plan, attempts = await self.prepare_native(question, seq=seq)
+                self.acknowledge(plan)
+                self.assertEqual(len(attempts), 2 if query else 0)
+                self.assertEqual(plan['parts'][0]['kind'], 'image' if image else 'text')
+                self.assertEqual(CURRENT_REGION.get().code, 'jp')
+                view = self.repo if code == 'jp' else intl
+                ids = [101,102] if code == 'jp' else [201] if query == '201' else [201,202]
+                self.assertEqual(reads, [(code, view, code, ids)] if code and kind == 'gacha' else [])
+                self.assertEqual(draws, [(code, view)] if image and query else [])
+                if query:
+                    tool = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool')
+                    self.assertEqual(tool['status'], 'ok')
+                    text = tool['data'][0]
+                    self.assertIn(REGIONS[code].label, text)
+                    self.assertIn(view.metadata['catalog_server'] + ('活动' if kind == 'event' else '卡池'), text)
+                    if kind == 'gacha' and len(ids) > 1:
+                        self.assertIn(REGIONS[code].zone_label, text)
+                    self.assertEqual(self.backend.ledger.projection_rows(plan['delivery_id'])[0]['state'], 'done')
+
+    async def test_missing_or_mismatched_catalog_does_not_lend_jp_results(self):
+        from ournotes_bot.data import DataError
+
+        intl = self.catalog_editions()
+        intl.metadata = {**intl.metadata, 'info_catalog_available':{}}
+        bodies = self.capture_native_bodies()
+        self.repo.for_query_region.side_effect = [DataError('missing'), self.repo, intl]
+        for seq, (query, status) in enumerate((('jp 当前','query_entity_mismatch'), ('当前','source_unavailable'),
+                                                ('当前','source_unavailable'), ('当前','data_unavailable')), 1):
+            call = self.call('catalog_info', kind='gacha', query=query, show_image=True)
+            self.client.request.side_effect = [self.result(calls=(call,)), self.result('还没有这边的资料。')]
+            with self.subTest(seq=seq), patch('ournotes_bot.application.chat_agent.render_prepared') as draw:
+                plan, _ = await self.prepare_native('/问 EN这期卡池有哪些', seq=seq)
+                self.acknowledge(plan)
+                draw.assert_not_called()
+                self.assertEqual(plan['parts'][0]['kind'], 'text')
+                tool = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m['role'] == 'tool')
+                self.assertEqual(tool['status'], status)
+                self.assertNotIn('jp卡池', str(tool))
+        self.assertEqual([call.args[0].code for call in self.repo.for_query_region.call_args_list], ['en']*3)
+
+    async def test_regional_catalog_text_tracks_the_owning_publication(self):
+        await self.check_catalog_revocation(image=False)
+
+    async def test_regional_catalog_image_tracks_the_owning_publication(self):
+        await self.check_catalog_revocation(image=True)
+
+    async def check_catalog_revocation(self, *, image):
+        self.catalog_editions()
+        call = self.call('catalog_info', kind='gacha', query='当前', show_image=image)
+        self.client.request.side_effect = [self.result(calls=(call,)), self.result('查到了。')]
+        plan, _ = await self.prepare_native('/ask 韓服这期卡池有哪些')
+        self.assertTrue(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+        if image:
+            self.assertTrue(self.backend.image(plan['delivery_id'], '0', 'e1'))
+        # Haneoka's JP owner records the international release in text_version.
+        self.repo.metadata = {**self.repo.metadata, 'text_version':'new-intl'}
+        self.assertFalse(self.backend.lookup(plan['request_id'], 'e1')['send_allowed'])
+        with self.assertRaises(ProtocolError):
+            self.event(plan, 'intent')

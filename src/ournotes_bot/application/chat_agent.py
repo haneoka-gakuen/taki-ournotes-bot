@@ -28,7 +28,7 @@ from ..domain.story import StoryError
 from ..domain.chat_images import ImageError, MAX_TOTAL_BYTES
 from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
-from .chat_native_tools import can_illustrate, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_native_tools import can_illustrate, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
 from .chat_tool_validation import EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
 from ..query.continuation import capture_context, catalog_version
@@ -1116,8 +1116,9 @@ class QueryImage:
         def draw():
             if time.monotonic() < deadline:
                 result = output.results[0]
-                candidate = capture_context(result, repository, complete=True)
-                return render_prepared(output.texts[0], result, repository, 'zh', candidate)
+                with catalog_scope(output.catalog, repository) as view:
+                    candidate = capture_context(result, view, complete=True)
+                    return render_prepared(output.texts[0], result, view, 'zh', candidate)
 
         # Stop waiting at the tool deadline. The backend keeps ownership of the
         # worker (and its gate slot) until finish_thread drains the cancelled read.
@@ -5289,26 +5290,35 @@ class ChatAgent:
             else:
                 draw = (show_image and query_image is not None and work.proactive is None
                         and work.request.policy.natural_query == 'model' and not query_image.attempted)
-                if draw:
+                calendar_kind = tool.kind == 'info' and args['kind'] in ('event','gacha')
+                if draw or calendar_kind:
                     owner_version = catalog_version(runtime.backend.query_repository().capture_catalog())
                 repository=await runtime.current_repository()
-                if draw or work.entity_evidence:
+                if draw or calendar_kind or work.entity_evidence:
+                    # The owning publication includes both release IDs. Do not compare
+                    # a regional projection's local record hash to the shared guide.
                     version = catalog_version(repository.capture_catalog())
+                if draw or work.entity_evidence:
                     require(not work.entity_source_version or work.entity_source_version == version, 'query_source_changed')
                 query_text=meta_question if tool.kind=='meta' and meta_question is not None else question
                 output=await runtime.backend.gate.run(
                     partial(execute,entity_evidence=work.entity_evidence,default_region=work.query_region),
                     tool,args,chat_query_question(query_text),repository)
+                pin_version = (calendar_kind and not isinstance(output, PreparedReply)
+                               and output.catalog is not None and not output.status)
                 if draw and not isinstance(output, PreparedReply) and can_illustrate(tool, args, query_text, output):
                     runtime.check(work, turn_deadline, leases)
                     if await query_image.render(runtime.backend, output, repository, deadline):
                         work.chat_list_requested = bool(query_image.prepared.visible_indices)
-                        work.entity_source_version = version
-                        work.entity_owner_version = work.entity_owner_version or owner_version
+                        pin_version = True
                     else:
                         # A multi-page or failed render leaves only the chat caption.
                         result = output.results[0]
                         work.chat_list_requested = len(result.songs or result.cards or result.support_cards) > 1
+                if pin_version:
+                    require(not work.entity_source_version or work.entity_source_version == version, 'query_source_changed')
+                    work.entity_source_version = version
+                    work.entity_owner_version = work.entity_owner_version or owner_version
                 if isinstance(output,PreparedReply):
                     output={'status':output.business_status or 'not_available','retryable':True}
                 elif tool.kind=='meta':

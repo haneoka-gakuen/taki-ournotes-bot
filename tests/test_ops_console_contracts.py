@@ -70,6 +70,52 @@ class ConsoleContractTests(unittest.TestCase):
                     admin.save_budget(dict(value,operation_id=str(i)*32,guard=saved['guard'],proactive_percent=percent))
             self.assertEqual(admin.budget_settings(),saved)
 
+    def test_daily_split_persists_without_moving_short_term_rates(self):
+        admin = self.administration()
+        usage = admin.runtime.usage
+        usage.proactive_percent = 40
+        value = dict(operation_id='f'*32, guard=admin.budget_settings()['guard'],
+                     daily_usd='16', daily_proactive_permille=625)
+        with patch.object(admin, 'settings', side_effect=admin.budget_settings):
+            saved = admin.save_budget(value)
+            self.assertEqual(admin.save_budget(value), saved)
+            for i, bad in enumerate((True, -1, 1001, 62.5, None)):
+                with self.assertRaisesRegex(ModelError, 'primary_budget_configuration'):
+                    admin.save_budget(dict(value, operation_id=str(i)*32,
+                                           guard=saved['guard'], daily_proactive_permille=bad))
+        self.assertEqual(saved['daily_usd'], '16')
+        self.assertEqual(saved['daily_proactive_permille'], 625)
+        self.assertEqual(saved['proactive_percent'], 40)
+        self.assertEqual(usage.primary_daily_micro, 16000000)
+        # An older reader needs an integer percentage and a conservative total.
+        rows = dict(admin.db.execute('SELECT key,value FROM budget'))
+        self.assertEqual(Fraction(rows['primary_daily_usd']), 10)
+        self.assertEqual(rows['proactive_percent'], '40')
+        usage.primary_daily_micro = 0
+        usage.daily_proactive_permille = None
+        reopened = ModelAdmin(admin.runtime, self.root/'admin.sqlite3')
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(reopened.budget_settings(), saved)
+        self.assertEqual(usage.primary_daily_micro, 16000000)
+        # Saving on the old version supersedes the more precise split.
+        with reopened.db:
+            reopened.db.execute("UPDATE budget SET value='8',revision='legacy' WHERE key='primary_daily_usd'")
+        after = ModelAdmin(admin.runtime, self.root/'admin.sqlite3')
+        self.addCleanup(after.db.close)
+        self.assertEqual(usage.primary_daily_micro, 8000000)
+        self.assertIsNone(after.budget_settings().get('daily_proactive_permille'))
+        self.assertIsNone(usage.daily_proactive_permille)
+
+    def test_old_budget_reader_never_exceeds_either_pool(self):
+        for amount in (0, 1, 1234567, 16000000, 999999999999):
+            for share in (0, 1, 400, 625, 999, 1000):
+                for percent in (0, 1, 40, 63, 99, 100):
+                    active = amount * share // 1000
+                    total = ModelAdmin.budget_amount(ModelAdmin.legacy_daily_usd(Fraction(amount), share, percent))
+                    old_active = total * percent // 100
+                    self.assertLessEqual(old_active, active)
+                    self.assertLessEqual(total - old_active, amount - active)
+
     def test_budget_decimal_limits_conflict_and_audit_rollback(self):
         admin = self.administration()
         for value, micros in (("0", 0), ("0.000001", 1), ("999999.999999", 999999999999)):

@@ -34,6 +34,7 @@ def encode(value):
 class UsageLedger:
     def __init__(self,path,namespace,*,clock=time.time,primary_daily_usd='2.5',exempt_subjects=(),proactive_percent=None):
         self.proactive_percent=proactive_percent
+        self.daily_proactive_permille=None
         require(isinstance(exempt_subjects,tuple) and len(exempt_subjects)<=100
                 and all(isinstance(s,str) and 1<=len(s)<=160 and not any(ord(c)<33 for c in s) for s in exempt_subjects),'quota_exemption_configuration')
         require(isinstance(primary_daily_usd,str) and re.fullmatch(r'\d{1,6}(?:\.\d{1,6})?',primary_daily_usd),'primary_budget_configuration')
@@ -137,7 +138,10 @@ class UsageLedger:
     def share(self, total, background, *, rate=False):
         if self.proactive_percent is None:
             return total
-        proactive = total * self.proactive_percent // 100
+        if not rate and self.daily_proactive_permille is not None:
+            proactive = total * self.daily_proactive_permille // 1000
+        else:
+            proactive = total * self.proactive_percent // 100
         if rate and 0 < self.proactive_percent < 100:
             proactive = max(1, min(total - 1, proactive))
             return proactive if background else max(1, total - proactive)

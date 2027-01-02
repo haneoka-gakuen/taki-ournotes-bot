@@ -142,16 +142,20 @@ export function budgetEditor(s){
      h('label',['每日上限（美元）',h('input',{type:'text',inputmode:'decimal','aria-label':'每日主模型预算（美元）',value:edit.daily,disabled:s.busy.value,
        onInput:e=>{edit.daily=e.target.value;edit.dirty=true;}})]),
      budget.proactive_percent!=null&&h('div',[
-       h('label',['主动占比（%）',h('input',{type:'number',min:0,max:100,step:1,value:edit.percent,disabled:s.busy.value,
+       h('label',['每日主动占比（%）',h('input',{type:'number',min:0,max:100,step:0.1,value:edit.percent,disabled:s.busy.value,
          onInput:e=>{edit.percent=e.target.valueAsNumber;edit.dirty=true;}})]),
-       Number.isInteger(edit.percent)&&edit.percent>=0&&edit.percent<=100&&/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)&&(()=>{
-         const total=Math.round(Number(edit.daily)*1e6),active=Math.floor(total*edit.percent/100);
-         return h('p',`点名 ${100-edit.percent}% · ${usd(total-active)}　主动 ${edit.percent}% · ${usd(active)}`);
+       Number.isInteger(edit.percent*10)&&edit.percent>=0&&edit.percent<=100&&/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)&&(()=>{
+         const total=Math.round(Number(edit.daily)*1e6),active=Math.floor(total*(edit.percent*10)/1000);
+         return h('p',`点名 ${(1000-edit.percent*10)/10}% · ${usd(total-active)}　主动 ${edit.percent}% · ${usd(active)}`);
        })(),
-       h('p','按此比例分配主模型金额、群每日额度和群频率。两边互不借用。调整后保留今天的用量。'),
-       h('small',`已保存的主动占比 ${budget.proactive_percent}%`),
+       h('p','每日比例适用于主模型金额和群每日额度。两边互不借用，调整后保留今天的用量。'),
+       h('details',[
+         h('summary','群短时请求频率'),
+         h('label',['短时主动占比（%）',h('input',{type:'number',min:0,max:100,step:1,value:edit.ratePercent,disabled:s.busy.value,
+           onInput:e=>{edit.ratePercent=e.target.valueAsNumber;edit.dirty=true;}})]),
+       ]),
      ]),
-     h('small','最多六位小数。保存即时生效并持久保存。总额为 0 时点名可转备用，主动暂停使用主模型，服务器配置的额度豁免继续生效。'),
+     h('small','美元金额最多六位小数。保存后立即生效。总额为 0 时点名可转备用，主动暂停使用主模型，服务器配置的额度豁免继续生效。'),
      edit.limits&&turnEditor(s,edit,model),
      conflict&&h('p',{role:'alert'},'服务器预算版本已变化，请核对当前生效金额后继续。'),
      h('div',{class:'form-actions'},[

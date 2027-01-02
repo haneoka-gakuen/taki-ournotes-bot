@@ -215,6 +215,11 @@ class Diagnostics:
                        'day_known_micro','day_unknown_micro','day_reserved_micro','day_carry_micro',
                        'day_released_micro','day_unreleased_micro','day_paced_available_micro',
                        'risk_limit_micro','risk_unknown_micro','risk_reserved_micro','risk_available_micro','risk_warning','risk_round_micro'}
+        counts = {'tools_before': 1000, 'tools_after': 1000}
+        if kind == 'control':
+            fields.update(counts)
+        if any(type(data[key]) is not int or not 0 <= data[key] <= counts[key] for key in counts.keys() & data.keys()):
+            raise ValueError('chat_event_data')
         fields |= budget_fields
         codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route',
                'task_status','execution_status','reply_source'}

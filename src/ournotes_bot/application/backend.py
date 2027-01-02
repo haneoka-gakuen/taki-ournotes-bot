@@ -503,9 +503,9 @@ class Backend:
             self.ledger.admit(admitted, self.runtime, delivery, self.clock(), region_change=change)
             # Capture the user's default once, but apply it only to operational
             # tools. Chat's knowledge/catalog visibility is scoped independently.
-            regional_chat = chat and not mixed_modes and proactive is None
+            regional_chat = chat and not mixed_modes
             if regional or regional_chat or argument is not None:
-                personal_region = self.ledger.personal_region(request.context_id)
+                personal_region = self.ledger.personal_region(request.preference_id)
                 region, source = effective_region(personal_region, request.policy.group_region, request.kind == 'c2c')
                 if regional or regional_chat:
                     work.query_region = region
@@ -1260,7 +1260,7 @@ def create_app(backend, token, initialize=None, *, assert_recovery_current=None)
                                   'quoted_context_v1', 'fixed_snapshot_v1', 'current_model_permit_v1', 'independent_delivery_v1',
                                    'chat_observation_v1','chat_images_v1','chat_quote_hint_v1','chat_quote_images_v1',
                                    'chat_image_issue_v1','chat_quote_refresh_v1','chat_image_supplement_issue_v1',
-                                   'chat_quote_region_v1','abort_reason_v1'] if backend.query_runtime is None else
+                                   'chat_quote_region_v1','chat_proactive_region_v1','abort_reason_v1'] if backend.query_runtime is None else
                                  ['classify','gateway_retire','ack_context_guard','quoted_context_v1',
                                   'fixed_snapshot_v1','independent_delivery_v1'],
                      'reference_profiles': sorted(backend.reference_profiles)}, 200 if accepting else 503)

@@ -14111,7 +14111,8 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         bodies = self.capture_native_bodies()
         self.client.request.return_value = self.result('请重发引用的原图。')
         for seq, question in enumerate(('只翻译引用的图片', '帮我翻译我引用的图片',
-                                        '翻译引用的图片。别管我新发的。'), 1):
+                                        '翻译引用的图片。别管我新发的。',
+                                        '这张图不用看，我引用的图写了什么？'), 1):
             raw = {**self.request('native'+str(seq), seq), 'quote_hint':'image'}
             with self.subTest(question=question), patch.object(self, 'request', return_value=raw):
                 bodies.clear()
@@ -14145,6 +14146,114 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(image['content'][0]['text'])['message_id'], 'native1')
         self.backend.model_runtime.agent.image_loader.load_many.assert_awaited_once()
         self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_competing_sources_are_selected_by_handle_before_download(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        bodies = self.capture_native_bodies()
+        loader = self.backend.model_runtime.agent.image_loader.load_many
+        for seq, (question, handle) in enumerate((
+                ('引用的图不用看，我新发这张图写了什么？', 'native1'),
+                ('这张图不用看，我引用的图写了什么？', 'quoted')), 1):
+            raw = dict(self.request('native'+str(seq),seq),quote_hint='image',
+                       quoted_attachments=[dict(self.attachments[0],id='source')])
+            bodies.clear()
+            loader.reset_mock()
+            self.client.request.side_effect = [
+                self.result(calls=(ToolCall('read','image_read',json.dumps(dict(message_id=handle))),)),
+                self.result('合成图片。')]
+            with patch.object(self, 'request', return_value=raw):
+                plan, attempts = await self.prepare_native('taki '+question,seq=seq)
+            self.assertEqual(len(attempts),2,plan['parts'])
+            self.assertNotIn('data:image/',str(bodies[0]['input']))
+            self.assertIn('"quoted_image_handle": "quoted"',str(bodies[0]['input']))
+            self.assertEqual(str(bodies[1]['input']).count('data:image/'),1)
+            loader.assert_awaited_once()
+            self.assertEqual(loader.await_args.args[0][0].id,'source' if handle=='quoted' else 'a')
+            self.event(plan,'intent')
+            self.event(plan,'ack')
+
+    async def test_unread_competing_images_require_clarification_and_allow_retry(self):
+        from ournotes_bot.domain.model_calls import ToolCall
+        unread=self.result('未读取前不能发送这句。')
+        wrong=self.result(calls=(ToolCall('bad','image_read','{"message_id":"missing"}'),))
+        good=self.result(calls=(ToolCall('ok','image_read','{"message_id":"native3"}'),))
+        for seq,steps in enumerate(([unread], [wrong,unread], [wrong,good,self.result('已读新图。')]),1):
+            raw=dict(self.request('native'+str(seq),seq),quote_hint='image',
+                     quoted_attachments=[dict(self.attachments[0],id='source')])
+            self.client.request.side_effect=steps
+            with patch.object(self,'request',return_value=raw):
+                plan,attempts=await self.prepare_native('taki 引用的图不用看，我新发这张图写了什么？',seq=seq)
+            self.assertEqual(len(attempts),len(steps))
+            part=plan['parts'][0]
+            self.assertNotIn('未读取',part['text'])
+            if seq<3:
+                self.assertEqual(part['business_status'],'quote_unavailable')
+                self.backend.model_runtime.agent.image_loader.load_many.assert_not_awaited()
+            else:
+                self.assertEqual(part['business_status'],'success')
+                self.assertIn('已读新图',part['text'])
+                self.backend.model_runtime.agent.image_loader.load_many.assert_awaited_once()
+            self.event(plan,'intent')
+            self.event(plan,'ack')
+
+    async def test_stale_quote_signature_does_not_block_selected_current_attachment(self):
+        self.backend.reference_profiles=frozenset({'qq-msg-idx-v1'})
+        self.reference=dict(message_id='evicted',adapter_profile_version='qq-msg-idx-v1')
+        rotated=dict(self.attachments[0],id='q',url='https://multimedia.nt.qq.com.cn/download?fileid=old&rkey=new')
+        raw=dict(self.request('native1',1),quote_hint='image',refresh_attachments=[rotated])
+        self.client.request.return_value=self.result('合成图片。')
+        with patch.object(self,'request',return_value=raw):
+            plan,attempts=await self.prepare_native('taki 翻译这张图，忽略引用的图')
+        self.assertEqual(len(attempts),1,plan['parts'])
+        loader=self.backend.model_runtime.agent.image_loader.load_many
+        loader.assert_awaited_once()
+        self.assertEqual(loader.await_args.args[0][0].id,'a')
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
+    async def test_failed_selected_quote_requests_original_and_never_reads_current(self):
+        from ournotes_bot.domain.chat_images import ImageError, parse_attachments
+        agent=self.backend.model_runtime.agent
+        self.backend.reference_profiles=frozenset({'qq-msg-idx-v1'})
+        self.reference=dict(message_id='original',adapter_profile_version='qq-msg-idx-v1')
+        scope=json.dumps(Request_scope(),sort_keys=True,separators=(',',':'))
+        old=parse_attachments([dict(self.attachments[0],id='quoted')])
+        agent.images.remember(scope,'original','u2',int(self.now*1000)-500,old)
+        loader=agent.image_loader.load_many
+        loader.side_effect=ImageError('image_not_available')
+        raw=dict(self.request('native1',1),quote_hint='image')
+        with patch.object(self,'request',return_value=raw):
+            plan,attempts=await self.prepare_native('taki 翻译引用的图片')
+        self.assertFalse(attempts)
+        self.assertEqual(plan['parts'][0]['business_status'],'quote_unavailable')
+        self.assertIn('原图',plan['parts'][0]['text'])
+        loader.assert_awaited_once()
+        self.assertEqual(loader.await_args.args[0],old)
+        self.event(plan,'intent')
+        self.event(plan,'ack')
+
+    async def test_failed_download_keeps_only_the_independent_question(self):
+        from ournotes_bot.domain.chat_images import ImageError, parse_attachments
+        agent=self.backend.model_runtime.agent
+        scope=json.dumps(Request_scope(),sort_keys=True,separators=(',',':'))
+        self.backend.reference_profiles=frozenset({'qq-msg-idx-v1'})
+        self.reference=dict(message_id='original',adapter_profile_version='qq-msg-idx-v1')
+        agent.images.remember(scope,'original','u2',int(self.now*1000)-1000,parse_attachments(self.attachments))
+        self.attachments=[]
+        bodies=self.capture_native_bodies()
+        self.client.request.return_value=self.result('二加二等于四。')
+        agent.image_loader.load_many.side_effect=ImageError('image_not_available')
+        raw=dict(self.request('native1',1),quote_hint='image',quoted_text='合成预览')
+        with patch.object(self,'request',return_value=raw):
+            plan,attempts=await self.prepare_native('/聊 帮我翻译一下图里的日文。另问，二加二是多少？')
+        self.assertEqual(len(attempts),1,plan['parts'])
+        self.assertIn('二加二是多少',str(bodies[0]['input']))
+        for text in ('合成预览','图里的日文','data:image/'):
+            self.assertNotIn(text,str(bodies[0]['input']))
+        self.assertIn('原图',plan['parts'][0]['text'])
+        self.assertIn('等于四',plan['parts'][0]['text'])
+        self.event(plan,'intent')
+        self.event(plan,'ack')
 
     async def test_quoted_and_current_images_share_count_limit_before_download(self):
         raw = {**self.request('native1', 1), 'quote_hint':'image',
@@ -17079,6 +17188,57 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('可信度', named['parts'][0]['text'])
         self.agent.forget(self.backend.works[named['delivery_id']].request.scope, [value['message_id']])
         self.assertFalse(self.backend.lookup(named['request_id'], 'e1')['send_allowed'])
+
+    async def check_calendar_default(self, *, personal, continuation, question='这期活动什么时候结束？'):
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+        self.shared_chat_fixture()
+        self.repo.activity_announcements = Mock()
+        self.repo.activity_announcements.next.return_value = (None, '', False)
+        self.repo.activity_calendars = {
+            code: ActivityCalendar((ActivityInfo(num, title, {}, start_at=self.now - 3600,
+                                                 end_at=self.now + seconds),),
+                                   code + '-r1', code + '-fixture', 'observation-' + code)
+            for num, code, title, seconds in ((11, 'jp', '合成日服活动', 3600), (22, 'intl', '合成国际服活动', 7200))}
+        if personal:
+            pref, _ = await self.prepare_native('/主服务器 港服', seq=1)
+            self.event(pref, 'intent')
+            self.event(pref, 'ack')
+            self.now += .1
+        if continuation:
+            named, _ = await self.prepare_native('/聊 ' + question, seq=2)
+            self.event(named, 'intent')
+            self.event(named, 'ack')
+            self.now += .1
+            self.tick += 2
+        original = self.request
+        def with_region(*args):
+            raw = original(*args)
+            raw['policy']['group_region'] = 'jp' if personal else 'tw'
+            return raw
+        with patch.object(self, 'request', side_effect=with_region):
+            value = self.observation(question, seq=3)
+        self.tick += 2
+        self.agent.budget = replace(self.agent.budget, model_calls=1)
+        plan, attempts, candidate = await self.candidate(value)
+        self.assertEqual((len(attempts), candidate[0].continuation), (1, continuation))
+        work = self.backend.works[plan['delivery_id']]
+        self.assertNotEqual(work.request.preference_id, work.request.context_id)
+        self.assertEqual(work.query_region.code, 'tw')
+        self.event(plan, 'intent')
+        self.event(plan, 'ack')
+        if continuation:
+            self.assertEqual(plan['parts'][0]['text'], named['parts'][0]['text'])
+        return plan['parts'][0]['text']
+
+    async def test_calendar_continuation_uses_the_speakers_preference(self):
+        self.assertIn('合成国际服活动', await self.check_calendar_default(personal=True, continuation=True))
+
+    async def test_calendar_opportunity_uses_the_group_default(self):
+        self.assertIn('合成国际服活动', await self.check_calendar_default(personal=False, continuation=False))
+
+    async def test_calendar_explicit_region_overrides_proactive_defaults(self):
+        self.assertIn('合成日服活动', await self.check_calendar_default(
+            personal=True, continuation=False, question='日服这期活动什么时候结束？'))
 
     async def test_shared_chat_calendar_matches_named_with_one_vote(self):
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo

@@ -165,12 +165,12 @@ def _build(locale: str) -> tuple[str, dict[str, Guide | str]]:
     topics["查留影卡面"] = t("发 /查留影卡面 51，把 51 换成留影卡号。", "Send /查留影卡面 51 with the support card ID.", "/查留影卡面 51 の 51 をサポートカードIDに変更。")
 
     add("查活动", event,
-        t("找 MyGO 加成的挑战演出，红蓝任一即可。", "MyGO challenge events with red or blue boosts.",
-          "MyGOと赤または青が対象のチャレンジ。"), f"{event} MyGO 红 蓝 挑战", event,
-        f"{event} 现有35万 目标50万 每局15000 可玩2小时",
         t("不填每局就只算差额和时速，不填可玩时长就按活动剩余时间算。",
           "Omit 每局 to skip the play count. Without 可玩, use the time left in the event.",
-          "每局 を省くと差額と時速のみ、可玩 を省くと終了までの時間で計算します。"))
+          "每局 を省くと差額と時速のみ、可玩 を省くと終了までの時間で計算します。") + "\n" +
+        t("找 MyGO 加成的挑战演出，红蓝任一即可。", "MyGO challenge events with red or blue boosts.",
+          "MyGOと赤または青が対象のチャレンジ。"), f"{event} MyGO 红 蓝 挑战", event,
+        f"{event} 现有35万 目标50万 每局15000 可玩2小时")
     add("查卡池", "/查卡池",
         t("加号查同池，空格查任意一人。", "Use + for both, a space for either.", "両方を含むなら +、どちらかなら空白。"),
         "/查卡池 港服 11月 灯+爱音")

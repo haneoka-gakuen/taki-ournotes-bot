@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import replace
 import json
 import logging
+import re
 import time
 import uuid
 
@@ -27,6 +28,31 @@ from .chat_jobs import ServiceError, lightweight_profile, uses_proactive_day_acc
 logger=logging.getLogger('ournotes_bot.model_transport')
 
 CHAT_TEMPLATE_VERSION = 'agent-chat/2'
+
+
+def _without_image_urls(body):
+    inputs = []
+    for item in body['input']:
+        if item.get('role') == 'user' and isinstance(item.get('content'), list):
+            parts = [{k: v for k, v in part.items() if k != 'image_url'}
+                     if part.get('type') == 'input_image' else part for part in item['content']]
+            item = {**item, 'content': parts}
+        inputs.append(item)
+    return {**body, 'input': inputs}
+
+
+def _text_bound(body):
+    return len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()) + 4096
+
+
+def shadow_input_bound(body, image_tokens=0) -> int:
+    """Observation only. Estimate compact wire text with image data already removed."""
+    wire = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
+    ascii_chars = len(wire.encode('ascii', 'ignore'))
+    han = len(re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', wire))
+    other_bytes = len(wire.encode()) - ascii_chars - 3 * han
+    framing = 512 + 16 * len(body.get('input', body.get('messages', ()))) + 32 * len(body.get('tools', ()))
+    return (3 * ascii_chars + 5 * han + 3) // 4 + other_bytes + framing + image_tokens
 
 
 def provider_chat_context(body, work):
@@ -239,6 +265,13 @@ class ModelRuntime:
             diagnostics.span(uuid.uuid4().hex,work.request.request_id,'model_route',0,
                              self.backend.clock(),outcome=reason)
 
+    def record_quota_denial(self, work, exc, bound, profile):
+        if exc.budget_details:
+            # Admitted proactive requests are already visible in the group event stream.
+            self.backend.diagnostics.chat_event(work.request.request_id, 'control', self.backend.clock(),
+                status='quota_denied', reason=str(exc), input_bound=bound, output_bound=profile.max_output_tokens,
+                **dict(exc.budget_details))
+
     def is_chat(self,content):
         if self.agent is None or getattr(self.backend.settings,'chat_engine','legacy')!='agent': return False
         if replies.explicit_chat(content): return True
@@ -284,6 +317,7 @@ class ModelRuntime:
             self.record_route(work,'primary_budget_available')
         except ModelError as exc:
             if str(exc)!='primary_budget_exceeded':raise
+            self.record_quota_denial(work, exc, profile.max_input_tokens, replace(profile, max_output_tokens=output))
             self.use_fallback(work)
 
     def fallback_valid(self,work):
@@ -448,37 +482,36 @@ class ModelRuntime:
                                admit=self.proactive_charge_check(work,billing_request_id))
         except ServiceError as exc:
             self.proactive_charge_denied(work,exc)
+        except ModelError as exc:
+            self.record_quota_denial(work, exc, bound, profile)
+            raise
         if lightweight_stage is not None:
             self.backend.diagnostics.chat_event(work.request.request_id,'attempt_stage',self.backend.clock(),
                 attempt_id=attempt,stage='generation' if lightweight_stage else 'decision')
 
+    def _image_tokens(self,work,messages):
+        image_count=sum(len(message.get('images',())) for message in messages)
+        if not image_count:
+            return 0
+        vision=self.capabilities_for(work).vision(work.model_snapshot)
+        require(vision is not None,'image_capability_unverified')
+        require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
+                'image_count_exceeded')
+        return image_count*vision.max_image_tokens
+
     def input_bound(self,work,messages,tools,*,body=None):
         from ..sources.model_provider import request_body as bound_body
         profile=work.model_snapshot.profile
-        image_count=sum(len(message.get('images',())) for message in messages)
-        image_tokens=0
-        if image_count:
-            vision=self.capabilities_for(work).vision(work.model_snapshot)
-            require(vision is not None,'image_capability_unverified')
-            require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
-                    'image_count_exceeded')
-            image_tokens=image_count*vision.max_image_tokens
-        if body is None and image_count:
+        image_tokens=self._image_tokens(work,messages)
+        if body is None and image_tokens:
             # Fit optional tools against the same text and image parts used at dispatch.
             body=bound_body(profile,messages,tools,include_image_data=False)
         elif body is None:
             body=bound_body(profile,[{key:value for key,value in message.items() if key not in ('images','image_detail')} for message in messages],tools)
-        elif image_count:
+        elif image_tokens:
             # Keep the final schema and tool choices. Only image data has a separate token bound.
-            inputs = []
-            for item in body['input']:
-                if item.get('role') == 'user' and isinstance(item.get('content'), list):
-                    parts = [{k: v for k, v in part.items() if k != 'image_url'}
-                             if part.get('type') == 'input_image' else part for part in item['content']]
-                    item = {**item, 'content': parts}
-                inputs.append(item)
-            body = {**body, 'input': inputs}
-        return len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode())+4096+image_tokens
+            body = _without_image_urls(body)
+        return _text_bound(body) + image_tokens
 
     def lightweight_request(self,work,messages,generation,*,check_bound=True):
         one_pass=work.request.conversation_id in self.agent.proactive.one_pass_groups
@@ -494,7 +527,7 @@ class ModelRuntime:
             require(bound<=profile.max_input_tokens,'model_input_too_large')
         return profile,body,bound
 
-    def trace_provider_chat(self, work, attempt, profile, body, bound, light, web):
+    def trace_provider_chat(self, work, attempt, profile, body, bound, light, web, recorded, image_tokens):
         proactive = work.proactive
         schema = body.get('text', {}).get('format', {}).get('name')
         if web is not None:
@@ -515,6 +548,20 @@ class ModelRuntime:
                 stage = 'decision_and_generation'
             else:
                 stage = 'tools_available' if body.get('tools') else 'generation'
+        observation = {}
+        try:
+            shadow = shadow_input_bound(_without_image_urls(body) if image_tokens else body, image_tokens)
+            if type(shadow) is int and 1 <= shadow <= 10**6:
+                observation['shadow_input_bound'] = shadow
+                if recorded is not None and recorded['state'] == 'settled':
+                    actual = json.loads(recorded['usage']).get('input_total')
+                    if type(actual) is int and 0 <= actual <= 10**6:
+                        observation.update(actual_input_tokens=actual, shadow_underestimated=shadow < actual)
+            else:
+                logger.warning('Invalid shadow input estimate')
+        except Exception:
+            # This runs in finally. An optional estimate must never replace a result or transport error.
+            logger.warning('Shadow input estimate unavailable')
         self.backend.diagnostics.chat_event(work.request.request_id, 'provider_chat', self.backend.clock(),
             attempt_id=attempt, trigger=work.request.trigger, entry=entry, stage=stage,
             transport='native',
@@ -526,7 +573,7 @@ class ModelRuntime:
             reasoning_effort=body.get('reasoning', {}).get('effort', body.get('reasoning_effort')),
             output_limit=next(body[key] for key in ('max_output_tokens', 'max_completion_tokens', 'max_tokens')
                               if key in body),
-            input_bound=bound, input_limit=profile.max_input_tokens,
+            input_bound=bound, input_limit=profile.max_input_tokens, **observation,
             context=provider_chat_context(body, work), cuts=sorted(work.chat_context_cuts) if web is None else [])
 
     async def attempt(self,work,messages,tools,user,group,deadline,leases=(),*,require_tool=False,reservation=None,
@@ -575,11 +622,13 @@ class ModelRuntime:
             body['tool_choice']='required'
         # Registered text-only byte-BPE profiles: serialized UTF-8 bytes plus
         # 4096 tokens for bounded wire framing is a conservative input ceiling.
+        image_tokens = 0
         if not light:
             bound=self.input_bound(work,messages,tools,body=body)
             if bound > profile.max_input_tokens and getattr(work, 'proactive_generation', False):
                 self.agent.record_input_overflow(work, messages, tools, bound)
             require(bound<=profile.max_input_tokens,'model_input_too_large')
+            image_tokens=self._image_tokens(work,messages)
             if web is not None:
                 # Hosted search adds billable context after transmission. Keep
                 # the wire check above and reserve the profile's full input
@@ -637,6 +686,9 @@ class ModelRuntime:
                     work,charge_id,replacing_attempt=attempt))
             except ServiceError as exc:
                 self.proactive_charge_denied(work,exc)
+            except ModelError as exc:
+                self.record_quota_denial(work, exc, bound, profile)
+                raise
             started=True
             # No await/queue/tool work between the consumed permit and this HTTP.
             async def send():
@@ -725,6 +777,7 @@ class ModelRuntime:
                 else:
                     logger.info('Model transport request=%s data=%s',work.request.request_id,payload)
                     self.backend.diagnostics.chat_event(work.request.request_id,'transport',self.backend.clock(),**data)
+            recorded = None
             if getattr(work,'chat',False) and service_policy is None:
                 recorded=self.usage.get(attempt)
                 self.agent.audit(self.agent.store.event,work.delivery,'model/'+attempt,'model',
@@ -733,5 +786,5 @@ class ModelRuntime:
                      'elapsed_ms':int((time.monotonic()-began)*1000)})
             self.usage.observe(attempt,kind,min(3600000,int((time.monotonic()-began)*1000)))
             if 'http_start' in marks and getattr(work, 'persona_reason', None) is not None and service_policy is None:
-                self.trace_provider_chat(work, attempt, profile, body, bound, light, web)
+                self.trace_provider_chat(work, attempt, profile, body, bound, light, web, recorded, image_tokens)
             body.clear()  # No prompt/response state retained by the runtime owner.

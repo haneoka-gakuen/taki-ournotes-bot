@@ -148,6 +148,8 @@ def recognizes_message(content: str, *, allow_leading_mentions: bool = True) -> 
 def describe(content: str) -> str:
     """Keep conversation content out of the command log."""
     cleaned = (content or "").strip()
+    if re.search(r'(?:查活动|イベント|event).*(?:现有|目标|每局|可玩)', cleaned, re.I | re.S):
+        return '/查活动（PT 试算，参数不记录）'
     if _CHAT_COMMAND.match(cleaned) or _CHAT_COMMAND.match('/' + cleaned) or named_chat(cleaned):
         return f'/聊（{len(cleaned)} 字，正文不记录）'
     return cleaned[:60]

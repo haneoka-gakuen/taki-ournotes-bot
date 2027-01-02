@@ -112,7 +112,7 @@ class Diagnostics:
         self.write(clean)
 
     @staticmethod
-    def chat_metadata(kind, data):
+    def chat_metadata(kind, data, *, registered_tools=()):
         if kind=='persona':
             if set(data)!={'reason','persona_version'}:
                 raise ValueError('chat_persona_data')
@@ -134,7 +134,11 @@ class Diagnostics:
                        'reasoning_effort': (None,'none','minimal','low','medium','high','xhigh','max'),
                        'persona_reason': (*_PERSONA_FALLBACKS,'approved','not_used')}
             bounds = {'input_bound': 65536, 'input_limit': 65536, 'output_limit': 8192}
-            if (set(data) != patterns.keys() | choices.keys() | bounds.keys() | {'context','cuts','persona_version'}
+            optional = {'shadow_input_bound', 'actual_input_tokens', 'shadow_underestimated'}
+            if (set(data) - optional != patterns.keys() | choices.keys() | bounds.keys() | {'context','cuts','persona_version'}
+                    or any(type(data[key]) is not int or not minimum <= data[key] <= 10**6
+                           for key, minimum in (('shadow_input_bound', 1), ('actual_input_tokens', 0)) if key in data)
+                    or 'shadow_underestimated' in data and type(data['shadow_underestimated']) is not bool
                     or any(not isinstance(data[key], str) or not re.fullmatch(pattern, data[key])
                            for key, pattern in patterns.items())
                     or any(data[key] not in allowed for key, allowed in choices.items())
@@ -215,9 +219,32 @@ class Diagnostics:
                        'day_known_micro','day_unknown_micro','day_reserved_micro','day_carry_micro',
                        'day_released_micro','day_unreleased_micro','day_paced_available_micro',
                        'risk_limit_micro','risk_unknown_micro','risk_reserved_micro','risk_available_micro','risk_warning','risk_round_micro'}
+        counts = {'tools_before': 1000, 'tools_after': 1000, 'input_bound': 65536, 'output_bound': 8192}
+        if kind == 'control':
+            fields.update(counts)
+            fields.add('limit_kind')
+            budget_fields.update(('requested_units', 'available_units', 'limit_units', 'limit_cost_micro'))
+        if 'limit_kind' in data and data['limit_kind'] not in (
+                'primary_daily_usd', 'primary_proactive_share', 'primary_foreground_share', 'user_daily_limit',
+                'group_proactive_share', 'group_foreground_share', 'group_daily_limit'):
+            raise ValueError('chat_event_data')
+        if any(type(data[key]) is not int or not 0 <= data[key] <= counts[key] for key in counts.keys() & data.keys()):
+            raise ValueError('chat_event_data')
+        if 'retained_tools' in data:
+            # Only the host's current registry can supply names. Never persist model arguments.
+            names = data['retained_tools']
+            if (kind != 'control' or data.get('status') not in ('tool_budget_trimmed', 'closing_input_budget')
+                    or type(names) is not list or len(names) != data.get('tools_after')
+                    or len(names) > data.get('tools_before', -1)
+                    or bool(names) != (data['status'] == 'tool_budget_trimmed')
+                    or any(type(name) is not str or not re.fullmatch('[a-z_]{1,64}', name)
+                           or name not in registered_tools for name in names)
+                    or len(names) != len(set(names))):
+                raise ValueError('chat_event_data')
+            fields.add('retained_tools')
         fields |= budget_fields
         codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route',
-               'task_status','execution_status','reply_source'}
+               'task_status','execution_status','reply_source','limit_kind'}
         if any(key in data for key in ('reply_source', 'reply_confirmed', 'reply_total')):
             total, confirmed = data.get('reply_total'), data.get('reply_confirmed')
             source = data.get('reply_source')
@@ -243,14 +270,14 @@ class Diagnostics:
                 (type(value) is int and 0<=value<=10**12) if key in budget_fields else
                 (type(value) is bool or type(value) is int and 0<=value<=10**6
                  or key in codes and isinstance(value,str) and re.fullmatch('[a-z_]{1,64}',value))
-                ) for key,value in data.items()):
+                ) for key,value in data.items() if key != 'retained_tools'):
             raise ValueError('chat_event_data')
         return json.dumps(data)
 
-    def chat_event(self, request_id, kind, now, **data):
+    def chat_event(self, request_id, kind, now, *, registered_tools=(), **data):
         """Bounded operational metadata; never accepts dialogue, URLs or tool arguments."""
         def save(db):
-            payload=self.chat_metadata(kind,data)
+            payload=self.chat_metadata(kind, data, registered_tools=registered_tools)
             if kind == 'provider_chat':
                 if db.execute('SELECT count(*) FROM provider_chat_events WHERE request_id=?',(request_id,)).fetchone()[0]>=6:
                     self.dropped+=1

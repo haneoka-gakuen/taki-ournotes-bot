@@ -5304,6 +5304,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             event, = events
             self.assertEqual((event['status'], event['reason']), ('tool_budget_trimmed', 'core_subset_retained'))
             self.assertEqual((event['tools_before'], event['tools_after']), (before, len(core)))
+            self.assertEqual(event['retained_tools'], core)
             self.assertLessEqual(event['input_required'], event['input_limit'])
 
     async def test_card_search_batch_short_all_orders(self):
@@ -5317,6 +5318,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             event, = events
             self.assertEqual((event['status'], event['reason']), ('closing_input_budget', 'next_tools_input_budget'))
             self.assertEqual((event['tools_before'], event['tools_after']), (before, 0))
+            self.assertEqual(event['retained_tools'], [])
             self.assertGreater(event['input_required'], event['input_limit'])
 
     def test_batch_retention_special_menus(self):
@@ -5353,6 +5355,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(focused.force_final)
         measure.assert_called_with(['knowledge_search'])
         self.assertEqual((focused.tools_after, focused.retained_names), (1, names))
+        self.assertEqual(focused.next_menu, ('knowledge_search',))
         closing = plan_next_tools(registry, measure, had_knowledge_context=False, **options)
         self.assertTrue(closing.force_final)
         self.assertEqual(closing.reason, 'staged_input_budget')
@@ -5830,9 +5833,11 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         cases = (
             ('user_daily_limit', None, dict(user_daily_limit=100), 100),
             ('group_daily_limit', None, dict(group_daily_limit=100), 100),
-            ('group_proactive_share', 40, dict(group_daily_limit=1000), 400),
+            ('group_proactive_share', 40, dict(group_daily_limit=2000), 800),
+            ('group_foreground_share', 40, dict(group_daily_limit=2000), 1200),
             ('primary_daily_usd', None, {}, 1000),
             ('primary_proactive_share', 40, {}, 800),
+            ('primary_foreground_share', 40, {}, 1200),
         )
         for i, (kind, split, changes, limit) in enumerate(cases, 1):
             with self.subTest(kind=kind):
@@ -5850,7 +5855,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 code = 'primary_budget_exceeded' if primary else 'quota_exceeded'
                 with self.assertRaises(ModelError) as denied:
                     runtime.reserve(work, f'a{i}', 'u', 'g', 100,
-                                    billing_request_id='chat-service/proactive/test' if split else None)
+                                    billing_request_id='chat-service/proactive/test' if 'proactive' in kind else None)
                 self.assertEqual(str(denied.exception), code)
                 unit = 'cost_micro' if primary else 'units'
                 expected = {'limit_kind':kind, f'requested_{unit}':1636, f'available_{unit}':limit, f'limit_{unit}':limit}
@@ -5895,6 +5900,20 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                            ('input_bound',65537), ('output_bound',8193), ('tools_before',True), ('tools_after',-1)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 metadata('control', {key:value})
+
+        menu = ('site_search', 'site_read')
+        control = dict(status='tool_budget_trimmed', tools_before=2, tools_after=1, retained_tools=['site_read'])
+        self.assertEqual(json.loads(metadata('control', control, registered_tools=menu)), control)
+        for change in (dict(retained_tools=['other_secret']), dict(retained_tools='site_read'),
+                       dict(retained_tools=[{}]), dict(retained_tools=['site_read'] * 2, tools_after=2),
+                       dict(tools_after=2), dict(tools_before=0), dict(status='quota_denied'),
+                       dict(status='closing_input_budget')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                metadata('control', dict(control, **change), registered_tools=menu)
+        with self.assertRaises(ValueError):
+            metadata('control', control)
+        with self.assertRaises(ValueError):
+            metadata('tool', control, registered_tools=menu)
 
     async def test_shadow_bound_observes_settled_usage_without_changing_hold(self):
         from ournotes_bot.domain.model_calls import Usage

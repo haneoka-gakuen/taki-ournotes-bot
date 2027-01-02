@@ -11,7 +11,11 @@ class ToolRetentionPlan:
     next_bound: int
     next_limit: int
     tools_before: int
-    tools_after: int
+    next_menu: tuple[str, ...]
+
+    @property
+    def tools_after(self) -> int:
+        return len(self.next_menu)
 
 
 _AUXILIARY = ('activity_schedule', 'field_query', 'event_cutoff', 'chart_get',
@@ -69,9 +73,9 @@ def plan_next_tools(registry, measure, *, next_limit, succeeded_tools, had_knowl
     def size(names):
         return measure([registry[name].wire() for name in names])
 
-    def plan(names, reason, bound, *, final=False, focus=False):
+    def plan(names, reason, bound, *, final=False, focus=False, menu=None):
         return ToolRetentionPlan(names, final, focus, reason, bound, next_limit,
-                                 len(original), 1 if focus else len(names))
+                                 len(original), names if menu is None else menu)
 
     if already_force_final:
         return plan(original, 'already_force_final', size(()), final=True)
@@ -87,11 +91,12 @@ def plan_next_tools(registry, measure, *, next_limit, succeeded_tools, had_knowl
     if bound <= next_limit:
         return plan(original, 'all_fit', bound)
     if had_knowledge_context and 'knowledge_search' in registry:
-        bound = size(('knowledge_search',))
+        menu = ('knowledge_search',)
+        bound = size(menu)
         if bound > next_limit:
             return plan((), 'next_lookup_input_budget', bound, final=True)
         # Restrict just the confirmation step. Subsequent reads can use the original menu.
-        return plan(original, 'focus_knowledge', bound, focus=True)
+        return plan(original, 'focus_knowledge', bound, focus=True, menu=menu)
     if staged:
         return plan((), 'staged_input_budget', bound, final=True)
 

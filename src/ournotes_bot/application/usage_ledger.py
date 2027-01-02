@@ -198,7 +198,8 @@ class UsageLedger:
         _check_limit('primary_daily_usd', sum(sum(pool.values()) for pool in totals.values()),
                      micro, self.primary_daily_micro)
         if self.proactive_percent is not None:
-            _check_limit('primary_proactive_share', sum(totals[background].values()),
+            _check_limit('primary_proactive_share' if background else 'primary_foreground_share',
+                         sum(totals[background].values()),
                          micro, self.share(self.primary_daily_micro, background))
 
     def check(self,date,user,group,amount,profile,exclude=None,*,request):
@@ -211,7 +212,8 @@ class UsageLedger:
         if group is not None:
             if self.proactive_percent is not None:
                 used = self.spent(date, group, group=True, exclude=exclude, background=background)
-                _check_limit('group_proactive_share', used, amount, self.share(profile.group_daily_limit, background))
+                _check_limit('group_proactive_share' if background else 'group_foreground_share',
+                             used, amount, self.share(profile.group_daily_limit, background))
             # Lowering a limit or changing the split never resets today's usage.
             _check_limit('group_daily_limit', self.spent(date,group,group=True,exclude=exclude),
                          amount, profile.group_daily_limit)

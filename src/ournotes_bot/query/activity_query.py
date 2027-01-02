@@ -15,11 +15,12 @@ from ..domain.attributes import ATTRIBUTE_ALIASES, attribute_id
 from ..domain.info_catalog import ACTIVITY_ATTRIBUTES, event_song_attribute, track_level, CHALLENGE_EVENT, TRIAL_EVENT
 from ..domain.point_lines import active_points
 from ..domain.regions import CURRENT_REGION, REGION_ALIASES, REGIONS
+from .activity_pace import estimate, parse_pace
 from .entity_lexicon import band_name_variants, character_name_variants, information_alias_entries, information_alias_targets
 from .contracts.info import ActivitySheet, CalendarTime, InfoAnswer, InfoRow, InfoSchedule, InfoView
 from .event_cutoff_query import event_status
 from .gacha_query import CATEGORY_NAMES
-from .info_filters import POSITIVE_ID, invalid_term, nearest, select, separate_words
+from .info_filters import POSITIVE_ID, full_title, invalid_term, nearest, select, separate_words
 from .info_query import (answer, available, card_rows, footer, named_matches,
                          list_view, moment, period, schedule, state, text_value, unavailable)
 from ..sources.moenotes_events import SERVERS, SourceError, display_time, event_ranking_format, zone_label
@@ -421,10 +422,39 @@ def _record_total_command(record, repository, now, server):
     return ''
 
 
-def _static(query, repository, now):
+def _activity_mode(selection):
+    words = selection.words.split()
+    controls = {'列表', '全部', 'all', '历史'}
+    modes = {word.casefold() for word in words if word.casefold() in controls}
+    mode = 'history' if '历史' in modes else 'list' if modes else 'search'
+    return mode, ' '.join(word for word in words if word.casefold() not in controls)
+
+
+def _activity_terms(selection, term, catalog):
+    term, filters = _read_activity_filters(term, catalog)
+    return ' '.join(filter(None, (selection.title, term))), filters
+
+
+def _filtered_title(query, keyword, catalog, now):
+    # Only a title containing the apparent argument can override a PT request.
+    records = getattr(catalog, 'activities', ())
+    if not any(keyword in name for r in records for name in (r.title, *r.names.values()) if name):
+        return False
+    try:
+        selection = select(query, records, now, '活动')
+        _, term = _activity_mode(selection)
+        title, _ = _activity_terms(selection, term, catalog)
+    except ValueError:
+        # Numeric PT arguments need not be valid activity IDs or date filters.
+        return False
+    # Check the entire catalog so a mismatched ID/date still produces no results.
+    return full_title(normalize(title), records)
+
+
+def _static(query, repository, now, *, catalog, pace=None):
     region = CURRENT_REGION.get()
     offset = SERVERS[region.code][1]
-    catalog = regional_catalog(repository.capture_catalog())
+    catalog = regional_catalog(catalog)
     if not available(catalog, 'activities'):
         return unavailable('活动')
     activities = catalog.activities
@@ -437,10 +467,7 @@ def _static(query, repository, now):
                            for row in activities)
     try:
         selection = select(query, activities, now, '活动')
-        words = selection.words.split()
-        controls = {'列表', '全部', 'all', '历史'}
-        modes = {word.casefold() for word in words if word.casefold() in controls}
-        mode = 'history' if '历史' in modes else 'list' if modes else 'search'
+        mode, term = _activity_mode(selection)
         if region.code not in CALENDAR_SOURCES:
             if mode == 'history':
                 return unavailable(region.label + '活动日程')
@@ -448,9 +475,7 @@ def _static(query, repository, now):
                 # Date filters report confirmed matches only. Explain why
                 # the empty selection says nothing about the actual schedule.
                 return InfoAnswer(f'{region.label}日历资料不可用，无法确认{selection.date_label}的活动。', 'no_results')
-        term = ' '.join(word for word in words if word.casefold() not in controls)
-        term, filters = _read_activity_filters(term, catalog)
-        term = ' '.join(filter(None, (selection.title, term)))
+        term, filters = _activity_terms(selection, term, catalog)
     except ValueError as exc:
         return InfoAnswer(str(exc) + '\n' + HELP, 'invalid_arguments')
     attributes = set()
@@ -501,6 +526,10 @@ def _static(query, repository, now):
                 continue
             matches[record.id] = ('加成角色 · ' + '、'.join(characters),) if characters else ()
         records = tuple(record for record in records if record.id in matches)
+    if pace and records:
+        if len(records) != 1 or selection.missing:
+            return InfoAnswer('试算请指定一期活动，例如 /查活动 7 现有35万 目标50万。', 'invalid_arguments')
+        return _pace_answer(pace, region, repository, now, catalog, records[0])
     notes = (*footer(catalog), *selection.missing)
     filter_labels = [f'{key} {"、".join(values)}' for key, values in filters.items()]
     if selection.id_label:
@@ -558,6 +587,10 @@ def _gacha_ids(catalog):
     return {str(gacha.id) for gacha in catalog.gachas} if available(catalog, 'gachas') else set()
 
 
+def _status_label(event):
+    return {'ended': '已结束', 'upcoming': '尚未开始', 'finished': '已结束'}.get(event.status, event_status(event))
+
+
 def _current(server, repository, now):
     source = repository.event_cutoffs
     try:
@@ -571,7 +604,7 @@ def _current(server, repository, now):
         return InfoAnswer({'not_found': '当前没有可用活动资料。', 'pending': '活动资料尚未就绪，请稍后重试。',
                            'rate_limited': '来源限流，请稍后重试。'}.get(exc.code, '活动资料暂不可用，请稍后重试。'),
                           exc.code if exc.code in {'not_found', 'pending', 'rate_limited'} else 'data_unavailable')
-    label = {'ended': '已结束', 'upcoming': '尚未开始', 'finished': '已结束'}.get(event.status, event_status(event))
+    label = _status_label(event)
     if event.stale or label in {'状态未知', '本地历史观测'}:
         label = ''
     status_line = (f'来源状态：{label}',) if label else ()
@@ -671,18 +704,25 @@ def _current(server, repository, now):
 CALENDAR_SOURCES = {'jp': 'jp', 'tw': 'intl'}
 
 
-def _operating_calendar(region, mode, repository, now):
+def _operating_event(region, repository):
     source = getattr(repository, 'event_cutoffs', None)
-    missing = unavailable(region.label + '活动日程')
     if source is None:
-        return missing
+        return None
     try:
         with source.foreground():
             event = source.event(region.code, source.deadline())
     except SourceError:
-        return missing
+        return None
     if (event.server != region.code or event.stale or event.start_ms is None or event.end_ms is None
             or event.start_ms >= event.end_ms):
+        return None
+    return event
+
+
+def _operating_calendar(region, mode, repository, now):
+    event = _operating_event(region, repository)
+    missing = unavailable(region.label + '活动日程')
+    if event is None:
         return missing
     start, end = event.start_ms / 1000, event.end_ms / 1000
     upcoming = mode == '下期' and event.status in ('feature', 'upcoming') and now < start
@@ -699,21 +739,62 @@ def _operating_calendar(region, mode, repository, now):
                       calendar_time=None if ended else when, recent_calendar_end=when if ended else None)
 
 
+def _calendar_records(catalog, server):
+    calendar = getattr(catalog, 'activity_calendars', {}).get(server)
+    if calendar is None:
+        # Older JP publications remain usable; never borrow JP dates for intl.
+        if server != 'jp' or not available(catalog, 'activities'):
+            return None
+        records = catalog.activities
+    else:
+        records = calendar.records
+    return tuple(replace(r, start_at=r.notice.start_at, end_at=r.notice.end_at)
+                 if r.notice else r for r in records)
+
+
+def _pace_answer(pace, region, repository, now, catalog, selected=None):
+    server = CALENDAR_SOURCES.get(region.code)
+    if server is None or catalog is None:
+        # KR and EN share the intl guide, but only their own operating dates apply.
+        event = _operating_event(region, repository)
+        if event is None or (selected and int(event.event_id) != selected.id):
+            return unavailable(region.label + '该期活动日程')
+        if event.status != 'nowOn':
+            return InfoAnswer(f'{region.label}《{event.title}》{_status_label(event)}，无法试算。', 'no_results')
+        if now * 1000 < event.start_ms:
+            return InfoAnswer(f'{region.label}《{event.title}》尚未开始。', 'no_results')
+        return estimate(pace, region, event.title, event.end_ms / 1000, now)
+    if catalog.cache_state == 'stale':
+        return InfoAnswer(f'{region.label}活动日程已过期，暂时无法试算。', 'data_unavailable')
+    if selected is None:
+        records = _calendar_records(catalog, server)
+        if not records:
+            return unavailable(region.label + '活动日程')
+        # Ordinary details can show an upcoming event during gaps. PT cannot carry over.
+        active = [r for r in records if state(r, now) == '时间窗内']
+        if len(active) > 1:
+            return InfoAnswer('有多期活动正在进行，请指定活动 ID 试算。', 'invalid_arguments')
+        if not active:
+            if any(state(r, now) == '已结束' for r in records):
+                return InfoAnswer(f'{region.label}上期活动已结束，目前没有确认正在进行的活动。', 'no_results')
+            return InfoAnswer(f'{region.label}当前没有可确认正在进行的活动，无法试算。', 'no_results')
+        selected = active[0]
+    status = state(selected, now)
+    if status in ('已结束', '尚未开始'):
+        return InfoAnswer(f'{region.label}《{selected.title}》{status}。', 'no_results')
+    if status != '时间窗内':
+        return unavailable(region.label + '活动日程')
+    return estimate(pace, region, selected.title, (selected.notice or selected).end_at, now)
+
+
 def _calendar(region, mode, repository, now):
     server = CALENDAR_SOURCES.get(region.code)
     if server is None:
         return _operating_calendar(region, mode, repository, now)
     catalog = repository.capture_catalog()
-    calendar = getattr(catalog, 'activity_calendars', {}).get(server)
-    if calendar is None:
-        # Older JP publications remain usable; never borrow JP dates for intl.
-        if server != 'jp' or not available(catalog, 'activities'):
-            return unavailable('活动日程')
-        records = catalog.activities
-    else:
-        records = calendar.records
-    records = tuple(replace(r, start_at=r.notice.start_at, end_at=r.notice.end_at)
-                    if r.notice else r for r in records)
+    records = _calendar_records(catalog, server)
+    if records is None:
+        return unavailable('活动日程')
     def stamp(value):
         return datetime.fromtimestamp(value, region.tz).strftime('%Y-%m-%d %H:%M:%S') + f'（{region.zone_label}）'
     valid = [r for r in records if all(type(v) in (int, float) and math.isfinite(v)
@@ -826,11 +907,18 @@ def execute_activity(query, repository, *, now=None):
     direct_server = server != CURRENT_REGION.get().code
     if query in {'当前', '最近'} or (not query and (direct_server or not hasattr(repository, 'capture_catalog'))):
         return _current(server, repository, time.time() if now is None else now)
+    catalog = repository.capture_catalog() if hasattr(repository, 'capture_catalog') else None
+    now = time.time() if now is None else now
+    try:
+        query, pace = parse_pace(query, server, is_title=lambda key: _filtered_title(query, key, catalog, now))
+    except ValueError as exc:
+        return InfoAnswer(str(exc), 'invalid_arguments')
+    if pace and query in {'', '当前', '最近'}:
+        return _pace_answer(pace, REGIONS[server], repository, now, catalog)
     if direct_server:
         return InfoAnswer('请通过 /查活动 [区服] 指定本次资料服。', 'invalid_arguments')
-    if (server != 'jp' and hasattr(repository, 'capture_catalog')
-            and repository.capture_catalog().metadata.get('catalog_server') != 'intl'):
-        return unavailable('活动')
-    if not hasattr(repository, 'capture_catalog'):
+    if catalog is None or (pace and invalid_term(query)):
         return InfoAnswer(HELP, 'invalid_arguments')
-    return _static(query, repository, time.time() if now is None else now)
+    if server != 'jp' and catalog.metadata.get('catalog_server') != 'intl':
+        return unavailable('活动')
+    return _static(query, repository, now, pace=pace, catalog=catalog)

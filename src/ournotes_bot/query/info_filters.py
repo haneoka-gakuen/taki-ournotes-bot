@@ -112,6 +112,12 @@ def _read_ids(term, kind):
     return rest, tuple(dict.fromkeys(ids)), bounds[0] if bounds else None
 
 
+def full_title(key, records):
+    """An exact normalized title takes precedence over parameter syntax."""
+    return key and not key.isdecimal() and any(
+        key == normalize(n) for r in records for n in (r.title, *r.names.values()) if n)
+
+
 def select(term, records, now, kind):
     """Resolve full titles before free filters. Quoting always reserves literal words."""
     term = unicodedata.normalize('NFKC', term).strip()
@@ -120,11 +126,7 @@ def select(term, records, now, kind):
     if term and not needle:
         raise ValueError(f'请提供{kind}名称或 ID。')
 
-    def full_title(key):
-        return key and not key.isdecimal() and any(
-            key == normalize(n) for r in records for n in (r.title, *r.names.values()) if n)
-
-    if full_title(needle):
+    if full_title(needle, records):
         return Selection(records, '', title=term)
 
     quoted = [m[1] or m[2] or m[3] for m in QUOTED.finditer(term)]
@@ -136,7 +138,7 @@ def select(term, records, now, kind):
     rest, dates = extract_dates(term, datetime.fromtimestamp(now, tz).date(), reserved_ids=reserved, id_pairs=True)
     # A date can surround a full title containing a number like "26-27".
     # Reserve that title before treating any of its words as a pool ID range.
-    if dates and not quoted and full_title(normalize(rest)):
+    if dates and not quoted and full_title(normalize(rest), records):
         quoted, rest = [rest], ''
     rest, ids, bounds = _read_ids(rest, kind)
     if rest and not normalize(rest):

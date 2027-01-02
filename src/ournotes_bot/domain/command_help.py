@@ -93,7 +93,9 @@ class Guide:
                        colors, source, release, (t("支援", "Support", "サポート"), "延长   扩判   保连   技能id1")),
             "查活动": (server, period, (t("期数", "Event ID", "開催回"), "7    ID 2到5    5 2 7"),
                       (t("加成", "Boost", "ボーナス"), "MyGO    灯    红 蓝"),
-                      (t("类型", "Type", "種類"), "挑战    试炼")),
+                      (t("类型", "Type", "種類"), "挑战    试炼"),
+                      (t("PT 试算", "PT goal", "PT 試算"), "现有35万 目标50万"),
+                      (t("选填", "Optional", "任意"), "每局15000 可玩2小时")),
             "查卡池": (server, period, (t("卡池", "Pool", "ガチャ"), "#30   星钻   票券   广告"),
                       (t("任选", "Either", "いずれか"), "灯 爱音"), (t("同池", "Both", "同時"), "灯+爱音"),
                       (t("UP 卡", "Pickup", "対象カード"), "成员卡86    留影卡89")),
@@ -164,7 +166,11 @@ def _build(locale: str) -> tuple[str, dict[str, Guide | str]]:
 
     add("查活动", event,
         t("找 MyGO 加成的挑战演出，红蓝任一即可。", "MyGO challenge events with red or blue boosts.",
-          "MyGOと赤または青が対象のチャレンジ。"), f"{event} MyGO 红 蓝 挑战", event)
+          "MyGOと赤または青が対象のチャレンジ。"), f"{event} MyGO 红 蓝 挑战", event,
+        f"{event} 现有35万 目标50万 每局15000 可玩2小时",
+        t("不填每局就只算差额和时速，不填可玩时长就按活动剩余时间算。",
+          "Omit 每局 to skip the play count. Without 可玩, use the time left in the event.",
+          "每局 を省くと差額と時速のみ、可玩 を省くと終了までの時間で計算します。"))
     add("查卡池", "/查卡池",
         t("加号查同池，空格查任意一人。", "Use + for both, a space for either.", "両方を含むなら +、どちらかなら空白。"),
         "/查卡池 港服 11月 灯+爱音")

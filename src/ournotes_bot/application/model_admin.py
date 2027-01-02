@@ -55,6 +55,12 @@ class ModelAdmin:
             require(re.fullmatch(r'[0-9]{1,2}|100',split[0]),'primary_budget_configuration')
             self.runtime.usage.proactive_percent=int(split[0])
 
+        # A rollback can save the legacy rows. Only use a daily split from the same save.
+        self.runtime.usage.daily_proactive_permille = None
+        allocation = self.daily_allocation()
+        if allocation and getattr(self.runtime.usage, 'proactive_percent', None) is not None:
+            self.runtime.usage.primary_daily_micro = self.budget_amount(allocation[0])
+            self.runtime.usage.daily_proactive_permille = allocation[1]
         row=self.db.execute("SELECT value FROM budget WHERE key='turn_limits'").fetchone()
         if row:
             try:self.turn_limits=self.validate_turn_limits(json.loads(row[0]))
@@ -80,22 +86,49 @@ class ModelAdmin:
         require(isinstance(value,str) and re.fullmatch(r'\d{1,6}(?:\.\d{1,6})?',value),'primary_budget_configuration')
         return Fraction(value)*1000000
 
+    def daily_allocation(self):
+        row = self.db.execute("""SELECT a.value FROM budget a JOIN budget b USING(revision)
+            WHERE a.key='daily_allocation' AND b.key='primary_daily_usd'""").fetchone()
+        if not row:
+            return None
+        daily, _, share = row[0].partition('/')
+        require(re.fullmatch(r'[0-9]{1,4}', share) and int(share) <= 1000, 'primary_budget_configuration')
+        self.budget_amount(daily)
+        return daily, int(share)
+
+    @staticmethod
+    def legacy_daily_usd(amount, share, percent):
+        # The old reader uses one integer percent for all limits. Project a total
+        # that cannot enlarge either daily pool, including at 0% and 100%.
+        active = amount * share // 1000
+        safe = min(limit * 100 // ratio for limit, ratio in (
+            (active, percent), (amount - active, 100 - percent)) if ratio)
+        return f'{safe // 1000000}.{safe % 1000000:06d}'.rstrip('0').rstrip('.')
+
     def budget_settings(self):
         row=self.db.execute("SELECT value,revision FROM budget WHERE key='primary_daily_usd'").fetchone()
         amount=self.runtime.usage.primary_daily_micro
-        return {'turn_limits':self.validate_turn_limits(self.turn_limits)
+        allocation = self.daily_allocation() if self.runtime.usage.daily_proactive_permille is not None else None
+        return {'daily_proactive_permille': self.runtime.usage.daily_proactive_permille,
+                'turn_limits':self.validate_turn_limits(self.turn_limits)
                     if getattr(self.runtime.usage,'proactive_percent',None) is not None else None,
                 'proactive_percent':getattr(self.runtime.usage,'proactive_percent',None),
-                'daily_usd':row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
+                'daily_usd':allocation[0] if allocation else row[0] if row else format(float(amount/1000000),'.6f').rstrip('0').rstrip('.'),
                 'guard':{'backend_epoch':self.backend.runtime,'revision':row[1] if row else 'environment'}}
 
     def save_budget(self,value):
-        require(isinstance(value,dict) and set(value)-{'proactive_percent','turn_limits'}=={'operation_id','guard','daily_usd'},'model_admin_shape')
+        require(isinstance(value,dict) and set(value)-{'proactive_percent','daily_proactive_permille','turn_limits'}=={'operation_id','guard','daily_usd'},'model_admin_shape')
         if not self.begin(value,'save_budget','budget'):return self.settings()
         try:
             require(value['guard']==self.budget_settings()['guard'],'model_config_conflict')
             amount=self.budget_amount(value['daily_usd'])
             percent=value.get('proactive_percent',getattr(self.runtime.usage,'proactive_percent',None))
+            share = value.get('daily_proactive_permille', self.runtime.usage.daily_proactive_permille)
+            if 'daily_proactive_permille' in value:
+                require(getattr(self.runtime.usage, 'proactive_percent', None) is not None and
+                        type(share) is int and 0 <= share <= 1000, 'primary_budget_configuration')
+            elif 'proactive_percent' in value:
+                share = None
             limits=self.turn_limits
             if 'turn_limits' in value:
                 require(getattr(self.runtime.usage,'proactive_percent',None) is not None,'turn_limits_invalid')
@@ -108,10 +141,18 @@ class ModelAdmin:
                     self.db.execute("INSERT OR REPLACE INTO budget VALUES('turn_limits',?,?)",(encode(limits),value['operation_id']))
                 if percent is not None:
                     self.db.execute("INSERT OR REPLACE INTO budget VALUES('proactive_percent',?,?)",(str(percent),value['operation_id']))
-                self.db.execute("INSERT OR REPLACE INTO budget VALUES('primary_daily_usd',?,?)",(value['daily_usd'],value['operation_id']))
+                daily = value['daily_usd']
+                if share is not None:
+                    self.db.execute("INSERT OR REPLACE INTO budget VALUES('daily_allocation',?,?)",
+                                    (f'{daily}/{share}', value['operation_id']))
+                    daily = self.legacy_daily_usd(amount, share, percent)
+                else:
+                    self.db.execute("DELETE FROM budget WHERE key='daily_allocation'")
+                self.db.execute("INSERT OR REPLACE INTO budget VALUES('primary_daily_usd',?,?)",(daily,value['operation_id']))
                 self.db.execute("UPDATE actions SET state='succeeded',result=? WHERE id=?",(encode({'code':'saved'}),value['operation_id']))
             self.runtime.usage.primary_daily_micro=amount
             self.runtime.usage.proactive_percent=percent
+            self.runtime.usage.daily_proactive_permille=share
             self.turn_limits=limits
             if 'turn_limits' in value and self.runtime.agent is not None:
                 self.runtime.agent.configure_limits(limits)

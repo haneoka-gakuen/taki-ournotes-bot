@@ -304,7 +304,9 @@ export function sessionState() {
     }finally{busy.value=false;}
   }
   function acceptBudget(budget){
-    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,percent:budget.proactive_percent,limits:budget.turn_limits?JSON.parse(JSON.stringify(budget.turn_limits)):null,guard:budget.guard,dirty:false};
+    if(budget&&!budgetEdit.value?.dirty)budgetEdit.value={daily:budget.daily_usd,
+      percent:budget.daily_proactive_permille==null?budget.proactive_percent:budget.daily_proactive_permille/10,
+      ratePercent:budget.proactive_percent,limits:budget.turn_limits?JSON.parse(JSON.stringify(budget.turn_limits)):null,guard:budget.guard,dirty:false};
   }
   function acceptModel(value){
     if(value.web_search){
@@ -385,7 +387,7 @@ export function sessionState() {
     const edit=budgetEdit.value;
     if(busy.value||!edit?.dirty)return;
     if(!/^\d{1,6}(?:\.\d{1,6})?$/.test(edit.daily)){showMessage('costs','请输入非负美元金额，最多六位小数。');return;}
-    const token=generation,daily=edit.daily,percent=edit.percent;
+    const token=generation,daily=edit.daily,percent=edit.percent,rate=edit.ratePercent;
     const limits=edit.limits;
     for(const [key,p] of Object.entries(limits||{})){
       const named=key==='named';
@@ -395,12 +397,13 @@ export function sessionState() {
         showMessage('costs',(named?'群内点名':'主动接话')+'的单轮设置超出范围。请检查收尾时间和联网轮数。');return;
       }
     }
-    if(percent!=null&&(!Number.isInteger(percent)||percent<0||percent>100)){showMessage('costs','主动占比需为 0 到 100 的整数。');return;}
+    if(percent!=null&&(!Number.isInteger(percent*10)||percent<0||percent>100)){showMessage('costs','每日主动占比需在 0 到 100 之间，最多一位小数。');return;}
+    if(rate!=null&&(!Number.isInteger(rate)||rate<0||rate>100)){showMessage('costs','短时主动占比需为 0 到 100 的整数。');return;}
     busy.value=true;
     try{
-      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily,...(percent==null?{}:{proactive_percent:percent}),...(limits?{turn_limits:JSON.parse(JSON.stringify(limits))}:{})});
+      const result=await rpc('model/budget/save',{operation_id:crypto.randomUUID().replaceAll('-',''),guard:edit.guard,daily_usd:daily,...(rate==null?{}:{proactive_percent:rate}),...(percent==null?{}:{daily_proactive_permille:percent*10}),...(limits?{turn_limits:JSON.parse(JSON.stringify(limits))}:{})});
       if(token!==generation)return;
-      edit.dirty=edit.daily!==daily||edit.percent!==percent;
+      edit.dirty=edit.daily!==daily||edit.percent!==percent||edit.ratePercent!==rate;
       edit.guard=result.primary_budget.guard;
       budgetModel.value=result;
       acceptBudget(result.primary_budget);

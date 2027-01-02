@@ -300,10 +300,40 @@ async function main(){
   assert.equal(chatRestored.pageMessages.value.groups,'交流设置已保存并确认生效。');
   await chatRestored.logout();assert.equal(chatRestored.captureEdits().chat,null);
   const costsSource=fs.readFileSync(require.resolve('../console/costs.js'),'utf8')
-    .replace(/^import .*?;\r?\n/gm,'')+'\nconst {h}=globalThis.consoleStateFixture;const stamp=String;'
+    .replace(/^import .*?;\r?\n/gm,'')+'\nconst {h}=globalThis.consoleStateFixture;const stamp=String,button=label=>h("button",label);'
   const costsModule='data:text/javascript;base64,'+Buffer.from(costsSource).toString('base64')
   const {requestConclusion,chatEventsView,chatOutcomeLabel,executionView}=await import(costsModule)
   await groupConversationViewProbe(sessionState(),costsModule)
+  const previousSend=globalThis.consoleStateFixture.send
+  try{
+    const editor=sessionState()
+    editor.logged.value=true
+    let current={daily_usd:'10',proactive_percent:40,guard:{revision:'prior'}},writes=0
+    globalThis.consoleStateFixture.send=async(method,value)=>{
+      if(method==='taki/model/settings')return {primary_budget:structuredClone(current)}
+      if(method==='taki/overview')return {settings:structuredClone(server),guard:{gateway_epoch:'fixture',revision}}
+      assert.equal(method,'taki/model/budget/save')
+      writes++
+      assert.equal(value.daily_usd,'16')
+      assert.equal(value.daily_proactive_permille,625)
+      assert.equal(value.proactive_percent,40)
+      current={...value,guard:{revision:'now'}}
+      return {primary_budget:current}
+    }
+    await editor.refreshBudget()
+    assert.equal(editor.budgetEdit.value.percent,40)
+    Object.assign(editor.budgetEdit.value,{daily:'16',percent:62.55,dirty:true})
+    await editor.saveBudget()
+    assert.equal(writes,0)
+    editor.budgetEdit.value.percent=62.5
+    const {budgetEditor}=await import(costsModule)
+    assert.match(JSON.stringify(budgetEditor(editor)),/点名 37[.]5% · USD 6.*主动 62[.]5% · USD 10/)
+    await editor.saveBudget()
+    assert.equal(writes,1)
+    assert.equal(editor.budgetEdit.value.percent,62.5)
+    assert.equal(editor.budgetEdit.value.ratePercent,40)
+    assert.equal(editor.budgetEdit.value.dirty,false)
+  }finally{globalThis.consoleStateFixture.send=previousSend}
   const chatEvents=[
     {kind:'transport',data:{attempt_id:'lookup',stage:'complete',name:'none'}},
     {kind:'transport',data:{attempt_id:'final',stage:'wait_headers',name:'disconnected',elapsed_ms:16925,wait_headers_ms:14703}},

@@ -306,6 +306,34 @@ class WeightedUsageTests(unittest.TestCase):
         self.assertEqual(self.ledger.get('a')['state'],'settled')
         self.assertEqual(self.ledger.summary()['observation_error'],'usage_observation_unavailable')
 
+    def test_daily_pool_precision_preserves_rates_and_existing_holds(self):
+        from fractions import Fraction
+        from ournotes_bot.domain.model_calls import ModelError
+        ledger = self.ledger
+        ledger.proactive_percent = 40
+        ledger.primary_daily_micro = 16000000
+        p = replace(self.profile, provider='openai', wire_profile='openai-responses-v1',
+                    user_daily_limit=10**9, group_daily_limit=10**9)
+        job = 'chat-service/proactive/fixture'
+        ledger.reserve(job, 'before', 'service', 'g', p, 100)
+        before = ledger.costs()['pools']['proactive']['used_micro']
+        ledger.daily_proactive_permille = 625
+        pools = ledger.costs()['pools']
+        self.assertEqual(pools['proactive']['used_micro'], before)
+        self.assertEqual((pools['proactive']['limit_micro'], pools['addressed']['limit_micro']),
+                         ('10000000', '6000000'))
+        self.assertEqual([ledger.share(30, b, rate=True) for b in (True, False)], [12, 18])
+        self.assertEqual([ledger.share(53333335, b) for b in (True, False)], [33333334, 20000001])
+        self.assertEqual(ledger.share(10**12 - 1, True), 624999999999)
+        date = ledger.get('before')['day']
+        for background, request, cap in ((True, job, 10000000), (False, 'named', 6000000)):
+            allowed = cap - (Fraction(before) if background else 0)
+            ledger.check(date, 'service', 'g', allowed, p, request=request)
+            with self.assertRaisesRegex(ModelError, 'primary_budget_exceeded'):
+                ledger.check(date, 'service', 'g', allowed + 1, p, request=request)
+        ledger.release('before', 'cancelled')
+        self.assertEqual(ledger.costs()['pools']['proactive']['remaining_micro'], '10000000')
+
     def test_split_daily_budget_and_released_rate_slots(self):
         from ournotes_bot.domain.model_calls import ModelError
         from ournotes_bot.application.chat_jobs import service_request_id

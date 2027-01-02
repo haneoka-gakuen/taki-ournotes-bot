@@ -6,7 +6,7 @@ async function groupConversationViewProbe(state,costsModule){
   const fixture="const {h}=globalThis.consoleStateFixture;const button=(label)=>h('button',label);"
   const imports=`import {chatEventsView,money,proactiveBudgetObservation} from '${costsModule}';`
   const url='data:text/javascript;base64,'+Buffer.from(imports+fixture+source).toString('base64')
-  const {capabilityView,conversationSettings}=await import(url)
+  const {capabilityView,conversationSettings,groupAiStatus,aiChoice}=await import(url)
   const recent_events=Array.from({length:50},(_,i)=>({
     request_id:'synthetic-'+i,kind:'decision',observed_at:i+1,
     data:{decision:'skip',reason:'excluded_user',continuation:true,research_fallback:true,
@@ -19,10 +19,51 @@ async function groupConversationViewProbe(state,costsModule){
     if(!node||typeof node!=='object')return []
     return [node,...(Array.isArray(node.children)?node.children.flatMap(nodes):[])]
   }
-  for(const [natural_query,expected] of [['model','允许模型'],['local','仅直接指令，聊天关闭'],['off','聊天关闭']]){
+  const savedChat={group_id:'fixture',settings:{followup_enabled:true}}
+  const proactive={group_id:'fixture',limits:{enabled:true},approved:true,capability_approved:true,eligible:true}
+  const live={engine:'agent',proactive_role:'proactive',followup_status:'approved',proactive_status:'approved',profiles:[
+    {role:'primary',configured:true,capabilities:[{kind:'proactive',approved:true}]},
+    {role:'proactive',configured:true,capabilities:[{kind:'proactive',approved:true}]}]}
+  const status=(effective,limits=proactive,group='fixture',service=live)=>groupAiStatus(group,effective,savedChat,limits,service)
+  const allowed={queries:true,natural_query:'model'}
+  assert.deepEqual(status(allowed),{policy:'允许 AI',conversation:'免 @ 开启',proactive:'符合条件'})
+  assert.equal(status(allowed,proactive,'fixture',{...live,engine:'legacy'}).conversation,'已暂停')
+  assert.equal(status(allowed,proactive,'fixture',{...live,engine:'legacy'}).proactive,'已暂停')
+  assert.equal(status(allowed,proactive,'fixture',null).conversation,'待确认')
+  assert.equal(status(allowed,proactive,'fixture',{...live,followup_status:'approval_absent_or_profile_changed',profiles:[{role:'primary',configured:true,capabilities:[
+    {kind:'proactive',approved:false}]}]}).conversation,'待批准')
+  assert.equal(status(allowed,{...proactive,capability_approved:false}).conversation,'免 @ 开启')
+  const shared={...live,proactive_role:'primary',proactive_status:'chat_service_unapproved',
+    profiles:[{...live.profiles[0],services:{approved:false}}]}
+  assert.equal(status(allowed,null,'fixture',shared).proactive,'待批准')
+  assert.equal(status(allowed,null,'fixture',shared).conversation,'免 @ 开启')
+  assert.equal(status({...allowed,natural_query:'off'},null,'fixture',shared).proactive,'已暂停')
+  assert.equal(status(allowed,{...proactive,approved:false,eligible:false},'fixture',
+    {...live,proactive_status:'chat_service_unapproved'}).proactive,'待批准')
+  for(const [followup_status,proactive_status,conversation,next] of [
+    ['reference_unit_mismatch','reference_unit_mismatch','条件不足','条件不足'],
+    ['approved','reference_unit_mismatch','免 @ 开启','条件不足'],
+    ['chat_capability_configuration','approved','待确认','符合条件'],
+    ['approved','model_configuration','免 @ 开启','待确认'],
+    ['approved','chat_services_absent','免 @ 开启','待批准'],
+    [undefined,undefined,'待确认','待确认']
+  ])assert.deepEqual(status(allowed,proactive,'fixture',{...live,followup_status,proactive_status}),
+    {policy:'允许 AI',conversation,proactive:next})
+  assert.equal(status(allowed,null,'fixture',{...shared,proactive_status:'chat_service_configuration'}).proactive,'待确认')
+  assert.equal(status(allowed,{...proactive,limits:{enabled:false}}).conversation,'免 @ 开启')
+  assert.equal(status(allowed,{...proactive,limits:{enabled:false}}).proactive,'已关闭')
+  assert.equal(status({...allowed,queries:false}).conversation,'已暂停')
+  assert.equal(status({...allowed,queries:false}).proactive,'已暂停')
+  assert.deepEqual(status(undefined),{policy:'待确认',conversation:'待确认',proactive:'待确认'})
+  assert.deepEqual(status(allowed,proactive,'other'),{policy:'允许 AI',conversation:'待确认',proactive:'待确认'})
+  for(const [natural_query,expected] of [['model','允许 AI'],['local','关闭 AI'],['off','关闭 AI']]){
+    assert.equal(aiChoice(natural_query),natural_query==='local'?'off':natural_query)
     const policy=nodes(capabilityView({engine:'agent'},{queries:true,natural_query}))
-    assert.ok(policy.some(node=>typeof node.children==='string'&&node.children.includes('聊天模型权限：'+expected)))
+    assert.ok(policy.some(node=>typeof node.children==='string'&&node.children.includes(expected)))
+    if(natural_query!=='model')assert.deepEqual(status({queries:true,natural_query}),{policy:expected,conversation:'已暂停',proactive:'已暂停'})
   }
+  assert.equal(savedChat.settings.followup_enabled,true)
+  assert.equal(proactive.limits.enabled,true)
   const rendered=nodes(conversationSettings(state))
   const tasks=rendered.find(node=>node.props?.class==='conversation-tasks')
   assert.ok(tasks)
@@ -400,26 +441,26 @@ async function main(){
     {status:'completed',total:3,completed:3,task_missing:0},'uncertain')
   assert.match(pending,/平台回执未齐 0 \/ 1/)
   assert.match(pending,/资料已齐 · 3 \/ 3/)
-  assert.doesNotMatch(pending,/答复依据/)
+  assert.doesNotMatch(pending,/资料关联/)
 
   const found={status:'completed',total:3,completed:3,task_missing:0}
   const proof={reply_total:3,reply_confirmed:3,reply_source:'model'}
   const reply=(fields)=>researchDetail({task_status:'waiting',task_missing:3},{...found,...fields})
-  assert.match(reply({...proof,reply_confirmed:1}),/答复依据未核实/)
-  for(const [source,count,label] of [['model',3,'与原文一致'],['local',1,'按原文整理'],['local',3,'按原文整理']]){
+  assert.match(reply({...proof,reply_confirmed:1}),/资料关联未核实/)
+  for(const [source,count] of [['model',3],['local',1],['local',3]]){
     const text=reply({...proof,reply_source:source,reply_confirmed:count})
     assert.match(text,/字段进度 已查到字段 3 \/ 3/)
-    assert.equal(text.split(`答复依据 ${count} / 3 · `+label).length,3,'summary and task result')
-    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|reply_source|model|local/)
+    assert.equal(text.split(`资料关联 ${count} / 3`).length,3,'summary and task result')
+    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|与原文一致|按原文整理|reply_source|model|local/)
   }
-  assert.match(reply({...proof,reply_total:6,reply_confirmed:6}),/答复依据 6 \/ 6 · 与原文一致/)
+  assert.match(reply({...proof,reply_total:6,reply_confirmed:6}),/资料关联 6 \/ 6/)
   const mixed=reply({status:'partial',completed:2,task_missing:1,...proof,reply_total:1,reply_confirmed:1})
   assert.match(mixed,/已查到字段 2 \/ 3 · 待补字段 1/)
-  assert.match(mixed,/答复依据 1 \/ 1 · 与原文一致/)
+  assert.match(mixed,/资料关联 1 \/ 1/)
   const unverified=reply({...proof,reply_source:'unverified',reply_confirmed:0})
-  assert.match(unverified,/答复依据 未核实/)
-  assert.match(unverified,/答复依据未核实/)
-  assert.doesNotMatch(unverified,/资料已齐|答复依据 0 \/ 3|unverified/)
+  assert.match(unverified,/资料关联 未核实/)
+  assert.match(unverified,/资料关联未核实/)
+  assert.doesNotMatch(unverified,/资料已齐|资料关联 0 \/ 3|unverified/)
   for(const bad of [{reply_total:0},{reply_total:'3'},{reply_total:3.5},{reply_total:2**53},
     {reply_confirmed:-1},{reply_confirmed:4},{reply_confirmed:2},
     {reply_total:7,reply_confirmed:7},{reply_source:'local',reply_total:7},
@@ -428,11 +469,11 @@ async function main(){
     {reply_confirmed:0},{reply_confirmed:0.5},{reply_confirmed:null},{reply_source:'unknown'},
     {reply_source:undefined},{reply_source:'unverified'}]){
     const text=reply({...proof,...bad})
-    assert.match(text,/答复依据未核实/)
-    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|与原文一致|按原文整理|答复依据 \d/)
+    assert.match(text,/资料关联未核实/)
+    assert.doesNotMatch(text,/资料已齐|模型标记|本地核对|与原文一致|按原文整理|资料关联 \d/)
   }
   for(const missing of [{reply_total:3},{reply_confirmed:1},{reply_source:'local'}]){
-    assert.doesNotMatch(reply(missing),/资料已齐|答复依据/)
+    assert.doesNotMatch(reply(missing),/资料已齐|资料关联/)
   }
   const task=(request_id,action,extra={})=>({request_id,kind:'task',data:{...found,action,...extra}})
   const groupEvents=chatEventsView([task('old','result'),task('new','set'),task('new','result',proof),
@@ -441,11 +482,11 @@ async function main(){
     .map(node=>node.children.find(child=>child.type==='p').children)
   assert.match(rows[0],/资料已齐/)
   assert.match(rows[1],/已查到字段 3 \/ 3/)
-  assert.match(rows[2],/答复依据 3 \/ 3 · 与原文一致/)
-  assert.doesNotMatch(rows[3],/答复依据/)
+  assert.match(rows[2],/资料关联 3 \/ 3/)
+  assert.doesNotMatch(rows[3],/资料关联/)
   assert.match(rows[4],/资料已齐/)
-  assert.doesNotMatch(rows[4],/答复依据|已查到字段/)
-  assert.match(rows[5],/已查到字段 3 \/ 3 · 答复依据 3 \/ 3 · 与原文一致/)
+  assert.doesNotMatch(rows[4],/资料关联|已查到字段/)
+  assert.match(rows[5],/已查到字段 3 \/ 3 · 资料关联 3 \/ 3/)
 
   const provider=[{kind:'provider_chat',data:{stage:'decision',model:'fixture-model',
     persona_reason:'revision_mismatch',context:{observed:3,images:1}}}]

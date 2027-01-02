@@ -238,6 +238,7 @@
 .taki-console .summary-rows { margin: 8px 0; }
 .taki-console .summary-rows dt { flex: none; color: var(--muted); }
 .taki-console .summary-rows dd { text-align: end; font-weight: 650; }
+.taki-console .summary-rows dd small { display: block; font-weight: 400; }
 .taki-console .metric-focus { display: grid; gap: 2px; }
 .taki-console .metric-focus strong, .taki-console .proactive-budget-value { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
 .taki-console .selected-group-name { font-weight: 700; }
@@ -310,6 +311,8 @@
 .taki-console .group-inspector { padding: 0; }
 .taki-console .group-inspector-header { padding: 16px 18px; border-bottom: 1px solid var(--line); }
 .taki-console .group-inspector-header .filter-tabs { margin-top: 12px; }
+.taki-console .group-inspector-header .filter-tabs button { flex: 1; flex-direction: column; gap: 2px; min-width: 0; padding-inline: 6px; }
+.taki-console .group-inspector-header .filter-tabs button small { font-weight: 400; }
 .taki-console .group-pane { padding: 0 18px 8px; }
 .taki-console .group-pane section { padding: 14px; }
 .taki-console .group-inspector > .page-message { margin-inline: 18px; }

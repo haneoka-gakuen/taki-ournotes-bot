@@ -123,7 +123,7 @@ class Request:
         required = {'natural_query', 'epoch', 'global_revision', 'group_revision'}
         require(isinstance(policy, dict) and required <= set(policy) <= required | {'haneoka_unpublished', 'group_region'}, 'policy_shape')
         if 'group_region' in policy:
-            require(value['kind'] == 'group' and value['trigger'] in ('command', 'ask', 'quoted_reply')
+            require(value['kind'] == 'group' and value['trigger'] in ('command', 'ask', 'quoted_reply', 'observation', 'proactive')
                     and isinstance(policy['group_region'], str) and policy['group_region'] in REGIONS, 'policy_region')
         require(type(policy.get('haneoka_unpublished', False)) is bool, 'policy_value')
         if value['kind'] != 'group' or value['trigger'] in ('observation', 'proactive'):
@@ -171,9 +171,17 @@ class Request:
                        and (key not in ('quoted_attachments','refresh_attachments') or value)})
 
     @property
+    def speaker_context(self):
+        return [self.instance_id, self.app_id, self.platform, self.kind, self.conversation_id, self.user_id]
+
+    @property
     def context_id(self):
-        return digest([self.instance_id, self.app_id, self.platform, self.kind, self.conversation_id, self.user_id]
-                      +(['proactive',self.proactive_id] if self.trigger=='proactive' else []))
+        return digest(self.speaker_context + (['proactive',self.proactive_id] if self.trigger=='proactive' else []))
+
+    @property
+    def preference_id(self):
+        """The same speaker keeps their settings across isolated delivery lanes."""
+        return digest(self.speaker_context)
 
     @property
     def scope(self):

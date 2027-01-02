@@ -39,10 +39,25 @@ function createBot() {
     return { data: await handler(url, options, calls), headers: new Headers() }
   }, { extend() { return this }, isError(error) { return Boolean(error?.response) } })
   ctx.provide('http'); ctx.http = http
-  const bot = new QQBot(ctx, { id: identity.appId, secret: 'fixture-not-a-secret', type: 'public', sandbox: false,
-    intents: 0, protocol: 'websocket', endpoint: 'https://api.bot.qq.com', retryWhen: [], uploadThreshold: 4_000_000 })
+  // Dispose the adapter while its parent still provides the bot registry.
+  let bot
+  const adapter = ctx.plugin(child => {
+    bot = new QQBot(child, { id: identity.appId, secret: 'fixture-not-a-secret', type: 'public', sandbox: false,
+      intents: 0, protocol: 'websocket', endpoint: 'https://api.bot.qq.com', retryWhen: [], uploadThreshold: 4_000_000 })
+  })
   bot.user = { id: identity.selfId }
-  return { ctx, bot, calls, setHandler(fn) { handler = fn } }
+  return {
+    ctx, bot, calls,
+    setHandler(fn) { handler = fn },
+    async dispose() {
+      try {
+        await adapter.dispose()
+        assert.equal(ctx.bots.includes(bot), false)
+      } finally {
+        await ctx.stop()
+      }
+    },
+  }
 }
 async function run(name, task) {
   try { await task(); results.push({ name, status: 'passed' }) }
@@ -102,7 +117,7 @@ function receiverFixture(overrides={},maxPending=8) {
       receiver.capture(env.bot.session({type:'internal',_type:'qq/group-message-create',_data:raw.d}))
       return env.ctx.reflect.trace(await adaptSession(env.bot,raw))
     },release(id){held.get(id)?.resolve()},
-    async close(){for(const wait of held.values())wait.resolve();await receiver.dispose();await fork.dispose();await env.ctx.stop()}}
+    async close(){for(const wait of held.values())wait.resolve();await receiver.dispose();await fork.dispose();await env.dispose()}}
 }
 async function fireObservation(receiver,task=[...receiver.observations.values()][0]) {
   assert.ok(task,'expected an observed candidate timer')
@@ -301,7 +316,7 @@ async function main() {
       message_reference:{message_id:'unverified-quote'}}),identity,()=>false,true)
     assert.equal(picture.status,'accepted');assert.equal(picture.inbound.attachments.length,1)
     assert.equal(picture.inbound.reference,undefined)
-    await env.ctx.stop()
+    await env.dispose()
   })
   await run('G1 HTTP observation/candidate controls reject malformed or mismatched protocol values',async()=>{
     assert.deepEqual(wire.decodeChatObservation({protocol:wire.protocol,observed:true,delay_ms:1500}),
@@ -338,6 +353,14 @@ async function main() {
     await assert.rejects(client.chatCandidate({...proactive,proactiveId:'forged'},1,base.policy),/proactive_identity/)
     await assert.rejects(client.chatObservation(proactive,1,base.policy),/observation_identity/)
     assert.equal(seen.length,2)
+    client.readiness={execution_profile:'personal-v1',features:['chat_proactive_region_v1']}
+    result={protocol:wire.protocol,observed:false,delay_ms:0}
+    await client.chatObservation(input,base.ingress_seq,regionPolicy)
+    result={protocol:wire.protocol,candidate:false}
+    await client.chatCandidate(proactive,base.ingress_seq,regionPolicy)
+    for(const {body} of seen.slice(-2)) {
+      assert.deepEqual(body.policy,{...publicPolicy,group_region:'kr'})
+    }
     result=httpV2.python_to_ts.terminal
     const ask={...input,body:'/问 这期活动什么时候结束',trigger:'ask'}
     await client.submit(ask,base.ingress_seq,regionPolicy)
@@ -390,7 +413,7 @@ async function main() {
       raw.d.message_type=0;raw.d.msg_elements[0].content='不会被当作引用'
       const ordinary=await decodeIncoming(e.bot,raw,identity,()=>true)
       assert.equal(ordinary.inbound.quotedText,undefined)
-    }finally{await e.ctx.stop()}
+    }finally{await e.dispose()}
   })
   await run('QQ keeps several people mentions and resolves only observed same-group quote indices',async()=>{
     const observations=[]
@@ -2402,7 +2425,7 @@ async function main() {
       assert.equal(receiver.raw.size,1)
       for(const record of receiver.raw.values())record.at=Date.now()-298001
       receiver.sweep();assert.equal(receiver.raw.size,0)
-    }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+    }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
   })
   for(const revoked of ['authority','user-ignore','channel-ignore','pause','local']) {
     await run('Query chat current execution permission rechecks '+revoked, async()=>{
@@ -2437,7 +2460,7 @@ async function main() {
         assert.equal(decisions.length,8)
         await assert.rejects(()=>receiver.authorizeModel(job,{...challenge,request_id:'another'}),/model_permission_binding/)
         assert.equal(env.calls.length,0)
-      }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+      }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
     })
   }
   await run('M4 notices share strict receipt classification', async () => {
@@ -2472,7 +2495,7 @@ async function main() {
       assert.equal(decisions,1);assert.equal(env.calls.length,2)
       assert.deepEqual(env.calls.map(c=>c.data.msg_seq),[1,2])
         assert.deepEqual(env.calls.map(c=>c.data.markdown.content),['还在核实，请稍等。','最终回答'].map(t=>'<qqbot-at-user id="fixture-user" />\n'+t))
-    }finally{releaseHint();await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+    }finally{releaseHint();await receiver.dispose();await fork.dispose();await env.dispose()}
   })
   await run('Actual slow hint and four combined image mentions share five slots',async()=>{
     const env=createBot();let receiver,completed=0
@@ -2497,7 +2520,7 @@ async function main() {
       assert.equal(sends[0].data.markdown.content,'<qqbot-at-user id="fixture-user" />\n查询结果：')
       assert.ok(sends.slice(1).every(c=>c.data.markdown.content.includes('qqbot-at-user')))
       assert.equal(env.calls.filter(c=>c.url.endsWith('/files')).length,4)
-    }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+    }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
   })
   await run('Receiver falls back only for image acquisition before intent',async()=>{
     for (const code of ['image_admission','response_size','image_mime','backend_transport']) {
@@ -2515,7 +2538,7 @@ async function main() {
         await receiver.deliver({input,session:env.bot.session({}),plan:plan(),permissionAttempts:new Set()},env.bot)
         assert.equal(intents,1);assert(completed);assert.equal(env.calls.length,1)
         assert.equal(env.calls[0].data.msg_seq,1);assert(env.calls[0].data.markdown.content.includes('captured fallback'))
-      }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+      }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
     }
   })
   await run('Receiver wires official material APIs to one passive Markdown image and real mention',async()=>{
@@ -2547,7 +2570,7 @@ async function main() {
       assert.equal(body.markdown.content,'![查询结果 #1px #1px](qqbot-media://image/v1/receiver_owned)\n<qqbot-at-user id="fixture-user" />')
       assert.equal(body.markdown.force_verify_image_resource,true)
     }finally{
-      globalThis.fetch=prior;await receiver.dispose();await fork.dispose();await env.ctx.stop()
+      globalThis.fetch=prior;await receiver.dispose();await fork.dispose();await env.dispose()
       assert.ok(path.resolve(directory).startsWith(path.resolve(require('node:os').tmpdir())+path.sep));fs.rmSync(directory,{recursive:true})
     }
   })
@@ -2758,7 +2781,7 @@ async function main() {
       assert.equal(calls[0].url,'/v1/notices/claims')
       assert.deepEqual(calls[0].body.scope,{kind:'selected',group_ids:['allowed-group']})
       assert.equal(env.calls.length,0)
-    } finally{await worker.close();await env.ctx.stop()}
+    } finally{await worker.close();await env.dispose()}
   })
   await run('console settings persist, reject conflicts and constrain query/notice admission',async()=>{
     const {Management,defaultSettings}=require('../lib/management')
@@ -2856,7 +2879,16 @@ async function main() {
       const reply={...input,trigger:'quoted_reply',reference:{message_id:'earlier',adapter_profile_version:'qq-msg-idx-v1'}}
       assert.equal(restarted.policySnapshot(reply).group_region,'kr')
       assert.equal(restarted.policySnapshot(reply).haneoka_unpublished,false)
-      for (const other of [{appId:'wrong'},{kind:'c2c'},{trigger:'observation'},{trigger:'proactive'}])
+      for (const trigger of ['observation','proactive']) {
+        for (const message of [input,reply]) {
+          const service={...message,trigger}
+          assert.equal(restarted.policySnapshot(service).group_region,'kr')
+          assert.equal(restarted.policySnapshot(service).haneoka_unpublished,false)
+          for (const other of [{appId:'wrong'},{kind:'c2c'},{conversationId:'b'},{instanceId:undefined}])
+            assert.equal(restarted.policySnapshot({...service,...other}).group_region,undefined)
+        }
+      }
+      for (const other of [{appId:'wrong'},{kind:'c2c'},{trigger:'button'},{reference:undefined}])
         assert.equal(restarted.policySnapshot({...reply,...other}).group_region,undefined)
       for(const target of [{...input,conversationId:'b'},{...input,conversationId:'new'},{...input,kind:'c2c'},{...input,appId:'wrong'},{...input,instanceId:undefined},
         ...['proactive','observation','quoted_reply'].map(trigger=>({...input,trigger}))])
@@ -3071,7 +3103,7 @@ async function main() {
       const client={epoch:'e',readiness:{notices_enabled:true},async retry(){calls++;throw Error('none claimed')}}
       const worker=new Notices(env.ctx,client,identity,Promise.resolve(),()=>true,()=>({kind:'none'}))
       try {worker.tick();await worker.task;assert.equal(calls,0);assert.equal(env.calls.length,0)}
-      finally {await worker.close();await env.ctx.stop()}
+      finally {await worker.close();await env.dispose()}
     })
     await run('Shared live health never reports last good readiness after current failure',async()=>{
       const {healthReader}=require('../health.cjs');let calls=0,fail=false
@@ -3107,7 +3139,7 @@ async function main() {
         assert.ok(records.some(r=>r.body.event==='intent'))
         assert.ok(records.some(r=>r.body.event==='ack'&&r.body.result==='aborted'))
         assert.equal(env.calls.filter(c=>c.data?.msg_type===0).length,0)
-      }finally{await worker.close();await env.ctx.stop()}
+      }finally{await worker.close();await env.dispose()}
     })
     await run('Pausing new queries leaves an admitted receiver job and its ACK running',async()=>{
       const env=createBot();let paused=false,submissions=0,acked=false,receiver,plan
@@ -3123,7 +3155,56 @@ async function main() {
         await env.ctx.parallel('internal/session',env.bot.session({type:'internal',_type:'qq/group-at-message-create',_data:raw.d}))
         await receiver.receive(env.ctx.reflect.trace(await adaptSession(env.bot,raw)))
         assert.equal(submissions,1);assert.equal(acked,true);assert.equal(env.calls.filter(c=>c.data?.msg_type===2).length,1)
-      }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+      }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
+    })
+    await run('Group model revocation stops pending replies and late context without blocking normal commands',async()=>{
+      for (const boundary of ['kept','direct','prepared','grant','receipt','sibling','local','restored','label']) await materialFixture(async({directory})=>{
+        const env=createBot()
+        const {Management}=require('../lib/management')
+        const management=new Management(directory,identity)
+        let receiver,plan,ready=false,allowed=false,intents=0,context=null,observed=[]
+        const revoke=()=>management.groups.update(boundary==='sibling'?'other':'fixture-group',
+          {label:'',queries:'inherit',notifications:'inherit',natural_query:boundary==='local'?'local':boundary==='label'?'inherit':'off'},0)
+        const client={epoch:'e',readiness:{backend_epoch:'b'.repeat(32),execution_profile:'personal-v1',features:[]},
+          deactivate(){},async initialize(){},async recognizes(){return true},async retire(){},
+          async submit(input){
+            plan={request_id:input.requestId,delivery_id:'e'.repeat(32),plan_version:1,expires_at:Date.now()/1000+290}
+            if (boundary==='direct'){revoke();return prepared()}
+            return {...plan,status:'preparing',parts:[],send_allowed:false,pending_model_permission:{
+              request_id:input.requestId,attempt_id:'a'.repeat(32),nonce:'b'.repeat(32),gateway_epoch:receiver.epoch,backend_epoch:this.readiness.backend_epoch,
+              user_id:input.userId,remaining_ms:3000,scope:{instance_id:input.instanceId,app_id:input.appId,platform:'qq',kind:input.kind,conversation_id:input.conversationId}}}
+          },
+          async modelPermission(_challenge,_policy,value){allowed=value},
+          async lookup(){
+            if(!ready){
+              if(['prepared','sibling','local','restored','label'].includes(boundary))revoke()
+              if(boundary==='restored')management.groups.update('fixture-group',{label:'',queries:'inherit',notifications:'inherit',natural_query:'model'},1)
+              return prepared()
+            }
+            return {...plan,status:'finished',send_allowed:false,parts:[]}
+          },
+          async intent(){intents++;if(boundary==='grant')revoke();return 'granted'},
+          async acknowledge(_a,r,_seq,current){context=current();observed.push(r.status)},
+          async event(){return {}}
+        }
+        function prepared(){ready=true;return {...plan,status:'prepared',send_allowed:true,
+          parts:[{id:'0',position:0,mode:'primary',status:'pending',kind:'text',text:'fixture'}]}}
+        if(boundary==='receipt')env.setHandler(()=>{revoke();return {id:'delivered'}})
+        const fork=env.ctx.plugin(ctx=>{receiver=new Receiver(ctx,{...identity,backendUrl:'http://127.0.0.1:8765',tokenEnv:'unused',permissions:[],maxPending:8,management},client)})
+        receiver.permitted=async()=>true
+        try{
+          const raw=event({timestamp:new Date().toISOString(),content:boundary==='direct'?'/查曲 1':'/聊 早上好'})
+          await env.ctx.parallel('internal/session',env.bot.session({type:'internal',_type:'qq/group-at-message-create',_data:raw.d}))
+          await receiver.receive(env.ctx.reflect.trace(await adaptSession(env.bot,raw)))
+          assert.equal(ready,true,boundary)
+          assert.equal(allowed,boundary!=='direct',boundary)
+          const early=['prepared','local','restored'].includes(boundary)
+          assert.equal(intents,early?0:1,boundary)
+          assert.equal(env.calls.length,early||boundary==='grant'?0:1,boundary)
+          assert.deepEqual(observed,early?[]:[boundary==='grant'?'aborted':'success'],boundary)
+          assert.equal(context,early?null:!['grant','receipt'].includes(boundary),boundary)
+        }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
+      })
     })
     for(const boundary of ['excluded','before-intent','after-grant'])await run('Scope revocation '+boundary,async()=>{
       const env=createBot();let receiver,allowed=true,intents=0,acks=0,context,plan,recognitions=0
@@ -3144,7 +3225,7 @@ async function main() {
         assert.equal(acks,boundary==='after-grant'?1:0)
         if(boundary==='excluded')assert.equal(recognitions,0)
         if(acks)assert.equal(context,false,'late grant receipt cannot project revoked context')
-      }finally{await receiver.dispose();await fork.dispose();await env.ctx.stop()}
+      }finally{await receiver.dispose();await fork.dispose();await env.dispose()}
     })
     await run('Actual gateway keeps policy enforcement when the Console web UI is disabled',async()=>{
       const {Management}=require('../lib/management'),Bot=require('koishi').Bot
@@ -3208,7 +3289,7 @@ async function main() {
         assert.deepEqual(client.encode(ordinary.inbound,1,policy),old)
         client.readiness={...client.readiness,execution_profile:'query-local-v1'}
         assert.deepEqual(client.encode(parsed.inbound,1,policy),old)
-      } finally { await env.ctx.stop() }
+      } finally { await env.dispose() }
     })
     await run('Query-local receiver keeps legacy mention normalization',async()=>{
       const fixture=receiverFixture({readiness:{execution_profile:'query-local-v1'}})

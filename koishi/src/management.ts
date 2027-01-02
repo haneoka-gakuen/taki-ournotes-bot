@@ -207,8 +207,9 @@ export class Management {
     const group=input.kind==='group'?this.effective(input.conversationId):undefined
     const sameGroup=group!==undefined && input.instanceId===this.identity?.instanceId && input.appId===this.identity?.appId
     const command=input.trigger===undefined || input.trigger==='command' || input.trigger==='ask'
-    const groupRegion=sameGroup && (command || input.trigger==='quoted_reply' && input.reference)
-      ? this.regions?.get(input.conversationId) : undefined
+    const chat=input.trigger==='observation' || input.trigger==='proactive' ||
+      (input.trigger==='quoted_reply' && input.reference)
+    const groupRegion=sameGroup && (command || chat) ? this.regions?.get(input.conversationId) : undefined
     return Object.freeze({natural_query:group?.natural_query??'model',
       ...(groupRegion ? {group_region:groupRegion} : {}),
       haneoka_unpublished:sameGroup && command && group.haneoka_unpublished===true,

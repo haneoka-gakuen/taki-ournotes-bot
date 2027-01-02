@@ -127,7 +127,7 @@ export const groups = [
     last: "14:30",
     queries: "inherit",
     notifications: "pause",
-    chat: "local",
+    chat: "off",
     permission: "待确认",
   },
   {

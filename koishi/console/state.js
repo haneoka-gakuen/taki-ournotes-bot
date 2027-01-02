@@ -117,6 +117,7 @@ export function sessionState() {
       if(unauthorized(error))return;
       failed.add(target); stale.value=true; readMessage.value='读取失败，保留上次数据和草稿。会话过期时请重新登录。';
       if(target===groups&&target.value)target.value.policyStale=true;
+      if(target===chatGroup||target===chat)target.value=null;
       if(target.value?.sections)for(const item of Object.values(target.value.sections))item.stale=true;
     }
   }
@@ -159,7 +160,10 @@ export function sessionState() {
     noticeTarget.value=null;if(changed){chatGroup.value=null;memory.value=null;memoryIds.value='';chatSettings.value=null;chatUserId.value='';chatUserLabel.value='';}
     groupUsage.value=null;
     if(/^[A-Za-z0-9_-]{1,128}$/.test(id))void load(noticeTarget,'ops/notice-target',id);
-    if(/^[A-Za-z0-9_-]{1,128}$/.test(id)){void load(groupUsage,'model/group',id);void load(chatGroup,'chat/group/status',id);void load(memory,'chat/group/memory',id);void refreshChatSettings(id);}
+    if(/^[A-Za-z0-9_-]{1,128}$/.test(id)){
+      void load(groupUsage,'model/group',id);void load(chatGroup,'chat/group/status',id);void load(memory,'chat/group/memory',id);
+      void refreshChatSettings(id);void refreshProactiveLimits(id);
+    }
   }
   async function refreshChatSettings(id=groupId.value,discard=false){
     if(!id)return;
@@ -373,7 +377,10 @@ export function sessionState() {
     }catch(error){if(token!==generation||unauthorized(error))return;
       if(proactiveEdit.value)proactiveEdit.value.conflict=true;proactiveMessage.value='主动参与限额未确认，草稿已保留：'+modelFailure(error);
       await refreshProactiveLimits(edit.group_id);
-    }finally{busy.value=false;}
+    }finally{
+      busy.value=false;
+      if(token===generation&&groupId.value===edit.group_id)await load(chatGroup,'chat/group/status',edit.group_id);
+    }
   }
   const refreshBudget=()=>load(budgetModel,'model/settings');
   async function saveBudget(){

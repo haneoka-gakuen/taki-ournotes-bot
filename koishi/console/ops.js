@@ -1,4 +1,5 @@
 import { libraryView } from './library.js';
+import { aiChoice, aiNames } from './chat.js';
 import { h } from './runtime.js';
 import { button, section, stamp } from './views.js';
 export const actions={catalog_sync:'检查并同步',catalog_reload:'重新获取资料',assets_verify:'核验图片',assets_repair:'修复图片',assets_retry:'重试失败图片',tasks_recover:'检查并恢复后台任务',events_check:'检查当前活动',sample_once:'立即采样',upstream_check:'检查上游连接',activity_infographic_rebuild:'重建活动一图流'};
@@ -65,10 +66,10 @@ export function controlView(s){
   h('p',activity?`已受理在途 ${activity.accepted_inflight} · 接纳中 ${activity.admission_inflight}`:'在途数量尚未采集'),
   controls&&!controls.persistent_matches_live&&h('p',{role:'alert'},'持久设置与当前运行值不一致，已阻止管理操作。'),
   h('ul',{class:'record-list'},(controls?.items||[]).map(entry=>h('li',[
-    h('strong',entry.control==='maintenance'?'维护模式':`临时仅直接指令 · ${entry.group_count} 个群`),
+    h('strong',entry.control==='maintenance'?'维护模式':`临时暂停 AI · ${entry.group_count} 个群`),
     h('span',entry.control==='local'?(entry.group_ids||[]).map(id=>s.groups.value?.policy?.groups?.[id]?.label||'…'+id.slice(-6)).join('、'):`原设置：查询${entry.before?.queriesEnabled?'开启':'关闭'} · 通知${entry.before?.notificationsEnabled?'开启':'关闭'}`),
     (entry.current_matches===false||entry.persistence_matches===false)&&h('p','已检测到后续保存或恢复证据缺失。原设置保留，本次不会覆盖。'),
-    entry.before_modes&&h('small','原模式：'+Object.entries(entry.before_modes).map(([mode,count])=>`${({inherit:'继承',model:'允许模型',local:'仅直接指令',off:'关闭'})[mode]||mode} ${count}`).join(' · ')),
+    entry.before_modes&&h('small','原模式 · '+Object.entries(entry.before_modes).map(([mode,count])=>`${aiNames[aiChoice(mode)]||mode} ${count}`).join(' · ')),
     button('恢复这次变更',()=>{if(window.confirm('恢复这次操作前的设置？期间修改过的字段会报告冲突。'))void s.restoreControl(entry.id);},disabled||!entry.restorable)
   ]))),!controls?.items?.length&&h('p','没有待恢复的管理操作')]);
 }

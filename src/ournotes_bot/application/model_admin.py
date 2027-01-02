@@ -401,8 +401,9 @@ class ModelAdmin:
         proof=self.runtime.proactive_capabilities.proactive(snapshot,group_id)
         agent = self.runtime.agent
         lightweight = agent.proactive.lightweight_status(group_id) if agent else {'status': 'unavailable'}
+        eligible = bool(agent and agent.proactive.preview_admission(group_id)[0] is not None)
         return {'group_id':group_id,'currency':snapshot.profile.price.currency,'limits':limits,'lightweight':lightweight,
-                'approved':approved,'capability_approved':proof,'eligible':self.runtime.agent is not None and approved and proof and limits['enabled'] and max(limits['max_calls_per_hour'],limits['max_replies_per_hour'])<=120,
+                'approved':approved,'capability_approved':proof,'eligible':eligible,
                 'guard':{'backend_epoch':self.backend.runtime,'fingerprint':digest,'model_fingerprint':snapshot.fingerprint}}
 
     def save_proactive_limits(self, group_id, value):
@@ -540,6 +541,7 @@ class ModelAdmin:
             unit=self.runtime.usage.db.execute("SELECT value FROM meta WHERE key='reference_unit'").fetchone()
             require(unit is None or unit[0]==snapshot.profile.price.reference_unit,'reference_unit_mismatch')
             snapshot=config.write(data,fingerprint)
+            if proactive:self.runtime.select_dedicated_proactive()
             self.runtime.usage.configuration(snapshot.profile.config_version,snapshot.fingerprint)
             try:
                 for path,digest,rebound,limit in rebindings:

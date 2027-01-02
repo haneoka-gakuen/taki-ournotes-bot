@@ -9,6 +9,10 @@ import re
 class ModelError(ValueError):
     """Finite diagnostic code, never provider prose or player content."""
 
+    def __init__(self, code, *, budget_details: tuple[tuple[str, object], ...] = ()):
+        super().__init__(code)
+        self.budget_details = budget_details
+
 
 def require(value, code):
     if not value:

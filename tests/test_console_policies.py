@@ -184,6 +184,27 @@ class QueryCompositionTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
 
 class WeightedUsageTests(unittest.TestCase):
+    def test_denial_rounding_and_group_total_after_split_changes(self):
+        from fractions import Fraction
+        from ournotes_bot.domain.model_calls import ModelError
+        from ournotes_bot.application.usage_ledger import day
+
+        self.ledger.reserve('old', 'a', 'other', 'g', self.profile, 100)
+        self.ledger.proactive_percent = 40
+        profile = replace(self.profile, group_daily_limit=1700)
+        with self.assertRaisesRegex(ModelError, '^quota_exceeded$') as denied:
+            self.ledger.check(day(self.now[0]), 'u', 'g', Fraction(129, 2), profile,
+                              request='chat-service/proactive/test')
+        self.assertEqual(dict(denied.exception.budget_details), dict(
+            limit_kind='group_daily_limit', requested_units=65, available_units=64, limit_units=1700))
+
+        primary = replace(profile, provider='openai', wire_profile='openai-responses-v1')
+        self.ledger.primary_daily_micro = Fraction(7, 2)
+        with self.assertRaisesRegex(ModelError, '^primary_budget_exceeded$') as denied:
+            self.ledger.check_primary(day(self.now[0]), primary, Fraction(15, 4))
+        self.assertEqual(dict(denied.exception.budget_details), dict(
+            limit_kind='primary_daily_usd', requested_cost_micro=4, available_cost_micro=3, limit_cost_micro=3))
+
     def test_cache_write_cost_and_late_usage_keep_legacy_usage_shape(self):
         from fractions import Fraction
         from ournotes_bot.domain.model_calls import Usage
@@ -5230,6 +5251,115 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_plan['parts'][0]['business_status'],'success')
         self.event(next_plan,'intent');self.event(next_plan,'ack')
 
+    async def card_search_batches(self, repeats, expected):
+        from itertools import permutations
+        from ournotes_bot.domain.model_calls import ToolCall
+        from ournotes_bot.application.backend_protocol import digest
+
+        NativeRuntimeTests.reviewed_fixture(self)
+        profile = replace(self.snapshot.profile, provider='openai', wire_profile='openai-responses-v1')
+        self.snapshot = replace(self.snapshot, profile=profile, group_admissions=tuple(f'g{i}' for i in range(1, 7)))
+        bodies = self.capture_native_bodies()
+        calls = (ToolCall('g', 'guide_search', '{"query":"技能"}'),
+                 ToolCall('k', 'knowledge_search', '{"query":"技能","server":"jp"}'),
+                 ToolCall('s', 'site_search', '{"query":"立希","resource":"cards"}'))
+
+        async def execute(work, call, question, site, leases, *args, **kwargs):
+            return {'status':'ok', 'data':{'text':'技能触发效果' * repeats}}, leases
+
+        # Independent groups keep prior replies out of the measured wire context.
+        controls = []
+        for seq, batch in enumerate(permutations(calls), 1):
+            request = self.request(f'native{seq}', seq)
+            request.update(conversation_id=f'g{seq}', request_id=digest(
+                ['fixture','app','qq','group',f'g{seq}','u1',f'native{seq}']))
+            items = tuple(dict(type='function_call', name=c.name, call_id=c.id, arguments=c.arguments) for c in batch)
+            self.client.request.side_effect = [self.result(calls=batch, items=items), self.result('按查到的卡牌资料回答。')]
+            bodies.clear()
+            with patch.object(self, 'request', return_value=request), patch.object(
+                    self.backend.model_runtime.agent, 'execute', side_effect=execute):
+                plan, attempts = await self.prepare_native('/聊 帮我查一下立希这张卡的技能和触发条件，怎么用？', seq=seq)
+            self.assertEqual(len(attempts), 2, plan['parts'])
+            self.assertEqual(plan['parts'][0]['business_status'], 'success')
+            first, second = bodies
+            outputs = [json.loads(m['output'])['status'] for m in second['input'] if m.get('type')=='function_call_output']
+            self.assertEqual(outputs, ['ok'] * 3)
+            before = [t['name'] for t in first['tools']]
+            after = [t['name'] for t in second.get('tools', [])]
+            with self.subTest(order=tuple(c.name for c in batch)):
+                self.assertEqual(after, before if expected is None else expected)
+            events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+            controls.append([e['data'] for e in events if e['kind']=='control' and
+                             e['data']['status'] in ('tool_budget_trimmed','closing_input_budget')])
+            self.event(plan, 'intent')
+            self.event(plan, 'ack')
+        return len(before), controls
+
+    async def test_card_search_batch_boundary_all_orders(self):
+        # 12:24 boundary: each result (~4.4 KB) fits, but only a core menu fits after all three.
+        core = ['guide_search','guide_read','knowledge_search','knowledge_read','site_search','site_read','calculate']
+        before, controls = await self.card_search_batches(240, core)
+        for events in controls:
+            self.assertEqual(len(events), 1)
+            event, = events
+            self.assertEqual((event['status'], event['reason']), ('tool_budget_trimmed', 'core_subset_retained'))
+            self.assertEqual((event['tools_before'], event['tools_after']), (before, len(core)))
+            self.assertEqual(event['retained_tools'], core)
+            self.assertLessEqual(event['input_required'], event['input_limit'])
+
+    async def test_card_search_batch_short_all_orders(self):
+        _, controls = await self.card_search_batches(20, None)
+        self.assertEqual(controls, [[]] * 6)
+
+    async def test_card_search_batch_overflow_all_orders(self):
+        before, controls = await self.card_search_batches(330, [])
+        for events in controls:
+            self.assertEqual(len(events), 1)
+            event, = events
+            self.assertEqual((event['status'], event['reason']), ('closing_input_budget', 'next_tools_input_budget'))
+            self.assertEqual((event['tools_before'], event['tools_after']), (before, 0))
+            self.assertEqual(event['retained_tools'], [])
+            self.assertGreater(event['input_required'], event['input_limit'])
+
+    def test_batch_retention_special_menus(self):
+        from ournotes_bot.application.chat_tool_budget import plan_next_tools
+
+        names = ('story_search','story_read','knowledge_search','site_read','field_query')
+        registry = {name: Mock(wire=Mock(return_value=name)) for name in names}
+        options = dict(next_limit=1, succeeded_tools=frozenset({'story_search'}), had_knowledge_context=False,
+                       has_story_handles=True, has_card_and_knowledge=False, next_lookup='', explicit_text=True,
+                       staged=False, activity_closing=False, already_force_final=False)
+        def plan(**changes):
+            return plan_next_tools(registry, len, **(options | changes))
+        self.assertEqual(plan().retained_names, ('story_read',))
+        self.assertTrue(plan(had_knowledge_context=True).focus_knowledge)
+        self.assertEqual(plan(next_lookup='site_read').retained_names, names)
+        self.assertTrue(plan(next_lookup='site_read', next_limit=0).force_final)
+        self.assertTrue(plan(staged=True, explicit_text=False).force_final)
+        self.assertTrue(plan(activity_closing=True, next_limit=10).force_final)
+        self.assertTrue(plan(already_force_final=True, next_limit=10).force_final)
+        self.assertEqual(plan(next_limit=4).retained_names, names[:-1])
+        self.assertTrue(plan(next_limit=4, explicit_text=False, succeeded_tools=frozenset({'field_query'})).force_final)
+
+    def test_staged_continuation_can_focus_knowledge_after_context(self):
+        from ournotes_bot.application.chat_tool_budget import plan_next_tools
+
+        names = ('knowledge_search', 'knowledge_read')
+        registry = {name: Mock(wire=Mock(return_value=name)) for name in names}
+        measure = Mock(side_effect=len)
+        options = dict(next_limit=1, succeeded_tools=frozenset(), has_story_handles=False,
+                       has_card_and_knowledge=False, next_lookup='', explicit_text=False,
+                       staged=True, activity_closing=False, already_force_final=False)
+        focused = plan_next_tools(registry, measure, had_knowledge_context=True, **options)
+        self.assertTrue(focused.focus_knowledge)
+        self.assertFalse(focused.force_final)
+        measure.assert_called_with(['knowledge_search'])
+        self.assertEqual((focused.tools_after, focused.retained_names), (1, names))
+        self.assertEqual(focused.next_menu, ('knowledge_search',))
+        closing = plan_next_tools(registry, measure, had_knowledge_context=False, **options)
+        self.assertTrue(closing.force_final)
+        self.assertEqual(closing.reason, 'staged_input_budget')
+
     async def test_batch_records_dispatch_menu_before_trimming_and_pre_budget_results(self):
         from ournotes_bot.domain.model_calls import ToolCall
 
@@ -5247,7 +5377,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         def crowded(work, messages, tools, **kwargs):
             last = messages[-1]
             if last['role'] == 'tool':
-                # Drop the second tool from the next menu while processing the first.
+                # The initial menu would overflow at the first result. Only the last result is oversized.
                 if (last['tool_call_id'] == 'a' and any(t['function']['name'] == 'song_metrics' for t in tools)
                         or last['tool_call_id'] == 'c' and 'SECRET_RESULT' in last['content']):
                     return work.model_snapshot.profile.max_input_tokens
@@ -5282,6 +5412,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                          match_mode='band_exact', ordered_by='available_at_desc', excluded_without_verified_debut=1))
         self.assertEqual(events[2]['source'], dict(server='jp', release='fixture'))
         self.assertNotIn('SECRET', str(events))
+        controls = [e['data'] for e in self.backend.diagnostics.read(plan['request_id'])['chat_events']
+                    if e['kind']=='control' and e['data']['status']=='closing_input_budget']
+        self.assertEqual([e['reason'] for e in controls], ['tool_result_input_budget'])
         self.event(plan,'intent');self.event(plan,'ack')
 
     async def test_invalid_tool_calls_can_recover_without_echoing_input(self):
@@ -5691,6 +5824,161 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             await agent.execute(work,call,'测试工具期限',site,(),time.monotonic()-.1,time.monotonic()-.01)
         self.event(plan,'intent');self.event(plan,'ack')
 
+    def test_reserve_denials_identify_each_limit_without_changing_codes(self):
+        from types import SimpleNamespace
+        from ournotes_bot.domain.model_calls import ModelError
+
+        runtime = self.backend.model_runtime
+        diagnostics = self.backend.diagnostics
+        cases = (
+            ('user_daily_limit', None, dict(user_daily_limit=100), 100),
+            ('group_daily_limit', None, dict(group_daily_limit=100), 100),
+            ('group_proactive_share', 40, dict(group_daily_limit=2000), 800),
+            ('group_foreground_share', 40, dict(group_daily_limit=2000), 1200),
+            ('primary_daily_usd', None, {}, 1000),
+            ('primary_proactive_share', 40, {}, 800),
+            ('primary_foreground_share', 40, {}, 1200),
+        )
+        for i, (kind, split, changes, limit) in enumerate(cases, 1):
+            with self.subTest(kind=kind):
+                primary = kind.startswith('primary_')
+                if primary:
+                    changes.update(provider='openai', wire_profile='openai-responses-v1')
+                profile = replace(self.snapshot.profile, **changes)
+                runtime.usage.proactive_percent = split
+                # A share denial must fit under the global cap checked first.
+                runtime.usage.primary_daily_micro = 2000 if split else 1000
+                request = SimpleNamespace(request_id=str(i)*64, kind='group', conversation_id='g1')
+                work = SimpleNamespace(request=request, model_snapshot=replace(self.snapshot, profile=profile),
+                                       proactive=None, service_request_id=None)
+                self.assertTrue(diagnostics.admitted(request, f'd{i}', 'e1', self.now, []))
+                code = 'primary_budget_exceeded' if primary else 'quota_exceeded'
+                with self.assertRaises(ModelError) as denied:
+                    runtime.reserve(work, f'a{i}', 'u', 'g', 100,
+                                    billing_request_id='chat-service/proactive/test' if 'proactive' in kind else None)
+                self.assertEqual(str(denied.exception), code)
+                unit = 'cost_micro' if primary else 'units'
+                expected = {'limit_kind':kind, f'requested_{unit}':1636, f'available_{unit}':limit, f'limit_{unit}':limit}
+                self.assertEqual(dict(denied.exception.budget_details), expected)
+                events = diagnostics.read(request.request_id)['chat_events']
+                self.assertEqual([e['data'] for e in events if e['kind']=='control'], [
+                    dict(status='quota_denied', reason=code, input_bound=100, output_bound=768, **expected)])
+        self.assertFalse(runtime.usage.db.execute('SELECT 1 FROM attempts').fetchone())
+
+    async def test_dispatch_records_group_quota_denied_after_midnight(self):
+        usage = self.backend.model_runtime.usage
+        usage.proactive_percent = None
+        profile = replace(self.snapshot.profile, group_daily_limit=70000)
+        self.snapshot = replace(self.snapshot, profile=profile)
+        midnight = 20000 * 86400 - 8 * 3600
+        usage.clock = lambda: midnight - 1
+
+        def permit(_):
+            # Two competing holds on the new day leave less than the minimum wire framing.
+            usage.clock = lambda: midnight + 1
+            for key in ('other1', 'other2'):
+                usage.reserve(key, key, key, usage.key('group', 'g1'), profile, profile.max_input_tokens)
+            return True
+
+        plan, attempts = await self.prepare_native('/聊 今天练得怎么样', allow=permit)
+        self.assertEqual(plan['parts'][0]['business_status'], 'quota_exceeded')
+        self.client.request.assert_not_awaited()
+        attempt, = attempts
+        self.assertEqual(usage.get(attempt)['state'], 'released')
+        bound, output = usage.db.execute(
+            'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?', (attempt,)).fetchone()
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertEqual([e['data'] for e in events if e['kind']=='control' and e['data']['status']=='quota_denied'], [
+            dict(status='quota_denied', reason='quota_exceeded', limit_kind='group_daily_limit',
+                 input_bound=bound, output_bound=output, requested_units=bound + 2 * output,
+                 available_units=1392, limit_units=70000)])
+
+    def test_budget_control_rejects_payloads_and_invalid_counts(self):
+        metadata = self.backend.diagnostics.chat_metadata
+        for key, value in (('limit_kind','other_secret'), ('limit_kind','https://example.org'),
+                           ('requested_units',10**12+1), ('limit_cost_micro',-1), ('available_units',True),
+                           ('input_bound',65537), ('output_bound',8193), ('tools_before',True), ('tools_after',-1)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                metadata('control', {key:value})
+
+        menu = ('site_search', 'site_read')
+        control = dict(status='tool_budget_trimmed', tools_before=2, tools_after=1, retained_tools=['site_read'])
+        self.assertEqual(json.loads(metadata('control', control, registered_tools=menu)), control)
+        for change in (dict(retained_tools=['other_secret']), dict(retained_tools='site_read'),
+                       dict(retained_tools=[{}]), dict(retained_tools=['site_read'] * 2, tools_after=2),
+                       dict(tools_after=2), dict(tools_before=0), dict(status='quota_denied'),
+                       dict(status='closing_input_budget')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                metadata('control', dict(control, **change), registered_tools=menu)
+        with self.assertRaises(ValueError):
+            metadata('control', control)
+        with self.assertRaises(ValueError):
+            metadata('tool', control, registered_tools=menu)
+
+    async def test_shadow_bound_observes_settled_usage_without_changing_hold(self):
+        from ournotes_bot.domain.model_calls import Usage
+
+        runtime = self.backend.model_runtime
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            replace(self.result('收到。'), usage=Usage(30000,0,2,None,30002,'known')),
+            replace(self.result('好的。'), usage=Usage())]
+        for seq in (1, 2):
+            plan, attempts = await self.prepare_native('/聊 练习结束了吗', seq=seq)
+            attempt, = attempts
+            body = bodies[-1]
+            old = len(json.dumps(body, ensure_ascii=False, separators=(',',':')).encode()) + 4096
+            events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+            provider, = [e['data'] for e in events if e['kind']=='provider_chat']
+            self.assertEqual(provider['input_bound'], old)
+            hold = runtime.usage.db.execute('SELECT input_bound FROM attempt_bounds WHERE attempt=?', (attempt,)).fetchone()
+            self.assertEqual(hold[0], old)
+            self.assertLess(provider['shadow_input_bound'], old)
+            if seq == 1:
+                self.assertEqual(provider['actual_input_tokens'], 30000)
+                self.assertIs(provider['shadow_underestimated'], True)
+            else:
+                self.assertNotIn('actual_input_tokens', provider)
+                self.assertNotIn('shadow_underestimated', provider)
+            legacy = {k:v for k,v in provider.items() if k not in
+                      ('shadow_input_bound','actual_input_tokens','shadow_underestimated')}
+            validate = self.backend.diagnostics.chat_metadata
+            self.assertEqual(json.loads(validate('provider_chat', legacy)), legacy)
+            for key, value in (('shadow_input_bound',0), ('actual_input_tokens',10**6+1),
+                               ('shadow_underestimated',1), ('raw_text','secret')):
+                with self.assertRaises(ValueError):
+                    validate('provider_chat', {**provider, key:value})
+            self.event(plan,'intent')
+            self.event(plan,'ack')
+
+    async def test_shadow_estimate_cannot_close_or_block_a_turn(self):
+        bodies = self.capture_native_bodies()
+        for seq, estimate in enumerate((10**6, ValueError('private fixture')), 1):
+            with patch('ournotes_bot.application.model_runtime.shadow_input_bound', side_effect=[estimate]):
+                plan, attempts = await self.prepare_native('/聊 今天练得怎么样', seq=seq)
+            self.assertEqual(plan['parts'][0]['business_status'], 'success')
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(bodies[-1]['tools'])
+            events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+            provider, = [e['data'] for e in events if e['kind']=='provider_chat']
+            self.assertEqual(provider.get('shadow_input_bound'), 10**6 if seq == 1 else None)
+            self.assertNotIn('private fixture', str(events))
+            self.event(plan,'intent')
+            self.event(plan,'ack')
+
+    async def test_invalid_shadow_estimate_preserves_provider_event(self):
+        diagnostics = self.backend.diagnostics
+        for seq, estimate in enumerate((0, 10**6 + 1, 'bad', True), 1):
+            with self.subTest(estimate=estimate), patch(
+                    'ournotes_bot.application.model_runtime.shadow_input_bound', return_value=estimate):
+                plan, _ = await self.prepare_native('/聊 今天练得怎么样', seq=seq)
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+                events = diagnostics.read(plan['request_id'])['chat_events']
+                providers = [e['data'] for e in events if e['kind']=='provider_chat']
+                self.assertEqual((len(providers), diagnostics.dropped), (1, 0))
+                self.assertTrue({'shadow_input_bound', 'actual_input_tokens', 'shadow_underestimated'}.isdisjoint(providers[0]))
+
     async def test_final_weighted_quota_is_held_before_more_retrieval(self):
         from ournotes_bot.domain.model_calls import ToolCall
         bodies=self.capture_native_bodies()
@@ -5702,6 +5990,9 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tools',bodies[-1])
         self.assertEqual(plan['parts'][0]['business_status'],'success')
         self.assertTrue(all(self.backend.model_runtime.usage.get(attempt)['state']=='settled' for attempt in attempts))
+        controls = [e['data'] for e in self.backend.diagnostics.read(plan['request_id'])['chat_events']
+                    if e['kind']=='control' and e['data']['status']=='closing_quota']
+        self.assertEqual([e['limit_kind'] for e in controls], ['user_daily_limit'])
         self.event(plan,'intent');self.event(plan,'ack')
 
 
@@ -12980,6 +13271,29 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.event(missing,'intent');self.event(missing,'ack')
         self.client.request.assert_awaited_once()
 
+    async def test_activity_closing_does_not_report_input_budget_pressure(self):
+        import time
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        now = time.time()
+        activity = ActivityInfo(11, '合成日服活动', {}, start_at=now-3600, end_at=now+3600)
+        self.repo.activity_calendars = {'jp': ActivityCalendar((activity,), 'jp-r1', 'jp-fixture', 'observation-jp')}
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('c', 'catalog_info', '{"kind":"event","query":"日服 当前"}'),)),
+            self.result('合成回答。')]
+        plan, _ = await self.prepare_native('/聊 我得安排练习，日服这期活动哪天结束？')
+        first, final = bodies
+        self.assertEqual([tool['function']['name'] for tool in first['tools']], ['catalog_info'])
+        self.assertNotIn('tools', final)
+        result, = [json.loads(m['content']) for m in final['messages'] if m.get('tool_call_id')=='c']
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertEqual([e for e in events if e['kind']=='control' and
+                          e['data']['status'] in ('closing_input_budget', 'tool_budget_trimmed')], [])
+
     async def test_activity_time_reads_each_requested_calendar_and_preserves_image_gap(self):
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
         from ournotes_bot.domain.model_calls import ToolCall
@@ -13728,7 +14042,29 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(images), 3)
         self.assertTrue(all(part['detail']=='high' for part in images))
         self.assertIn('input_limit', self.backend.works[plan['delivery_id']].chat_context_cuts)
+        from ournotes_bot.application.model_runtime import shadow_input_bound
+        for part in images:
+            del part['image_url']
+        provider, = [e['data'] for e in self.backend.diagnostics.read(plan['request_id'])['chat_events']
+                     if e['kind']=='provider_chat']
+        self.assertEqual(provider['shadow_input_bound'], shadow_input_bound(body, image_tokens=3*4096))
+        self.assertIs(provider['shadow_underestimated'], False)
         self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_shadow_image_allowance_is_independent_of_admission_bound(self):
+        from ournotes_bot.application.model_runtime import shadow_input_bound
+
+        runtime = self.backend.model_runtime
+        with patch.object(runtime, 'input_bound', return_value=100), patch(
+                'ournotes_bot.application.model_runtime.shadow_input_bound', wraps=shadow_input_bound) as estimate:
+            plan, _ = await self.prepare_native('taki你觉得画面好看吗')
+        body, image_tokens = estimate.call_args.args
+        self.assertEqual(image_tokens, 128)
+        self.assertNotIn('image_url', str(body))
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        provider, = [e['data'] for e in events if e['kind']=='provider_chat']
+        self.assertEqual(provider['shadow_input_bound'], shadow_input_bound(body, 128))
+        self.assertEqual(self.backend.diagnostics.dropped, 0)
 
     async def test_current_image_cannot_substitute_for_a_missing_quoted_image(self):
         raw = {**self.request('native1', 1), 'quote_hint':'image'}
@@ -19953,6 +20289,9 @@ class ChatServiceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertFalse(plan['send_allowed'])
         self.assertEqual(plan['parts'], [])
         self.assertFalse(usage.db.execute("SELECT 1 FROM attempts WHERE state='reserved'").fetchone())
+        controls = [e['data'] for e in self.backend.diagnostics.read(plan['request_id'])['chat_events']
+                    if e['kind']=='control' and e['data']['status']=='proactive_budget_exhausted']
+        self.assertEqual([e['limit_kind'] for e in controls], ['user_daily_limit'])
 
     async def test_staged_concurrent_reservations_do_not_overdeduct_or_leak(self):
         from fractions import Fraction
@@ -20851,7 +21190,7 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 '{"server":"jp","date":null,"version":null,"query":"红色"}'),)),
             self.result('已取得帮助。')]
         def oversized(*args, **kwargs):
-            return json.dumps({'text':'巨大夹具' * 30000}, ensure_ascii=False)
+            return json.dumps({'text':'巨大夹具' * 90000}, ensure_ascii=False)
         with patch.object(knowledge, 'prepare_evidence', side_effect=oversized):
             plan, attempts = await self.prepare_native('/聊 先查帮助，再查日服红色规则')
         self.assertEqual(len(attempts), 3)
@@ -20864,6 +21203,10 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
             reason='tool_result_input_budget', retryable=False))
         self.assertNotIn('巨大夹具', str(bodies[-1]))
         self.assertTrue(plan['send_allowed'])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        closing, = [e['data'] for e in events if e['kind']=='control' and e['data']['status']=='closing_input_budget']
+        self.assertEqual((closing['reason'], closing['input_required']), ('tool_result_input_budget', 10**6))
+        self.assertEqual(self.backend.diagnostics.dropped, 0)
 
     async def test_two_visible_knowledge_scopes_in_one_turn_cannot_be_inherited(self):
         from types import SimpleNamespace
@@ -21113,6 +21456,25 @@ class ChatBudgetRoutingTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.usage.db.execute("SELECT count(*) FROM attempts WHERE error_code='final_not_needed' AND state='released'").fetchone()[0],1)
         runtime.fallback.snapshot.assert_not_called()
 
+    def test_route_denial_reports_priced_output_for_each_slot_count(self):
+        from types import SimpleNamespace
+
+        runtime = self.configure()
+        profile = replace(self.snapshot.profile, max_output_tokens=8192)
+        diagnostics = self.backend.diagnostics
+        for slots, output in ((1, 2048), (2, 8192)):
+            with self.subTest(slots=slots):
+                request = SimpleNamespace(request_id=str(slots)*64, kind='group', conversation_id='g1')
+                work = SimpleNamespace(request=request, model_snapshot=replace(self.snapshot, profile=profile),
+                                       model_subject='u', model_attempts=0, chat=slots==1,
+                                       proactive=None, budget_fallback=False)
+                self.assertTrue(diagnostics.admitted(request, f'd{slots}', 'e1', self.now, []))
+                runtime.route(work)
+                events = diagnostics.read(request.request_id)['chat_events']
+                denial, = [e['data'] for e in events if e['kind']=='control' and e['data']['status']=='quota_denied']
+                self.assertEqual(denial['output_bound'], output)
+                self.assertEqual(denial['requested_cost_micro'], slots * (profile.max_input_tokens + 2 * output))
+
     async def test_missing_fallback_never_spends_primary_after_budget(self):
         from ournotes_bot.domain.model_calls import ModelError
         runtime=self.configure();runtime.fallback.snapshot.side_effect=ModelError('model_not_configured')
@@ -21120,6 +21482,9 @@ class ChatBudgetRoutingTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts,[])
         self.assertEqual(plan['parts'][0]['business_status'],'fallback_not_configured')
         self.client.request.assert_not_called()
+        controls = [e['data'] for e in self.backend.diagnostics.read(plan['request_id'])['chat_events']
+                    if e['kind']=='control' and e['data']['status']=='quota_denied']
+        self.assertEqual([e['limit_kind'] for e in controls], ['primary_daily_usd'])
 
     async def test_fallback_changes_revoke_prepared_delivery(self):
         runtime=self.configure()

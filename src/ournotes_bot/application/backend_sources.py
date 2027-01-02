@@ -8,7 +8,7 @@ CODE_FILES = ('backend.py', 'backend_protocol.py', 'delivery_ledger.py', 'replie
               '../sources/knowledge_files.py', '../sources/knowledge_embeddings.py', '../query/knowledge_retrieval.py')
 CODE_FILES += ('model_runtime.py', 'persona.py', 'model_config.py', 'model_admin.py', 'usage_ledger.py', '../domain/model_calls.py',
                '../sources/model_provider.py', 'chat_native_tools.py', 'site_lookup.py', '../sources/haneoka/notices.py')
-CODE_FILES += ('chat_agent.py','chat_context.py','chat_store.py','../domain/chat.py')
+CODE_FILES += ('chat_agent.py','chat_tool_budget.py','chat_context.py','chat_store.py','../domain/chat.py')
 CODE_FILES += ('chat_capabilities.py',)
 CODE_FILES += ('story_service.py','story_cli.py','../domain/story.py','../sources/story_files.py','../query/story_retrieval.py')
 CODE_FILES += ('../domain/chat_memory.py',)

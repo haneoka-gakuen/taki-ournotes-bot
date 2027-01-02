@@ -4531,11 +4531,13 @@ class ChatAgent:
                     # The rejected result is no longer in messages. Report its own admission boundary.
                     plan = replace(plan, retained_names=(), tools_after=0, reason='tool_result_input_budget',
                                    next_bound=oversized_bound, next_limit=input_limit - 1024)
-                if plan.reason != 'all_fit' and (plan.tools_after < plan.tools_before or plan.force_final and not force_final):
+                if plan.reason not in ('all_fit', 'activity_closing') and (
+                        plan.tools_after < plan.tools_before or plan.force_final and not force_final):
                     runtime.backend.diagnostics.chat_event(work.request.request_id, 'control', runtime.backend.clock(),
                         status='closing_input_budget' if plan.force_final else 'tool_budget_trimmed',
                         reason=plan.reason, tools_before=plan.tools_before, tools_after=plan.tools_after,
-                        input_required=plan.next_bound, input_limit=plan.next_limit, model_attempts=work.model_attempts)
+                        input_required=min(10**6, max(0, plan.next_bound)), input_limit=plan.next_limit,
+                        model_attempts=work.model_attempts)
                 force_final = plan.force_final
                 focus_knowledge = plan.focus_knowledge
                 if not force_final:

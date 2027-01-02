@@ -306,7 +306,7 @@ class ModelRuntime:
             self.record_route(work,'primary_budget_available')
         except ModelError as exc:
             if str(exc)!='primary_budget_exceeded':raise
-            self.record_quota_denial(work, exc, profile.max_input_tokens, profile)
+            self.record_quota_denial(work, exc, profile.max_input_tokens, replace(profile, max_output_tokens=output))
             self.use_fallback(work)
 
     def fallback_valid(self,work):
@@ -478,23 +478,26 @@ class ModelRuntime:
             self.backend.diagnostics.chat_event(work.request.request_id,'attempt_stage',self.backend.clock(),
                 attempt_id=attempt,stage='generation' if lightweight_stage else 'decision')
 
+    def _image_tokens(self,work,messages):
+        image_count=sum(len(message.get('images',())) for message in messages)
+        if not image_count:
+            return 0
+        vision=self.capabilities_for(work).vision(work.model_snapshot)
+        require(vision is not None,'image_capability_unverified')
+        require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
+                'image_count_exceeded')
+        return image_count*vision.max_image_tokens
+
     def input_bound(self,work,messages,tools,*,body=None):
         from ..sources.model_provider import request_body as bound_body
         profile=work.model_snapshot.profile
-        image_count=sum(len(message.get('images',())) for message in messages)
-        image_tokens=0
-        if image_count:
-            vision=self.capabilities_for(work).vision(work.model_snapshot)
-            require(vision is not None,'image_capability_unverified')
-            require(image_count<=3 and all(message.get('image_detail')==vision.detail for message in messages if message.get('images')),
-                    'image_count_exceeded')
-            image_tokens=image_count*vision.max_image_tokens
-        if body is None and image_count:
+        image_tokens=self._image_tokens(work,messages)
+        if body is None and image_tokens:
             # Fit optional tools against the same text and image parts used at dispatch.
             body=bound_body(profile,messages,tools,include_image_data=False)
         elif body is None:
             body=bound_body(profile,[{key:value for key,value in message.items() if key not in ('images','image_detail')} for message in messages],tools)
-        elif image_count:
+        elif image_tokens:
             # Keep the final schema and tool choices. Only image data has a separate token bound.
             body = _without_image_urls(body)
         return _text_bound(body) + image_tokens
@@ -537,11 +540,14 @@ class ModelRuntime:
         observation = {}
         try:
             shadow = shadow_input_bound(_without_image_urls(body) if image_tokens else body, image_tokens)
-            observation['shadow_input_bound'] = shadow
-            if recorded is not None and recorded['state'] == 'settled':
-                actual = json.loads(recorded['usage']).get('input_total')
-                if type(actual) is int and 0 <= actual <= 10**6:
-                    observation.update(actual_input_tokens=actual, shadow_underestimated=shadow < actual)
+            if type(shadow) is int and 1 <= shadow <= 10**6:
+                observation['shadow_input_bound'] = shadow
+                if recorded is not None and recorded['state'] == 'settled':
+                    actual = json.loads(recorded['usage']).get('input_total')
+                    if type(actual) is int and 0 <= actual <= 10**6:
+                        observation.update(actual_input_tokens=actual, shadow_underestimated=shadow < actual)
+            else:
+                logger.warning('Invalid shadow input estimate')
         except Exception:
             # This runs in finally. An optional estimate must never replace a result or transport error.
             logger.warning('Shadow input estimate unavailable')
@@ -611,9 +617,7 @@ class ModelRuntime:
             if bound > profile.max_input_tokens and getattr(work, 'proactive_generation', False):
                 self.agent.record_input_overflow(work, messages, tools, bound)
             require(bound<=profile.max_input_tokens,'model_input_too_large')
-            if any(message.get('images') for message in messages):
-                # Recover the admitted allowance before repricing or a retry changes the wire.
-                image_tokens = bound - _text_bound(_without_image_urls(body))
+            image_tokens=self._image_tokens(work,messages)
             if web is not None:
                 # Hosted search adds billable context after transmission. Keep
                 # the wire check above and reserve the profile's full input
@@ -671,6 +675,9 @@ class ModelRuntime:
                     work,charge_id,replacing_attempt=attempt))
             except ServiceError as exc:
                 self.proactive_charge_denied(work,exc)
+            except ModelError as exc:
+                self.record_quota_denial(work, exc, bound, profile)
+                raise
             started=True
             # No await/queue/tool work between the consumed permit and this HTTP.
             async def send():

@@ -5339,6 +5339,24 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan(next_limit=4).retained_names, names[:-1])
         self.assertTrue(plan(next_limit=4, explicit_text=False, succeeded_tools=frozenset({'field_query'})).force_final)
 
+    def test_staged_continuation_can_focus_knowledge_after_context(self):
+        from ournotes_bot.application.chat_tool_budget import plan_next_tools
+
+        names = ('knowledge_search', 'knowledge_read')
+        registry = {name: Mock(wire=Mock(return_value=name)) for name in names}
+        measure = Mock(side_effect=len)
+        options = dict(next_limit=1, succeeded_tools=frozenset(), has_story_handles=False,
+                       has_card_and_knowledge=False, next_lookup='', explicit_text=False,
+                       staged=True, activity_closing=False, already_force_final=False)
+        focused = plan_next_tools(registry, measure, had_knowledge_context=True, **options)
+        self.assertTrue(focused.focus_knowledge)
+        self.assertFalse(focused.force_final)
+        measure.assert_called_with(['knowledge_search'])
+        self.assertEqual((focused.tools_after, focused.retained_names), (1, names))
+        closing = plan_next_tools(registry, measure, had_knowledge_context=False, **options)
+        self.assertTrue(closing.force_final)
+        self.assertEqual(closing.reason, 'staged_input_budget')
+
     async def test_batch_records_dispatch_menu_before_trimming_and_pre_budget_results(self):
         from ournotes_bot.domain.model_calls import ToolCall
 
@@ -5842,6 +5860,34 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                     dict(status='quota_denied', reason=code, input_bound=100, output_bound=768, **expected)])
         self.assertFalse(runtime.usage.db.execute('SELECT 1 FROM attempts').fetchone())
 
+    async def test_dispatch_records_group_quota_denied_after_midnight(self):
+        usage = self.backend.model_runtime.usage
+        usage.proactive_percent = None
+        profile = replace(self.snapshot.profile, group_daily_limit=70000)
+        self.snapshot = replace(self.snapshot, profile=profile)
+        midnight = 20000 * 86400 - 8 * 3600
+        usage.clock = lambda: midnight - 1
+
+        def permit(_):
+            # Two competing holds on the new day leave less than the minimum wire framing.
+            usage.clock = lambda: midnight + 1
+            for key in ('other1', 'other2'):
+                usage.reserve(key, key, key, usage.key('group', 'g1'), profile, profile.max_input_tokens)
+            return True
+
+        plan, attempts = await self.prepare_native('/聊 今天练得怎么样', allow=permit)
+        self.assertEqual(plan['parts'][0]['business_status'], 'quota_exceeded')
+        self.client.request.assert_not_awaited()
+        attempt, = attempts
+        self.assertEqual(usage.get(attempt)['state'], 'released')
+        bound, output = usage.db.execute(
+            'SELECT input_bound,output_bound FROM attempt_bounds WHERE attempt=?', (attempt,)).fetchone()
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertEqual([e['data'] for e in events if e['kind']=='control' and e['data']['status']=='quota_denied'], [
+            dict(status='quota_denied', reason='quota_exceeded', limit_kind='group_daily_limit',
+                 input_bound=bound, output_bound=output, requested_units=bound + 2 * output,
+                 available_units=1392, limit_units=70000)])
+
     def test_budget_control_rejects_payloads_and_invalid_counts(self):
         metadata = self.backend.diagnostics.chat_metadata
         for key, value in (('limit_kind','other_secret'), ('limit_kind','https://example.org'),
@@ -5900,6 +5946,19 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('private fixture', str(events))
             self.event(plan,'intent')
             self.event(plan,'ack')
+
+    async def test_invalid_shadow_estimate_preserves_provider_event(self):
+        diagnostics = self.backend.diagnostics
+        for seq, estimate in enumerate((0, 10**6 + 1, 'bad', True), 1):
+            with self.subTest(estimate=estimate), patch(
+                    'ournotes_bot.application.model_runtime.shadow_input_bound', return_value=estimate):
+                plan, _ = await self.prepare_native('/聊 今天练得怎么样', seq=seq)
+                self.event(plan, 'intent')
+                self.event(plan, 'ack')
+                events = diagnostics.read(plan['request_id'])['chat_events']
+                providers = [e['data'] for e in events if e['kind']=='provider_chat']
+                self.assertEqual((len(providers), diagnostics.dropped), (1, 0))
+                self.assertTrue({'shadow_input_bound', 'actual_input_tokens', 'shadow_underestimated'}.isdisjoint(providers[0]))
 
     async def test_final_weighted_quota_is_held_before_more_retrieval(self):
         from ournotes_bot.domain.model_calls import ToolCall
@@ -13193,6 +13252,29 @@ class ChatSourceIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 self.event(missing,'intent');self.event(missing,'ack')
         self.client.request.assert_awaited_once()
 
+    async def test_activity_closing_does_not_report_input_budget_pressure(self):
+        import time
+        from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
+        from ournotes_bot.domain.model_calls import ToolCall
+
+        now = time.time()
+        activity = ActivityInfo(11, '合成日服活动', {}, start_at=now-3600, end_at=now+3600)
+        self.repo.activity_calendars = {'jp': ActivityCalendar((activity,), 'jp-r1', 'jp-fixture', 'observation-jp')}
+        bodies = self.capture_native_bodies()
+        self.client.request.side_effect = [
+            self.result(calls=(ToolCall('c', 'catalog_info', '{"kind":"event","query":"日服 当前"}'),)),
+            self.result('合成回答。')]
+        plan, _ = await self.prepare_native('/聊 我得安排练习，日服这期活动哪天结束？')
+        first, final = bodies
+        self.assertEqual([tool['function']['name'] for tool in first['tools']], ['catalog_info'])
+        self.assertNotIn('tools', final)
+        result, = [json.loads(m['content']) for m in final['messages'] if m.get('tool_call_id')=='c']
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(plan['parts'][0]['business_status'], 'success')
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        self.assertEqual([e for e in events if e['kind']=='control' and
+                          e['data']['status'] in ('closing_input_budget', 'tool_budget_trimmed')], [])
+
     async def test_activity_time_reads_each_requested_calendar_and_preserves_image_gap(self):
         from ournotes_bot.domain.info_catalog import ActivityCalendar, ActivityInfo
         from ournotes_bot.domain.model_calls import ToolCall
@@ -13949,6 +14031,21 @@ class ChatImageIntegrationTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider['shadow_input_bound'], shadow_input_bound(body, image_tokens=3*4096))
         self.assertIs(provider['shadow_underestimated'], False)
         self.event(plan,'intent'); self.event(plan,'ack')
+
+    async def test_shadow_image_allowance_is_independent_of_admission_bound(self):
+        from ournotes_bot.application.model_runtime import shadow_input_bound
+
+        runtime = self.backend.model_runtime
+        with patch.object(runtime, 'input_bound', return_value=100), patch(
+                'ournotes_bot.application.model_runtime.shadow_input_bound', wraps=shadow_input_bound) as estimate:
+            plan, _ = await self.prepare_native('taki你觉得画面好看吗')
+        body, image_tokens = estimate.call_args.args
+        self.assertEqual(image_tokens, 128)
+        self.assertNotIn('image_url', str(body))
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        provider, = [e['data'] for e in events if e['kind']=='provider_chat']
+        self.assertEqual(provider['shadow_input_bound'], shadow_input_bound(body, 128))
+        self.assertEqual(self.backend.diagnostics.dropped, 0)
 
     async def test_current_image_cannot_substitute_for_a_missing_quoted_image(self):
         raw = {**self.request('native1', 1), 'quote_hint':'image'}
@@ -21074,7 +21171,7 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
                 '{"server":"jp","date":null,"version":null,"query":"红色"}'),)),
             self.result('已取得帮助。')]
         def oversized(*args, **kwargs):
-            return json.dumps({'text':'巨大夹具' * 30000}, ensure_ascii=False)
+            return json.dumps({'text':'巨大夹具' * 90000}, ensure_ascii=False)
         with patch.object(knowledge, 'prepare_evidence', side_effect=oversized):
             plan, attempts = await self.prepare_native('/聊 先查帮助，再查日服红色规则')
         self.assertEqual(len(attempts), 3)
@@ -21087,6 +21184,10 @@ class ChatReviewRegressionTests(Fixture,unittest.IsolatedAsyncioTestCase):
             reason='tool_result_input_budget', retryable=False))
         self.assertNotIn('巨大夹具', str(bodies[-1]))
         self.assertTrue(plan['send_allowed'])
+        events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+        closing, = [e['data'] for e in events if e['kind']=='control' and e['data']['status']=='closing_input_budget']
+        self.assertEqual((closing['reason'], closing['input_required']), ('tool_result_input_budget', 10**6))
+        self.assertEqual(self.backend.diagnostics.dropped, 0)
 
     async def test_two_visible_knowledge_scopes_in_one_turn_cannot_be_inherited(self):
         from types import SimpleNamespace
@@ -21335,6 +21436,25 @@ class ChatBudgetRoutingTests(Fixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan['parts'][0]['business_status'],'success')
         self.assertEqual(runtime.usage.db.execute("SELECT count(*) FROM attempts WHERE error_code='final_not_needed' AND state='released'").fetchone()[0],1)
         runtime.fallback.snapshot.assert_not_called()
+
+    def test_route_denial_reports_priced_output_for_each_slot_count(self):
+        from types import SimpleNamespace
+
+        runtime = self.configure()
+        profile = replace(self.snapshot.profile, max_output_tokens=8192)
+        diagnostics = self.backend.diagnostics
+        for slots, output in ((1, 2048), (2, 8192)):
+            with self.subTest(slots=slots):
+                request = SimpleNamespace(request_id=str(slots)*64, kind='group', conversation_id='g1')
+                work = SimpleNamespace(request=request, model_snapshot=replace(self.snapshot, profile=profile),
+                                       model_subject='u', model_attempts=0, chat=slots==1,
+                                       proactive=None, budget_fallback=False)
+                self.assertTrue(diagnostics.admitted(request, f'd{slots}', 'e1', self.now, []))
+                runtime.route(work)
+                events = diagnostics.read(request.request_id)['chat_events']
+                denial, = [e['data'] for e in events if e['kind']=='control' and e['data']['status']=='quota_denied']
+                self.assertEqual(denial['output_bound'], output)
+                self.assertEqual(denial['requested_cost_micro'], slots * (profile.max_input_tokens + 2 * output))
 
     async def test_missing_fallback_never_spends_primary_after_budget(self):
         from ournotes_bot.domain.model_calls import ModelError

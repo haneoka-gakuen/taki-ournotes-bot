@@ -86,14 +86,14 @@ def plan_next_tools(registry, measure, *, next_limit, succeeded_tools, had_knowl
     bound = size(original)
     if bound <= next_limit:
         return plan(original, 'all_fit', bound)
-    if staged:
-        return plan((), 'staged_input_budget', bound, final=True)
     if had_knowledge_context and 'knowledge_search' in registry:
         bound = size(('knowledge_search',))
         if bound > next_limit:
             return plan((), 'next_lookup_input_budget', bound, final=True)
         # Restrict just the confirmation step. Subsequent reads can use the original menu.
         return plan(original, 'focus_knowledge', bound, focus=True)
+    if staged:
+        return plan((), 'staged_input_budget', bound, final=True)
 
     remaining = original
     seen = {original}

@@ -69,12 +69,13 @@ export function costsView(s){
        h('p',['点名预计：',h('strong',route(c.next_route)),' · ',reason(c.route_reason)]),
        h('small','准入初检金额 '+usd(c.admission_micro)+'。在途请求保留原模型。备用模型及豁免调用的费用仍计入下方账本。'),
      ]),
+     budgetEditor(s),
      h('section',[h('h2','今日费用账本'),
-       h('dl',{class:'cost-definitions'},[
+       h('details',{class:'technical'},[h('summary','费用和预留如何计算'),h('dl',{class:'cost-definitions'},[
          ['已发生参考费用','按已取得的用量与登记价格计算。服务商账单需另行核对。'],
          ['进行中预留','给待调用或在途请求占用的额度，结算或释放后更新。'],
          ['待核定预留','用量缺失或不完整时继续保留的额度，未计入已发生费用。'],
-       ].map(([term,description])=>h('div',[h('dt',term),h('dd',description)]))),
+       ].map(([term,description])=>h('div',[h('dt',term),h('dd',description)])))]),
        c.items?.length?h('div',{class:'cost-table-scroll'},[
          h('table',{class:'cost-table'},[
            h('caption','按实际模型与币种分组'),
@@ -88,6 +89,7 @@ export function costsView(s){
        ]):h('p','今日暂无模型尝试。'),
      ]),
    ]),
+   !c&&budgetEditor(s),
    h('section',[h('div',{class:'card-heading'},[h('h2','主动接话日预算'),button('查看群预算',s.navigateGroup)]),
      s.groupId.value?proactiveBudgetObservation(s):h('p','从群管理选择一个群，查看该群最近一次预算检查的日内额度。'),
    ]),
@@ -119,8 +121,8 @@ function turnEditor(s,edit,model){
    ]);
  };
  const p=model.profile,w=model.web_search;
- return h('div',[
-   h('h2','每轮可用资源'),
+ return h('details',{class:'technical'},[
+   h('summary','单轮模型、工具与时间上限'),
    h('p','简单问题可以直接回答。查资料也会用掉模型次数，最后一次留给回答。联网轮数设为 0 可关闭本模式的网页检索。'),
    ...Object.entries(edit.limits).map(([name,p])=>fields(name,p)),
    h('p','主动初判和生成共用次数。每小时请求、回复和冷却时间在群管理中调整，替换候选不会重置本次机会。点名设置不影响私聊和直接查询。'),
@@ -266,11 +268,11 @@ function replyEvidence(event){
  const d=event.data;
  if(!hasReplyData(event)||!Object.hasOwn(d,'reply_total')||!Object.hasOwn(d,'reply_confirmed'))return '';
  const {reply_total:total,reply_confirmed:confirmed,reply_source:source}=d;
- // Only local replies can certify a subset. Match the diagnostics count limits.
+ // Counts cover linked sources, not agreement between prose and the source.
  if(![d.total,total,confirmed].every(n=>Number.isInteger(n)&&n>0&&n<=1e6)||
     total>2*d.total||confirmed>total||!['model','local'].includes(source)||
     (source==='model'&&confirmed!==total))return '未核实';
- return `${confirmed} / ${total} · ${source==='local'?'按原文整理':'与原文一致'}`;
+ return `${confirmed} / ${total}`;
 }
 
 function fieldProgress(event,showLookup=false){
@@ -313,7 +315,7 @@ function executionProgressSummary(detail){
    ...new Set(research.map(r=>r.result))].filter(Boolean).join(' · ')||'没有查询记录';
  const last=events.at(-1),reply=replyEvidence(last);
  const items=[['送达',delivery],['工具执行',tools],['字段进度',fieldProgress(last,hasReplyData(last))]];
- if(reply)items.push(['答复依据',reply]);
+ if(reply)items.push(['资料关联',reply]);
  return stats(items);
 }
 
@@ -370,7 +372,7 @@ export function chatEventsView(events,{group=false}={}){
      }else if(event.kind==='task'){
        parts.push(eventText(data.action),fieldProgress(event,hasReplyData(event)||replyRequests.has(event.request_id)));
        const reply=replyEvidence(event);
-       if(reply)parts.push(reply==='未核实'?'答复依据未核实':'答复依据 '+reply);
+       if(reply)parts.push(reply==='未核实'?'资料关联未核实':'资料关联 '+reply);
      }else{
        for(const key of ['name','action','decision','status','reason','source'])if(eventText(data[key]))parts.push(eventText(data[key]));
      }

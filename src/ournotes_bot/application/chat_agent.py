@@ -30,6 +30,7 @@ from ..sources.activity_infographic_store import ActivityInfographicStore
 from ..sources.chat_images import ImageLoader,ImageCache,SentQueryImages
 from .chat_catalog_evidence import calendar_command
 from .chat_native_tools import can_illustrate, catalog_selection, catalog_scope, TOOLS, Tool, MetaGroundingError, enum, obj, string, validate_call, execute, scope_for, scope_mentions, requested_server, chat_query_question, chat_background_only, knowledge_server_correction, personal_play_server
+from .chat_tool_budget import plan_next_tools
 from .chat_tool_validation import CAPABILITIES, EntityEvidence
 from ..query.activity_query import CALENDAR_SOURCES, execute_activity
 from ..query.continuation import capture_context, catalog_version
@@ -2888,6 +2889,9 @@ class ChatAgent:
             self.proactive.decision(work,'{"participation":"skip"}')
             return PreparedReply('',business_status='proactive_skip')
 
+        def denial_limit(exc):
+            return {key:value for key, value in exc.budget_details if key == 'limit_kind'}
+
         pilot_reaction = (work.chat_pilot and work.proactive is not None and not work.continuation
                           and work.proactive.followup is None and not proactive_evidence)
         if pilot_reaction and unresolved_proactive_question(request, work.proactive.messages):
@@ -2955,7 +2959,7 @@ class ChatAgent:
                                               max_output_tokens=decision_output_limit)
             except ModelError as exc:
                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
-                    return skip_proactive_evidence('proactive_evidence_budget_exhausted',reason=str(exc))
+                    return skip_proactive_evidence('proactive_evidence_budget_exhausted',reason=str(exc),**denial_limit(exc))
                 raise
             require(not initial.tool_calls,'model_protocol_error')
             lookup_query=clarification=''
@@ -3927,16 +3931,16 @@ class ChatAgent:
                     if not isinstance(exc, ModelError):
                         raise
                     if proactive_evidence and required and code in ('quota_exceeded','primary_budget_exceeded'):
-                        return skip_proactive_evidence('proactive_evidence_budget_exhausted')
+                        return skip_proactive_evidence('proactive_evidence_budget_exhausted',**denial_limit(exc))
                     budget_denied = code in ('quota_exceeded','primary_budget_exceeded')
                     retry_staged_decision = (staged and not final and not required and bool(wire_tools)
                                              and work.model_attempts == attempts_before)
                     if staged and budget_denied and (final or required or
                             (final_attempt is None and not retry_staged_decision)):
-                        return skip_proactive_evidence('proactive_budget_exhausted',reason=code)
+                        return skip_proactive_evidence('proactive_budget_exhausted',reason=code,**denial_limit(exc))
                     if not budget_denied or final or (final_attempt is None and not retry_staged_decision): raise
                     runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
-                        status='closing_quota',model_attempts=work.model_attempts)
+                        status='closing_quota',model_attempts=work.model_attempts,**denial_limit(exc))
                     if code=='primary_budget_exceeded' and work.model_attempts==0 and not (staged or optional_story):raise
                     if web_only and not web_citations:
                         return missing_public_fact('quota_exceeded')
@@ -4032,7 +4036,7 @@ class ChatAgent:
                                     max_output_tokens=generation_output_limit)
                             except ModelError as exc:
                                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
-                                    return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc))
+                                    return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc),**denial_limit(exc))
                                 raise
                             finally:work.proactive_generation=False
                             project_knowledge(generation)
@@ -4346,6 +4350,11 @@ class ChatAgent:
                     if ks_indices: coros.append(_run_serial(ks_indices))
                     await run_reads(coros, work.ended)
                 last_binding_coverage = None
+                succeeded_tools = set()
+                had_knowledge_context = False
+                batch_has_proofs = False
+                oversized_bound = 0
+                input_limit = work.model_snapshot.profile.max_input_tokens
                 for call_idx, call in enumerate(calls):
                     trace = traces[call_idx]
                     runtime.check(work,deadline,leases)
@@ -4426,7 +4435,9 @@ class ChatAgent:
                         pending_cards = project_card_evidence(call, output, visible_card_fields)
                     tool_message={'role':'tool','tool_call_id':call.id,'content':json.dumps(output,ensure_ascii=False,separators=(',',':'))}
                     projected=[*messages,tool_message,*([image_input] if image_input else [])]
-                    if runtime.input_bound(work,projected,[])>work.model_snapshot.profile.max_input_tokens-1024:
+                    result_bound = runtime.input_bound(work, projected, [])
+                    if result_bound > input_limit - 1024:
+                        oversized_bound = max(oversized_bound, result_bound)
                         if call.name == 'guide_read' and output['status'] == 'ok' and not any(
                                 key[0] == 'guide_read' and prior.get('status') == 'ok'
                                 and prior.get('article_id') == output['article_id']
@@ -4441,63 +4452,13 @@ class ChatAgent:
                         visible_card_fields.update(pending_cards)
                         if readings is not None:
                             work.chat_task.readings = readings
-                        if work.knowledge_correction and call.name=='knowledge_search':
-                            # The next call reads this topic in its corrected region.
-                            # Budget exactly the registry offered for that read.
-                            next_lookup='knowledge_search' if output['status']=='knowledge_context' else ''
-                        next_tools = ([registry[next_lookup].wire()] if next_lookup else
-                                      [] if activity_questions and not mixed_countdown else
-                                      [tool.wire() for tool in registry.values()])
-                        next_limit = work.model_snapshot.profile.max_input_tokens - 2048
-                        next_bound = runtime.input_bound(work,projected,next_tools)
-                        schedule_name = _ACTIVITY_SCHEDULE_TOOL.name
-                        if next_bound>next_limit and not staged and not next_lookup and not (
-                                call.name=='knowledge_search' and output['status']=='knowledge_context'):
-                            # Explicit research can trim tools; staged proactive chat must close on its original budget.
-                            for drop_name in (schedule_name,'field_query','event_cutoff','chart_get',
-                                              'song_search','member_card_search','support_card_search','song_metrics'):
-                                if next_bound<=next_limit:
-                                    break
-                                if drop_name in registry and drop_name!=call.name:
-                                    registry = {name:tool for name,tool in registry.items() if name!=drop_name}
-                                    next_bound = runtime.input_bound(work,projected,[tool.wire() for tool in registry.values()])
-                        if (next_bound>next_limit and not next_lookup and call.name=='knowledge_search' and call.name in registry
-                                and output['status']=='knowledge_context'):
-                            # Confirming a region does not read its rules. Offer just the
-                            # lookup for one step, preserving the option to ask for a date.
-                            next_bound = runtime.input_bound(work,projected,[registry['knowledge_search'].wire()])
-                            focus_knowledge = next_bound<=next_limit
-                        if (next_bound>next_limit and explicit_text and call.name in ('story_search','story_read')
-                                and output['status']=='ok' and story_handles and 'story_read' in registry):
-                            # Keep selection optional: the model can read an issued handle,
-                            # refine a poor search, or finish without citing a candidate.
-                            for names in (('story_search','story_read'), ('story_read',)):
-                                registry={name:registry[name] for name in names if name in registry}
-                                next_bound=runtime.input_bound(work,projected,[tool.wire() for tool in registry.values()])
-                                if next_bound<=next_limit:
-                                    break
-                        if (call_idx == len(calls)-1 and next_bound > next_limit and explicit_text
-                                and not staged and not next_lookup and not focus_knowledge):
-                            subsets = ()
-                            if (call.name in ('guide_search','guide_read') and output['status']=='ok'
-                                    and 'guide_read' in registry):
-                                subsets = (
-                                    ('guide_search','guide_read','knowledge_search','knowledge_read',
-                                     'site_search','site_read','calculate'),
-                                    ('guide_read','knowledge_search','calculate'),
-                                    ('guide_read',),
-                                )
-                            if visible_card_fields and (work.knowledge_scope_leases or proofs) and 'calculate' in registry:
-                                subsets += (('knowledge_search','knowledge_read','read_entity_fields','site_read','calculate'),
-                                            ('calculate',))
-                            for names in subsets:
-                                reduced = {name:registry[name] for name in names if name in registry}
-                                next_bound = runtime.input_bound(work,projected,[tool.wire() for tool in reduced.values()])
-                                if next_bound <= next_limit:
-                                    registry = reduced
-                                    break
-                        if next_bound > next_limit and call_idx == len(calls)-1:
-                            force_final=True
+                        if output['status'] in ('ok', 'partial', 'already_visible'):
+                            succeeded_tools.add(call.name)
+                            batch_has_proofs |= bool(proofs)
+                        if call.name == 'knowledge_search' and output['status'] == 'knowledge_context':
+                            had_knowledge_context = True
+                            if work.knowledge_correction:
+                                next_lookup = 'knowledge_search'
                     if call.name in ('story_search','story_read') and output['status'] in (
                             'not_available','source_unavailable','no_results','ok','budget_exhausted'):
                         trace_evidence(call.name,output['status'])
@@ -4536,8 +4497,6 @@ class ChatAgent:
                             work.chat_task.record_gap(f'{call.name}:{out_status}')
                     if activity_questions and call.name=='catalog_info' and activity_result is None:
                         activity_result=output['status']
-                        if not mixed_countdown:
-                            force_final=True
                     if call.name=='activity_schedule' and output['status'] in ('not_available','no_results','partial','ok'):
                         trace_evidence('catalog_info',output['status'])
                     if call.name in ('knowledge_search','knowledge_read'):
@@ -4611,6 +4570,30 @@ class ChatAgent:
                         text = quote_prefix + f'{_REGION_NAME[mechanic_server]}已审核资料摘录\n{mechanic_passage}'
                         runtime.check(work,deadline,leases)
                         return replace(evidence_reply(text),evidence=leases,evidence_deadline=work.content_deadline)
+                plan = plan_next_tools(
+                    registry, lambda tools: runtime.input_bound(work, messages, tools),
+                    next_limit=input_limit - 2048, succeeded_tools=frozenset(succeeded_tools),
+                    had_knowledge_context=had_knowledge_context, has_story_handles=bool(story_handles),
+                    has_card_and_knowledge=bool(visible_card_fields and (work.knowledge_scope_leases or batch_has_proofs)),
+                    next_lookup=next_lookup, explicit_text=explicit_text, staged=staged,
+                    activity_closing=bool(activity_questions and not mixed_countdown and activity_result is not None),
+                    already_force_final=force_final)
+                if oversized_bound:
+                    # The rejected result is no longer in messages. Report its own admission boundary.
+                    plan = replace(plan, retained_names=(), next_menu=(), reason='tool_result_input_budget',
+                                   next_bound=oversized_bound, next_limit=input_limit - 1024)
+                if plan.reason not in ('all_fit', 'activity_closing') and (
+                        plan.tools_after < plan.tools_before or plan.force_final and not force_final):
+                    runtime.backend.diagnostics.chat_event(work.request.request_id, 'control', runtime.backend.clock(),
+                        status='closing_input_budget' if plan.force_final else 'tool_budget_trimmed',
+                        reason=plan.reason, tools_before=plan.tools_before, tools_after=plan.tools_after,
+                        registered_tools=tuple(registry), retained_tools=list(plan.next_menu),
+                        input_required=min(10**6, max(0, plan.next_bound)), input_limit=plan.next_limit,
+                        model_attempts=work.model_attempts)
+                force_final = plan.force_final
+                focus_knowledge = plan.focus_knowledge
+                if not force_final:
+                    registry = {name:registry[name] for name in plan.retained_names}
                 guides=[]
                 if task_enabled and web_citations and not had_web_citations:
                     guides.append(WEB_EVIDENCE_REPLY)
@@ -4638,7 +4621,7 @@ class ChatAgent:
                     return missing_public_fact(str(exc))
             if (proactive_evidence and force_final or staged or visual_one_pass) and str(exc) in ('quota_exceeded','primary_budget_exceeded'):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted' if proactive_evidence else 'proactive_budget_exhausted',
-                                               reason=str(exc))
+                                               reason=str(exc),**denial_limit(exc))
             raise
         finally:
             if final_attempt is not None:

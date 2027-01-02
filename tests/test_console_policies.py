@@ -5814,7 +5814,7 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
             ('group_daily_limit', None, dict(group_daily_limit=100), 100),
             ('group_proactive_share', 40, dict(group_daily_limit=1000), 400),
             ('primary_daily_usd', None, {}, 1000),
-            ('primary_proactive_share', 40, {}, 400),
+            ('primary_proactive_share', 40, {}, 800),
         )
         for i, (kind, split, changes, limit) in enumerate(cases, 1):
             with self.subTest(kind=kind):
@@ -5823,7 +5823,8 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                     changes.update(provider='openai', wire_profile='openai-responses-v1')
                 profile = replace(self.snapshot.profile, **changes)
                 runtime.usage.proactive_percent = split
-                runtime.usage.primary_daily_micro = 1000
+                # A share denial must fit under the global cap checked first.
+                runtime.usage.primary_daily_micro = 2000 if split else 1000
                 request = SimpleNamespace(request_id=str(i)*64, kind='group', conversation_id='g1')
                 work = SimpleNamespace(request=request, model_snapshot=replace(self.snapshot, profile=profile),
                                        proactive=None, service_request_id=None)
@@ -5882,6 +5883,21 @@ class ChatAgentTests(Fixture, unittest.IsolatedAsyncioTestCase):
                                ('shadow_underestimated',1), ('raw_text','secret')):
                 with self.assertRaises(ValueError):
                     validate('provider_chat', {**provider, key:value})
+            self.event(plan,'intent')
+            self.event(plan,'ack')
+
+    async def test_shadow_estimate_cannot_close_or_block_a_turn(self):
+        bodies = self.capture_native_bodies()
+        for seq, estimate in enumerate((10**6, ValueError('private fixture')), 1):
+            with patch('ournotes_bot.application.model_runtime.shadow_input_bound', side_effect=[estimate]):
+                plan, attempts = await self.prepare_native('/聊 今天练得怎么样', seq=seq)
+            self.assertEqual(plan['parts'][0]['business_status'], 'success')
+            self.assertEqual(len(attempts), 1)
+            self.assertTrue(bodies[-1]['tools'])
+            events = self.backend.diagnostics.read(plan['request_id'])['chat_events']
+            provider, = [e['data'] for e in events if e['kind']=='provider_chat']
+            self.assertEqual(provider.get('shadow_input_bound'), 10**6 if seq == 1 else None)
+            self.assertNotIn('private fixture', str(events))
             self.event(plan,'intent')
             self.event(plan,'ack')
 

@@ -2859,6 +2859,9 @@ class ChatAgent:
             self.proactive.decision(work,'{"participation":"skip"}')
             return PreparedReply('',business_status='proactive_skip')
 
+        def denial_limit(exc):
+            return {key:value for key, value in exc.budget_details if key == 'limit_kind'}
+
         pilot_reaction = (work.chat_pilot and work.proactive is not None and not work.continuation
                           and work.proactive.followup is None and not proactive_evidence)
         if pilot_reaction and unresolved_proactive_question(request, work.proactive.messages):
@@ -2926,7 +2929,7 @@ class ChatAgent:
                                               max_output_tokens=decision_output_limit)
             except ModelError as exc:
                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
-                    return skip_proactive_evidence('proactive_evidence_budget_exhausted',reason=str(exc))
+                    return skip_proactive_evidence('proactive_evidence_budget_exhausted',reason=str(exc),**denial_limit(exc))
                 raise
             require(not initial.tool_calls,'model_protocol_error')
             lookup_query=clarification=''
@@ -3882,16 +3885,16 @@ class ChatAgent:
                     if not isinstance(exc, ModelError):
                         raise
                     if proactive_evidence and required and code in ('quota_exceeded','primary_budget_exceeded'):
-                        return skip_proactive_evidence('proactive_evidence_budget_exhausted')
+                        return skip_proactive_evidence('proactive_evidence_budget_exhausted',**denial_limit(exc))
                     budget_denied = code in ('quota_exceeded','primary_budget_exceeded')
                     retry_staged_decision = (staged and not final and not required and bool(wire_tools)
                                              and work.model_attempts == attempts_before)
                     if staged and budget_denied and (final or required or
                             (final_attempt is None and not retry_staged_decision)):
-                        return skip_proactive_evidence('proactive_budget_exhausted',reason=code)
+                        return skip_proactive_evidence('proactive_budget_exhausted',reason=code,**denial_limit(exc))
                     if not budget_denied or final or (final_attempt is None and not retry_staged_decision): raise
                     runtime.backend.diagnostics.chat_event(work.request.request_id,'control',runtime.backend.clock(),
-                        status='closing_quota',model_attempts=work.model_attempts)
+                        status='closing_quota',model_attempts=work.model_attempts,**denial_limit(exc))
                     if code=='primary_budget_exceeded' and work.model_attempts==0 and not (staged or optional_story):raise
                     if web_only and not web_citations:
                         return missing_public_fact('quota_exceeded')
@@ -3985,7 +3988,7 @@ class ChatAgent:
                                     max_output_tokens=generation_output_limit)
                             except ModelError as exc:
                                 if str(exc) in ('quota_exceeded','primary_budget_exceeded'):
-                                    return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc))
+                                    return skip_proactive_evidence('proactive_budget_exhausted',reason=str(exc),**denial_limit(exc))
                                 raise
                             finally:work.proactive_generation=False
                             project_knowledge(generation)
@@ -4564,7 +4567,7 @@ class ChatAgent:
                     return missing_public_fact(str(exc))
             if (proactive_evidence and force_final or staged or visual_one_pass) and str(exc) in ('quota_exceeded','primary_budget_exceeded'):
                 return skip_proactive_evidence('proactive_evidence_budget_exhausted' if proactive_evidence else 'proactive_budget_exhausted',
-                                               reason=str(exc))
+                                               reason=str(exc),**denial_limit(exc))
             raise
         finally:
             if final_attempt is not None:

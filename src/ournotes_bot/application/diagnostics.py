@@ -134,7 +134,11 @@ class Diagnostics:
                        'reasoning_effort': (None,'none','minimal','low','medium','high','xhigh','max'),
                        'persona_reason': (*_PERSONA_FALLBACKS,'approved','not_used')}
             bounds = {'input_bound': 65536, 'input_limit': 65536, 'output_limit': 8192}
-            if (set(data) != patterns.keys() | choices.keys() | bounds.keys() | {'context','cuts','persona_version'}
+            optional = {'shadow_input_bound', 'actual_input_tokens', 'shadow_underestimated'}
+            if (set(data) - optional != patterns.keys() | choices.keys() | bounds.keys() | {'context','cuts','persona_version'}
+                    or any(type(data[key]) is not int or not minimum <= data[key] <= 10**6
+                           for key, minimum in (('shadow_input_bound', 1), ('actual_input_tokens', 0)) if key in data)
+                    or 'shadow_underestimated' in data and type(data['shadow_underestimated']) is not bool
                     or any(not isinstance(data[key], str) or not re.fullmatch(pattern, data[key])
                            for key, pattern in patterns.items())
                     or any(data[key] not in allowed for key, allowed in choices.items())
@@ -215,14 +219,20 @@ class Diagnostics:
                        'day_known_micro','day_unknown_micro','day_reserved_micro','day_carry_micro',
                        'day_released_micro','day_unreleased_micro','day_paced_available_micro',
                        'risk_limit_micro','risk_unknown_micro','risk_reserved_micro','risk_available_micro','risk_warning','risk_round_micro'}
-        counts = {'tools_before': 1000, 'tools_after': 1000}
+        counts = {'tools_before': 1000, 'tools_after': 1000, 'input_bound': 65536, 'output_bound': 8192}
         if kind == 'control':
             fields.update(counts)
+            fields.add('limit_kind')
+            budget_fields.update(('requested_units', 'available_units', 'limit_units', 'limit_cost_micro'))
+        if 'limit_kind' in data and data['limit_kind'] not in (
+                'primary_daily_usd', 'primary_proactive_share', 'user_daily_limit',
+                'group_proactive_share', 'group_daily_limit'):
+            raise ValueError('chat_event_data')
         if any(type(data[key]) is not int or not 0 <= data[key] <= counts[key] for key in counts.keys() & data.keys()):
             raise ValueError('chat_event_data')
         fields |= budget_fields
         codes={'status','name','decision','image_detail','action','source','reason','stage','evidence_route',
-               'task_status','execution_status','reply_source'}
+               'task_status','execution_status','reply_source','limit_kind'}
         if any(key in data for key in ('reply_source', 'reply_confirmed', 'reply_total')):
             total, confirmed = data.get('reply_total'), data.get('reply_confirmed')
             source = data.get('reply_source')

@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -29,6 +30,21 @@ def day(now):
 
 def encode(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
+
+
+def _check_limit(kind, used, requested, limit):
+    # Compare exact charges first. Only diagnostic values are rounded and capped.
+    if used + requested <= limit:
+        return
+    primary = kind.startswith('primary_')
+    unit = 'cost_micro' if primary else 'units'
+    details = (
+        ('limit_kind', kind),
+        ('requested_' + unit, min(10**12, max(0, math.ceil(requested)))),
+        ('available_' + unit, min(10**12, max(0, math.floor(limit - used)))),
+        ('limit_' + unit, min(10**12, max(0, math.floor(limit)))),
+    )
+    raise ModelError('primary_budget_exceeded' if primary else 'quota_exceeded', budget_details=details)
 
 
 class UsageLedger:
@@ -179,11 +195,11 @@ class UsageLedger:
             WHERE a.provider<>'deepseek' AND (u.count IS NULL OR u.count<>0)''')),'usage_unavailable')
         micro=amount*profile.price.reference_rate/1_000_000
         totals,_=self.primary_totals(date,exclude)
-        require(sum(sum(pool.values()) for pool in totals.values())+micro<=self.primary_daily_micro,'primary_budget_exceeded')
-
+        _check_limit('primary_daily_usd', sum(sum(pool.values()) for pool in totals.values()),
+                     micro, self.primary_daily_micro)
         if self.proactive_percent is not None:
-            require(sum(totals[background].values())+micro
-                    <=self.share(self.primary_daily_micro,background),'primary_budget_exceeded')
+            _check_limit('primary_proactive_share', sum(totals[background].values()),
+                         micro, self.share(self.primary_daily_micro, background))
 
     def check(self,date,user,group,amount,profile,exclude=None,*,request):
         background=self.background(request)
@@ -191,14 +207,14 @@ class UsageLedger:
             WHERE (u.count IS NULL OR u.count<>0) AND (a.user_key=? OR (? IS NOT NULL AND a.group_key=?))''',(user,group,group))),'usage_unavailable')
         self.check_primary(date,profile,amount,exclude,user=user,background=background)
         if user in self.exempt_users:return
-        require(self.spent(date,user,exclude=exclude)+amount<=profile.user_daily_limit,'quota_exceeded')
+        _check_limit('user_daily_limit', self.spent(date,user,exclude=exclude), amount, profile.user_daily_limit)
         if group is not None:
-            used=self.spent(date,group,group=True,exclude=exclude,
-                background=background if self.proactive_percent is not None else None)
-            require(used+amount<=self.share(profile.group_daily_limit,background),'quota_exceeded')
             if self.proactive_percent is not None:
-                # Lowering a limit or changing the split never resets today's usage.
-                require(self.spent(date,group,group=True,exclude=exclude)+amount<=profile.group_daily_limit,'quota_exceeded')
+                used = self.spent(date, group, group=True, exclude=exclude, background=background)
+                _check_limit('group_proactive_share', used, amount, self.share(profile.group_daily_limit, background))
+            # Lowering a limit or changing the split never resets today's usage.
+            _check_limit('group_daily_limit', self.spent(date,group,group=True,exclude=exclude),
+                         amount, profile.group_daily_limit)
 
     def reserve(self,request,attempt,user,group,profile,input_bound,*,action_budget=(),admit=None):
         self.reconcile()

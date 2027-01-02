@@ -11,6 +11,7 @@ export interface PolicyVersion { epoch: string; global_revision: number; group_r
 export interface PolicySnapshot extends PolicyVersion { natural_query: Mode; haneoka_unpublished: boolean; group_region?: RankingRegion }
 export type NoticeScope = { kind:'all'; exclude_group_ids:string[] } | { kind:'selected'; group_ids:string[] } | { kind:'none' }
 const inherited: GroupPolicy = { label:'', queries:'inherit', notifications:'inherit', natural_query:'inherit', haneoka_unpublished:false }
+const modelMode = (p:GroupPolicy):Mode => p.natural_query==='inherit'?'model':p.natural_query
 const gid = (id: unknown): id is string => typeof id==='string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)
 export function validateGroupPolicy(value: unknown): GroupPolicy {
   const p=value as GroupPolicy
@@ -43,6 +44,8 @@ function persist(file:string,text:string) {
 }
 export class GroupPolicies {
   private value: Document
+  // Process-local, like the admitted jobs. An off/on cycle must not revive an old answer.
+  private modelStops = new Map<string,number>()
   private file: string
   private grants: string
   error: string | null = null
@@ -87,7 +90,13 @@ export class GroupPolicies {
   }
   reloadRecovered() {
     const next=this.read()
+    this.modelStops=new Map()
     this.value=next;this.error=null
+  }
+  modelGrant(id:string):()=>boolean {
+    const stops=this.modelStops, admitted=this.value.revision
+    const allowed=!this.error && modelMode(this.get(id))==='model'
+    return ()=>allowed && !this.error && this.modelStops===stops && (stops.get(id)??0)<=admitted
   }
   snapshot(){return {...structuredClone(this.value),availability:this.error?'unavailable':'available',reason_code:this.error}}
   get(id:string):GroupPolicy { return Object.hasOwn(this.value.groups,id)?structuredClone(this.value.groups[id]):{...inherited} }
@@ -148,9 +157,13 @@ export class GroupPolicies {
       try { seen=this.read() }
       catch { this.error='group_policy_unavailable';throw Error('group_policy_save_unconfirmed') }
       if(!isDeepStrictEqual(seen,next)){
+        this.modelStops=new Map()
         this.value=seen
         throw Error('group_policy_save_unconfirmed')
       }
+    }
+    for(const [id,p] of Object.entries(policies)) {
+      if(modelMode(p)!=='model')this.modelStops.set(id,next.revision)
     }
     this.value=next
     return this.snapshot()
@@ -169,7 +182,7 @@ export class GroupPolicies {
     const queries=!this.error&&settings.queriesEnabled&&globalGroup&&p.queries!=='pause'
     return { queries, haneoka_unpublished:queries && p.haneoka_unpublished,
       notifications:!this.error&&settings.notificationsEnabled&&globalGroup&&p.notifications!=='pause',
-      natural_query:p.natural_query==='inherit'?'model':p.natural_query,reasons,notification_reasons:noticeReasons,
+      natural_query:modelMode(p),reasons,notification_reasons:noticeReasons,
       model_ceiling:'backend_configuration_and_quota',policy:p }
   }
   noticeScope(settings:ManagementSettings):NoticeScope {

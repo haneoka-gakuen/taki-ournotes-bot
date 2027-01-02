@@ -1,4 +1,4 @@
-import { groupChatView, lightweightStatus, proactiveSettings, proactiveStatus } from './chat.js';
+import { aiChoice, aiNames, aiOptions, groupAiStatus, groupChatView, lightweightStatus, proactiveSettings } from './chat.js';
 import { chatOutcomeLabel, dailyCostSummary, executionView, proactiveBudgetObservation, requestConclusion } from './costs.js';
 import { h } from './runtime.js';
 import { groupQuota } from './model.js';
@@ -24,9 +24,9 @@ const names={meta:'歌曲 Meta',knowledge:'百科批准与索引',error_counts:'
   runtime:'运行身份',controller:'更新控制器',services:'系统单元',processes:'进程观察',disk:'空间门槛',sizes:'目录占用',backup_coverage:'备份覆盖',gateway_sha:'网关版本',current_sha:'控制器记录版本',previous_sha:'前一版本',observed_target:'最近观察目标',paused:'已暂停',paused_reason:'暂停原因',preparation_step:'准备阶段',retry_after:'最早重试时间',blocked_reason:'阻止原因',download:'下载进度',idle:'无活动事务',
   deployment_revision:'通知目标版本',report_status:'通知内容状态',targets:'已观察目标',claims_collected:'已采集领取状态',candidate_count:'候选群总量',time_semantics:'时间口径',ledger_status:'发送账本状态',claim:'领取状态',observation_times:'新增旁路观测',first_observed_at:'首次观测',last_observed_at:'最近观测',claimed:'已领取',sent:'已确认发送',sending:'结果待确认',pending:'待处理',lease_expired:'领取已过期',deployment_target_unknown:'当前通知目标未知',permission_denied:'平台不允许',permission_unknown:'平台许可未知',group_removed:'已离群',aborted:'已撤销',
   fresh:'刚同步',cached:'已验证缓存',stale:'旧缓存',unsaved:'已取得但未保存',c2c:'私聊',group:'群聊',
-  queries:'新查询',notifications:'主动通知',natural_query:'聊天模型权限',haneoka_unpublished:'允许查询未公开资料',reasons:'查询限制原因',notification_reasons:'通知限制原因',
+  queries:'新查询',notifications:'主动通知',natural_query:'AI 聊天',haneoka_unpublished:'允许查询未公开资料',reasons:'查询限制原因',notification_reasons:'通知限制原因',
   model_ceiling:'模型上限',backend_configuration_and_quota:'后端配置及额度',policy:'已保存策略',label:'群备注',
-  inherit:'继承',allow:'允许',pause:'暂停',off:'关闭',local:'仅直接指令',model:'允许模型（受后端限制）',
+  inherit:'继承',allow:'允许',pause:'暂停',off:'关闭',
   global_queries_disabled:'全局已暂停查询',global_group_excluded:'全局群范围不允许此群',group_queries_paused:'此群已暂停查询',
   global_notifications_disabled:'全局已暂停通知',group_notifications_paused:'此群已暂停通知',
   queriesEnabled:'接收新查询',privateEnabled:'允许私聊',groupsEnabled:'允许群查询与通知',groupAllowlist:'全局群范围',notificationsEnabled:'主动通知',
@@ -50,7 +50,7 @@ const names={meta:'歌曲 Meta',knowledge:'百科批准与索引',error_counts:'
 function facts(value) {
   if(value===null||value===undefined)return h('span','尚未采集');
   if(Array.isArray(value))return value.length?h('ul',value.map(item=>h('li',[facts(item)]))):h('span','无');
-  if(typeof value==='object')return h('dl',Object.entries(value).map(([key,item])=>h('div',{class:'fact'},[h('dt',names[key]||key),h('dd',[key==='group_id'&&typeof item==='string'?h('span','…'+item.slice(-6)):key.endsWith('_at')&&typeof item==='number'?h('span',stamp(item)):facts(item)])])));
+  if(typeof value==='object')return h('dl',Object.entries(value).map(([key,item])=>h('div',{class:'fact'},[h('dt',names[key]||key),h('dd',[key==='group_id'&&typeof item==='string'?h('span','…'+item.slice(-6)):key.endsWith('_at')&&typeof item==='number'?h('span',stamp(item)):key==='natural_query'?h('span',aiNames[aiChoice(item)]||'待确认'):facts(item)])])));
   if(typeof value==='boolean')return h('span',value?'是':'否');
   return h('span',names[value]||labels[value]||String(value));
 }
@@ -97,28 +97,41 @@ export function overviewView(s,open,attentionSearch) {
     ...Object.entries(value?.backend?.sections||{}).filter(([key]) => !['requests','service'].includes(key)).map(([key,item]) => section(item,key)),
     ...Object.entries(s.sources.value?.sections||{}).map(([key,item]) => section(item,`来源：${names[key]||key}`))])]);
 }
-function modelSnapshot(s){
+export function modelSnapshot(s,showApprovals=false){
   const costs=s.overview.value?.backend?.sections?.service;
-  const profiles=s.chat.value?.profiles||[],c=costs?.data?.model_costs;
+  const service=s.chat.value,profiles=service?.profiles||[],c=costs?.data?.model_costs;
+  const model=role=>{
+    const profile=profiles.find(p=>p.role===role);
+    if(!profile)return c?.[role]?.model||'待确认';
+    if(!profile.configured)return '未配置或不可用';
+    const approved=profile.capabilities.filter(cap=>cap.approved&&cap.kind!=='proactive')
+      .map(cap=>({web:'联网',vision:'图片'})[cap.kind]).filter(Boolean);
+    return [profile.model,showApprovals&&h('small',approved.length?'已批准 · '+approved.join('、'):'暂无联网或图片批准')];
+  };
+  const active=service?.proactive_role;
   return h('section',{class:'dashboard-card'},[
-    h('div',{class:'card-heading'},[h('h2','当前模型'),button('模型配置',()=>s.navigate('model'))]),
+    h('div',{class:'card-heading'},[h('h2','当前模型'),!showApprovals&&button('模型配置',()=>s.navigate('model'))]),
     h('dl',{class:'summary-rows'},[
-      ['主模型',c?.primary?.model||profiles.find(p=>p.role==='primary')?.model],
-      ['备用模型',c?.fallback?.model||profiles.find(p=>p.role==='fallback')?.model],
-      ['主动接话',profiles.find(p=>p.role==='proactive')?.model],
-    ].map(([label,model])=>h('div',[h('dt',label),h('dd',model||'未取得配置')]))),
-    h('small',s.chat.value?.engine?'聊天引擎 '+s.chat.value.engine+(costs?.stale?' · 模型观测已陈旧':''):'聊天引擎尚未采集'),
+      ['主模型',model('primary')],['备用模型',model('fallback')],
+      ['主动接话',active==='primary'?'沿用主模型':active==='proactive'?model(active):'待确认'],
+    ].map(([label,value])=>h('div',[h('dt',label),h('dd',value)]))),
+    h('small',service?.engine==='agent'?'聊天服务已启用，执行时核对群权限和预算。':service?.engine==='legacy'?'聊天服务未启用，仅响应直接指令。':'聊天服务状态待确认。'),
+    costs?.stale&&h('small','模型观测已陈旧'),
   ]);
 }
 function groupSnapshot(s){
   const id=s.groupId.value,value=s.proactiveLimits.value?.group_id===id?s.proactiveLimits.value:null;
   const label=s.groups.value?.policy?.groups?.[id]?.label||'群 …'+id.slice(-6);
+  const primary=s.chatGroup.value?.proactive_role==='primary';
+  const current=s.groups.value?.sections?.groups?.data?.find(item=>item.group_id===id);
+  const status=groupAiStatus(id,s.groups.value?.policyStale?null:current?.effective,s.chatSettings.value,
+    s.proactiveReadError.value?null:value,s.chatGroup.value);
   return h('section',{class:'dashboard-card'},[
     h('div',{class:'card-heading'},[h('h2','群主动接话'),button(id?'群详情':'选择群',s.navigateGroup)]),
     id?h('div',[
       h('p',{class:'selected-group-name'},label),
-      h('p',{class:'field-note'},proactiveStatus(value)+' · 轻量纯文本 '+lightweightStatus(value)),
-      s.proactiveReadError.value&&h('p',{class:'field-note'},'限额读取失败，以上状态可能已陈旧。'),
+      h('p',{class:'field-note'},status.proactive+(primary?' · 沿用主模型':' · 轻量纯文本 '+lightweightStatus(value))),
+      !primary&&s.proactiveReadError.value&&h('p',{class:'field-note'},'限额读取失败，以上状态可能已陈旧。'),
       proactiveBudgetObservation(s,{compact:true}),
     ]):h('p','选择一个群后，可在这里核对该群的接话审批、轻量模式与最近风险观测。'),
   ]);
@@ -180,7 +193,7 @@ function groupQueryScope(effective) {
   if(effective?.queries!==true)return '范围待确认';
   return effective.haneoka_unpublished===true?'可查未公开':'仅公开';
 }
-const groupPanes=[['proactive','主动接话'],['conversation','交流与记忆'],['policy','查询策略']];
+const groupPanes=[['policy','AI 与查询'],['conversation','交流与记忆'],['proactive','主动接话']];
 export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane,filter,message) {
   const observed=s.groups.value?.sections?.groups,items=observed?.data||[];
   const value=s.groups.value?.policy,edit=s.groupDraft.value,id=s.groupId.value;
@@ -198,6 +211,9 @@ export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane
   const visible=items.filter(item=>counts.has(query)?scopeOf(item)===query:!query||[item.group_id,item.policy?.label].some(text=>text?.toLocaleLowerCase().includes(query)));
   const open=!!(groupOpen&&edit);
   const modal=narrow&&open;
+  // Status reflects saved values. Ignore drafts, old responses and another group's observations.
+  const status=groupAiStatus(id,current?.effective,
+    s.chatReadError.value?null:s.chatSettings.value,s.proactiveReadError.value?null:s.proactiveLimits.value,s.chatGroup.value);
   const hasDraft=key=>({
     proactive:s.proactiveEdit.value?.group_id===id&&s.proactiveEdit.value.dirty,
     conversation:s.chatEdit.value?.group_id===id&&s.chatEdit.value.dirty,
@@ -209,7 +225,7 @@ export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane
     policy:()=>groupPolicy(s,current,value,edit),
   };
   return h('div',{class:'groups-page'},[
-    h('div',{class:'page-heading'},[h('div',[h('h1','群管理'),h('p',{class:'page-intro'},'选群后查看主动接话、交流设置和查询策略。')])]),
+    h('div',{class:'page-heading'},[h('div',[h('h1','群管理'),h('p',{class:'page-intro'},'选择群，设置 AI 聊天、免 @ 续聊和主动接话。')])]),
     policyStale?h('p',{role:'alert'},'群策略刷新失败，当前查询范围待确认。请刷新群记录。')
       :observed?.stale&&h('p',{role:'alert'},'群观察读取失败：保留上次观察，配置规则仍取当前值。'),
     value?.reason_code&&h('p',{role:'alert'},'群策略不可用：新群查询及通知已限制，请检查配置文件。'),
@@ -253,14 +269,15 @@ export function groupsView(s,requests,openGroup,closeGroup,groupOpen,narrow,pane
             h('button',{'aria-label':'关闭群详情',onClick:closeGroup},modal?'返回群列表':'关闭'),
           ]),
           h('div',{class:'filter-tabs','aria-label':'群详情页面',role:'group'},groupPanes.map(([key,text])=>
-            h('button',{'aria-pressed':pane.value===key,onClick:e=>{
+            h('button',{'aria-pressed':pane.value===key,'aria-label':text,'aria-describedby':'saved-'+key,onClick:e=>{
               if(pane.value!==key&&modal)e.currentTarget.closest('[data-inspector]').scrollTop=0;
               pane.value=key;
-            }},[text,hasDraft(key)&&h('i',{class:'draft-dot','aria-label':'有未保存修改'})]))),
+            }},[h('span',[text,hasDraft(key)&&h('i',{class:'draft-dot','aria-label':'有未保存修改'})]),
+                h('small',{id:'saved-'+key},status[key])]))),
         ]),
         modal&&message(),
         h('div',{class:'group-pane',key:pane.value},[body[pane.value]()]),
-      ]):h('section',{class:'inspector-empty'},[h('div',[h('h2','选择一个群'),h('p','选择群后，可在「查询策略」中设置主服和未公开资料权限。')])]),
+      ]):h('section',{class:'inspector-empty'},[h('div',[h('h2','选择一个群'),h('p','在「AI 与查询」中设置主服和未公开资料权限。')])]),
     ]),
     technical('通知记录与平台许可', [...Object.values(s.notices.value?.sections||{}).map(item=>section(item,'通知与平台许可')),
       s.notices.value?.sections?.notices?.data?.next_cursor&&button('下一页通知记录',()=>s.load(s.notices,'notices/list',{cursor:s.notices.value.sections.notices.data.next_cursor}))]),
@@ -289,11 +306,17 @@ function groupRegion(s) {
 }
 function groupPolicy(s,current,value,edit){
   const saved=value?.groups?.[s.groupId.value]?.haneoka_unpublished===true;
-  const choice=(key,title,options)=>h('label',[title,h('select',{'aria-label':title,value:edit[key],onChange:e=>{edit[key]=e.target.value;s.groupDirty.value=true;}},options.map(([value,label])=>h('option',{value},label)))]);
+  const choice=(key,title,options,selected=edit[key])=>h('label',[title,h('select',{'aria-label':title,value:selected,onChange:e=>{edit[key]=e.target.value;s.groupDirty.value=true;}},options.map(([value,label])=>h('option',{value},label)))]);
   return h('div',[
-    groupRegion(s),
     h('section',[
-      h('h3','群查询与通知'),
+      h('h3','本群权限'),
+      h('div',{class:'form-grid'},[
+        choice('natural_query','AI 聊天',aiOptions,aiChoice(edit.natural_query)),
+        choice('queries','新查询',[['inherit','继承全局'],['allow','允许（受全局限制）'],['pause','暂停']]),
+        choice('notifications','主动通知',[['inherit','继承全局'],['allow','允许（受全局和平台限制）'],['pause','暂停']]),
+      ]),
+      h('p',{class:'field-note'},'关闭 AI 会暂停聊天、免 @ 续聊和主动接话，原有偏好保留。允许新查询时仍能用 /查卡、/查曲。'),
+      h('p',{class:'field-note'},'上方显示已保存的权限和偏好。继承默认时允许 AI，实际回复还需模型可用、批准和额度。'),
       h('div',{class:'inline-callout group-scope'},[
         h('strong','当前查询范围 · '+groupQueryScope(current?.effective)),
         h('label',{class:'toggle'},[
@@ -306,12 +329,6 @@ function groupPolicy(s,current,value,edit){
         edit.haneoka_unpublished&&current?.effective?.queries===false&&h('p','本群暂停查询。恢复后会按已保存的开关执行。'),
       ]),
       h('label',['群备注（最多80字）',h('input',{value:edit.label,maxlength:80,onInput:e=>{edit.label=e.target.value;s.groupDirty.value=true;},'aria-label':'群备注'})]),
-      h('div',{class:'form-grid'},[
-        choice('queries','新查询',[['inherit','继承全局'],['allow','允许（受全局限制）'],['pause','暂停']]),
-        choice('notifications','主动通知',[['inherit','继承全局'],['allow','允许（受全局和平台限制）'],['pause','暂停']]),
-        choice('natural_query','聊天模型权限',[['inherit','继承后端能力'],['off','关闭'],['local','仅直接指令'],['model','允许模型（受配置与额度限制）']]),
-      ]),
-      h('p',{class:'field-note'},'新查询决定是否接收新指令。主动通知在发送前再次检查当前规则。选择“仅直接指令”或“关闭”后，本群不启用聊天。允许新查询时仍可使用 /查卡、/查曲等直接指令。'),
       (s.groupConflict.value||s.groupRecoveryBlocked.value)&&h('p',{role:'alert'},s.groupRecoveryBlocked.value?'网关状态尚未确认或已变化，群草稿仍保留；请核对后再继续。':'群策略版本冲突或保存未确认；草稿仍保留。'),
       s.groupConflict.value&&section({availability:'available',observed_at:s.groups.value?.generated_at,data:value?.groups?.[s.groupId.value]},'服务器当前值'),
       h('div',{class:'form-actions'},[
@@ -319,14 +336,16 @@ function groupPolicy(s,current,value,edit){
         button('放弃群草稿并载入服务器值',()=>{s.groupDirty.value=false;s.selectGroup(s.groupId.value);},s.busy.value||!s.groupDirty.value),
         h('button',{class:'primary-button',onClick:s.saveGroup,disabled:s.busy.value||!!value?.reason_code||s.groupRecoveryBlocked.value||!s.groupDirty.value},'保存群策略'),
       ]),
-      h('small','保存只影响本群。关闭后，尚未发出的未公开资料将停止发送。'),
+      h('small','关闭未公开资料权限后，待发的未公开资料将停止发送。'),
     ]),
+    groupRegion(s),
     current&&technical('当前已生效规则',[section({availability:'available',observed_at:s.groups.value.generated_at,data:current.effective},'当前已生效规则')]),
     s.noticeTarget.value?.sections?.notice_target&&section(s.noticeTarget.value.sections.notice_target,'通知状态'),
-    groupQuota(s),
-    h('section',[h('h3','临时收紧查询方式'),button('临时仅直接指令',()=>{
-      if(window.confirm('暂时关闭本群聊天并保留直接指令？原已关闭的群保持关闭。之后需手动恢复。'))void s.startControl('local',[s.groupId.value]);
-    },s.busy.value||s.dirty.value||s.groupDirty.value||!s.controls.value?.available||!s.controls.value?.persistent_matches_live||!/^[A-Za-z0-9_-]{1,128}$/.test(s.groupId.value))]),
+    technical('本群 AI 额度',[groupQuota(s)]),
+    h('section',[h('h3','临时操作'),button('临时暂停本群 AI',()=>{
+      if(window.confirm('暂停本群 AI 聊天、免 @ 续聊和主动接话？查询权限不变。请到「维护与恢复」手动恢复。'))void s.startControl('local',[s.groupId.value]);
+    },!current?.effective?.queries||current.effective.natural_query!=='model'||s.busy.value||s.dirty.value
+      ||s.groupDirty.value||!s.controls.value?.available||!s.controls.value?.persistent_matches_live||!/^[A-Za-z0-9_-]{1,128}$/.test(s.groupId.value))]),
   ]);
 }
 export function settingsView(s) {

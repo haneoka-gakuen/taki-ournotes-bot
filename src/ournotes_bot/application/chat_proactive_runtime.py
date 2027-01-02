@@ -275,9 +275,9 @@ class ProactiveChat:
         backend=self.agent.runtime.backend
         backend.diagnostics.chat_event(work.request.request_id,kind,backend.clock(),**data)
 
-    def owners(self):
+    def owners(self,*,preview=False):
         runtime=self.agent.runtime
-        return ((self.services,runtime.proactive_capabilities) if runtime.dedicated_proactive()
+        return ((self.services,runtime.proactive_capabilities) if runtime.dedicated_proactive(preview=preview)
                 else (self.agent.services,runtime.capabilities))
 
     def settings(self,group_id):
@@ -301,13 +301,13 @@ class ProactiveChat:
                 self.agent.runtime.backend.finish(work,'aborted',reason='chat_settings_changed')
                 self.controller.cancel(scope)
 
-    def platform_allowed(self,request):
+    def platform_allowed(self,request,*,preview=False):
         runtime=self.agent.runtime
         # Receive/send evidence is independent of the optional proactive service switch.
         primary=runtime.config.snapshot().for_group(request.conversation_id)
         if runtime.capabilities.proactive(primary,request.conversation_id):return True
-        if runtime.dedicated_proactive():
-            snapshot=runtime.proactive_snapshot(request.conversation_id)
+        if runtime.dedicated_proactive(preview=preview):
+            snapshot=runtime.proactive_snapshot(request.conversation_id,preview=preview)
             return bool(runtime.proactive_capabilities.proactive(snapshot,request.conversation_id))
         return False
 
@@ -324,12 +324,25 @@ class ProactiveChat:
     def scope(request):return tuple(request.scope.values())
 
     def policy(self,snapshot,request):
-        services,capabilities=self.owners()
-        policy=services.policy(snapshot,request.conversation_id)
-        if policy is None or not policy.proactive.enabled:return None
-        if not capabilities.proactive(snapshot,request.conversation_id):return None
-        if max(policy.proactive.max_calls_per_hour,policy.proactive.max_replies_per_hour)>120:return None
-        return policy
+        return self.admission(snapshot,request.conversation_id)[0]
+
+    def admission(self,snapshot,group_id,*,preview=False):
+        services,capabilities=self.owners(preview=preview)
+        policy=services.policy(snapshot,group_id)
+        if policy is None:return None,services.code
+        if not policy.proactive.enabled:return None,'service_disabled'
+        if not capabilities.proactive(snapshot,group_id):return None,'approval_absent_or_profile_changed'
+        if max(policy.proactive.max_calls_per_hour,policy.proactive.max_replies_per_hour)>120:
+            return None,'proactive_limits_unsupported'
+        return policy,'approved'
+
+    def preview_admission(self,group_id):
+        """Check the same group settings as a candidate, without choosing a lane or reserving a call."""
+        try:
+            snapshot=self.agent.runtime.proactive_snapshot(group_id,preview=True)
+            return self.admission(snapshot,group_id,preview=True)
+        except (ModelError,OSError) as exc:
+            return None,str(exc) if isinstance(exc,ModelError) else 'capability_read_failed'
 
     def uses_lightweight(self, group_id, profile, policy):
         return (group_id in self.lightweight_groups and policy is not None and uses_proactive_day_accounting(policy)
@@ -344,10 +357,10 @@ class ProactiveChat:
         if group_id not in self.lightweight_groups:
             return {'status': 'off'}
         try:
-            snapshot = self.agent.runtime.proactive_snapshot(group_id)
+            snapshot = self.agent.runtime.proactive_snapshot(group_id,preview=True)
+            policy, _ = self.admission(snapshot, group_id, preview=True)
         except ModelError:
             return {'status': 'blocked'}
-        policy = self.policy(snapshot, SimpleNamespace(conversation_id=group_id))
         if not self.uses_lightweight(group_id, snapshot.profile, policy):
             return {'status': 'blocked'}
         return {'status': 'ready', 'reserve_micro': self.lightweight_reservation(group_id, snapshot.profile)}

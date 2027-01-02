@@ -250,7 +250,7 @@ function renderGroups() {
     )
     .join("");
   const demo = groups.find((g) => g.id === "demo-star")!;
-  $("#preview-local-status").textContent = demo.label + (effective(demo).chat ? " · 允许模型" : " · 聊天关闭");
+  $("#preview-local-status").textContent = demo.label + (effective(demo).chat ? " · 允许 AI" : " · 关闭 AI");
   renderEffectiveGroup();
   const related = document.querySelector<HTMLButtonElement>(
     "[data-related-group]",
@@ -263,7 +263,7 @@ function renderEffectiveGroup() {
   if (!g) return;
   const e = effective(g);
   $("#effective-policy").innerHTML =
-    `<span class="pill ${e.query ? "success" : "neutral"}">查询 ${e.query ? "允许" : "暂停"}</span><span class="pill ${e.notice ? "success" : "neutral"}">通知 ${e.notice ? "允许" : "暂停"}</span><span class="pill ${e.chat ? "purple" : "neutral"}">聊天 ${e.chat ? "允许模型" : "关闭"}</span>`;
+    `<span class="pill ${e.query ? "success" : "neutral"}">查询 ${e.query ? "允许" : "暂停"}</span><span class="pill ${e.notice ? "success" : "neutral"}">通知 ${e.notice ? "允许" : "暂停"}</span><span class="pill ${e.chat ? "purple" : "neutral"}">AI 聊天 ${e.chat ? "允许" : "关闭"}</span>`;
 }
 function showGroup(id: string) {
   const g = groups.find((g) => g.id === id);
@@ -506,14 +506,14 @@ $('#preview-local').addEventListener('click',()=>{
   previewLocal=true;
   $<HTMLButtonElement>('#preview-local-restore').disabled=false;
   renderGroups();
-  toast('已暂停演示群聊天');
+  toast('已暂停演示群 AI');
 });
 $('#preview-local-restore').addEventListener('click',()=>{
   if(!previewLocal)return;
   previewLocal=false;
   $<HTMLButtonElement>('#preview-local-restore').disabled=true;
   renderGroups();
-  toast('已恢复演示群聊天设置');
+  toast('已恢复演示群 AI设置');
 });
 $$('[data-preview-op]').forEach(el=>el.addEventListener('click',()=>{
   const list=$('#preview-ops-results');
